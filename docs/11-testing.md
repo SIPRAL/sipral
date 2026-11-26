@@ -1320,7 +1320,7 @@ mailbox is VICIdial's own (`vicidial_voicemail`), since VICIdial writes
 ### Who is calling, where the call was sent, and the second server
 
 Three scenarios the plain flows do not cover, each through the Python layer
-straight at Asterisk:
+straight at Asterisk, the first at FreeSWITCH too:
 
 - `scripts/lab.sh identity` (`interop/identity/scenarios.py`): one stack, two
   accounts that trust Asterisk's address (`labuser-caller` and
@@ -1346,6 +1346,14 @@ straight at Asterisk:
   last packet from Asterisk read after that re-INVITE left the stream on
   Asterisk's SSRC and nothing was heard either way (`docs/05-media.md`,
   symmetric RTP).
+  The same three calls then run straight at FreeSWITCH's lab profile, the two
+  accounts registered there (`interop/freeswitch/lab_user.xml`) and the three
+  numbers in `interop/freeswitch/lab.xml`: 9040 bridges the callee with
+  `sip_cid_type=pid`, so the identity mod_sofia read from the caller's
+  `P-Asserted-Identity` is asserted again; 9041 puts the `Diversion` on the
+  callee's leg; 9042 answers 302 with the `redirect` application, naming 9002
+  on the same profile. FreeSWITCH keeps a bridged call's media, so there the
+  media is not asked to move.
 - `scripts/lab.sh locate`, its third call: the domain's SRV records name a
   port of Asterisk's where nothing listens first and its 5060 second. The
   REGISTER sent to the first goes unanswered, the stack moves to the second by

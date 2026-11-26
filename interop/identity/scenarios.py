@@ -23,8 +23,15 @@ domain. Then three calls from the first, each to a number of
   stack having followed the redirect (RFC 3261 §8.1.3.4), which every call
   here is placed asking for: it is off by default.
 
-Environment: ``SIPRAL_SERVER`` (``host:port`` of Asterisk),
-``SIPRAL_PASSWORD``, ``SIPRAL_DWELL_MS``, ``SIPRAL_PATIENCE_MS``.
+The same three calls run against FreeSWITCH (``interop/freeswitch/lab.xml``
+and ``lab_user.xml``), which keeps the media of a call it bridges, so
+nothing there moves.
+
+Environment: ``SIPRAL_SERVER`` (``host:port`` of the PBX),
+``SIPRAL_DOMAIN`` (the host its URIs name, ``asterisk`` unset),
+``SIPRAL_PASSWORD``, ``SIPRAL_DWELL_MS``, ``SIPRAL_PATIENCE_MS``,
+``SIPRAL_MOVE_WAIT_MS`` (how long a call waits for the PBX to hand its media
+to the two ends, 5000 unset).
 
 Lines, one each, flushed as they happen, for the step to read:
 
@@ -60,11 +67,15 @@ from sipral import Call, Stack
 from sipral.enums import AudioMode, CallEndReason, EventKind, RegistrationState
 from sipral.errors import SipralError
 
-ASSERTED = '"Lab Asserted" <sip:5550100@asterisk>'
+# The host every URI here names: Asterisk's, or SIPRAL_DOMAIN's for a server
+# whose accounts live under another (FreeSWITCH's are under its address).
+DOMAIN = os.environ.get("SIPRAL_DOMAIN", "asterisk")
 
-# How long a call that rang the callee waits for Asterisk to hand the media
-# to its two ends before it dwells.
-MOVE_WAIT_S = 5.0
+ASSERTED = f'"Lab Asserted" <sip:5550100@{DOMAIN}>'
+
+# How long a call that rang the callee waits for the PBX to hand the media
+# to its two ends before it dwells; 0 for a PBX that keeps it.
+MOVE_WAIT_S = int(os.environ.get("SIPRAL_MOVE_WAIT_MS", "5000")) / 1000
 
 
 class Arrivals:
@@ -177,8 +188,8 @@ async def main() -> None:
     accounts = {}
     for name in ("labuser-caller", "labuser-callee"):
         accounts[name] = stack.add_account(
-            f"sip:{name}@asterisk",
-            registrar="sip:asterisk",
+            f"sip:{name}@{DOMAIN}",
+            registrar=f"sip:{DOMAIN}",
             registrar_address=server,
             auth_user=name,
             auth_password=password,
@@ -248,7 +259,7 @@ async def one_call(
     ``dwell``, and once Asterisk has handed the media to both ends when
     the call rang the callee, or ``MOVE_WAIT_S`` has passed."""
     call = stack.place_call(
-        caller, f"sip:{number}@asterisk", headers=headers, follow_redirects=True
+        caller, f"sip:{number}@{DOMAIN}", headers=headers, follow_redirects=True
     )
     tasks.append(asyncio.create_task(talk(call)))
     answered: list[Call] = []

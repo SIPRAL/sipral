@@ -211,6 +211,15 @@ LAYER_SECTIONS = {
             "a 302 followed by the stack",
         ),
     ),
+    # the same calls at FreeSWITCH, which keeps a bridged call's media
+    "who is calling, and where the call was sent -- the Python layer, straight at FreeSWITCH": (
+        "freeswitch",
+        (
+            "P-Asserted-Identity",
+            "Diversion",
+            "a 302 followed by the stack",
+        ),
+    ),
     # `scripts/lab.sh vitalpbx-live`, run by hand against a live server and
     # never by a run that names nothing, so never in the committed fixture:
     # a log of that word alone still turns into rows rather than orphans
@@ -364,6 +373,7 @@ PEER_LABELS = {
     "kamailio": "Kamailio \u2192 FreeSWITCH",
     "opensips": "OpenSIPS \u2192 FreeSWITCH",
     "asterisk": "Asterisk",
+    "freeswitch": "FreeSWITCH",
     "baresip": "baresip (phone to phone, via Kamailio)",
     "nat_stun": "Asterisk, from behind a NAT (STUN)",
     "ice_lite": "headless agent (ICE-lite)",
@@ -908,6 +918,8 @@ def peer_version_label(peer_key: str, versions: dict[str, str]) -> str:
         return f"{v('opensips')} (proxy) / {v('freeswitch')} (FreeSWITCH)"
     if peer_key == "asterisk":
         return v("asterisk")
+    if peer_key == "freeswitch":
+        return v("freeswitch")
     if peer_key == "fusionpbx":
         return f"{v('fusionpbx')} (FusionPBX) / {v('freeswitch')} (FreeSWITCH)"
     if peer_key == "baresip":

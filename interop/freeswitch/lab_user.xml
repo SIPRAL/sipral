@@ -19,4 +19,18 @@ new name is picked up with nothing else changed.
       <variable name="effective_caller_id_number" value="9001"/>
     </variables>
   </user>
+  <!-- scripts/lab.sh identity's two accounts, the names Asterisk gives them,
+       registered straight on the lab profile. No effective caller ID on
+       either: the identity the caller's call carries is the one its INVITE
+       asserted, and nothing here may write over it. -->
+  <user id="labuser-caller">
+    <params>
+      <param name="password" value="labpass"/>
+    </params>
+  </user>
+  <user id="labuser-callee">
+    <params>
+      <param name="password" value="labpass"/>
+    </params>
+  </user>
 </include>

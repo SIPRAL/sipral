@@ -169,4 +169,28 @@ resume need nothing at all, since mod_sofia handles the re-INVITE itself.
       <action application="playback" data="silence_stream://-1"/>
     </condition>
   </extension>
+  <!-- scripts/lab.sh identity, the numbers Asterisk gives the same calls.
+       9040 rings labuser-callee with whatever identity the caller's INVITE
+       asserted: mod_sofia takes a P-Asserted-Identity as the caller ID it
+       reads in, and sip_cid_type=pid writes that caller ID out again as one
+       toward the callee. 9041 rings it marked diverted from 9041 for no
+       answer, a Diversion (RFC 5806) on the callee's INVITE alone. 9042
+       answers 302 naming 9002, the cadenced tone above, on this profile:
+       nothing else answers 9042, so the call coming up at all is the
+       caller's stack following the redirect. -->
+  <extension name="sipral_lab_identity_asserted">
+    <condition field="destination_number" expression="^9040$">
+      <action application="bridge" data="{sip_cid_type=pid}user/labuser-callee@$${domain}"/>
+    </condition>
+  </extension>
+  <extension name="sipral_lab_identity_diverted">
+    <condition field="destination_number" expression="^9041$">
+      <action application="bridge" data="{sip_h_Diversion=&lt;sip:9041@$${domain}&gt;;reason=no-answer;counter=1}user/labuser-callee@$${domain}"/>
+    </condition>
+  </extension>
+  <extension name="sipral_lab_identity_redirected">
+    <condition field="destination_number" expression="^9042$">
+      <action application="redirect" data="sip:9002@$${local_ip_v4}:5090"/>
+    </condition>
+  </extension>
 </include>

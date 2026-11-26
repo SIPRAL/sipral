@@ -217,7 +217,8 @@
 #                               that names nothing too)
 #   scripts/lab.sh identity     only who a call says it is from and where it
 #                               was sent, through the Python layer at
-#                               Asterisk (interop/identity/scenarios.py): a
+#                               Asterisk, then at FreeSWITCH
+#                               (interop/identity/scenarios.py): a
 #                               P-Asserted-Identity sent and received, a
 #                               Diversion on a diverted call, a 302 followed
 #                               (part of a run that names nothing too)
@@ -5515,14 +5516,24 @@ fi
 # P-Asserted-Identity the caller wrote, taken by Asterisk and asserted
 # again to the callee, who reads it from a peer it trusts; a Diversion
 # Asterisk writes on a call it marked redirected; and a 302 the caller's
-# stack follows to the tone it names.
+# stack follows to the tone it names. The same three calls then straight at
+# FreeSWITCH's lab profile (interop/freeswitch/lab.xml), which asserts the
+# identity again with sip_cid_type=pid, writes the Diversion on the callee's
+# leg and redirects with its redirect application; it keeps the media of a
+# call it bridges, so there the media is not asked to move.
 identity_flow() {
-    local beside log ok=0
+    local server="$1" name beside log ok=0 port=5060 domain='' wait=5000
+    name=Asterisk
+    if [ "$server" = freeswitch ]; then
+        name=FreeSWITCH port=5090 domain=address wait=0
+    fi
     beside=$(cd "$(dirname "$HARNESS_C")" && pwd)
     log=$(lab_run "the identity flows" $((LAB_START_APT_S + 3 * LAB_CALL_S)) \
         --network "$LAB_NETWORK" \
         -e SIPRAL_LIBRARY=/lib-sipral -e PYTHONPATH=/python \
         -e SIPRAL_DWELL_MS="$LAB_DWELL_MS" -e SIPRAL_PATIENCE_MS="$LAB_PATIENCE_MS" \
+        -e SIPRAL_MOVE_WAIT_MS="$wait" \
+        -e LAB_PBX="$server" -e LAB_PORT="$port" -e LAB_DOMAIN="$domain" \
         -v "$beside:/lib-sipral:ro" \
         -v "$ROOT/bindings/python:/python:ro" \
         -v "$ROOT/interop/identity:/identity:ro" \
@@ -5530,34 +5541,37 @@ identity_flow() {
             export DEBIAN_FRONTEND=noninteractive
             apt-get -qq update >/dev/null 2>&1
             apt-get -qq install -y python3 python3-cffi >/dev/null 2>&1
-            address=$(getent hosts asterisk | cut -d" " -f1)
-            SIPRAL_SERVER="$address:5060" exec python3 -u /identity/scenarios.py' 2>&1)
+            address=$(getent hosts "$LAB_PBX" | cut -d" " -f1)
+            [ "$LAB_DOMAIN" = address ] && export SIPRAL_DOMAIN="$address"
+            SIPRAL_SERVER="$address:$LAB_PORT" exec python3 -u /identity/scenarios.py' 2>&1)
     printf '%s\n' "$log" | sed 's/^/    /'
     said() { printf '%s\n' "$log" | found -E "$1"; }
     if said '^incoming 9040 trusted=1 asserted=sip:5550100@[^ ]+ display=Lab Asserted$' \
         && said '^confirmed 9040$' \
         && said '^media 9040 sent [0-9]+ received [1-9]' \
         && said '^media 9040 callee sent [0-9]+ received [1-9]'; then
-        pass "P-Asserted-Identity: written by the caller, taken by Asterisk as who is calling, asserted again to the callee and read there from a trusted peer; audio both ways"
+        pass "P-Asserted-Identity: written by the caller, taken by $name as who is calling, asserted again to the callee and read there from a trusted peer; audio both ways"
     else
         fail "P-Asserted-Identity sent and received"
         ok=1
     fi
     # direct_media on both endpoints: Asterisk re-INVITEs each end of 9040
     # with the other's own socket, and the audio then has to come from there
-    if said '^moved 9040 caller direct$' && said '^moved 9040 callee direct$' \
-        && said '^media 9040 from-other [1-9][0-9]+$' \
-        && said '^media 9040 callee from-other [1-9][0-9]+$'; then
-        pass "the media moved straight between the two stacks by the PBX's re-INVITE: Asterisk re-INVITEd each end onto the other's own socket, and the audio then came from it, not through Asterisk"
-    else
-        fail "the media moved straight between the two stacks by the PBX's re-INVITE"
-        ok=1
+    if [ "$server" = asterisk ]; then
+        if said '^moved 9040 caller direct$' && said '^moved 9040 callee direct$' \
+            && said '^media 9040 from-other [1-9][0-9]+$' \
+            && said '^media 9040 callee from-other [1-9][0-9]+$'; then
+            pass "the media moved straight between the two stacks by the PBX's re-INVITE: Asterisk re-INVITEd each end onto the other's own socket, and the audio then came from it, not through Asterisk"
+        else
+            fail "the media moved straight between the two stacks by the PBX's re-INVITE"
+            ok=1
+        fi
     fi
     if said '^incoming 9041 diverted=sip:9041@[^ ]+ reason=no-answer count=1$' \
         && said '^confirmed 9041$' \
         && said '^media 9041 sent [0-9]+ received [1-9]' \
         && said '^media 9041 callee sent [0-9]+ received [1-9]'; then
-        pass "Diversion: a call Asterisk marked diverted from 9041 for no answer, read by the callee; audio both ways"
+        pass "Diversion: a call $name marked diverted from 9041 for no answer, read by the callee; audio both ways"
     else
         fail "Diversion on a redirected call"
         ok=1
@@ -5575,11 +5589,15 @@ identity_flow() {
 if [ "$WANT" = all ] || [ "$WANT" = identity ]; then
     step "who is calling, and where the call was sent -- the Python layer, straight at Asterisk"
     if [ -n "$HARNESS_C" ]; then
-        identity_flow || true
+        identity_flow asterisk || true
     elif [ "$WANT" = identity ]; then
         fail "the identity flows: there is no libsipral_ffi for the Python layer to load"
     else
         printf '  note  no libsipral_ffi, so the identity flows are skipped with the other C flows\n'
+    fi
+    if [ -n "$HARNESS_C" ]; then
+        step "who is calling, and where the call was sent -- the Python layer, straight at FreeSWITCH"
+        identity_flow freeswitch || true
     fi
 fi
 
