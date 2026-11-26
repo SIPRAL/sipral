@@ -562,6 +562,13 @@ fn subscriptions_carry_on_at_the_new_address_after_a_move() {
     desk.exchange(moved);
     desk.learn_mapping(moved);
     desk.exchange(moved);
+    // the fresh SUBSCRIBEs go one per pacing turn once the REGISTER is answered
+    let mut at = moved;
+    for _ in 0..=watched.len() {
+        at += crate::RECOVERY_SPACING;
+        desk.agent.handle_timeout(at);
+        desk.exchange(at);
+    }
     assert!(
         desk.subscribes >= watched.len(),
         "each subscription is made again from the new address"

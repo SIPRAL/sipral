@@ -51,7 +51,12 @@ public enum SipralDns {
 
     public static let platform: SipralResolver = { name, record in
         switch record {
-        case .a: return addresses(of: name, family: AF_INET)
+        case .a:
+            let direct = addresses(of: name, family: AF_INET)
+            guard direct.records.isEmpty else { return direct }
+            let translated = translatedIpv4(of: name)
+            return translated.isEmpty ? direct
+                : DnsLookupAnswer(answer: .records, records: translated.map { "\(addressTtl) \($0)" })
         case .aaaa: return addresses(of: name, family: AF_INET6)
         case .srv, .naptr:
             #if canImport(dnssd)
@@ -61,6 +66,33 @@ public enum SipralDns {
             #endif
         default: return .nothing
         }
+    }
+
+    /// The IPv4 addresses of `name`, as text. On a network with IPv6 only
+    /// the system answers no IPv4 lookup at all, so then they are the ones
+    /// its DNS64 put inside the NAT64 prefix (`Nat64`), read back out.
+    public static func ipv4Addresses(of name: String) -> [String] {
+        let direct = addresses(of: name, family: AF_INET).records.map(Self.address(ofRecord:))
+        return direct.isEmpty ? translatedIpv4(of: name) : direct
+    }
+
+    /// The IPv4 addresses a DNS64 put inside the NAT64 prefix for `name`.
+    static func translatedIpv4(of name: String) -> [String] {
+        let synthesized = addresses(of: name, family: AF_INET6).records.map(Self.address(ofRecord:))
+        guard !synthesized.isEmpty, !Nat64.discover().isEmpty else { return [] }
+        var found: [String] = []
+        for text in synthesized {
+            if let octets = Nat64Prefix.octets(of: text), let v4 = Nat64.extracted(octets) {
+                let dotted = v4.map(String.init).joined(separator: ".")
+                if !found.contains(dotted) { found.append(dotted) }
+            }
+        }
+        return found
+    }
+
+    /// `"<ttl> <address>"`, as `addresses(of:family:)` writes a record, to the address.
+    private static func address(ofRecord record: String) -> String {
+        String(record.split(separator: " ", maxSplits: 1).last ?? "")
     }
 
     /// The addresses of one family `getaddrinfo` finds for `name`.

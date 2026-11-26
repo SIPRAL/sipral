@@ -69,4 +69,23 @@ class SipralNetworkMonitorTest {
             SipralNetwork(SipralLink.DOWN, interfaceName = "rmnet0"),
         )
     }
+
+    @Test
+    fun aNetworkWithIpv6OnlyIsNamedByThe464xlatAddressBesideIt() {
+        val asked = mutableListOf<String>()
+        val translator = { name: String -> asked += name; at("192.0.0.4") }
+        val addresses = SipralNetworkMonitor.addressesOf(at("fe80::1", "2001:db8::7"), "wlan0", translator)
+        assertEquals(asked, listOf("wlan0"))
+        assertEquals(
+            SipralNetworkMonitor.networkOf(setOf(NetworkCapabilities.TRANSPORT_WIFI), addresses, "wlan0"),
+            SipralNetwork(SipralLink.WIFI, "192.0.0.4", "wlan0"),
+        )
+    }
+
+    @Test
+    fun aNetworkWithItsOwnIpv4LooksForNoTranslator() {
+        val own = at("2001:db8::7", "10.0.2.16")
+        assertEquals(SipralNetworkMonitor.addressesOf(own, "wlan0") { error("asked $it") }, own)
+        assertEquals(SipralNetworkMonitor.addressesOf(at("2001:db8::7"), null) { error("asked $it") }, at("2001:db8::7"))
+    }
 }

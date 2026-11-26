@@ -360,25 +360,34 @@ fn a_resumed_stack_resubscribes_everything_it_demoted_on_the_way_out() {
     agent.suspending(t0);
     // Distrust and Reregister both run synchronously inside resumed(): the
     // first rung sends nothing and always waits zero, so the ladder reaches
-    // Reregister before this call returns. A tick loop here would only add
-    // the Timer N retries of the fresh SUBSCRIBEs this already sent, since
-    // nothing answers them — that noise is not what this test is asking.
+    // Reregister before this call returns. Its SUBSCRIBEs go one per
+    // RECOVERY_SPACING; nothing answers them, so the UDP retransmissions of
+    // those already sent ride along and are told apart by Call-ID.
     agent.resumed(t0);
-    let out = transmits(&mut agent);
+    let mut out = transmits(&mut agent);
+    // the account's subscriptions wait for its registrar's answer
+    assert!(
+        !out.iter().any(|bytes| bytes.starts_with(b"SUBSCRIBE ")),
+        "a SUBSCRIBE went out before the account's REGISTER was answered"
+    );
+    let register = out
+        .iter()
+        .find(|bytes| bytes.starts_with(b"REGISTER "))
+        .cloned()
+        .expect("the wake's REGISTER");
+    deliver(&mut agent, &granted(&register, 3_600), t0);
+    out.extend(transmits(&mut agent));
+    let named = paced_subscribes(&mut agent, &mut out, t0, 30);
 
     let before: Vec<Vec<u8>> = subscribes
         .iter()
         .map(|bytes| header_of(bytes, b"Call-ID:"))
         .collect();
-    let subscribes = out
-        .iter()
-        .filter(|bytes| bytes.starts_with(b"SUBSCRIBE "))
-        .count();
     assert_eq!(
-        subscribes,
+        named.len(),
         30,
         "a wake left {} of 30 subscriptions without a fresh SUBSCRIBE",
-        30_usize.saturating_sub(subscribes)
+        30_usize.saturating_sub(named.len())
     );
     for handle in handles {
         assert!(
@@ -413,6 +422,43 @@ fn a_resumed_stack_resubscribes_everything_it_demoted_on_the_way_out() {
         30,
         "thirty subscriptions went out under fewer than thirty names"
     );
+}
+
+/// The Call-IDs of the SUBSCRIBEs a recovery lets go over `turns` pacing
+/// turns from `from`, each once (retransmissions repeat theirs), checking
+/// that no turn lets two go; `out` gathers everything sent.
+fn paced_subscribes(
+    agent: &mut UserAgent,
+    out: &mut Vec<Vec<u8>>,
+    from: Instant,
+    turns: u32,
+) -> Vec<Vec<u8>> {
+    let mut named: Vec<Vec<u8>> = Vec::new();
+    let mut at = from;
+    for turn in 0..=turns {
+        if turn > 0 {
+            at += crate::RECOVERY_SPACING;
+            agent.handle_timeout(at);
+            out.extend(transmits(agent));
+        }
+        let mut fresh: Vec<Vec<u8>> = Vec::new();
+        for call_id in out
+            .iter()
+            .filter(|bytes| bytes.starts_with(b"SUBSCRIBE "))
+            .map(|bytes| header_of(bytes, b"Call-ID:"))
+        {
+            if !named.contains(&call_id) && !fresh.contains(&call_id) {
+                fresh.push(call_id);
+            }
+        }
+        assert!(
+            fresh.len() <= 1,
+            "{} fresh SUBSCRIBEs went out together",
+            fresh.len()
+        );
+        named.extend(fresh);
+    }
+    named
 }
 
 /// One header's value, as bytes, for a test that cares which one it is.
@@ -683,8 +729,10 @@ fn a_wake_closes_the_dialog_of_the_subscription_it_starts_again() {
         );
         let _ = transmits(&mut agent);
         drop_events(&mut agent);
-        agent.suspending(t0);
-        agent.resumed(t0);
+        // each wake a recovery's spacing after the last one's SUBSCRIBE
+        let at = t0 + crate::RECOVERY_SPACING * (round + 1);
+        agent.suspending(at);
+        agent.resumed(at);
         subscribe = transmits(&mut agent)
             .into_iter()
             .find(|bytes| bytes.starts_with(b"SUBSCRIBE "))

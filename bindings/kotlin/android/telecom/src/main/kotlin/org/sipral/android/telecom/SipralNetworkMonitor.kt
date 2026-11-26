@@ -10,6 +10,8 @@ import android.net.NetworkCapabilities
 import android.content.Context
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.SocketException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -115,7 +117,7 @@ class SipralNetworkMonitor(
     private fun offer() {
         val transports = capabilities?.let { held -> TRANSPORTS.filter { held.hasTransport(it) }.toSet() } ?: return
         val linked = properties ?: return
-        changes.trySend(networkOf(transports, linked.linkAddresses.map { it.address }, linked.interfaceName))
+        changes.trySend(networkOf(transports, addressesOf(linked), linked.interfaceName))
     }
 
     private fun apply(next: SipralNetwork) {
@@ -208,10 +210,42 @@ class SipralNetworkMonitor(
             val linked = connectivity.getLinkProperties(network) ?: return SipralNetwork(SipralLink.DOWN)
             return networkOf(
                 TRANSPORTS.filter { held.hasTransport(it) }.toSet(),
-                linked.linkAddresses.map { it.address },
+                addressesOf(linked),
                 linked.interfaceName,
             )
         }
+
+        /**
+         * The addresses a network holds: its own, then, on a network with
+         * IPv6 only, the IPv4 address Android's 464XLAT client takes for it
+         * (RFC 6877; `192.0.0.4` on its `v4-` interface), through which an
+         * IPv4 socket reaches IPv4 servers by the network's NAT64. The link
+         * properties hold that one on a stacked link, which they do not show.
+         */
+        fun addressesOf(linked: LinkProperties): List<InetAddress> =
+            addressesOf(linked.linkAddresses.map { it.address }, linked.interfaceName, ::translatorAddresses)
+
+        /** [addressesOf], from a network's own addresses and its interface. */
+        fun addressesOf(
+            own: List<InetAddress>,
+            interfaceName: String?,
+            translator: (String) -> List<InetAddress>,
+        ): List<InetAddress> {
+            if (own.any { it is Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress } || interfaceName == null) {
+                return own
+            }
+            return own + translator(interfaceName)
+        }
+
+        /** The IPv4 addresses on the 464XLAT interface beside `interfaceName`, if there is one. */
+        fun translatorAddresses(interfaceName: String): List<InetAddress> =
+            try {
+                NetworkInterface.getByName("v4-$interfaceName")
+                    ?.inetAddresses?.toList().orEmpty()
+                    .filter { it is Inet4Address }
+            } catch (_: SocketException) {
+                emptyList()
+            }
 
         private fun describe(network: SipralNetwork): String =
             listOfNotNull(network.link.name.lowercase(), network.interfaceName, network.address).joinToString(" ")

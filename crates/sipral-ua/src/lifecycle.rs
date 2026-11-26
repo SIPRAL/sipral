@@ -30,6 +30,7 @@
 //! the previous one's request. Doubling already happens below, on the RFC 5626
 //! §4.5 schedule; the random draw keeps a fleet that wakes together apart.
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -43,7 +44,7 @@ use crate::contact::{contact_at, contact_names};
 use crate::error::UaError;
 use crate::event::{RegistrationState, UaEvent};
 use crate::registration::spread;
-use crate::subscription::SubscriptionState;
+use crate::subscription::{SubscriptionHandle, SubscriptionState};
 
 /// What kind of link the application is on.
 ///
@@ -694,13 +695,18 @@ impl UserAgent {
 // -- the ladder --------------------------------------------------------------
 
 impl UserAgent {
-    /// When this layer next climbs a rung.
-    pub(crate) const fn lifecycle_deadline(&self) -> Option<Instant> {
-        self.life.due
+    /// When this layer next climbs a rung, or lets the next paced request
+    /// of a recovery go.
+    pub(crate) fn lifecycle_deadline(&self) -> Option<Instant> {
+        self.life.due.into_iter().chain(self.pacer.deadline()).min()
     }
 
-    /// The wait after a rung is over.
+    /// The wait after a rung is over, and the spacing between a recovery's
+    /// requests.
     pub(crate) fn fire_lifecycle_timers(&mut self, now: Instant) {
+        if self.pacer.deadline().is_some_and(|at| at <= now) {
+            self.release_paced(now);
+        }
         if self.life.due.is_some_and(|at| at <= now) {
             self.life.due = None;
             self.climb(now);
@@ -792,11 +798,14 @@ impl UserAgent {
                 self.distrust();
                 After::Now
             }
-            // wait only if something went out; demoted subscriptions ride
-            // the same rung
+            // wait only if something went out or waits its turn; demoted
+            // subscriptions ride the same rung, paced behind the REGISTERs
             Rung::Reregister => {
-                let reached = self.reregister(now) | self.resubscribe(now);
-                if reached { After::Wait } else { After::Now }
+                if self.queue_recovery(now) {
+                    After::Wait
+                } else {
+                    After::Now
+                }
             }
             // only an event: the application owns sockets
             Rung::WantTransport => After::Wait,
@@ -880,21 +889,103 @@ impl UserAgent {
         }
     }
 
-    /// A REGISTER for every unverified binding; `true` when one reached a
-    /// transport.
-    fn reregister(&mut self, now: Instant) -> bool {
-        let waiting: Vec<AccountId> = self
+    /// `Rung::Reregister`: a REGISTER for every unverified binding, and a
+    /// fresh SUBSCRIBE for every demoted subscription whose account is not
+    /// waiting for its registrar, all queued and let go one per
+    /// [`RECOVERY_SPACING`]. A subscription of an account still registering
+    /// is held until its registrar answers ([`Self::release_held_subscriptions`]).
+    /// `true` when anything was sent or waits its turn.
+    fn queue_recovery(&mut self, now: Instant) -> bool {
+        let mut accounts: Vec<AccountId> = self
             .registrations
             .iter()
             .filter(|(_, reg)| reg.state == RegistrationState::Unverified)
             .map(|(id, _)| *id)
             .collect();
-        let mut sent = false;
-        for account in waiting {
-            // a failed send stays unverified for the next rung
-            sent |= self.register(account, now).is_ok();
+        accounts.sort_unstable();
+        for account in accounts {
+            self.pacer.push(Paced::Register(account));
         }
-        sent
+        let mut subscriptions: Vec<SubscriptionHandle> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, held)| held.demoted() && !self.awaits_registrar(held.account))
+            .map(|(handle, _)| *handle)
+            .collect();
+        subscriptions.sort_unstable();
+        for subscription in subscriptions {
+            self.pacer.push(Paced::Resubscribe(subscription));
+        }
+        let sent = self.release_paced(now);
+        sent || !self.pacer.queue.is_empty()
+    }
+
+    /// The account's registrar answered: its demoted subscriptions join the
+    /// queue.
+    pub(crate) fn release_held_subscriptions(&mut self, account: AccountId, now: Instant) {
+        let mut subscriptions: Vec<SubscriptionHandle> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, held)| held.account == account && held.demoted())
+            .map(|(handle, _)| *handle)
+            .collect();
+        if subscriptions.is_empty() {
+            return;
+        }
+        subscriptions.sort_unstable();
+        for subscription in subscriptions {
+            self.pacer.push(Paced::Resubscribe(subscription));
+        }
+        self.release_paced(now);
+    }
+
+    /// Whether `account` registers and its registrar has not answered since
+    /// the binding was doubted.
+    fn awaits_registrar(&self, account: AccountId) -> bool {
+        self.registrations.get(&account).is_some_and(|reg| {
+            matches!(
+                reg.state,
+                RegistrationState::Unverified
+                    | RegistrationState::Registering
+                    | RegistrationState::Refreshing
+                    | RegistrationState::Retrying
+            )
+        })
+    }
+
+    /// Let the next queued request go, if its turn has come; one that can no
+    /// longer go (sent meanwhile, removed, or refused by the transport) does
+    /// not use the turn. `true` when one went out.
+    pub(crate) fn release_paced(&mut self, now: Instant) -> bool {
+        if self.pacer.next.is_some_and(|at| at > now) {
+            return false;
+        }
+        while let Some(item) = self.pacer.queue.pop_front() {
+            if self.send_paced(item, now) {
+                self.pacer.next = Some(now + RECOVERY_SPACING);
+                return true;
+            }
+        }
+        self.pacer.next = None;
+        false
+    }
+
+    fn send_paced(&mut self, item: Paced, now: Instant) -> bool {
+        match item {
+            // a failed send stays unverified for the next rung
+            Paced::Register(account) => {
+                self.registrations
+                    .get(&account)
+                    .is_some_and(|reg| reg.state == RegistrationState::Unverified)
+                    && self.register(account, now).is_ok()
+            }
+            Paced::Resubscribe(subscription) => {
+                self.subscriptions
+                    .get(&subscription)
+                    .is_some_and(crate::subscription::Subscription::demoted)
+                    && self.resubscribe(subscription, now)
+            }
+        }
     }
 
     /// The ladder is finished and nothing worked.
@@ -950,6 +1041,43 @@ impl UserAgent {
     }
 }
 
+/// How far apart the requests a recovery sends go out: two and a half a
+/// second, so that with the authenticated copy a challenge asks for, a
+/// server sees at most five a second. A PBX's flood guard counts every
+/// request from one address (Kamailio's `pike`, for one, bans at sixteen in
+/// two seconds), and a phone that comes back with two accounts and twenty
+/// presence subscriptions would otherwise send them in the same instant.
+pub const RECOVERY_SPACING: Duration = Duration::from_millis(400);
+
+/// A request a recovery queued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Paced {
+    Register(AccountId),
+    Resubscribe(SubscriptionHandle),
+}
+
+/// A recovery's requests, let go one per [`RECOVERY_SPACING`]. Kept apart
+/// from the ladder, which a registrar's 2xx resets while the queue still
+/// drains.
+#[derive(Debug, Default)]
+pub(crate) struct Pacer {
+    queue: VecDeque<Paced>,
+    /// When the next one may go; `None` when nothing went lately.
+    next: Option<Instant>,
+}
+
+impl Pacer {
+    fn push(&mut self, item: Paced) {
+        if !self.queue.contains(&item) {
+            self.queue.push_back(item);
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.next.filter(|_| !self.queue.is_empty())
+    }
+}
+
 /// Whether a rung left anything to wait for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum After {
@@ -975,7 +1103,9 @@ fn rung_wait(timer_n: Duration, entropy: &[u8]) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{Idle, Link, Network, Recovery, RecoveryFailure, Rung, rung_wait};
+    use super::{
+        Idle, Link, Network, RECOVERY_SPACING, Recovery, RecoveryFailure, Rung, rung_wait,
+    };
     use crate::account::{Account, AccountId};
     use crate::agent::UserAgent;
     use crate::event::{RegistrationFailure, RegistrationState, UaEvent};
@@ -1590,6 +1720,149 @@ mod tests {
         assert_eq!(transmits(&mut agent).len(), 1);
     }
 
+    // -- a recovery's pace ----------------------------------------------------
+
+    /// The SUBSCRIBEs among `out` under a Call-ID `seen` does not hold yet,
+    /// each once: retransmissions repeat theirs.
+    fn fresh_subscribes(out: &[Vec<u8>], seen: &mut Vec<Vec<u8>>) -> usize {
+        let mut fresh = 0;
+        for bytes in out.iter().filter(|bytes| bytes.starts_with(b"SUBSCRIBE ")) {
+            let call_id = header(bytes, HeaderName::CallId);
+            if !seen.contains(&call_id) {
+                seen.push(call_id);
+                fresh += 1;
+            }
+        }
+        fresh
+    }
+
+    /// A phone with twenty presence lamps on one registrar, moved to another
+    /// network: its PBX's flood guard must not see them all at once
+    /// (Kamailio's `pike` bans an address at sixteen requests in two
+    /// seconds), and a registrar that stays silent gets no lamps.
+    fn lamps(t0: Instant) -> (UserAgent, AccountId) {
+        let (mut agent, id) = registered(t0);
+        for n in 0..20 {
+            agent
+                .subscribe(
+                    id,
+                    &Subscribe::new(uri(&format!("sip:2{n:02}@example.com")), "presence"),
+                    t0,
+                )
+                .expect("a SUBSCRIBE");
+        }
+        // each one taken by the notifier, so none is still retransmitted
+        for subscribe in transmits(&mut agent) {
+            deliver(&mut agent, &granted(&subscribe, 3_600), t0);
+        }
+        let _ = transmits(&mut agent);
+        let _ = events(&mut agent);
+        (agent, id)
+    }
+
+    #[test]
+    fn a_recovery_holds_an_accounts_lamps_while_its_registrar_is_silent() {
+        let t0 = Instant::now();
+        let (mut agent, _) = lamps(t0);
+        let tunnel = Network::new(Link::Tunnel)
+            .address(address("192.0.2.1"))
+            .interface("en0");
+        assert_eq!(
+            agent.network_changed(&wifi(), &tunnel, t0),
+            Recovery::Reregister
+        );
+        let mut out = transmits(&mut agent);
+        let mut at = t0;
+        while at < t0 + Duration::from_secs(10) {
+            at += RECOVERY_SPACING;
+            agent.handle_timeout(at);
+            out.extend(transmits(&mut agent));
+        }
+        assert!(
+            out.iter().any(|bytes| bytes.starts_with(b"REGISTER ")),
+            "the binding is proved again"
+        );
+        assert_eq!(
+            fresh_subscribes(&out, &mut Vec::new()),
+            0,
+            "a lamp went to a registrar that never answered its REGISTER"
+        );
+    }
+
+    #[test]
+    fn a_recovery_lets_an_accounts_lamps_go_one_per_turn_once_its_registrar_answers() {
+        let t0 = Instant::now();
+        let (mut agent, _) = lamps(t0);
+        let tunnel = Network::new(Link::Tunnel)
+            .address(address("192.0.2.1"))
+            .interface("en0");
+        assert_eq!(
+            agent.network_changed(&wifi(), &tunnel, t0),
+            Recovery::Reregister
+        );
+        let out = transmits(&mut agent);
+        let register = out
+            .iter()
+            .find(|bytes| bytes.starts_with(b"REGISTER "))
+            .cloned()
+            .expect("the REGISTER");
+        deliver(&mut agent, &granted(&register, 3_600), t0);
+        let mut seen = Vec::new();
+        let mut first_two_seconds = fresh_subscribes(&transmits(&mut agent), &mut seen);
+        assert!(
+            first_two_seconds <= 1,
+            "lamps went out together with the 2xx"
+        );
+        let mut at = t0;
+        for turn in 1..=25_u32 {
+            at += RECOVERY_SPACING;
+            agent.handle_timeout(at);
+            let fresh = fresh_subscribes(&transmits(&mut agent), &mut seen);
+            assert!(fresh <= 1, "{fresh} lamps went out in one turn");
+            if RECOVERY_SPACING * turn < Duration::from_secs(2) {
+                first_two_seconds += fresh;
+            }
+        }
+        assert_eq!(seen.len(), 20, "every lamp is made again");
+        assert!(
+            first_two_seconds <= 5,
+            "{first_two_seconds} lamps in the first two seconds after the 2xx"
+        );
+    }
+
+    #[test]
+    fn a_registrar_that_refuses_the_binding_still_lets_the_lamps_go() {
+        let t0 = Instant::now();
+        let (mut agent, _) = lamps(t0);
+        let tunnel = Network::new(Link::Tunnel)
+            .address(address("192.0.2.1"))
+            .interface("en0");
+        assert_eq!(
+            agent.network_changed(&wifi(), &tunnel, t0),
+            Recovery::Reregister
+        );
+        let register = transmits(&mut agent)
+            .into_iter()
+            .find(|bytes| bytes.starts_with(b"REGISTER "))
+            .expect("the REGISTER");
+        let refused = String::from_utf8_lossy(&granted(&register, 3_600))
+            .replace("SIP/2.0 200 OK", "SIP/2.0 403 Forbidden")
+            .into_bytes();
+        deliver(&mut agent, &refused, t0);
+        let mut seen = Vec::new();
+        let mut at = t0;
+        let mut fresh = fresh_subscribes(&transmits(&mut agent), &mut seen);
+        for _ in 0..25 {
+            at += RECOVERY_SPACING;
+            agent.handle_timeout(at);
+            fresh += fresh_subscribes(&transmits(&mut agent), &mut seen);
+        }
+        assert_eq!(
+            fresh, 20,
+            "an answering registrar is no reason to keep the lamps back"
+        );
+    }
+
     // -- an account with no registrar ----------------------------------------
 
     #[test]
@@ -1615,11 +1888,13 @@ mod tests {
         deliver(&mut agent, &granted(&request, 3_600), t0);
         assert_eq!(agent.lifecycle(), LifecycleState::Running);
 
+        // each recovery a pacing turn after the last one's REGISTER
+        let t1 = t0 + RECOVERY_SPACING;
         let tunnel = Network::new(Link::Tunnel)
             .address(address("192.0.2.1"))
             .interface("en0");
         assert_eq!(
-            agent.network_changed(&wifi(), &tunnel, t0),
+            agent.network_changed(&wifi(), &tunnel, t1),
             Recovery::Reregister
         );
         let out = transmits(&mut agent);
@@ -1629,13 +1904,14 @@ mod tests {
             "a roam re-registers the binding that exists and nothing else: {to:?}"
         );
         let request = out.first().cloned().unwrap_or_default();
-        deliver(&mut agent, &granted(&request, 3_600), t0);
+        deliver(&mut agent, &granted(&request, 3_600), t1);
 
         // and a resolver that goes and never comes back, to the end of its
         // ladder
-        agent.name_resolution_lost(t0);
+        let t2 = t1 + RECOVERY_SPACING;
+        agent.name_resolution_lost(t2);
         let mut out = transmits(&mut agent);
-        let mut at = t0;
+        let mut at = t2;
         for _ in 0..5 {
             at += RUNG;
             agent.handle_timeout(at);

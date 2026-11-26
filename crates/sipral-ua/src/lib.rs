@@ -149,7 +149,8 @@ pub use identity::{
     CallerIdentity, Diversion, HistoryEntry, Party, Privacy, RemoteParty, Retarget, Verstat,
 };
 pub use lifecycle::{
-    Idle, LifecycleState, Link, Network, Recovery, RecoveryFailure, Rung, Suspending,
+    Idle, LifecycleState, Link, Network, RECOVERY_SPACING, Recovery, RecoveryFailure, Rung,
+    Suspending,
 };
 pub use message::{MAX_UNSAFE_BODY_BYTES, MessageHandle};
 pub use mwi::{MessageClass, MessageSummary, MessageSummaryError};

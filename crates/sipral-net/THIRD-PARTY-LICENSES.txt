@@ -3745,7 +3745,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------
-form_urlencoded 1.2.2 -- MIT OR Apache-2.0
+form_urlencoded 1.2.3 -- MIT OR Apache-2.0
 ------------------------------------------
 
 [LICENSE-APACHE]
@@ -17500,7 +17500,7 @@ untrusted 0.9.0 -- ISC
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ------------------------------
-url 2.5.8 -- MIT OR Apache-2.0
+url 2.5.9 -- MIT OR Apache-2.0
 ------------------------------
 
 [LICENSE-APACHE]

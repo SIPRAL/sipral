@@ -161,6 +161,18 @@ do find out — RFC 4028's session timer and the media stall watchdog of
 | `Reregister` | again, on whatever the application bound | 64·T1 |
 | `GiveUp` | `UaEvent::RecoveryGaveUp` with a reason code and the count of bindings left unproved | — |
 
+`Reregister` sends nothing all at once. Its REGISTERs, then the SUBSCRIBEs,
+go one per `RECOVERY_SPACING` (400 ms): with the authenticated copy a
+challenge asks for, a server sees at most five requests a second, under the
+flood guard a PBX keeps per address (Kamailio's `pike`, as deployed, bans at
+sixteen in two seconds; a phone with two accounts and twenty presence lamps
+used to send over forty in the same instant). A subscription of an account
+that registers waits for its registrar's answer: any final response but a
+challenge lets it go, a registrar that stays silent never gets the account's
+lamps. A REGISTER nobody answers is retried on the account's own RFC 5626
+§4.5 schedule, not by the ladder; `UserAgent::register` sends one at once
+whenever the application wants it sooner.
+
 The existing transport is used *first* and deliberately. Most wakes are short
 and the socket survived them; asking the application to rebuild on every lid
 opening is a cost paid a hundred times for the one occasion it was needed. When
@@ -373,7 +385,9 @@ edges is worse than none:
   an event with a reason code, and that the stack ends in a state that can be
   asked about. `GaveUp` is a documented outcome, not a bug.
 - **A subscription is dark, not wrong, for up to one `Reregister` rung-wait
-  after a wake.** See the next section.
+  after a wake**, plus its turn in the queue (400 ms for each request ahead
+  of it), and for as long as its account's registrar stays silent. See the
+  next section.
 
 ### Re-proving a subscription after a wake
 
@@ -385,7 +399,9 @@ evidence of anything either, and left alone it would fire against a
 wall-clock reading it was never measured for. `Reregister` is what re-proves
 it: a fresh, out-of-dialog SUBSCRIBE with a new `Call-ID`, for every
 subscription `Distrust` demoted and nothing has touched since, on the same
-rung and the same 64·T1 bound as the registrations climbing beside it.
+rung and the same 64·T1 bound as the registrations climbing beside it —
+paced one per `RECOVERY_SPACING`, and for an account that registers, only
+once its registrar has answered the REGISTER (above).
 
 Dark rather than wrong is still the failure direction while that SUBSCRIBE is
 in flight — nothing here claims a lamp state a moment before the notifier

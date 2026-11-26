@@ -168,6 +168,8 @@ pub struct UserAgent {
     pub(crate) sdp_limits: sdp::Limits,
     /// Sleep, move and network-loss state, and the recovery ladder.
     pub(crate) life: Machine,
+    /// A recovery's REGISTERs and SUBSCRIBEs, let go one at a time.
+    pub(crate) pacer: crate::lifecycle::Pacer,
     /// Push-announced calls whose INVITE has not arrived yet.
     pub(crate) announcements: Vec<Announcement>,
     /// Incoming calls as they arrived, so a push that lost the race to its
@@ -265,6 +267,7 @@ impl UserAgent {
             timer_n,
             sdp_limits,
             life: Machine::default(),
+            pacer: crate::lifecycle::Pacer::default(),
             announcements: Vec::new(),
             arrivals: HashMap::new(),
             announce_window: WINDOW,
@@ -1121,7 +1124,24 @@ impl UserAgent {
         }
     }
 
+    /// A REGISTER's response. Once the registrar has answered one other
+    /// than a challenge, the account's subscriptions a recovery held back go
+    /// out (`crate::lifecycle`): only a registrar that stays silent keeps
+    /// them waiting.
     fn on_response(
+        &mut self,
+        account: AccountId,
+        status: StatusCode,
+        response: &OwnedMessage,
+        now: Instant,
+    ) {
+        self.on_register_answer(account, status, response, now);
+        if status.is_final() && !matches!(status.get(), 401 | 407) {
+            self.release_held_subscriptions(account, now);
+        }
+    }
+
+    fn on_register_answer(
         &mut self,
         account: AccountId,
         status: StatusCode,

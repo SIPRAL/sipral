@@ -65,32 +65,13 @@ final class NetworkMonitor: @unchecked Sendable {
         return .tunnel
     }
 
-    /// The local IPv4 address the system sends from toward `remote`, or
-    /// `nil` when nothing routes there.
+    /// The local IPv4 address the system sends from toward `remote`
+    /// (`Nat64.hostAddress` through a network's NAT64), or `nil` when
+    /// nothing routes there.
     static func localAddress(toward remote: String) -> String? {
         let (host, port) = UDPSocket.parse(remote)
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
-        var address = sockaddr_in()
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = (port == 0 ? 5060 : port).bigEndian
-        guard inet_pton(AF_INET, host, &address.sin_addr) == 1 else { return nil }
-        let connected = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard connected == 0 else { return nil }
-        var local = sockaddr_in()
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let named = withUnsafeMutablePointer(to: &local) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
-        }
-        guard named == 0 else { return nil }
-        var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-        inet_ntop(AF_INET, &local.sin_addr, &text, socklen_t(INET_ADDRSTRLEN))
-        return String(decoding: text.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let route = SipralStack.routeHost(toward: "\(host):\(port == 0 ? 5060 : port)")
+        return route == "127.0.0.1" && !host.hasPrefix("127.") ? nil : route
     }
 
     /// The interface holding `address` (`en0` Wi-Fi, `pdp_ip0` cellular, a
@@ -114,20 +95,11 @@ final class NetworkMonitor: @unchecked Sendable {
     }
 
     /// The server's IPv4 address: `name` itself when it is one, else the
-    /// first the system's resolver answers.
+    /// first the system's resolver answers, through the network's NAT64 on
+    /// one with IPv6 only (`SipralDns.ipv4Addresses`).
     static func resolve(_ name: String) -> String? {
         var v4 = in_addr()
         if inet_pton(AF_INET, name, &v4) == 1 { return name }
-        var hints = addrinfo()
-        hints.ai_family = AF_INET
-        hints.ai_socktype = SOCK_DGRAM
-        var found: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(name, nil, &hints, &found) == 0, let first = found else { return nil }
-        defer { freeaddrinfo(found) }
-        guard let raw = first.pointee.ai_addr else { return nil }
-        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-        guard getnameinfo(raw, first.pointee.ai_addrlen, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
-        else { return nil }
-        return String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        return SipralDns.ipv4Addresses(of: name).first
     }
 }

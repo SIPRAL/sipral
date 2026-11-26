@@ -81,6 +81,18 @@ final class Nat64Tests: XCTestCase {
         XCTAssertNil(UDPSocket.translated("[2001:db8::1]", after: ENETUNREACH), "not IPv4")
     }
 
+    /// A network with IPv6 only answers no IPv4 lookup; a name's IPv4
+    /// addresses are then read out of the addresses its DNS64 made. `::/96`
+    /// makes `localhost`'s `::1` one carrying 0.0.0.1.
+    func testANameIsGivenTheIpv4AddressesItsDns64AnswerCarries() throws {
+        Nat64.assume([])
+        XCTAssertEqual(SipralDns.translatedIpv4(of: "localhost"), [], "no prefix found: nothing is translated")
+        Nat64.assume([try XCTUnwrap(Nat64Prefix("::/96"))])
+        XCTAssertEqual(SipralDns.translatedIpv4(of: "localhost"), ["0.0.0.1"])
+        XCTAssertEqual(SipralDns.ipv4Addresses(of: "localhost"), ["127.0.0.1"], "an IPv4 answer is taken as it is")
+        XCTAssertEqual(SipralDns.ipv4Addresses(of: "192.0.2.33"), ["192.0.2.33"])
+    }
+
     func testOnlyALoopbackOrLinkLocalRouteTowardAPeerThatIsNeitherIsUnroutable() {
         XCTAssertTrue(SipralStack.unroutable("127.0.0.1", toward: "192.0.2.33:5060"))
         XCTAssertTrue(SipralStack.unroutable("169.254.10.2", toward: "192.0.2.33:5060"))

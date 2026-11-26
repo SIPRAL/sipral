@@ -183,8 +183,13 @@ if [ "$MODE" = "host" ]; then
     fi
     command -v docker >/dev/null 2>&1 || { fail "docker not found"; exit 1; }
 
+    # x86-64, said rather than left to the host: the NDK's Linux toolchain
+    # and the image's JAVA_HOME are x86-64 only, and an arm64 host would
+    # take the arm64 base image, in which sdkmanager finds no Java. Run it
+    # on an x86-64 machine: emulated on Apple silicon, the linker crashes
+    # building cargo-ndk
     step "the build image ($IMAGE)"
-    if docker build -t "$IMAGE" --build-arg ANDROID_SDK_LICENSE_ACCEPTED=yes \
+    if docker build --platform linux/amd64 -t "$IMAGE" --build-arg ANDROID_SDK_LICENSE_ACCEPTED=yes \
         "$ROOT/bindings/kotlin/android" >"$OUT/image.log" 2>&1; then
         pass "docker build bindings/kotlin/android"
     else
@@ -194,7 +199,7 @@ if [ "$MODE" = "host" ]; then
     fi
 
     step "the build, inside it"
-    docker run --rm \
+    docker run --rm --platform linux/amd64 \
         -v "$ROOT:/src:ro" \
         -v "$OUT:/out" \
         -v sipral-android-cargo:/cache/cargo \

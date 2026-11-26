@@ -358,6 +358,13 @@ pub(crate) struct Subscription {
 }
 
 impl Subscription {
+    /// Demoted by a recovery's `distrust` and not sent again since:
+    /// `Retrying` with no `due` (`retry_subscription` always sets `due`, only
+    /// `stop_timers` clears it).
+    pub(crate) const fn demoted(&self) -> bool {
+        matches!(self.state, SubscriptionState::Retrying) && self.due.is_none()
+    }
+
     fn new(account: AccountId, wanted: Subscribe, call_id: CallId, local_tag: Box<[u8]>) -> Self {
         Self {
             state: SubscriptionState::Requesting,
@@ -660,34 +667,23 @@ impl UserAgent {
         });
     }
 
-    /// A fresh SUBSCRIBE for every subscription `distrust` demoted.
-    /// `Retrying` with no `due` marks them: `retry_subscription` always sets
-    /// `due`, only `stop_timers` clears it. `true` when at least one reached a
-    /// transport, as in `reregister`.
-    pub(crate) fn resubscribe(&mut self, now: Instant) -> bool {
-        let waiting: Vec<SubscriptionHandle> = self
-            .subscriptions
-            .iter()
-            .filter(|(_, held)| held.state == SubscriptionState::Retrying && held.due.is_none())
-            .map(|(handle, _)| *handle)
-            .collect();
-        let mut sent = false;
-        for subscription in waiting {
-            // a new subscription needs a new Call-ID and tag (RFC 6665
-            // §4.1.2.4); reusing them would collide with the dead one at the
-            // notifier
-            let call_id = CallId::new(&self.endpoint.token());
-            let local_tag = self.endpoint.token();
-            if let Some(held) = self.subscriptions.get_mut(&subscription) {
-                held.call_id = call_id;
-                held.local_tag = local_tag;
-                held.cseq = 0;
-            }
-            self.start_subscription(subscription, now);
-            // a failed send ends it, as for `UserAgent::subscribe`
-            sent |= self.subscriptions.contains_key(&subscription);
+    /// A fresh SUBSCRIBE for one subscription `distrust` demoted ([`Subscription::demoted`]), as a
+    /// recovery lets it go (`crate::lifecycle`). `true` when it reached a
+    /// transport.
+    pub(crate) fn resubscribe(&mut self, subscription: SubscriptionHandle, now: Instant) -> bool {
+        // a new subscription needs a new Call-ID and tag (RFC 6665
+        // §4.1.2.4); reusing them would collide with the dead one at the
+        // notifier
+        let call_id = CallId::new(&self.endpoint.token());
+        let local_tag = self.endpoint.token();
+        if let Some(held) = self.subscriptions.get_mut(&subscription) {
+            held.call_id = call_id;
+            held.local_tag = local_tag;
+            held.cseq = 0;
         }
-        sent
+        self.start_subscription(subscription, now);
+        // a failed send ends it, as for `UserAgent::subscribe`
+        self.subscriptions.contains_key(&subscription)
     }
 
     /// A refresh or an unsubscribe, inside the dialog the NOTIFY opened
