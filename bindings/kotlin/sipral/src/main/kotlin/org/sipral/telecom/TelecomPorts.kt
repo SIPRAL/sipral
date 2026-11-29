@@ -89,6 +89,10 @@ enum class TelecomDisconnect {
      * that already had one. */
     CANCELED,
 
+    /** Announced by a push and answered on another phone before its INVITE
+     * came here ([TelecomBridge.endAnnounced]). */
+    ANSWERED_ELSEWHERE,
+
     /** Anything else: a failure response, or a step that threw. */
     ERROR,
 }

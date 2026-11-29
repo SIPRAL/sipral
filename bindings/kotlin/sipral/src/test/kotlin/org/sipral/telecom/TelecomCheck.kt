@@ -593,6 +593,40 @@ private fun fakeSequences(): String {
         ran++
     }
 
+    // A push server says the announced call ended elsewhere before its
+    // INVITE came: off the screen with the cause it names, found by id or by
+    // Call-ID, with nothing declined; one whose INVITE is here is left to the
+    // PBX's CANCEL; an INVITE that crossed the forget is refused 480, not 603.
+    Rig().run {
+        assertFailsWith<IllegalArgumentException> { bridge.endAnnounced(cause = TelecomDisconnect.REJECTED) }
+        val elsewhere = bridge.pushArrived(ACCOUNT, "sip:alice@example.invalid", callId = "held-1@pbx")
+        val elsewhereConn = platform.create(elsewhere)
+        assertTrue(bridge.endAnnounced(callId = "held-1@pbx", cause = TelecomDisconnect.ANSWERED_ELSEWHERE))
+        assertEquals(TelecomDisconnect.ANSWERED_ELSEWHERE, elsewhereConn.cause)
+        assertEquals(1, log.count("forget 100"), log.snapshot().toString())
+        assertFalse(bridge.endAnnounced(callId = "held-1@pbx", cause = TelecomDisconnect.MISSED), "ended twice")
+
+        val missed = bridge.pushArrived(ACCOUNT, "sip:bob@example.invalid")
+        assertTrue(bridge.endAnnounced(missed, cause = TelecomDisconnect.MISSED))
+        assertEquals(TelecomDisconnect.MISSED, platform.create(missed).cause, "a connection created late was not told why")
+
+        val arrived = bridge.pushArrived(ACCOUNT, "sip:carol@example.invalid")
+        platform.create(arrived)
+        announcedInvite(bridge, 930, "<sip:carol@example.invalid>", announcement = 102)
+        assertFalse(bridge.endAnnounced(arrived, cause = TelecomDisconnect.ANSWERED_ELSEWHERE))
+        assertEquals(930, bridge.callHandleOf(arrived), "a call whose INVITE was here was taken down")
+
+        sip.forgetCrosses = true
+        val crossed = bridge.pushArrived(ACCOUNT, "sip:dave@example.invalid")
+        platform.create(crossed)
+        assertTrue(bridge.endAnnounced(crossed, cause = TelecomDisconnect.MISSED))
+        announcedInvite(bridge, 931, "<sip:dave@example.invalid>", announcement = 103)
+        assertEquals(1, log.count("reject 931 480"), log.snapshot().toString())
+        assertEquals(0, log.count("reject 931 603"), log.snapshot().toString())
+        assertEquals(4, log.count("report"), "the crossed INVITE was reported as a call: ${log.snapshot()}")
+        ran++
+    }
+
     // Declined as busy, for do-not-disturb or a call past the ones the
     // phone takes: 486 on the wire, whether the INVITE was there or came
     // after; a code that is no refusal is refused itself.
@@ -811,7 +845,7 @@ private fun fakeSequences(): String {
         "kept through a refused re-INVITE, answer before INVITE, a 180 once the framework shows the call and " +
         "none for a call answered, declined or refused first, " +
         "two callers out of order, INVITE before push both ways, a push past the window, the missing announcement " +
-        "by name, a match no screen holds, decline crossing a match, declined as busy, busy, a call the library would not place " +
+        "by name, a match no screen holds, decline crossing a match, an announced call ended elsewhere, declined as busy, busy, a call the library would not place " +
         "and why, refused, missed, " +
         "a framework that will not take the call, a late confirmation after a hang-up, a call over before its " +
         "connection existed, every call ended at once)"

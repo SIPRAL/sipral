@@ -211,6 +211,7 @@ class SipralConnection internal constructor(
             TelecomDisconnect.MISSED -> DisconnectCause.MISSED
             TelecomDisconnect.BUSY -> DisconnectCause.BUSY
             TelecomDisconnect.CANCELED -> DisconnectCause.CANCELED
+            TelecomDisconnect.ANSWERED_ELSEWHERE -> DisconnectCause.ANSWERED_ELSEWHERE
             TelecomDisconnect.ERROR -> DisconnectCause.ERROR
         }
     }

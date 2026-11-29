@@ -144,7 +144,11 @@ handle, and a pushed screen whose push carried none is given the INVITE's
 name once matched (`CallKitProviding.reportCallerName`).
 `CallKitBridge.endShown(uuid:reason:)` takes a shown call off the screen as
 `.unanswered` by default, for a push the application will not ring: a kept
-Answer fails, and the INVITE, if it comes, is declined with 603.
+Answer fails, and the INVITE, if it comes, is declined with 603. With
+`.answeredElsewhere`, for a call the push server says another phone took
+before its INVITE came here, the system shows it taken elsewhere
+(`CXCallEndedReason.answeredElsewhere`, `Conversation.EndedReason.joinedElsewhere`)
+and an INVITE that comes all the same is refused with 480, not declined.
 
 Its `tokenChanged` hands over the token, which `SipralPush.apnsVoip(token:teamId:bundleId:)`
 turns into RFC 8599's `pn-provider`, `pn-prid` and `pn-param` for

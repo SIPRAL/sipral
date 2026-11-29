@@ -125,6 +125,7 @@ public final class CallKitAdapter: NSObject, CallKitProviding, @unchecked Sendab
         case .localHangup, .remoteHangup: cxReason = .remoteEnded
         case .failed: cxReason = .failed
         case .unanswered: cxReason = .unanswered
+        case .answeredElsewhere: cxReason = .answeredElsewhere
         }
         provider.reportCall(with: uuid, endedAt: nil, reason: cxReason)
     }

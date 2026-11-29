@@ -416,5 +416,23 @@ final class PushTests: XCTestCase {
         let reportedAgain = await phone.provider.ended.filter { $0.uuid == phone.pending.uuid }.count
         XCTAssertEqual(reportedAgain, 1, "the end was reported twice")
     }
+
+    /// For a call the push server says another phone took: the screen ends
+    /// as answered elsewhere, and an INVITE that comes all the same is
+    /// refused 480, not declined.
+    func testACallAnsweredElsewhereLeavesTheScreenSoAndItsInviteIsNotDeclined() async throws {
+        let phone = try await woken()
+        defer { phone.alice.close(); phone.bob.close() }
+        try phone.callKit.endShown(uuid: phone.pending.uuid, reason: .answeredElsewhere)
+        let ended = await eventually(within: 5) { await phone.provider.ended.contains { $0.uuid == phone.pending.uuid } }
+        XCTAssertTrue(ended, "the screen was left up")
+        let reasons = await phone.provider.ended.filter { $0.uuid == phone.pending.uuid }.map(\.reason)
+        XCTAssertEqual(reasons, [.answeredElsewhere])
+
+        let (aliceCall, bobCall, aliceEvents) = try await inviteArrives(phone)
+        defer { aliceCall.close(); bobCall.close() }
+        let endedEvent = await aliceEvents.first(within: 5) { $0.kind == .callEnded }
+        XCTAssertEqual(try XCTUnwrap(endedEvent, "the caller's call stayed up").callData?.statusCode, 480)
+    }
 }
 #endif

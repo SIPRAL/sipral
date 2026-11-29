@@ -79,6 +79,7 @@ public final class LiveCommunicationAdapter: ConversationManagerDelegate, LiveCo
         case .localHangup, .remoteHangup: ended = .remoteEnded
         case .failed: ended = .failed
         case .unanswered: ended = .unanswered
+        case .answeredElsewhere: ended = .joinedElsewhere
         }
         report(.conversationEnded(Date(), ended), for: uuid)
     }

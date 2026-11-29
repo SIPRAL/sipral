@@ -411,7 +411,7 @@ class SipralCoreCall internal constructor(
  * the nearest of them, with the bridge's own name as the reason. */
 internal fun disconnectCodeOf(cause: TelecomDisconnect): Int = when (cause) {
     TelecomDisconnect.LOCAL, TelecomDisconnect.CANCELED, TelecomDisconnect.ERROR -> DisconnectCause.LOCAL
-    TelecomDisconnect.REMOTE, TelecomDisconnect.BUSY -> DisconnectCause.REMOTE
+    TelecomDisconnect.REMOTE, TelecomDisconnect.BUSY, TelecomDisconnect.ANSWERED_ELSEWHERE -> DisconnectCause.REMOTE
     TelecomDisconnect.REJECTED -> DisconnectCause.REJECTED
     TelecomDisconnect.MISSED -> DisconnectCause.MISSED
 }

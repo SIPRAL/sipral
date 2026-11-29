@@ -817,7 +817,13 @@ Split in two, so that the part worth testing needs no Android:
   the INVITE is here, unless the user answered first, maps the framework's
   answer, reject, hold, unhold, DTMF and disconnect onto the call (a reject
   is 603, or the code `reject(id, code)` names: 486 for do-not-disturb, so a
-  PBX routes the call as busy), and the
+  PBX routes the call as busy), takes an announced call whose INVITE has
+  not come off the screen when a push server says it ended elsewhere
+  (`endAnnounced(id, callId, cause)`: `ANSWERED_ELSEWHERE` for another phone
+  that took it, `MISSED` for a caller who gave up or an INVITE that never
+  reached the phone, found by the id `pushArrived` returned or the
+  `Call-ID` the push carried; nothing is declined, and an INVITE that comes
+  all the same is refused 480), and the
   call's progress, hold (both ends'), and end back onto the framework, with a
   `DisconnectCause` for each way a call ends -- including a call that ended
   while the framework was still creating its connection, whose connection is

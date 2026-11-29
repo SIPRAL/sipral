@@ -141,6 +141,9 @@ class TelecomBridge(
          * created one nor refused to yet. */
         var awaitingConnection = false
 
+        /** The held INVITE's `Call-ID` the push carried, if it carried one. */
+        var callId: String? = null
+
         /** The announcement still waiting for its INVITE, or zero. */
         var announcement: Long = 0
         var announcedAt: Long = 0
@@ -292,6 +295,7 @@ class TelecomBridge(
         val entry = Entry(newId(), TelecomDirection.INCOMING, account ?: 0L, caller ?: "", displayName, TelecomPhase.RINGING)
         entry.everyAccount = account == null
         entry.announced = true
+        entry.callId = callId
         entries[entry.id] = entry
         entry.awaitingConnection = true
         try {
@@ -581,6 +585,35 @@ class TelecomBridge(
             entry.call != 0L -> quietly { sip.hangup(entry.call) }
             entry.announcement != 0L -> withdraw(entry, 486)
             else -> forget(entry)
+        }
+    }
+
+    /**
+     * A call a push announced ended somewhere else before its INVITE came
+     * here, as a push server tells the phone: taken off the screen at once
+     * as [cause], [TelecomDisconnect.ANSWERED_ELSEWHERE] for a call another
+     * phone answered or [TelecomDisconnect.MISSED] for one the caller gave
+     * up on or that never reached this phone. Found by [id], the one
+     * [pushArrived] returned, or else by [callId], the `Call-ID` the push
+     * carried. Nothing is declined: no 603, and the call does not show as
+     * refused. Should its INVITE be on the way all the same, it is refused
+     * with 480 Temporarily Unavailable when it comes.
+     *
+     * A call whose INVITE is already here is left alone: the PBX ends it
+     * with a CANCEL, and the call ends as that says. Returns whether a call
+     * was taken off the screen.
+     */
+    fun endAnnounced(id: String? = null, callId: String? = null, cause: TelecomDisconnect): Boolean {
+        require(cause == TelecomDisconnect.ANSWERED_ELSEWHERE || cause == TelecomDisconnect.MISSED) {
+            "an announced call ends elsewhere as ANSWERED_ELSEWHERE or MISSED, not $cause"
+        }
+        return settle {
+            val entry = (id?.let { entries[it] } ?: callId?.let { wanted -> entries.values.firstOrNull { it.callId == wanted } })
+                ?.takeIf { it.direction == TelecomDirection.INCOMING && it.call == 0L && !it.closedForTelecom }
+                ?: return@settle false
+            tellClosed(entry, cause)
+            if (entry.announcement != 0L) withdraw(entry, 480) else forget(entry)
+            true
         }
     }
 

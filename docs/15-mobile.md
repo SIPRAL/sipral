@@ -256,7 +256,9 @@ leaving the PBX to wait out its timer with no answer at all. The name
 reaches the call screen as `CXCallUpdate.localizedCallerName`, from the push
 or, when it carried none, from the INVITE once matched; and
 `CallKitBridge.endShown(uuid:reason:)` takes down a screen the application
-will not ring, as unanswered, its INVITE declined if it comes. An
+will not ring, as unanswered, its INVITE declined if it comes, or one the
+push server says another phone answered, as `.answeredElsewhere`, its
+INVITE refused 480 if it comes (Android: `TelecomBridge.endAnnounced`). An
 application with its own `PKPushRegistryDelegate` calls
 `PushKitBridge.handle(push:account:outcome:)`, or
 `receive(_:mustReport:account:outcome:)`, from it instead
@@ -1139,7 +1141,7 @@ the same whichever carries the calls:
 | The far end's hold | `EVENT_CALL_REMOTELY_HELD` and `_UNHELD` | not shown: the API has no counterpart |
 | Call focus | `onConnectionServiceFocusLost` and `Gained` | none; the framework holds a call whose audio it takes |
 | Routes and mute | `CallEndpoint` (Android 14+) or `CallAudioState`, `onMuteStateChanged` | `availableEndpoints`, `currentCallEndpoint`, `isMuted`; a choice goes through `requestEndpointChange` |
-| How a call ends | the seven `TelecomDisconnect` causes | the four a transactional disconnect takes: busy is sent as `REMOTE`, cancelled and error as `LOCAL`, each with the bridge's own name as the reason `dumpsys telecom` shows |
+| How a call ends | the eight `TelecomDisconnect` causes | the four a transactional disconnect takes: busy and answered elsewhere are sent as `REMOTE`, cancelled and error as `LOCAL`, each with the bridge's own name as the reason `dumpsys telecom` shows |
 
 Either way `SipralTelecom.callRoutes` holds each live call's routes and mute
 (`SipralCallRoutes`, which `SipralCallAudio` follows), `SipralCallForeground`

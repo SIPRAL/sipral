@@ -59,8 +59,12 @@ public extension CallKitProviding {
 /// that follows (`docs/15-mobile.md`). `PushKitBridge` handles the push;
 /// this handles the call from there.
 public final class CallKitBridge: @unchecked Sendable {
+    /// Why a call left the screen. `answeredElsewhere` is for a call a push
+    /// announced that another phone took before its INVITE came here, as
+    /// the push server says: `endShown(uuid:reason:)` with it shows the
+    /// call taken elsewhere rather than ended by the caller.
     public enum EndReason: Sendable {
-        case localHangup, remoteHangup, failed, unanswered
+        case localHangup, remoteHangup, failed, unanswered, answeredElsewhere
     }
 
     private let provider: any CallKitProviding
@@ -80,6 +84,9 @@ public final class CallKitBridge: @unchecked Sendable {
         /// End or Decline was tapped, or the answer timed out: the INVITE,
         /// if it comes, is declined.
         var ended = false
+        /// What that INVITE is refused with: 603, or 480 for a call taken
+        /// on another phone, which nobody here declined.
+        var refusal: UInt32 = 603
         /// CallKit has put the screen up: the call rings (180) once bound.
         var shown = false
     }
@@ -201,9 +208,9 @@ public final class CallKitBridge: @unchecked Sendable {
             ringWhenShown.insert(uuid)
             return (asked, false)
         }
-        if asked?.ended == true {
+        if let asked, asked.ended {
             // its screen is gone already, and the system was told so
-            try? call.reject(code: 603)
+            try? call.reject(code: asked.refusal)
             return
         }
         let events = call.events()
@@ -328,7 +335,8 @@ public final class CallKitBridge: @unchecked Sendable {
     /// What waited on the screen settles as `handleEnd(uuid:)` settles it,
     /// with no `CXEndCallAction` needed: a call bound to it is hung up,
     /// an Answer kept for it fails with `.callNeverArrived`, and an INVITE
-    /// still to come is declined with 603 when it is bound. Throws
+    /// still to come is declined with 603 when it is bound, or refused with
+    /// 480 for `.answeredElsewhere`, since nobody here declined it. Throws
     /// `.unknownCall` for a `uuid` neither shown nor bound.
     public func endShown(uuid: UUID, reason: EndReason = .unanswered) throws {
         if let call = call(for: uuid) {
@@ -341,6 +349,7 @@ public final class CallKitBridge: @unchecked Sendable {
         let kept = stateQueue.sync { () -> (known: Bool, answer: (@Sendable (Error?) -> Void)?) in
             guard waiting[uuid] != nil else { return (false, nil) }
             waiting[uuid]?.ended = true
+            if reason == .answeredElsewhere { waiting[uuid]?.refusal = 480 }
             defer { waiting[uuid]?.answer = nil }
             return (true, waiting[uuid]?.answer)
         }
