@@ -32,3 +32,18 @@ reason = "glob, an aborted walk keeps reading directories: reached only through 
 id = "GHSA-g3hv-75wg-m249"
 ignoreUntil = 2027-01-31
 reason = "minimatch, pattern amplification in its preprocessing: reached only through jest and its coverage plugin, over the React Native tests' own patterns while testing; not part of any shipped package, and the fix is only in minimatch 11, which jest 30.5.2, the last release, does not take"
+
+[[IgnoredVulns]]
+id = "GHSA-c6wh-w8c3-cv3g"
+ignoreUntil = 2027-02-06
+reason = "glob, an absolute ignore pattern passed over when the root path holds braces: reached only through jest and its coverage plugin, walking the React Native tests' own files while testing; not part of any shipped package, and the fix is only in glob 14, which jest 30.5.2, the last release, does not take"
+
+[[IgnoredVulns]]
+id = "GHSA-qxr8-q827-836c"
+ignoreUntil = 2027-02-06
+reason = "glob, ignore patterns without the brace expansion limit: reached only through jest and its coverage plugin, over the React Native tests' own patterns while testing; not part of any shipped package, and the fix is only in glob 14, which jest 30.5.2, the last release, does not take"
+
+[[IgnoredVulns]]
+id = "GHSA-c859-jr93-m5j4"
+ignoreUntil = 2027-02-06
+reason = "minimatch, escape() output that matches more or less than its input: reached only through jest and its coverage plugin, over the React Native tests' own patterns while testing; not part of any shipped package, and the fix is only in minimatch 11, which jest 30.5.2, the last release, does not take"
