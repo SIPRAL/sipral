@@ -1968,6 +1968,15 @@ uploads anything.
 | `sipral-react-native` | npm | `npm.sh` | any host with npm |
 | `sipral` (Node.js) | npm | `node.sh` | any host with npm and `bindings/node/node_modules` |
 
+Sipral Phone, the free phone in `apps/phone` (its README), is not a
+registry artefact and goes to the stores on its own schedule.
+`ios-app.sh --app phone [--test UDID] [--archive]` builds and tests the
+iPhone app over the XCFramework and icon steps it shares with the sample;
+`android.sh` builds `sipral-phone[-opus].apk` beside the sample, runs its
+unit tests and audits its dependencies, and with `--release` (and
+`--phone-version-code N`) writes `sipral-phone[-opus]-release-unsigned.apk`
+and `.aab`, which `android-sign.sh --app phone` signs.
+
 The Maven artefacts take one group id, `org.sipral`: the property
 `sipral.groupId` in `bindings/jvm/pom.xml`, which `aar.sh` reads for the
 AAR's POM as well (`SIPRAL_GROUP_ID` names another for one run). The React

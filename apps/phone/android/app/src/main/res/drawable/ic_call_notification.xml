@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
+Copyright (c) 2026 Sipral
+
+The mark's cells in white, the status bar's icon for a call.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="0.8"
+        android:scaleY="0.8"
+        android:translateX="10.8"
+        android:translateY="10.8">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M0,0h34v34h-34zM37,0h34v34h-34zM74,0h34v34h-34zM0,37h34v34h-34zM0,74h34v34h-34zM37,74h34v34h-34zM74,74h34v34h-34z" />
+    </group>
+</vector>

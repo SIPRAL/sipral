@@ -29,6 +29,9 @@ obj/
 # scripts/package/ios-app.sh draws, and what Xcode keeps per user
 bindings/swift/samples/SipralPhone/Local.xcconfig
 bindings/swift/samples/SipralPhone/SipralPhone/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+# Sipral Phone for iPhone, the same two (scripts/package/ios-app.sh --app phone)
+apps/phone/ios/Local.xcconfig
+apps/phone/ios/SipralPhone/Assets.xcassets/AppIcon.appiconset/AppIcon.png
 xcuserdata/
 
 # Python binding: build artefacts and virtual environments, never committed

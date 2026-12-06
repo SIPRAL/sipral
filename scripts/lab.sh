@@ -4525,6 +4525,19 @@ robust_link_flow() {
         return 1
     fi
     printf '  the listener at %s:5060\n' "$listener"
+    # the first thing the run sends is the 200-byte control; sent before
+    # Python has bound the port, it is lost for a reason that is not the
+    # link's, and the step would blame the link
+    local waited=0
+    until docker logs "$name" 2>&1 | found '^listening on 5060'; do
+        if [ "$waited" -ge 100 ]; then
+            printf '  the listener never said it was listening\n'
+            docker rm -f "$name" >/dev/null 2>&1
+            return 1
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
 
     lab_run "the C harness's robust runs" $((LAB_START_S + 3 * LAB_CALL_S)) \
         --network "$LAB_NETWORK" \

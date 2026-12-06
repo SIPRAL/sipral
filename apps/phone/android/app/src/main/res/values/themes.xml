@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
+Copyright (c) 2026 Sipral
+
+The window behind the Compose screens, in the theme's own background, so
+nothing flashes white or black while the first screen is drawn.
+-->
+<resources>
+    <color name="ic_launcher_background">#F3F2F2</color>
+    <color name="window_background">#FAF9F9</color>
+
+    <style name="Theme.SipralPhone" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+    </style>
+</resources>

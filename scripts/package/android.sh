@@ -12,47 +12,55 @@
 #   sipral-telecom.aar    the telecom helper (ConnectionService and Core-Telecom
 #                         adapters), by Gradle
 #   sipral-sample.apk     the Compose sample, by Gradle (debug-signed)
+#   sipral-phone.apk      Sipral Phone, apps/phone/android, by Gradle over the
+#                         same sipral.aar and the same telecom helper
+#                         (debug-signed)
 #
-# and then each of the three opened and checked: both natives in every ABI
-# directory, each an ELF shared object for the machine that directory names,
-# needing nothing a device does not have; the classes each is supposed to
-# carry; the service and permission the helper's manifest declares. Before
-# that, the helper's and the sample's unit tests run, and every artefact
-# Gradle resolved for the helper, the sample and those tests is held to
+# and then each opened and checked: both natives in every ABI directory, each
+# an ELF shared object for the machine that directory names, needing nothing
+# a device does not have; the classes each is supposed to carry; the service
+# and permission the helper's manifest declares. Before that, the helper's,
+# the sample's and Sipral Phone's unit tests run, and every artefact Gradle
+# resolved for the helper, the two applications and those tests is held to
 # deny.toml's licences.
 #
-# With --release, the sample is also built for a store, unsigned:
+# With --release, the sample and Sipral Phone are also built for a store,
+# unsigned:
 #
 #   sipral-sample-release-unsigned.apk   to install directly once signed
 #   sipral-sample-release-unsigned.aab   to upload to Google Play once signed
+#   sipral-phone-release-unsigned.apk    the same, for Sipral Phone
+#   sipral-phone-release-unsigned.aab
 #
 # each checked like the debug APK, and for what a store asks besides: not
 # debuggable, the target API level, and every 64-bit native aligned for 16 KB
-# pages (each ELF LOAD segment, and the APK's uncompressed libraries). Neither is
+# pages (each ELF LOAD segment, and the APK's uncompressed libraries). None is
 # signed here: scripts/package/android-sign.sh signs them on the machine
 # that holds the key, so the key never enters the build image or the
 # machine it runs on. --version-code N sets the version code a store upload
-# needs to be higher than the last one; without it the code is derived from
-# the workspace version (sample/build.gradle.kts).
+# of the sample needs to be higher than the last one, --phone-version-code N
+# the same for Sipral Phone; without them each code is derived from the
+# workspace version (sample/build.gradle.kts, apps/phone/android/app/
+# build.gradle.kts), in two ranges that never meet.
 #
-#   scripts/package/android.sh --out DIR --accept-android-sdk-licenses [--with-opus] [--release [--version-code N]]
+#   scripts/package/android.sh --out DIR --accept-android-sdk-licenses [--with-opus] [--release [--version-code N] [--phone-version-code N]]
 #   scripts/package/android.sh --out DIR --dry-run [--with-opus]
 #
 # --dry-run installs nothing and needs no Docker, so it asks for no licence:
 # it runs aar.sh assemble --dry-run on this host (the classes, the manifest,
 # the archive's layout with no native in it, the POM and the sources jar) and
-# checks that the Gradle build the image would run is pinned. The natives,
-# the telecom helper, the sample and their checks are the image's, and the
-# run says so.
+# checks that the Gradle builds the image would run are pinned. The natives,
+# the telecom helper, the two applications and their checks are the image's,
+# and the run says so.
 #
 # Without --with-opus the natives are built without sipral-ffi's `opus`
 # feature and every other default kept (scripts/package/features.sh says why
 # and how); with it, aar.sh builds the variant that carries libopus, and the
-# two artefacts that carry natives are sipral-opus.aar and
-# sipral-sample-opus.apk (and sipral-sample-opus-release-unsigned.apk and
-# .aab, version name 1.2.3-opus). The local Maven repository the helper and the
-# sample build against keeps the coordinate org.sipral:sipral either way,
-# with the variant named in its POM's description.
+# artefacts that carry natives are sipral-opus.aar, sipral-sample-opus.apk
+# and sipral-phone-opus.apk (and their -release-unsigned.apk and .aab,
+# version name 1.2.3-opus). The local Maven repository the helper and the
+# applications build against keeps the coordinate org.sipral:sipral either
+# way, with the variant named in its POM's description.
 #
 # It needs Docker, and nothing else on the host. The flag is not a formality:
 # the image installs Android SDK packages, which are under the Android SDK
@@ -77,7 +85,7 @@ fail() { printf '  FAIL  %s\n' "$1"; FAIL=1; }
 step() { printf '\n%s\n' "$1"; }
 
 usage() {
-    printf 'usage: android.sh --out DIR --accept-android-sdk-licenses [--with-opus] [--release [--version-code N]]\n' >&2
+    printf 'usage: android.sh --out DIR --accept-android-sdk-licenses [--with-opus] [--release [--version-code N] [--phone-version-code N]]\n' >&2
     printf '       android.sh --out DIR --dry-run [--with-opus]\n' >&2
     exit 2
 }
@@ -95,6 +103,7 @@ WITH_OPUS=0
 DRY_RUN=0
 RELEASE=0
 VERSION_CODE=""
+PHONE_VERSION_CODE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT="$2"; shift 2 ;;
@@ -104,16 +113,18 @@ while [ $# -gt 0 ]; do
         --with-opus) WITH_OPUS=1; shift ;;
         --release) RELEASE=1; shift ;;
         --version-code) VERSION_CODE="$2"; shift 2 ;;
+        --phone-version-code) PHONE_VERSION_CODE="$2"; shift 2 ;;
         *) printf 'unknown argument: %s\n' "$1" >&2; usage ;;
     esac
 done
 [ -z "$OUT" ] && usage
-if [ -n "$VERSION_CODE" ]; then
-    [ "$RELEASE" -eq 1 ] || { printf -- '--version-code is for a --release build\n' >&2; usage; }
-    case "$VERSION_CODE" in
-        '' | *[!0-9]*) printf -- '--version-code takes a positive number\n' >&2; usage ;;
+for code in "--version-code:$VERSION_CODE" "--phone-version-code:$PHONE_VERSION_CODE"; do
+    [ -n "${code#*:}" ] || continue
+    [ "$RELEASE" -eq 1 ] || { printf -- '%s is for a --release build\n' "${code%%:*}" >&2; usage; }
+    case "${code#*:}" in
+        *[!0-9]*) printf -- '%s takes a positive number\n' "${code%%:*}" >&2; usage ;;
     esac
-fi
+done
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 . "$ROOT/scripts/package/features.sh"
@@ -127,13 +138,18 @@ AAR_NAME="sipral$VARIANT_SUFFIX.aar"
 APK_NAME="sipral-sample$VARIANT_SUFFIX.apk"
 RELEASE_APK="sipral-sample$VARIANT_SUFFIX-release-unsigned.apk"
 RELEASE_AAB="sipral-sample$VARIANT_SUFFIX-release-unsigned.aab"
+PHONE_APK="sipral-phone$VARIANT_SUFFIX.apk"
+PHONE_RELEASE_APK="sipral-phone$VARIANT_SUFFIX-release-unsigned.apk"
+PHONE_RELEASE_AAB="sipral-phone$VARIANT_SUFFIX-release-unsigned.aab"
 # What the image's own run is told on top of the variant, and what Gradle is.
 INSIDE_ARGS=(${VARIANT_ARGS[@]+"${VARIANT_ARGS[@]}"})
 [ "$RELEASE" -eq 1 ] && INSIDE_ARGS+=(--release)
 [ -n "$VERSION_CODE" ] && INSIDE_ARGS+=(--version-code "$VERSION_CODE")
+[ -n "$PHONE_VERSION_CODE" ] && INSIDE_ARGS+=(--phone-version-code "$PHONE_VERSION_CODE")
 GRADLE_PROPS=()
 [ "$WITH_OPUS" -eq 1 ] && GRADLE_PROPS+=(-Psipral.variant=opus)
 [ -n "$VERSION_CODE" ] && GRADLE_PROPS+=(-Psipral.versionCode="$VERSION_CODE")
+[ -n "$PHONE_VERSION_CODE" ] && GRADLE_PROPS+=(-Psipral.phoneVersionCode="$PHONE_VERSION_CODE")
 
 VERSION=$(awk -F'"' '/^\[workspace.package\]/{p=1} p && /^version = /{print $2; exit}' "$ROOT/Cargo.toml")
 ABIS=(arm64-v8a armeabi-v7a x86_64)
@@ -165,9 +181,20 @@ if [ "$MODE" = "host" ] && [ "$DRY_RUN" -eq 1 ]; then
     for f in Dockerfile settings.gradle.kts build.gradle.kts telecom/build.gradle.kts sample/build.gradle.kts; do
         [ -f "$ROOT/bindings/kotlin/android/$f" ] && pass "bindings/kotlin/android/$f" || fail "bindings/kotlin/android/$f is missing"
     done
+    step "the Gradle build of Sipral Phone, apps/phone/android"
+    # its wrapper is made from the same distribution as the bindings', so it
+    # pins the same one
+    if cmp -s "$wrapper" "$ROOT/apps/phone/android/gradle/wrapper/gradle-wrapper.properties"; then
+        pass "Gradle pinned as bindings/kotlin/android pins it"
+    else
+        fail "apps/phone/android/gradle/wrapper/gradle-wrapper.properties differs from $wrapper"
+    fi
+    for f in settings.gradle.kts build.gradle.kts app/build.gradle.kts app/src/main/AndroidManifest.xml; do
+        [ -f "$ROOT/apps/phone/android/$f" ] && pass "apps/phone/android/$f" || fail "apps/phone/android/$f is missing"
+    done
     printf '  note  not run here, the build image'"'"'s (Docker, and the Android SDK licence):\n'
     printf '        the natives for arm64-v8a, armeabi-v7a and x86_64, sipral-telecom.aar,\n'
-    printf '        %s, their checks and the licence audit of what Gradle resolved\n' "$APK_NAME"
+    printf '        %s, %s, their checks and the licence audit of what Gradle resolved\n' "$APK_NAME" "$PHONE_APK"
     printf '        (android.sh --out DIR --accept-android-sdk-licenses)\n'
     printf '\n'
     [ "$FAIL" -eq 0 ] && { printf 'android.sh: done (dry-run), %s\n' "$OUT"; exit 0; }
@@ -225,7 +252,9 @@ step "a working copy of the checkout"
 rm -rf "$SRC"
 mkdir -p "$SRC"
 (cd /src && tar --exclude=./target --exclude=./.git --exclude='./bindings/kotlin/android/.gradle' \
-    --exclude='./bindings/kotlin/android/build' --exclude='./bindings/kotlin/android/*/build' -cf - .) \
+    --exclude='./bindings/kotlin/android/build' --exclude='./bindings/kotlin/android/*/build' \
+    --exclude='./apps/phone/android/.gradle' --exclude='./apps/phone/android/build' \
+    --exclude='./apps/phone/android/app/build' -cf - .) \
     | (cd "$SRC" && tar -xf -) && pass "$SRC" || { fail "copying /src"; exit 1; }
 cd "$SRC"
 # The target directory and cargo's registry both live on the cache volume,
@@ -424,32 +453,67 @@ if [ "$RELEASE" -eq 1 ]; then
     cp sample/build/outputs/bundle/release/sample-release.aab "$OUT/$RELEASE_AAB"
 fi
 
+# Sipral Phone (apps/phone/android), over the same sipral.aar from the local
+# repository and the same telecom helper, which its settings include from
+# bindings/kotlin/android/telecom with a build directory of its own. Its
+# wrapper is the one just made for the bindings' build: the two committed
+# properties pin one distribution, or the run stops here.
+step "Sipral Phone, apps/phone/android"
+BINDINGS="$SRC/bindings/kotlin/android"
+PHONE="$SRC/apps/phone/android"
+if cmp -s "$BINDINGS/$wrapper" "$PHONE/$wrapper"; then
+    cp "$BINDINGS/gradlew" "$BINDINGS/gradlew.bat" "$PHONE/"
+    cp "$BINDINGS/gradle/wrapper/gradle-wrapper.jar" "$PHONE/gradle/wrapper/"
+    pass "gradle wrapper, the bindings' one"
+else
+    fail "apps/phone/android/$wrapper does not pin the Gradle bindings/kotlin/android/$wrapper pins"
+    printf '\nandroid.sh: failed\n'; exit 1
+fi
+PHONE_TASKS=(:app:assembleDebug)
+[ "$RELEASE" -eq 1 ] && PHONE_TASKS+=(:app:assembleRelease :app:bundleRelease)
+if (cd "$PHONE" && ./gradlew --no-daemon --console=plain -Psipral.repo="$OUT/maven" ${GRADLE_PROPS[@]+"${GRADLE_PROPS[@]}"} \
+    "${PHONE_TASKS[@]}") >"$OUT/gradle-phone.log" 2>&1; then
+    pass "${PHONE_TASKS[*]}${GRADLE_PROPS[*]+ ${GRADLE_PROPS[*]}}"
+else
+    fail "Gradle, Sipral Phone:"
+    grep -E '^e: |error:|FAILURE|What went wrong' -A3 "$OUT/gradle-phone.log" | head -60 | sed 's/^/        /'
+    tail -20 "$OUT/gradle-phone.log" | sed 's/^/        /'
+    printf '\nandroid.sh: failed\n'; exit 1
+fi
+cp "$PHONE/app/build/outputs/apk/debug/app-debug.apk" "$OUT/$PHONE_APK"
+if [ "$RELEASE" -eq 1 ]; then
+    cp "$PHONE/app/build/outputs/apk/release/app-release-unsigned.apk" "$OUT/$PHONE_RELEASE_APK"
+    cp "$PHONE/app/build/outputs/bundle/release/app-release.aab" "$OUT/$PHONE_RELEASE_AAB"
+fi
+
 # The connection's callbacks and the network monitor (telecom/src/test), the
-# sample's diagnostics bundle and readiness screen (sample/src/test), on the
-# JVM. What ran is read out of the results, because a test task that found
-# nothing to run succeeds too.
-step "the helper's and the sample's unit tests"
-for project in telecom sample; do
-    if ./gradlew --no-daemon --console=plain -Psipral.repo="$OUT/maven" ${GRADLE_PROPS[@]+"${GRADLE_PROPS[@]}"} \
-        ":$project:testDebugUnitTest" >"$OUT/unit-tests-$project.log" 2>&1; then
-        results=$project/build/test-results/testDebugUnitTest
+# sample's diagnostics bundle and readiness screen (sample/src/test), Sipral
+# Phone's account form, Recents, settings and texts (apps/phone/android/app/
+# src/test), on the JVM. What ran is read out of the results, because a test
+# task that found nothing to run succeeds too.
+step "the helper's, the sample's and Sipral Phone's unit tests"
+for triple in "$BINDINGS telecom telecom" "$BINDINGS sample sample" "$PHONE app phone"; do
+    read -r dir project label <<<"$triple"
+    if (cd "$dir" && ./gradlew --no-daemon --console=plain -Psipral.repo="$OUT/maven" ${GRADLE_PROPS[@]+"${GRADLE_PROPS[@]}"} \
+        ":$project:testDebugUnitTest") >"$OUT/unit-tests-$label.log" 2>&1; then
+        results=$dir/$project/build/test-results/testDebugUnitTest
         counted=$(cat "$results"/*.xml 2>/dev/null | grep -o '<testsuite [^>]*>' \
             | sed -E 's/.* tests="([0-9]+)".* failures="([0-9]+)".* errors="([0-9]+)".*/\1 \2 \3/' \
             | awk '{t += $1; f += $2 + $3} END {print t + 0, f + 0}')
         if [ "${counted% *}" -gt 0 ] && [ "${counted#* }" -eq 0 ]; then
-            pass ":$project:testDebugUnitTest, ${counted% *} tests"
+            pass "$label :$project:testDebugUnitTest, ${counted% *} tests"
         else
-            fail ":$project:testDebugUnitTest ran ${counted% *} tests with ${counted#* } failing"
+            fail "$label :$project:testDebugUnitTest ran ${counted% *} tests with ${counted#* } failing"
         fi
     else
-        fail ":$project:testDebugUnitTest:"
-        grep -E 'FAILED|Exception|Error|What went wrong' -A3 "$OUT/unit-tests-$project.log" | head -60 | sed 's/^/        /'
+        fail "$label :$project:testDebugUnitTest:"
+        grep -E 'FAILED|Exception|Error|What went wrong' -A3 "$OUT/unit-tests-$label.log" | head -60 | sed 's/^/        /'
     fi
 done
 
 # Every artefact Gradle actually resolved -- not what the build files
-# declare -- for what the helper ships, what the sample ships and what the
-# helper's unit tests run on, each read for the licence its own POM declares
+# declare -- for what the helper ships, what the two applications ship and
+# what the unit tests run on, each read for the licence its own POM declares
 # (or its parent's, when it declares none) out of Gradle's cache, and held to
 # the licences this repository takes. THIRD-PARTY-NOTICES.md names them;
 # this is where that is checked rather than assumed.
@@ -496,13 +560,16 @@ resolved_in() {
     }' "$1" | grep -v '^org\.sipral:' | sort -u
 }
 : >"$OUT/licences.txt"
-for pair in ":telecom releaseRuntimeClasspath helper-runtime" ":sample debugRuntimeClasspath sample-runtime" \
-    ":sample releaseRuntimeClasspath sample-release-runtime" \
-    ":telecom debugUnitTestRuntimeClasspath helper-unit-tests" ":sample debugUnitTestRuntimeClasspath sample-unit-tests"; do
-    read -r project configuration label <<<"$pair"
+for pair in "$BINDINGS :telecom releaseRuntimeClasspath helper-runtime" "$BINDINGS :sample debugRuntimeClasspath sample-runtime" \
+    "$BINDINGS :sample releaseRuntimeClasspath sample-release-runtime" \
+    "$BINDINGS :telecom debugUnitTestRuntimeClasspath helper-unit-tests" \
+    "$BINDINGS :sample debugUnitTestRuntimeClasspath sample-unit-tests" \
+    "$PHONE :app debugRuntimeClasspath phone-runtime" "$PHONE :app releaseRuntimeClasspath phone-release-runtime" \
+    "$PHONE :app debugUnitTestRuntimeClasspath phone-unit-tests"; do
+    read -r dir project configuration label <<<"$pair"
     report="$OUT/dependencies-$label.txt"
-    if ! ./gradlew --no-daemon -q -Psipral.repo="$OUT/maven" "$project:dependencies" \
-        --configuration "$configuration" >"$report" 2>&1; then
+    if ! (cd "$dir" && ./gradlew --no-daemon -q -Psipral.repo="$OUT/maven" "$project:dependencies" \
+        --configuration "$configuration") >"$report" 2>&1; then
         fail "$project:dependencies --configuration $configuration:"
         tail -20 "$report" | sed 's/^/        /'
         continue
@@ -672,9 +739,15 @@ grep -q 'android:name="org.sipral.android.telecom.SipralCallService"' "$manifest
     && pass "sipral-telecom.aar: SipralCallService, phoneCall and microphone, with their permissions" \
     || fail "sipral-telecom.aar: the call's foreground service is not declared as it should be"
 
-# The sample as an APK: its natives, its classes, what it asks of the phone.
+# An application as an APK: its natives, its classes (the library's, the
+# helper's, and the application's own, the third argument), what it asks of
+# the phone.
+SAMPLE_CLASSES="org.sipral.sample.MainActivity org.sipral.sample.PushReceiver org.sipral.sample.CallActionReceiver"
+PHONE_CLASSES="org.sipral.phone.MainActivity org.sipral.phone.PhoneApplication org.sipral.phone.CallActionReceiver"
 check_apk() {
-    local name="$1" dir="$2"
+    local name="$1" dir="$2" own="$3"
+    # unzip makes the last directory of -d, not the ones above it
+    mkdir -p "$dir"
     unzip -q "$OUT/$name" -d "$dir"
     check_natives "$name" "$dir" lib
     local dexes classes badging
@@ -685,10 +758,10 @@ check_apk() {
     for class in org.sipral.telecom.TelecomBridge org.sipral.telecom.CallAudio org.sipral.idiomatic.SipralClient \
         org.sipral.SipralEventListeners org.sipral.android.telecom.SipralConnectionService \
         org.sipral.android.telecom.SipralCallAudio org.sipral.android.telecom.SipralCallAudios \
-        org.sipral.android.telecom.SipralNetworkMonitor org.sipral.sample.MainActivity \
+        org.sipral.android.telecom.SipralNetworkMonitor \
         org.sipral.android.telecom.SipralCallService org.sipral.idiomatic.SipralLifecycle \
-        org.sipral.sample.PushReceiver org.sipral.android.telecom.CoreTelecomPlatform \
-        androidx.core.telecom.CallsManager org.sipral.sample.CallActionReceiver; do
+        org.sipral.android.telecom.CoreTelecomPlatform \
+        androidx.core.telecom.CallsManager $own; do
         printf '%s\n' "$classes" | grep -x "$class" >/dev/null \
             && pass "$name: $class" || fail "$name is missing $class"
     done
@@ -708,7 +781,15 @@ check_apk() {
 }
 
 step "$APK_NAME"
-check_apk "$APK_NAME" "$X/apk"
+check_apk "$APK_NAME" "$X/apk" "$SAMPLE_CLASSES"
+
+step "$PHONE_APK"
+check_apk "$PHONE_APK" "$X/phone-apk" "$PHONE_CLASSES"
+printf '%s\n' "$BADGING" | grep "uses-permission: name='android.permission.READ_CONTACTS'" >/dev/null \
+    && pass "$PHONE_APK: android.permission.READ_CONTACTS, for the Contacts tab" \
+    || fail "$PHONE_APK does not request android.permission.READ_CONTACTS"
+printf '%s\n' "$BADGING" | grep "^package: name='org.sipral.phone'" >/dev/null \
+    && pass "$PHONE_APK: org.sipral.phone" || fail "$PHONE_APK: $(printf '%s\n' "$BADGING" | grep '^package:')"
 
 # What a store asks of the release build beyond what the debug one has: not
 # debuggable, the version this build means, and natives a phone with 16 KB
@@ -731,40 +812,47 @@ check_page_alignment() {
     [ -z "$misaligned" ] && pass "$label: every 64-bit native's LOAD segments aligned to 16 KB or more" \
         || fail "$label: natives with a LOAD segment aligned under 16 KB:$misaligned"
 }
-if [ "$RELEASE" -eq 1 ]; then
-    step "$RELEASE_APK"
-    check_apk "$RELEASE_APK" "$X/release-apk"
+# One application's store build: the APK and the bundle, the application's
+# own classes, and where to unpack them.
+check_release() {
+    local apk="$1" aab="$2" own="$3" unpacked="$4"
+    step "$apk"
+    check_apk "$apk" "$unpacked/release-apk" "$own"
     printf '%s\n' "$BADGING" | grep -x 'application-debuggable' >/dev/null \
-        && fail "$RELEASE_APK is debuggable" || pass "$RELEASE_APK: not debuggable"
+        && fail "$apk is debuggable" || pass "$apk: not debuggable"
     printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionCode='\([0-9]*\)' versionName='\([^']*\)'.*/\1 \2/p" \
-        | { read -r code name; pass "$RELEASE_APK: version $name, code $code"; }
-    check_page_alignment "$RELEASE_APK" "$X/release-apk/lib"
-    if "$BUILD_TOOLS/zipalign" -c -P 16 4 "$OUT/$RELEASE_APK" >/dev/null 2>&1; then
-        pass "$RELEASE_APK: zipalign -c -P 16, uncompressed libraries on 16 KB boundaries"
+        | { read -r code name; pass "$apk: version $name, code $code"; }
+    check_page_alignment "$apk" "$unpacked/release-apk/lib"
+    if "$BUILD_TOOLS/zipalign" -c -P 16 4 "$OUT/$apk" >/dev/null 2>&1; then
+        pass "$apk: zipalign -c -P 16, uncompressed libraries on 16 KB boundaries"
     else
-        fail "$RELEASE_APK: zipalign -c -P 16 refuses it"
+        fail "$apk: zipalign -c -P 16 refuses it"
     fi
 
-    step "$RELEASE_AAB"
-    mkdir -p "$X/aab"
-    unzip -q "$OUT/$RELEASE_AAB" -d "$X/aab"
+    step "$aab"
+    mkdir -p "$unpacked/aab"
+    unzip -q "$OUT/$aab" -d "$unpacked/aab"
     for entry in BundleConfig.pb base/manifest/AndroidManifest.xml base/dex/classes.dex; do
-        [ -s "$X/aab/$entry" ] && pass "$RELEASE_AAB carries $entry" || fail "$RELEASE_AAB is missing $entry"
+        [ -s "$unpacked/aab/$entry" ] && pass "$aab carries $entry" || fail "$aab is missing $entry"
     done
-    check_natives "$RELEASE_AAB" "$X/aab/base" lib
-    check_page_alignment "$RELEASE_AAB" "$X/aab/base/lib"
-    if [ -n "$(ls "$X/aab/META-INF"/*.RSA "$X/aab/META-INF"/*.EC 2>/dev/null)" ]; then
-        fail "$RELEASE_AAB is signed already, and is meant to be signed only by android-sign.sh"
+    check_natives "$aab" "$unpacked/aab/base" lib
+    check_page_alignment "$aab" "$unpacked/aab/base/lib"
+    if [ -n "$(ls "$unpacked/aab/META-INF"/*.RSA "$unpacked/aab/META-INF"/*.EC 2>/dev/null)" ]; then
+        fail "$aab is signed already, and is meant to be signed only by android-sign.sh"
     else
-        pass "$RELEASE_AAB: unsigned, for android-sign.sh"
+        pass "$aab: unsigned, for android-sign.sh"
     fi
+}
+if [ "$RELEASE" -eq 1 ]; then
+    check_release "$RELEASE_APK" "$RELEASE_AAB" "$SAMPLE_CLASSES" "$X"
+    check_release "$PHONE_RELEASE_APK" "$PHONE_RELEASE_AAB" "$PHONE_CLASSES" "$X/phone"
 fi
 
 printf '\n'
 if [ "$FAIL" -eq 0 ]; then
     printf 'android.sh: done, %s\n' "$VARIANT_LABEL"
-    printf '  %s\n' "$OUT/$AAR_NAME" "$OUT/sipral-telecom.aar" "$OUT/$APK_NAME"
-    [ "$RELEASE" -eq 1 ] && printf '  %s\n' "$OUT/$RELEASE_APK" "$OUT/$RELEASE_AAB"
+    printf '  %s\n' "$OUT/$AAR_NAME" "$OUT/sipral-telecom.aar" "$OUT/$APK_NAME" "$OUT/$PHONE_APK"
+    [ "$RELEASE" -eq 1 ] && printf '  %s\n' "$OUT/$RELEASE_APK" "$OUT/$RELEASE_AAB" "$OUT/$PHONE_RELEASE_APK" "$OUT/$PHONE_RELEASE_AAB"
     exit 0
 fi
 printf 'android.sh: failed\n'; exit 1

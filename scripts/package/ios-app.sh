@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 # Copyright (c) 2026 Sipral
 #
-# The iPhone sample, bindings/swift/samples/SipralPhone: built for the
-# simulator, built for a phone, and archived and exported for TestFlight,
-# over the XCFramework scripts/package/xcframework.sh builds from this tree.
+# The iPhone sample, bindings/swift/samples/SipralPhone, or with --app phone
+# Sipral Phone, apps/phone/ios: built for the simulator, built for a phone,
+# and archived and exported for TestFlight, over the XCFramework
+# scripts/package/xcframework.sh builds from this tree.
 #
 #   scripts/package/ios-app.sh                     the XCFramework, the icon,
 #                                                  a simulator build and a
@@ -19,12 +20,20 @@
 #   ... --reuse-xcframework                        the XCFramework already in
 #                                                  DIR/apple, if there is one
 #   ... --out DIR                                  default target/ios-app
+#   ... --app phone                                Sipral Phone, apps/phone/ios,
+#                                                  instead of the sample: the
+#                                                  same XCFramework and icon,
+#                                                  its own build products in
+#                                                  DIR/phone; org.sipral.phone
+#                                                  unless SIPRAL_PHONE_BUNDLE_ID
+#                                                  says otherwise, and no push
+#                                                  entitlement in its archive
 #
 # The team is the signer's and never in the tree: DEVELOPMENT_TEAM (or
 # SIPRAL_TEAM_ID) in the environment is passed to xcodebuild with
 # -allowProvisioningUpdates, which lets Xcode create the App ID, the
 # certificates and the profiles the account lacks. SIPRAL_PHONE_BUNDLE_ID
-# replaces org.sipral.sample. Nothing here uploads: the IPA's path and the
+# replaces org.sipral.sample (org.sipral.phone). Nothing here uploads: the IPA's path and the
 # command that would are printed, and the upload is the owner's.
 #
 # The project names its Swift package by path, DIR/apple/spm, where
@@ -43,22 +52,41 @@ OUT="$ROOT/target/ios-app"
 TEST_UDID=""
 ARCHIVE=0
 REUSE=0
+WHICH=sample
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT="$2"; shift 2 ;;
         --test) TEST_UDID="$2"; shift 2 ;;
         --archive) ARCHIVE=1; shift ;;
         --reuse-xcframework) REUSE=1; shift ;;
-        *) printf 'unknown argument: %s\nusage: ios-app.sh [--out DIR] [--test UDID] [--archive] [--reuse-xcframework]\n' "$1" >&2; exit 2 ;;
+        --app) WHICH="$2"; shift 2 ;;
+        *) printf 'unknown argument: %s\nusage: ios-app.sh [--app sample|phone] [--out DIR] [--test UDID] [--archive] [--reuse-xcframework]\n' "$1" >&2; exit 2 ;;
     esac
 done
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
-APP_DIR="$ROOT/bindings/swift/samples/SipralPhone"
+# The XCFramework and the icon's drawing are shared; what one application
+# builds goes where the other's cannot overwrite it, the sample's where it
+# always went.
+case "$WHICH" in
+    sample)
+        APP_DIR="$ROOT/bindings/swift/samples/SipralPhone"
+        WORK="$OUT"
+        BUNDLE_ID="${SIPRAL_PHONE_BUNDLE_ID:-org.sipral.sample}"
+        ENTITLEMENTS="$APP_DIR/SipralPhone.entitlements"
+        ;;
+    phone)
+        APP_DIR="$ROOT/apps/phone/ios"
+        WORK="$OUT/phone"
+        BUNDLE_ID="${SIPRAL_PHONE_BUNDLE_ID:-org.sipral.phone}"
+        ENTITLEMENTS=""
+        ;;
+    *) printf 'unknown application: %s (sample or phone)\n' "$WHICH" >&2; exit 2 ;;
+esac
+mkdir -p "$WORK"
 PROJECT="$APP_DIR/SipralPhone.xcodeproj"
-DERIVED="$OUT/derived"
+DERIVED="$WORK/derived"
 TEAM="${DEVELOPMENT_TEAM:-${SIPRAL_TEAM_ID:-}}"
-BUNDLE_ID="${SIPRAL_PHONE_BUNDLE_ID:-org.sipral.sample}"
 
 FAIL=0
 pass() { printf '  ok    %s\n' "$1"; }
@@ -157,21 +185,21 @@ common=(-project "$PROJECT" -scheme SipralPhone -derivedDataPath "$DERIVED" SIPR
     MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER")
 
 step "the simulator"
-if xcodebuild build "${common[@]}" -destination 'generic/platform=iOS Simulator' >"$OUT/simulator.log" 2>&1; then
+if xcodebuild build "${common[@]}" -destination 'generic/platform=iOS Simulator' >"$WORK/simulator.log" 2>&1; then
     APP="$DERIVED/Build/Products/Debug-iphonesimulator/SipralPhone.app"
     pass "xcodebuild build, generic/platform=iOS Simulator: $APP"
 else
     fail "xcodebuild build for the simulator:"
-    grep -E 'error:|FAILED' "$OUT/simulator.log" | head -30 | sed 's/^/        /'
+    grep -E 'error:|FAILED' "$WORK/simulator.log" | head -30 | sed 's/^/        /'
 fi
 
 if [ -n "$TEST_UDID" ]; then
     step "the application's tests, on simulator $TEST_UDID"
-    if xcodebuild test "${common[@]}" -destination "platform=iOS Simulator,id=$TEST_UDID" >"$OUT/test.log" 2>&1; then
-        pass "xcodebuild test: $(grep -E 'Executed [0-9]+ tests' "$OUT/test.log" | tail -1 | sed 's/^[[:space:]]*//')"
+    if xcodebuild test "${common[@]}" -destination "platform=iOS Simulator,id=$TEST_UDID" >"$WORK/test.log" 2>&1; then
+        pass "xcodebuild test: $(grep -E 'Executed [0-9]+ tests' "$WORK/test.log" | tail -1 | sed 's/^[[:space:]]*//')"
     else
         fail "xcodebuild test:"
-        grep -E 'error:|failed|Executed' "$OUT/test.log" | head -30 | sed 's/^/        /'
+        grep -E 'error:|failed|Executed' "$WORK/test.log" | head -30 | sed 's/^/        /'
     fi
 fi
 
@@ -180,23 +208,23 @@ if [ -z "$TEAM" ]; then
     # Compiled and linked for the device, every availability check with it,
     # and not signed: there is nobody to sign it as.
     if xcodebuild build "${common[@]}" -configuration Release -destination 'generic/platform=iOS' \
-        CODE_SIGNING_ALLOWED=NO >"$OUT/device.log" 2>&1; then
+        CODE_SIGNING_ALLOWED=NO >"$WORK/device.log" 2>&1; then
         pass "xcodebuild build, Release, generic/platform=iOS, unsigned (no DEVELOPMENT_TEAM given)"
     else
         fail "xcodebuild build for a phone:"
-        grep -E 'error:|FAILED' "$OUT/device.log" | head -30 | sed 's/^/        /'
+        grep -E 'error:|FAILED' "$WORK/device.log" | head -30 | sed 's/^/        /'
     fi
 else
     security find-identity -v -p codesigning 2>/dev/null | found 'Apple Development' \
         && pass "an Apple Development identity is in the keychain" \
         || note "no Apple Development identity in the keychain; Xcode is allowed to create one"
     if xcodebuild build "${common[@]}" -destination 'generic/platform=iOS' -allowProvisioningUpdates \
-        DEVELOPMENT_TEAM="$TEAM" >"$OUT/device.log" 2>&1; then
+        DEVELOPMENT_TEAM="$TEAM" >"$WORK/device.log" 2>&1; then
         pass "xcodebuild build, generic/platform=iOS, signed for development"
     else
         fail "xcodebuild build for a phone, signed:"
-        grep -E 'error:|FAILED' "$OUT/device.log" | head -30 | sed 's/^/        /'
-        found -i 'no devices' "$OUT/device.log" \
+        grep -E 'error:|FAILED' "$WORK/device.log" | head -30 | sed 's/^/        /'
+        found -i 'no devices' "$WORK/device.log" \
             && note "a development profile needs a registered iPhone: connect it once with Xcode open, then run this again"
     fi
 fi
@@ -206,24 +234,27 @@ if [ "$ARCHIVE" -eq 1 ]; then
     if [ -z "$TEAM" ]; then
         fail "--archive needs DEVELOPMENT_TEAM (or SIPRAL_TEAM_ID) in the environment"
     else
-        ARCHIVE_PATH="$OUT/SipralPhone.xcarchive"
-        EXPORT="$OUT/export"
+        ARCHIVE_PATH="$WORK/SipralPhone.xcarchive"
+        EXPORT="$WORK/export"
         rm -rf "$ARCHIVE_PATH" "$EXPORT"
         # Archived unsigned: a development signature would need a profile,
         # and a profile a registered phone. The application is then signed
         # ad hoc with its entitlements, aps-environment among them, which
         # the export reads to ask for a distribution profile with push; the
-        # export signs it with that.
+        # export signs it with that. Sipral Phone has no entitlements, so
+        # it is signed ad hoc with none.
+        adhoc=(--force --sign -)
+        [ -n "$ENTITLEMENTS" ] && adhoc+=(--entitlements "$ENTITLEMENTS")
         if xcodebuild archive "${common[@]}" -destination 'generic/platform=iOS' -archivePath "$ARCHIVE_PATH" \
-            DEVELOPMENT_TEAM="$TEAM" CODE_SIGNING_ALLOWED=NO >"$OUT/archive.log" 2>&1 \
-            && codesign --force --sign - --entitlements "$APP_DIR/SipralPhone.entitlements" \
-                "$ARCHIVE_PATH/Products/Applications/SipralPhone.app" >>"$OUT/archive.log" 2>&1; then
+            DEVELOPMENT_TEAM="$TEAM" CODE_SIGNING_ALLOWED=NO >"$WORK/archive.log" 2>&1 \
+            && codesign "${adhoc[@]}" \
+                "$ARCHIVE_PATH/Products/Applications/SipralPhone.app" >>"$WORK/archive.log" 2>&1; then
             pass "xcodebuild archive: $ARCHIVE_PATH, version $VERSION ($BUILD_NUMBER), signed ad hoc with its entitlements"
         else
             fail "xcodebuild archive:"
-            grep -E 'error:|FAILED' "$OUT/archive.log" | head -30 | sed 's/^/        /'
+            grep -E 'error:|FAILED' "$WORK/archive.log" | head -30 | sed 's/^/        /'
         fi
-        cat >"$OUT/ExportOptions.plist" <<EOF
+        cat >"$WORK/ExportOptions.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -244,13 +275,19 @@ if [ "$ARCHIVE" -eq 1 ]; then
 </plist>
 EOF
         if [ -d "$ARCHIVE_PATH" ] && xcodebuild -exportArchive -archivePath "$ARCHIVE_PATH" -exportPath "$EXPORT" \
-            -exportOptionsPlist "$OUT/ExportOptions.plist" -allowProvisioningUpdates >"$OUT/export.log" 2>&1 \
+            -exportOptionsPlist "$WORK/ExportOptions.plist" -allowProvisioningUpdates >"$WORK/export.log" 2>&1 \
             && [ -f "$EXPORT/SipralPhone.ipa" ]; then
             pass "exported for App Store Connect: $EXPORT/SipralPhone.ipa"
-            rm -rf "$OUT/ipa"
-            unzip -q "$EXPORT/SipralPhone.ipa" -d "$OUT/ipa"
-            entitlements=$(codesign -d --entitlements :- "$OUT/ipa/Payload/SipralPhone.app" 2>/dev/null)
-            if printf '%s' "$entitlements" | found -A1 'aps-environment' && printf '%s' "$entitlements" | found '>production<'; then
+            rm -rf "$WORK/ipa"
+            unzip -q "$EXPORT/SipralPhone.ipa" -d "$WORK/ipa"
+            entitlements=$(codesign -d --entitlements :- "$WORK/ipa/Payload/SipralPhone.app" 2>/dev/null)
+            if [ -z "$ENTITLEMENTS" ]; then
+                if printf '%s' "$entitlements" | found 'aps-environment'; then
+                    fail "the IPA carries aps-environment, and Sipral Phone uses no push"
+                else
+                    pass "the IPA carries no push entitlement, as Sipral Phone uses no push"
+                fi
+            elif printf '%s' "$entitlements" | found -A1 'aps-environment' && printf '%s' "$entitlements" | found '>production<'; then
                 pass "the IPA is entitled to production pushes (aps-environment production)"
             else
                 fail "the IPA carries no aps-environment of production: PushKit would never deliver to it"
@@ -260,11 +297,11 @@ EOF
             printf '  xcrun altool --upload-app -f "%s" -t ios --apiKey KEY --apiIssuer ISSUER\n' "$EXPORT/SipralPhone.ipa"
         elif [ -d "$ARCHIVE_PATH" ]; then
             fail "xcodebuild -exportArchive:"
-            grep -E 'error|Error' "$OUT/export.log" | head -30 | sed 's/^/        /'
+            grep -E 'error|Error' "$WORK/export.log" | head -30 | sed 's/^/        /'
         fi
     fi
 fi
 
 printf '\n'
-[ "$FAIL" -eq 0 ] && { printf 'ios-app.sh: done, %s\n' "$OUT"; exit 0; }
+[ "$FAIL" -eq 0 ] && { printf 'ios-app.sh: done, %s\n' "$WORK"; exit 0; }
 printf 'ios-app.sh: failed\n'; exit 1

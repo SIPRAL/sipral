@@ -2,18 +2,24 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 # Copyright (c) 2026 Sipral
 #
-# The sample's store build, signed on the machine that holds the key:
-# scripts/package/android.sh --release builds sipral-sample[-opus]-release-
-# unsigned.apk and .aab in its build image, which never sees a key; this
-# signs them here.
+# The store builds of the sample and of Sipral Phone, signed on the machine
+# that holds the key: scripts/package/android.sh --release builds
+# sipral-sample[-opus]-release-unsigned.apk and .aab, and
+# sipral-phone[-opus]-release-unsigned.apk and .aab, in its build image,
+# which never sees a key; this signs whichever of them DIR holds, here.
 #
 #   sipral-sample[-opus]-release.apk   zipalign -P 16 (uncompressed libraries
-#                                      on 16 KB boundaries), then apksigner
+#   sipral-phone[-opus]-release.apk    on 16 KB boundaries), then apksigner
 #                                      (v2 and v3 signatures), and verified
 #   sipral-sample[-opus]-release.aab   jarsigner, as Google Play expects an
-#                                      upload to be signed, and verified
+#   sipral-phone[-opus]-release.aab    upload to be signed, and verified
 #
-#   scripts/package/android-sign.sh --in DIR [--out DIR]
+# Each application has its own upload key on Google Play, and a run signs
+# with the one key the environment names: --app sample or --app phone signs
+# only that application's files, so the two are signed in two runs when
+# their keys differ. Without --app, every file DIR holds is signed.
+#
+#   scripts/package/android-sign.sh --in DIR [--out DIR] [--app sample|phone]
 #   scripts/package/android-sign.sh --new-test-keystore DIR
 #
 # The key comes from the environment, and nothing here prints a password:
@@ -51,7 +57,7 @@ fail() { printf '  FAIL  %s\n' "$1"; FAIL=1; }
 step() { printf '\n%s\n' "$1"; }
 
 usage() {
-    printf 'usage: android-sign.sh --in DIR [--out DIR]\n' >&2
+    printf 'usage: android-sign.sh --in DIR [--out DIR] [--app sample|phone]\n' >&2
     printf '       android-sign.sh --new-test-keystore DIR\n' >&2
     exit 2
 }
@@ -59,11 +65,19 @@ usage() {
 IN=""
 OUT=""
 NEW=""
+# the file name each application's store build starts with
+APPS="sipral-sample sipral-phone"
 while [ $# -gt 0 ]; do
     case "$1" in
         --in) IN="$2"; shift 2 ;;
         --out) OUT="$2"; shift 2 ;;
         --new-test-keystore) NEW="$2"; shift 2 ;;
+        --app)
+            case "${2:-}" in
+                sample | phone) APPS="sipral-$2" ;;
+                *) printf -- '--app takes sample or phone\n' >&2; usage ;;
+            esac
+            shift 2 ;;
         *) printf 'unknown argument: %s\n' "$1" >&2; usage ;;
     esac
 done
@@ -147,7 +161,16 @@ command -v jarsigner >/dev/null 2>&1 || { printf 'jarsigner not found: a JDK is 
 
 signed=()
 found=0
-for unsigned in "$IN"/sipral-sample*-release-unsigned.apk; do
+# the store builds of the applications asked for; a pattern nothing matched
+# stays as written, and is skipped as no file below
+APKS=()
+AABS=()
+for app in $APPS; do
+    APKS+=("$IN/$app"*-release-unsigned.apk)
+    AABS+=("$IN/$app"*-release-unsigned.aab)
+done
+
+for unsigned in "${APKS[@]}"; do
     [ -f "$unsigned" ] || continue
     found=1
     name=$(basename "$unsigned" -release-unsigned.apk)-release.apk
@@ -186,7 +209,7 @@ for unsigned in "$IN"/sipral-sample*-release-unsigned.apk; do
     signed+=("$OUT/$name")
 done
 
-for unsigned in "$IN"/sipral-sample*-release-unsigned.aab; do
+for unsigned in "${AABS[@]}"; do
     [ -f "$unsigned" ] || continue
     found=1
     name=$(basename "$unsigned" -release-unsigned.aab)-release.aab

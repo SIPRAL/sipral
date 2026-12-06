@@ -624,9 +624,14 @@ step_provenance() {
     # one fixed string per line, matched without regard to case in every file the
     # tree would publish and in every commit message not yet pushed. A checkout
     # without the list cannot check, and says so.
+    #
+    # Sipral Phone points to the full phone its publisher sells, by name, from
+    # one file per platform and nowhere else; those two files alone are let by.
     private_names="$ROOT/intern/ops/private-names.txt"
+    named_on_purpose="apps/phone/ios/SipralPhone/MoreFeatures.swift
+apps/phone/android/app/src/main/kotlin/org/sipral/phone/MoreFeatures.kt"
     if [ -s "$private_names" ]; then
-        named=$(others | while read -r f; do
+        named=$(others | grep -vxF "$named_on_purpose" | while read -r f; do
             [ -f "$ROOT/$f" ] && grep -IqiF -f "$private_names" "$ROOT/$f" && printf '%s\n' "$f"
         done)
         upstream=$(git -C "$ROOT" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)
@@ -3349,6 +3354,8 @@ route() {
             route_to rn "the React Native package's packaging" ;;
         scripts/site.sh|site/*|docs/*)
             route_to site "the documentation site" ;;
+        apps/phone/*)
+            route_to hygiene "Sipral Phone, built and tested by ios-app.sh --app phone and android.sh, not by the gate" ;;
         *.md|THIRD-PARTY-*|scripts/*|interop/*|assets/*|.github/*|LICENSE*|AUTHORS|SECURITY.md|.gitignore|.gitattributes|.gitleaksignore)
             route_to hygiene "read by the tree checks, built by nothing" ;;
         *)

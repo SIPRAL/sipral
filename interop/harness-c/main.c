@@ -6129,9 +6129,10 @@ static int robust_controls(const struct sockaddr_in *peer)
 /* One attempt at an INVITE of exactly `want` bytes, on a stack of its own,
  * and where it went: a datagram at the line, a stream past it. The size an
  * INVITE comes to moves by a byte or two from one stack to the next -- the
- * `o=` line's numbers are not all the same width -- so `*came_to` says what
- * this one came to, and an attempt that missed is 0 for the caller to pad
- * again. 1 when it hit the size and went where it should, -1 when it hit it
+ * `o=` line's numbers are not all the same width -- so the caller measures
+ * on a stack seeded as this one before choosing `padding`, `*came_to` says
+ * what this one came to, and an attempt that missed is 0 for the caller to
+ * try again. 1 when it hit the size and went where it should, -1 when it hit it
  * and did not. */
 static int robust_one_size(const struct sockaddr_in *peer, size_t want, size_t padding,
                            unsigned which, size_t *came_to)
@@ -6265,10 +6266,25 @@ static int robust_fragments(const struct sockaddr_in *peer)
         unsigned tries;
         int hit = 0;
         for (tries = 0; tries < 12u && hit == 0; tries++) {
-            hit = robust_one_size(peer, want, padding, 61u + (unsigned)at * 16u + tries, &got);
-            if (hit == 0 && got != 0u) {
-                padding = got < want ? padding + (want - got) : padding - (got - want);
-            } else if (hit == 0) {
+            /* Each attempt's stack has numbers of its own widths, so the
+             * padding is measured on a stack seeded as the attempt's will
+             * be, and corrected for it, before the attempt: correcting by
+             * the attempt before carried that stack's widths over to the
+             * next, and could miss by two bytes twelve times running. What
+             * can still move between the two is the clock in the `o=` line,
+             * a second later; the next attempt measures again */
+            unsigned which = 61u + (unsigned)at * 16u + tries;
+            int probed_as_datagram = 0;
+            size_t probed = robust_measure(peer, padding, which, &probed_as_datagram);
+            if (probed == 0u) {
+                wrong_text("a padded INVITE was never written");
+                return -1;
+            }
+            if (probed != want) {
+                padding = probed < want ? padding + (want - probed) : padding - (probed - want);
+            }
+            hit = robust_one_size(peer, want, padding, which, &got);
+            if (hit == 0 && got == 0u) {
                 wrong_text("a padded INVITE was never written");
                 return -1;
             }
