@@ -1791,6 +1791,22 @@ impl UserAgent {
         self.endpoint
             .respond(transaction, &OutgoingResponse::new(StatusCode::OK), now)
             .ok();
+        // §15: a caller may end an early dialog with a BYE, and §15.1.2 has
+        // the INVITE it is still waiting on answered 487 rather than left to
+        // the caller's Timer C
+        let unanswered = self.calls.get(&call).and_then(|held| {
+            held.server
+                .filter(|_| held.awaiting_ack.is_none() && !held.acknowledged)
+        });
+        if let Some(invite) = unanswered {
+            self.endpoint
+                .respond_invite(
+                    invite,
+                    &OutgoingResponse::new(StatusCode::REQUEST_TERMINATED),
+                    now,
+                )
+                .ok();
+        }
         self.finish(call, CallEndReason::RemoteHangup, None, None, now);
     }
 

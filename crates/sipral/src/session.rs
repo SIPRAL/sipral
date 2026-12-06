@@ -657,11 +657,28 @@ impl MediaSession {
     }
 
     /// Where RTCP goes, or `None` if RTCP was negotiated off.
+    ///
+    /// On a port of its own it follows what arrived, as RTP does: the
+    /// address reports came from once one has, and until then, when RTP
+    /// latched onto another host than the description named (a far end
+    /// behind a NAT that wrote its private address into `c=`), that host at
+    /// the described RTCP port. Sent to the private address, every report
+    /// and the closing BYE would be lost.
     #[must_use]
     pub fn control_destination(&self) -> Option<SocketAddr> {
         match self.plan.rtcp {
             RtcpPlan::Muxed => Some(self.destination()),
-            RtcpPlan::SeparatePort { remote, .. } => Some(remote),
+            RtcpPlan::SeparatePort { remote, .. } => Some(
+                self.rtp
+                    .rtcp_latched()
+                    .or_else(|| {
+                        self.rtp
+                            .latched()
+                            .filter(|latched| latched.ip() != remote.ip())
+                            .map(|latched| SocketAddr::new(latched.ip(), remote.port()))
+                    })
+                    .unwrap_or(remote),
+            ),
             RtcpPlan::Off => None,
         }
     }

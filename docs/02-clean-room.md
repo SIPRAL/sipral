@@ -59,7 +59,8 @@ committed before the code they describe. If the question is ever asked, this is
 the answer.
 
 **5. Test vectors are ours or are public.** Captures from our own lab, the RFC
-4475 corpus, the public SIPit bug list. SIPp is a tool we run, not code we ship.
+4475 corpus, the public SIPit bug list. The lab's PBXs and phones are programs
+we run, not code we ship.
 
 One exception, recorded in [`CLEANROOM_AUDIT.md`](../CLEANROOM_AUDIT.md): the
 numeric values of G.729's trained tables, which the Recommendation's text does

@@ -170,6 +170,15 @@ mod tests {
     }
 
     #[test]
+    fn lr_with_a_value_is_still_a_loose_router() {
+        // RFC 3261 §19.1.1 writes `lr` bare, and the grammar allows a value:
+        // Kamailio with `enable_full_lr` writes `;lr=on`, which is the same
+        // loose router and not a strict one
+        assert!(route(b"<sip:p1.example.com;lr=on>").is_loose_route());
+        assert!(route(b"<sip:p1.example.com;transport=tcp;lr=on>").is_loose_route());
+    }
+
+    #[test]
     fn lr_outside_the_brackets_marks_nothing() {
         // the trap: legal, and it means the opposite of what it looks like
         let r = route(b"<sip:p1.example.com>;lr");

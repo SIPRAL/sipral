@@ -338,7 +338,7 @@ impl Endpoint {
         };
 
         let (status, phrase) = refusal(error, bytes);
-        let tag = self.mint_tag();
+        let tag = self.stateless_tag(&request);
         let built = ResponseBuilder::for_request(&request, status)
             .to_tag(&tag)
             .reason(phrase.as_bytes())
@@ -711,7 +711,7 @@ impl Endpoint {
             return;
         }
         let phrase = format!("Bad {}", invalid.field);
-        let tag = self.mint_tag();
+        let tag = self.stateless_tag(request);
         let built = ResponseBuilder::for_request(request, StatusCode::BAD_REQUEST)
             .to_tag(&tag)
             .reason(phrase.as_bytes())
@@ -768,8 +768,9 @@ impl Endpoint {
         }
         self.note(None, decision);
         self.push(Event::Overloaded { refused });
-        // §8.2.6.2 wants a tag; minted and forgotten, since a stateless answer keeps nothing
-        let tag = self.mint_tag();
+        // §8.2.6.2 wants a tag, and §8.2.7 the same one for the same request: derived, since a
+        // stateless answer keeps nothing
+        let tag = self.stateless_tag(request);
         let seconds = DIALOG_CEILING_RETRY_AFTER_SECONDS.to_string();
         let mut builder =
             ResponseBuilder::for_request(request, StatusCode::SERVICE_UNAVAILABLE).to_tag(&tag);
@@ -821,7 +822,7 @@ impl Endpoint {
         }
         self.note(call.as_ref().map(CallId::as_bytes), decision);
 
-        let tag = self.mint_tag();
+        let tag = self.stateless_tag(request);
         let seconds = DIALOG_BUSY_RETRY_AFTER_SECONDS.to_string();
         let built = ResponseBuilder::for_request(request, StatusCode::SERVICE_UNAVAILABLE)
             .to_tag(&tag)

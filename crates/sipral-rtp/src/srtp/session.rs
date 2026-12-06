@@ -1211,6 +1211,21 @@ pub struct Unprotector {
     /// lifetime its owner declared ([`Policy::lifetime`]).
     rtp_opened: u64,
     rtcp_opened: u64,
+    /// Whether the peer writes the MKI its key line announced.
+    inbound_mki: InboundMki,
+}
+
+/// Whether a peer writes the MKI it announced. RFC 3711 §3.1 puts it on
+/// every packet once announced, and some peers announce one (`|1:1` in
+/// `a=crypto`) and write none: held to the letter, every packet of theirs
+/// would fail. The first packet that opens settles which it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundMki {
+    /// Nothing has opened yet: a packet that does not open as written is
+    /// tried once more without the MKI.
+    Unsettled,
+    Written,
+    Omitted,
 }
 
 impl Unprotector {
@@ -1227,7 +1242,44 @@ impl Unprotector {
             initial: 0,
             rtp_opened: 0,
             rtcp_opened: 0,
+            inbound_mki: InboundMki::Unsettled,
         }
+    }
+
+    /// The MKI's width on what arrives: none once the peer has shown it
+    /// writes none.
+    const fn inbound_mki_len(&self) -> usize {
+        match self.inbound_mki {
+            InboundMki::Omitted => 0,
+            InboundMki::Unsettled | InboundMki::Written => self.policy.mki_len(),
+        }
+    }
+
+    /// `open` on `packet`, and while it is unsettled whether the peer writes
+    /// its announced MKI, once more without it when that fails. Opening can
+    /// decrypt in place before the tag is judged, so the second try starts
+    /// from a copy; a packet that opens neither way is put back as it came.
+    fn settling(
+        &mut self,
+        packet: &mut [u8],
+        open: fn(&mut Self, &mut [u8]) -> Result<usize, SrtpError>,
+    ) -> Result<usize, SrtpError> {
+        if self.policy.mki.is_none() || self.inbound_mki != InboundMki::Unsettled {
+            return open(self, packet);
+        }
+        let arrived = packet.to_vec();
+        self.inbound_mki = InboundMki::Written;
+        let first = match open(self, packet) {
+            Ok(opened) => return Ok(opened),
+            Err(first) => first,
+        };
+        packet.copy_from_slice(&arrived);
+        self.inbound_mki = InboundMki::Omitted;
+        open(self, packet).map_err(|_| {
+            packet.copy_from_slice(&arrived);
+            self.inbound_mki = InboundMki::Unsettled;
+            first
+        })
     }
 
     /// Start from a rollover counter given out of band, for a receiver
@@ -1332,6 +1384,10 @@ impl Unprotector {
     /// [`SrtpError::KeyExhausted`] once the key has opened as many packets
     /// as the lifetime its owner declared allows.
     pub fn unprotect_rtp(&mut self, packet: &mut [u8]) -> Result<usize, SrtpError> {
+        self.settling(packet, Self::open_rtp)
+    }
+
+    fn open_rtp(&mut self, packet: &mut [u8]) -> Result<usize, SrtpError> {
         self.keys.current()?;
         if self.rtp_opened >= self.policy.allowance(RTP_LIMIT) {
             return Err(SrtpError::KeyExhausted);
@@ -1349,7 +1405,7 @@ impl Unprotector {
         // after the MKI, while an AEAD suite's sits inside the cipher, right
         // before the MKI; either way it is `tag` octets wide and this is
         // where it and the MKI both start counting back from
-        let trailer = tag + self.policy.mki_len();
+        let trailer = tag + self.inbound_mki_len();
         let body = packet
             .len()
             .checked_sub(trailer)
@@ -1391,7 +1447,7 @@ impl Unprotector {
                     &mut expected,
                 );
                 let found = packet
-                    .get(body + self.policy.mki_len()..)
+                    .get(body + self.inbound_mki_len()..)
                     .unwrap_or_default();
                 if !equal(expected.get(..tag).unwrap_or_default(), found) {
                     return Err(SrtpError::NotAuthentic);
@@ -1429,6 +1485,10 @@ impl Unprotector {
     ///
     /// As `unprotect_rtp`.
     pub fn unprotect_rtcp(&mut self, packet: &mut [u8]) -> Result<usize, SrtpError> {
+        self.settling(packet, Self::open_rtcp)
+    }
+
+    fn open_rtcp(&mut self, packet: &mut [u8]) -> Result<usize, SrtpError> {
         self.keys.current()?;
         if self.rtcp_opened >= self.policy.allowance(RTCP_LIMIT) {
             return Err(SrtpError::KeyExhausted);
@@ -1439,7 +1499,7 @@ impl Unprotector {
             self.rtcp_opened += 1;
             return Ok(opened);
         }
-        let trailer = tag + self.policy.mki_len();
+        let trailer = tag + self.inbound_mki_len();
         let with_index = packet
             .len()
             .checked_sub(trailer)
@@ -1471,7 +1531,7 @@ impl Unprotector {
             &mut expected,
         );
         let found = packet
-            .get(with_index + self.policy.mki_len()..)
+            .get(with_index + self.inbound_mki_len()..)
             .unwrap_or_default();
         if !equal(expected.get(..tag).unwrap_or_default(), found) {
             return Err(SrtpError::NotAuthentic);
@@ -1497,7 +1557,7 @@ impl Unprotector {
     /// *before* the ESRTCP word -- the reverse of a MAC suite's layout, where
     /// the word comes first and the tag trails everything but the MKI.
     fn unprotect_rtcp_aead(&mut self, packet: &mut [u8], tag: usize) -> Result<usize, SrtpError> {
-        let trailer = tag + RTCP_INDEX + self.policy.mki_len();
+        let trailer = tag + RTCP_INDEX + self.inbound_mki_len();
         let body = packet
             .len()
             .checked_sub(trailer)
@@ -1530,7 +1590,11 @@ impl Unprotector {
     }
 
     fn check_mki(&self, packet: &[u8], at: usize) -> Result<(), SrtpError> {
-        let Some(mki) = self.policy.mki else {
+        let Some(mki) = self
+            .policy
+            .mki
+            .filter(|_| self.inbound_mki != InboundMki::Omitted)
+        else {
             return Ok(());
         };
         let found = packet
@@ -1810,8 +1874,8 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::{
-        GRACE, Master, Mki, Policy, Protector, RTCP_INDEX, Rate, Rekeyed, SOURCES, Security,
-        SrtpError, Suite, Unprotector,
+        GRACE, InboundMki, Master, Mki, Policy, Protector, RTCP_INDEX, Rate, Rekeyed, SOURCES,
+        Security, SrtpError, Suite, Unprotector,
     };
 
     const SSRC: u32 = 0xdead_beef;
@@ -2353,6 +2417,85 @@ mod tests {
             unprotector.unprotect_rtp(&mut stranger),
             Err(SrtpError::UnknownKey)
         );
+    }
+
+    // Some peers announce an MKI in their key line (`|1:1`) and write none on
+    // the wire. Held to the letter, every packet of theirs would fail: the
+    // first one that opens without it settles that, on both protocols and
+    // in both families of suite, and a forgery is still refused after
+    #[test]
+    fn a_peer_that_announced_an_identifier_and_writes_none_is_still_heard() {
+        for suite in [Suite::AesCm80, Suite::AeadAes128Gcm] {
+            let silent = Policy::new(suite);
+            let mut announced = Policy::new(suite);
+            announced.mki = Mki::new(1, 1);
+            let mut protector = Protector::new(silent, master_for(suite));
+            let mut unprotector = Unprotector::new(announced, master_for(suite));
+
+            for sequence in 1..=3_u16 {
+                let plain = packet(sequence, b"payload");
+                let mut buffer = room(&plain, protector.rtp_overhead());
+                let len = protector.protect_rtp(&mut buffer, plain.len()).expect("ok");
+                let mut received = buffer.get(..len).unwrap_or_default().to_vec();
+                assert_eq!(
+                    unprotector.unprotect_rtp(&mut received),
+                    Ok(plain.len()),
+                    "{suite:?}, packet {sequence}"
+                );
+                assert_eq!(received.get(..plain.len()), Some(&plain[..]), "{suite:?}");
+            }
+            assert_eq!(unprotector.inbound_mki, InboundMki::Omitted);
+
+            let report = compound();
+            let mut buffer = room(&report, protector.rtcp_overhead());
+            let len = protector
+                .protect_rtcp(&mut buffer, report.len())
+                .expect("ok");
+            let mut received = buffer.get(..len).unwrap_or_default().to_vec();
+            assert_eq!(
+                unprotector.unprotect_rtcp(&mut received),
+                Ok(report.len()),
+                "{suite:?}"
+            );
+
+            let next = packet(4, b"payload");
+            let mut buffer = room(&next, protector.rtp_overhead());
+            let len = protector.protect_rtp(&mut buffer, next.len()).expect("ok");
+            let mut forged = buffer.get(..len).unwrap_or_default().to_vec();
+            if let Some(byte) = forged.get_mut(next.len() - 1) {
+                *byte ^= 0x01;
+            }
+            assert_eq!(
+                unprotector.unprotect_rtp(&mut forged),
+                Err(SrtpError::NotAuthentic),
+                "{suite:?}"
+            );
+        }
+    }
+
+    // A packet that opens neither with the identifier nor without it settles
+    // nothing, and is handed back as it came
+    #[test]
+    fn a_forgery_before_anything_opened_settles_nothing() {
+        let mut policy = Policy::new(Suite::AeadAes128Gcm);
+        policy.mki = Mki::new(1, 1);
+        let (mut protector, mut unprotector) = pair(policy);
+        let plain = packet(1, b"payload");
+        let mut buffer = room(&plain, protector.rtp_overhead());
+        let len = protector.protect_rtp(&mut buffer, plain.len()).expect("ok");
+        let genuine = buffer.get(..len).unwrap_or_default().to_vec();
+        let mut forged = genuine.clone();
+        if let Some(byte) = forged.get_mut(plain.len() - 1) {
+            *byte ^= 0x01;
+        }
+        let arrived = forged.clone();
+        assert!(unprotector.unprotect_rtp(&mut forged).is_err());
+        assert_eq!(forged, arrived, "handed back as it came");
+        assert_eq!(unprotector.inbound_mki, InboundMki::Unsettled);
+
+        let mut received = genuine;
+        assert_eq!(unprotector.unprotect_rtp(&mut received), Ok(plain.len()));
+        assert_eq!(unprotector.inbound_mki, InboundMki::Written);
     }
 
     #[test]

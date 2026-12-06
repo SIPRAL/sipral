@@ -4058,6 +4058,25 @@ fn a_request_whose_cseq_disagrees_with_its_start_line_is_answered_400() {
     deliver(&mut endpoint, &malformed, t0);
     let again = String::from_utf8_lossy(&sent(&mut endpoint)).into_owned();
     assert!(again.starts_with("SIP/2.0 400 Bad CSeq"), "{again}");
+    // §8.2.7: "the To tag MUST be the same" each time the same request is
+    // answered without a transaction, so a retransmission is answered alike
+    let to = |text: &str| {
+        text.lines()
+            .find(|line| line.starts_with("To:"))
+            .map(str::to_owned)
+    };
+    assert!(
+        to(&text).is_some_and(|line| line.contains(";tag=")),
+        "{text}"
+    );
+    assert_eq!(to(&text), to(&again), "the same request, the same tag");
+    let other = String::from_utf8(incoming("OPTIONS", "malformed-other", ""))
+        .expect("ascii")
+        .replace("CSeq: 1 OPTIONS", "CSeq: 1 INVITE")
+        .into_bytes();
+    deliver(&mut endpoint, &other, t0);
+    let elsewhere = String::from_utf8_lossy(&sent(&mut endpoint)).into_owned();
+    assert_ne!(to(&text), to(&elsewhere), "another request, another tag");
 }
 
 /// RFC 4475 §3.3.1's `insuf`: a request with no `From`, `To` or `Call-ID` is

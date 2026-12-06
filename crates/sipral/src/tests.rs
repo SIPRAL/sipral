@@ -4715,6 +4715,68 @@ fn opus_follows_the_loss_reported_and_rebuilds_lost_frames_from_the_next_packet(
     assert!(statistics.fec_recovered <= statistics.quality.lost);
 }
 
+/// A far end behind a NAT that wrote its private address into `c=` and does
+/// not multiplex RTCP: its audio is followed to where it arrives from, and
+/// the reports go there too, first to that host at the described RTCP port,
+/// then, once one of its reports has arrived, to the address it came from.
+/// Sent to the private address, every report and the closing BYE are lost.
+#[test]
+fn rtcp_on_a_port_of_its_own_follows_a_far_end_behind_a_nat() {
+    let now = Instant::now();
+    let (ours, theirs) = plan_pair(
+        "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+         m=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n",
+        "v=0\r\no=- 1 1 IN IP4 10.0.0.5\r\ns=-\r\nc=IN IP4 10.0.0.5\r\nt=0 0\r\n\
+         m=audio 40002 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n",
+    );
+    let mut far = session(&theirs, &ours, now);
+    let mut near = session(&ours, &theirs, now);
+    let described: SocketAddr = "10.0.0.5:40003".parse().expect("an address");
+    let audio_via_nat: SocketAddr = "203.0.113.9:51002".parse().expect("an address");
+    let reports_via_nat: SocketAddr = "203.0.113.9:51003".parse().expect("an address");
+    assert_eq!(
+        near.control_destination(),
+        Some(described),
+        "nothing has arrived: the description is all there is"
+    );
+
+    let frame = vec![0_i16; far.frame_samples()];
+    let mut at = now;
+    let mut datagram = far
+        .capture(&frame, at)
+        .expect("it encodes")
+        .expect("a packet")
+        .payload
+        .to_vec();
+    near.receive(&mut datagram, audio_via_nat, at);
+    assert_eq!(near.destination(), audio_via_nat, "the audio followed");
+    assert_eq!(
+        near.control_destination(),
+        Some(SocketAddr::new(audio_via_nat.ip(), described.port())),
+        "the reports follow the host, at the port the description gave"
+    );
+
+    let mut report = None;
+    for _ in 0..600 {
+        at += TICK;
+        if let Some(out) = far.capture(&frame, at).expect("it encodes") {
+            let mut datagram = out.payload.to_vec();
+            near.receive(&mut datagram, audio_via_nat, at);
+        }
+        if let Some(sent) = far.poll_rtcp(at) {
+            report = Some(sent.payload.to_vec());
+            break;
+        }
+    }
+    let mut report = report.expect("the far end reported");
+    near.receive_control(&mut report, reports_via_nat, at);
+    assert_eq!(
+        near.control_destination(),
+        Some(reports_via_nat),
+        "and once a report arrived, where it came from"
+    );
+}
+
 /// A burst of loss longer than the jitter buffer's delay is played as
 /// silence, not concealment: the buffer runs dry and waits to fill again.
 /// The concealer never saw those frames go by, and kept the audio from

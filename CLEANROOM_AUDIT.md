@@ -56,6 +56,21 @@ and libre** (BSD-3-Clause) for how a SIP stack divides into modules, and
 **reSIProcate** (Vovida, a BSD-style licence) for the same. Their third-party
 directories were not opened.
 
+In December 2026 the Restsend projects were read for ideas, by readers who
+wrote none of the code that followed and handed back only a list of
+behaviours and test cases in their own words: **rsipstack**, **rustrtc** and
+**RustPBX** (MIT), and **active-call**, **sipbot** and **sipmon** (MIT, as
+their manifests declare) — their changelogs, documentation, issue threads,
+commit messages without the diffs, the names of their tests and the comments
+heading some files; of **opus-rs** (BSD-3-Clause) only the documentation,
+the licence, the conformance records and the issues, none of the codec. Their
+G.729 code and the crate built on it were not opened. What came of it was
+written from the RFCs like everything else: a BYE on an early dialog answering
+the INVITE 487 (RFC 3261 §15.1.2), a stateless response's `To` tag kept the
+same for the same request (§8.2.7), RTCP on a port of its own following a far
+end behind a NAT, a peer that announces an MKI and writes none, and the tests
+around them.
+
 ## The evidence
 
 The history of this repository is the record: the design document for a

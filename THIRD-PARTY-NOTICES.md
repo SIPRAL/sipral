@@ -793,7 +793,7 @@ it.
 
 ## Test tooling
 
-SIPp, Wireshark, Kamailio, FreeSWITCH and Asterisk are used to test Sipral.
+Wireshark, Kamailio, FreeSWITCH and Asterisk are used to test Sipral.
 None of them is linked into it, none ships with it, and their licences do not
 reach the product.
 

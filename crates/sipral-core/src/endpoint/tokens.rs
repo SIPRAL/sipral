@@ -26,6 +26,9 @@ pub(crate) struct Tokens {
 /// The label [`Tokens::reseed`]'s stream is derived under.
 const RATCHET: &[u8] = b"sipral endpoint seeds after the first";
 
+/// The label [`Tokens::stateless_tag`] derives its tags under.
+const STATELESS: &[u8] = b"sipral stateless tags";
+
 impl Tokens {
     /// Start from the caller's seed.
     pub(crate) fn new(seed: [u8; 32]) -> Self {
@@ -45,6 +48,25 @@ impl Tokens {
     /// A fresh token: 32 hex characters (128 bits of a SHA-256 digest).
     pub(crate) fn token(&mut self) -> Box<[u8]> {
         let digest = self.draw();
+        hex(digest.get(..16).unwrap_or_default())
+            .into_bytes()
+            .into_boxed_slice()
+    }
+
+    /// A tag that comes out the same each time for the same `parts`, in the
+    /// shape of [`Tokens::token`]. RFC 3261 §8.2.7 has a response sent
+    /// without a transaction carry a `To` tag that is the same for the same
+    /// request, so a retransmission is answered alike; keyed by the seed, it
+    /// is no easier to guess than a drawn one.
+    pub(crate) fn stateless_tag(&self, parts: &[&[u8]]) -> Box<[u8]> {
+        let mut label = Vec::from(STATELESS);
+        for part in parts {
+            // each part's length first, so two splits of one string differ
+            let length = u32::try_from(part.len()).unwrap_or(u32::MAX);
+            label.extend_from_slice(&length.to_be_bytes());
+            label.extend_from_slice(part);
+        }
+        let digest = self.keys.derived(&label).block();
         hex(digest.get(..16).unwrap_or_default())
             .into_bytes()
             .into_boxed_slice()

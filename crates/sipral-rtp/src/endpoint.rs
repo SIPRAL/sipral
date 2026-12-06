@@ -1055,6 +1055,16 @@ impl RtpSession {
         self.inbound.latch
     }
 
+    /// The address RTCP has latched onto, if a report has arrived from the
+    /// host [`RtpSession::destination`] names; a latch taken on another host
+    /// before RTP settled is not one.
+    #[must_use]
+    pub fn rtcp_latched(&self) -> Option<SocketAddr> {
+        self.inbound
+            .rtcp_latch
+            .filter(|latched| latched.ip() == self.destination().ip())
+    }
+
     /// The synchronization source being listened to.
     #[must_use]
     pub const fn remote_ssrc(&self) -> Option<u32> {

@@ -407,7 +407,15 @@ impl Runtime {
         let postbox = self.postbox.clone();
         thread::spawn(move || {
             let mut buffer = vec![0_u8; DATAGRAM];
-            while let Ok((read, remote)) = socket.recv_from(&mut buffer) {
+            loop {
+                let (read, remote) = match socket.recv_from(&mut buffer) {
+                    Ok(arrived) => arrived,
+                    // Windows reports an ICMP unreachable that an earlier send
+                    // drew as an error on the next read (WSAECONNRESET): one
+                    // destination's news, not the socket's end
+                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(_) => break,
+                };
                 let data = buffer.get(..read).unwrap_or_default().to_vec();
                 if postbox
                     .send(Arrival::Datagram {

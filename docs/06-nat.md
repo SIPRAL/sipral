@@ -390,7 +390,10 @@ The decisions, and why each one is what it is:
   `a=rtcp-mux`, because one mapping describes one port. A far end that
   declines sends RTCP to the public port plus one, which a NAT that keeps ports
   in step maps and another does not; what is lost then is the reports, never
-  the audio.
+  the audio. The other way round, a far end behind a NAT of its own that
+  declines `rtcp-mux` and writes its private address into `c=` is sent its
+  reports where its own come from once one has, and before that to the host
+  its audio comes from, at the RTCP port it described.
 - **With ICE on.** The same public address is the call's server-reflexive
   candidate (RFC 8445 §5.1.1.2), with the host candidate as its base and
   related address, and the default candidate RFC 8839 §4.2.1.2 puts in `c=` —

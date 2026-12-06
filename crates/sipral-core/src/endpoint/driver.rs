@@ -673,6 +673,27 @@ impl Endpoint {
         self.tokens.token()
     }
 
+    /// The `To` tag of a response sent without a transaction: §8.2.7 wants
+    /// the same one each time the same request arrives, so it is derived
+    /// from what names that request (its `Call-ID`, `From` tag and top
+    /// branch) rather than drawn.
+    pub(super) fn stateless_tag(&self, request: &RawMessage<'_>) -> Box<[u8]> {
+        let call_id = request.call_id().unwrap_or_default();
+        let from_tag = request
+            .from()
+            .ok()
+            .and_then(|from| from.tag())
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_default();
+        let branch = request
+            .top_via()
+            .ok()
+            .and_then(|via| via.branch())
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_default();
+        self.tokens.stateless_tag(&[call_id, &from_tag, &branch])
+    }
+
     pub(super) fn remember_tag(&mut self, id: AnyTransactionId, tag: Box<[u8]>) {
         if !tag.is_empty() {
             self.local_tags.insert(id, tag);

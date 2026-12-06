@@ -448,6 +448,22 @@ mod tests {
     }
 
     #[test]
+    fn a_semicolon_inside_a_quoted_parameter_value_does_not_split_it() {
+        // Kamailio on TCP and TLS answers a REGISTER with the Contact's
+        // `received` as a quoted URI that carries its own parameters
+        let (head, params) = Params::split(
+            br#"<sip:alice@192.0.2.1:5061;transport=tls>;received="sip:192.0.2.10:47522;transport=tls";expires=600"#,
+        );
+        assert_eq!(head, b"<sip:alice@192.0.2.1:5061;transport=tls>");
+        assert_eq!(
+            params.get("received").as_deref(),
+            Some(&b"sip:192.0.2.10:47522;transport=tls"[..])
+        );
+        assert_eq!(params.get("expires").as_deref(), Some(&b"600"[..]));
+        assert_eq!(params.get("transport"), None);
+    }
+
+    #[test]
     fn empty_parameters_are_skipped_rather_than_yielded() {
         let (head, params) = Params::split(b"x;;a=1;;b=2");
         assert_eq!(head, b"x");

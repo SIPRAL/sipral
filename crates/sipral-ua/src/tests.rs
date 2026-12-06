@@ -417,6 +417,33 @@ fn an_account_without_a_registrar_places_its_calls_at_the_proxy_and_never_regist
     );
 }
 
+#[test]
+fn the_cancel_goes_where_the_invite_went_and_not_to_its_request_uri() {
+    // §9.1: a CANCEL is sent to the same address the INVITE went to, which
+    // through an outbound proxy is not the Request-URI's host; resolved from
+    // the Request-URI again, it would reach nobody who holds the INVITE
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let id = agent.add_account(trunk());
+    let call = agent.call(id, &outgoing(), t0).expect("the INVITE goes");
+    let invite = agent.poll_transmit().expect("the INVITE");
+    assert!(invite.payload.starts_with(b"INVITE "));
+    assert_eq!(invite.destination, proxy());
+    deliver(
+        &mut agent,
+        &answered(&invite.payload, 180, "Ringing", "far", None),
+        t0,
+    );
+    events(&mut agent);
+    while agent.poll_transmit().is_some() {}
+
+    agent.hangup(call, t0).expect("the CANCEL goes");
+    let cancel = std::iter::from_fn(|| agent.poll_transmit())
+        .find(|transmit| transmit.payload.starts_with(b"CANCEL "))
+        .expect("a CANCEL");
+    assert_eq!(cancel.destination, invite.destination);
+}
+
 // -- what the registrar grants -----------------------------------------------
 
 #[test]
@@ -4725,6 +4752,319 @@ Content-Length: 0\r\n\
     );
     assert_eq!(ended(&mut agent), Some((call, CallEndReason::Cancelled)));
     let _ = ringing;
+}
+
+#[test]
+fn a_caller_that_hangs_up_on_the_early_dialog_has_its_invite_answered_487() {
+    // 15: the caller "MAY send a BYE for either confirmed or early dialogs";
+    // 15.1.2: the UAS "MUST still respond to any pending requests received
+    // for that dialog. It is RECOMMENDED that a 487 (Request Terminated)
+    // response be generated to those pending requests." Left unanswered, the
+    // INVITE would hang at the caller until its own Timer C
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    agent.add_account(account());
+    deliver(&mut agent, &incoming_invite("in1", Some(OFFER)), t0);
+    transmits(&mut agent);
+    let call = events(&mut agent)
+        .into_iter()
+        .find_map(|event| match event {
+            UaEvent::IncomingCall { call, .. } => Some(call),
+            _ => None,
+        })
+        .expect("somebody is calling");
+    agent.ring(call, None, t0).expect("180 goes");
+    let ringing = sent(&mut agent);
+
+    deliver(&mut agent, &in_dialog(&ringing, "BYE", "in1bye", 2), t0);
+    let out = transmits(&mut agent);
+    assert!(
+        out.iter()
+            .any(|bytes| bytes.starts_with(b"SIP/2.0 200 OK\r\n")
+                && text(bytes, HeaderName::CSeq).ends_with("BYE")),
+        "the BYE is accepted: {out:?}"
+    );
+    assert!(
+        out.iter().any(
+            |bytes| bytes.starts_with(b"SIP/2.0 487 Request Terminated\r\n")
+                && text(bytes, HeaderName::CSeq).ends_with("INVITE")
+        ),
+        "and the INVITE is not left without a final answer"
+    );
+    assert_eq!(ended(&mut agent), Some((call, CallEndReason::RemoteHangup)));
+
+    agent.handle_timeout(t0 + Duration::from_secs(40));
+    assert!(
+        !transmits(&mut agent)
+            .iter()
+            .any(|bytes| bytes.starts_with(b"SIP/2.0 180 ")),
+        "nothing goes on ringing for a call that is over"
+    );
+}
+
+/// The caller's own request inside the dialog of a call this end answered,
+/// From and To as on the 200 we sent.
+fn from_the_caller(
+    ok: &[u8],
+    method: &str,
+    branch: &str,
+    cseq: u32,
+    extra: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut out = format!(
+        "{method} sip:alice@192.0.2.1 SIP/2.0\r\n\
+Via: SIP/2.0/UDP 192.0.2.9:5060;branch=z9hG4bK{branch};rport\r\n\
+Max-Forwards: 70\r\n\
+From: {}\r\n\
+To: {}\r\n\
+Call-ID: {}\r\n\
+CSeq: {cseq} {method}\r\n\
+Contact: <sip:bob@192.0.2.9>\r\n{extra}",
+        text(ok, HeaderName::From),
+        text(ok, HeaderName::To),
+        text(ok, HeaderName::CallId),
+    )
+    .into_bytes();
+    out.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+/// An answered call whose ACK has not come yet: the call and the 200.
+fn answered_and_unacknowledged(agent: &mut UserAgent, t0: Instant) -> (CallHandle, Vec<u8>) {
+    agent.add_account(account());
+    deliver(agent, &incoming_invite("in1", Some(OFFER)), t0);
+    transmits(agent);
+    let call = events(agent)
+        .into_iter()
+        .find_map(|event| match event {
+            UaEvent::IncomingCall { call, .. } => Some(call),
+            _ => None,
+        })
+        .expect("somebody is calling");
+    agent
+        .answer(call, Some(Arc::from(ANSWER)), t0)
+        .expect("200 goes");
+    let ok = sent(agent);
+    events(agent);
+    (call, ok)
+}
+
+#[test]
+fn what_the_caller_sends_between_our_200_and_its_ack_is_served() {
+    // On UDP an ACK lost or held by a NAT or an SBC is ordinary, and the
+    // caller does not wait for it to speak: a key pressed, an OPTIONS, all
+    // answered in the dialog the 200 made, and the ACK that comes late still
+    // confirms the call (§12, §13.3.1.4)
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let (call, ok) = answered_and_unacknowledged(&mut agent, t0);
+
+    deliver(
+        &mut agent,
+        &from_the_caller(
+            &ok,
+            "INFO",
+            "early-info",
+            2,
+            "Content-Type: application/dtmf-relay\r\n",
+            b"Signal=5\r\nDuration=160\r\n",
+        ),
+        t0,
+    );
+    assert!(sent(&mut agent).starts_with(b"SIP/2.0 200 OK\r\n"));
+    let seen = events(&mut agent);
+    assert!(
+        seen.iter().any(|event| matches!(
+            *event,
+            UaEvent::DtmfReceived { call: reported, digit: '5', .. } if reported == call
+        )),
+        "the key reached the application: {seen:?}"
+    );
+
+    deliver(
+        &mut agent,
+        &from_the_caller(&ok, "OPTIONS", "early-options", 3, "", b""),
+        t0,
+    );
+    let answer = sent(&mut agent);
+    assert!(
+        answer.starts_with(b"SIP/2.0 200 OK\r\n"),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+
+    deliver(&mut agent, &in_dialog(&ok, "ACK", "in1ack", 1), t0);
+    assert!(
+        events(&mut agent)
+            .iter()
+            .any(|event| matches!(*event, UaEvent::CallConfirmed { .. })),
+        "the late ACK still confirms the call"
+    );
+    assert_eq!(agent.call_state(call), Some(CallState::Confirmed));
+}
+
+#[test]
+fn a_bye_before_the_ack_ends_an_answered_call_without_a_487() {
+    // The 200 is the INVITE's final answer: a BYE that overtakes the ACK ends
+    // the call and is answered 200, and nothing else goes for the INVITE
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let (call, ok) = answered_and_unacknowledged(&mut agent, t0);
+
+    deliver(&mut agent, &in_dialog(&ok, "BYE", "early-bye", 2), t0);
+    let out = transmits(&mut agent);
+    assert!(
+        out.iter()
+            .any(|bytes| bytes.starts_with(b"SIP/2.0 200 OK\r\n")
+                && text(bytes, HeaderName::CSeq).ends_with("BYE")),
+        "{out:?}"
+    );
+    assert!(
+        !out.iter().any(|bytes| bytes.starts_with(b"SIP/2.0 487 ")),
+        "an answered INVITE is not answered again"
+    );
+    assert_eq!(ended(&mut agent), Some((call, CallEndReason::RemoteHangup)));
+}
+
+#[test]
+fn a_refer_before_the_ack_can_be_accepted() {
+    // §13.3.1.4: the dialog is confirmed at this end once its 200 has gone,
+    // so a transfer asked for before the ACK is the application's to take
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let (call, ok) = answered_and_unacknowledged(&mut agent, t0);
+
+    deliver(
+        &mut agent,
+        &from_the_caller(
+            &ok,
+            "REFER",
+            "early-refer",
+            2,
+            "Refer-To: <sip:carol@example.com>\r\n",
+            b"",
+        ),
+        t0,
+    );
+    transmits(&mut agent);
+    assert!(
+        events(&mut agent).iter().any(|event| matches!(
+            *event,
+            UaEvent::TransferRequested { call: reported, .. } if reported == call
+        )),
+        "the transfer reached the application"
+    );
+    agent
+        .accept_transfer(call, None, OutgoingExtras::default(), t0)
+        .expect("accepted before the ACK");
+    assert!(
+        transmits(&mut agent)
+            .iter()
+            .any(|bytes| bytes.starts_with(b"SIP/2.0 202 ")),
+        "the REFER is answered 202"
+    );
+}
+
+#[test]
+fn an_update_with_no_offer_while_the_call_rings_is_answered_in_either_role() {
+    // RFC 3311 §5.1: an UPDATE may arrive on an early dialog, and one with no
+    // offer only refreshes the target or names someone (identity, a PBX
+    // relabelling the caller). Answered 200, the call rings on
+    let t0 = Instant::now();
+
+    // this end answering
+    let mut answering = agent(t0);
+    answering.add_account(account());
+    deliver(&mut answering, &incoming_invite("in1", Some(OFFER)), t0);
+    transmits(&mut answering);
+    let call = events(&mut answering)
+        .into_iter()
+        .find_map(|event| match event {
+            UaEvent::IncomingCall { call, .. } => Some(call),
+            _ => None,
+        })
+        .expect("somebody is calling");
+    answering.ring(call, None, t0).expect("180 goes");
+    let ringing = sent(&mut answering);
+    deliver(
+        &mut answering,
+        &from_the_caller(&ringing, "UPDATE", "early-update", 2, "", b""),
+        t0,
+    );
+    let answer = sent(&mut answering);
+    assert!(
+        answer.starts_with(b"SIP/2.0 200 OK\r\n"),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(answering.call_state(call), Some(CallState::Ringing));
+
+    // this end calling
+    let mut calling = agent(t0);
+    let id = calling.add_account(account());
+    let placed = calling.call(id, &outgoing(), t0).expect("the INVITE goes");
+    let invite = sent(&mut calling);
+    let ringing = answered(&invite, 180, "Ringing", "desk", None);
+    deliver(&mut calling, &ringing, t0);
+    events(&mut calling);
+    deliver(
+        &mut calling,
+        &reversed(&ringing, "UPDATE", "their-update", 1, None),
+        t0,
+    );
+    let answer = sent(&mut calling);
+    assert!(
+        answer.starts_with(b"SIP/2.0 200 OK\r\n"),
+        "{}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(calling.call_state(placed), Some(CallState::Ringing));
+}
+
+#[test]
+fn byes_that_cross_end_the_call_once_and_leave_nothing_going() {
+    // Both ends hang up at once. §15.1.1 has the dialog end the moment our
+    // BYE goes, so theirs matches nothing and is answered all the same
+    // (481 or 200); the call ends once, and our BYE stops once answered
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let id = agent.add_account(account());
+    let (call, ack) = call_up(&mut agent, id, t0);
+
+    agent.hangup(call, t0).expect("the BYE goes");
+    let ours = sent(&mut agent);
+    assert!(ours.starts_with(b"BYE "));
+
+    deliver(
+        &mut agent,
+        &reversed(&ack, "BYE", "theirs-bye", 1, None),
+        t0,
+    );
+    let answer = sent(&mut agent);
+    assert!(
+        answer.starts_with(b"SIP/2.0 481 ") || answer.starts_with(b"SIP/2.0 200 "),
+        "their BYE is answered: {}",
+        String::from_utf8_lossy(&answer)
+    );
+
+    // the BYE's To already carries their tag, which the 200 repeats
+    deliver(&mut agent, &answered(&ours, 200, "OK", "", None), t0);
+    let ends = events(&mut agent)
+        .into_iter()
+        .filter(|event| matches!(*event, UaEvent::CallEnded { call: ended, .. } if ended == call))
+        .count();
+    assert!(ends <= 1, "ended {ends} times");
+    assert_eq!(agent.call_state(call), None, "the call is gone");
+
+    agent.handle_timeout(t0 + Duration::from_secs(40));
+    assert!(
+        !transmits(&mut agent)
+            .iter()
+            .any(|bytes| bytes.starts_with(b"BYE ")),
+        "an answered BYE is not sent again"
+    );
 }
 
 #[test]
