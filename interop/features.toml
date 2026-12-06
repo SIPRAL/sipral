@@ -430,11 +430,12 @@ unit_tested = true
 flows = ["moved behind a NAT, at a registrar that rewrites Contacts"]
 
 [[feature]]
-name = "Push notifications (RFC 8599): a sleeping phone woken and its call matched, a MESSAGE held, a lost and a late push"
+name = "Push notifications (RFC 8599): a sleeping phone woken and its call matched, on one account or the one of several a shared token named, a MESSAGE held, a lost and a late push"
 implemented = true
 unit_tested = true
 flows = [
   "woken by a push, the call matched by its Call-ID",
+  "woken by a push to a token several accounts share, announced on the one it named",
   "woken by a push, the call matched by its caller",
   "a MESSAGE held for a sleeping phone until it refreshed",
   "a push that never arrives, the INVITE answered 480",

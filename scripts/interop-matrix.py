@@ -325,6 +325,10 @@ VERDICT_SECTIONS = {
         "push_gateway",
         "woken by a push, the call matched by its Call-ID (C ABI)",
     ),
+    "the same, announced on the stack for the address of record the push named": (
+        "push_gateway",
+        "woken by a push to a token several accounts share, announced on the one it named (C ABI)",
+    ),
     "the same, announced by the caller alone": (
         "push_gateway",
         "woken by a push, the call matched by its caller (C ABI)",
