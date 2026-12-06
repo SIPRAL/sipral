@@ -486,6 +486,24 @@ clock's difference, since a monotonic clock does not survive the process. A
 snapshot the stack refuses — another account's, a newer build's — is removed
 so it is not tried again, and `restore` answers `false`.
 
+The store itself is never reached from the thread that called, in Swift,
+Kotlin or .NET MAUI alike. The Keychain and the Android Keystore can keep a
+caller waiting while they are busy: Android 12 seen in use, its Keystore busy
+and then failed, held an application's main thread in `Cipher.init` until
+the system declared it not responding. So the registration is frozen where
+it is asked for, which keeps the record true to the binding as it stood,
+and handed to a writer of the lifecycle's own. Records for one key that
+arrive while the writer is busy are merged into the last of them; a write
+the store refuses is told (`storageFailed`, `failed`, `StorageFailed`) and
+tried again after 1, 2, 4, 8, 16 and 32 seconds, then with the next record
+handed over; `restore` reads a record still waiting rather than an older one
+from the store; and `awaitWritten` waits for the writer, off the main
+thread. On iOS the process is held awake a few seconds at most while the
+writer finishes. `LifecycleTests` and `LifecycleCheck.kt` run it against a
+store held busy and one that refuses twice: five records and the move to the
+background handed over at once, one merged write once the store is free,
+and the refused record written on the second retry.
+
 In a process a push started, the account comes back `.restored` and its
 next REGISTER continues the same `Call-ID` and sequence: the push's own
 refresh (`PushKitBridge.handle`, RFC 8599 §4.1.3) is that REGISTER, and the
@@ -1042,7 +1060,7 @@ describe, as the .NET MAUI layer does:
 |---|---|
 | `SipralClient.suspending()`, `resumed()`, `interfaceLost()`, `nameResolutionLost()`, `coldStart()` | `sipral_stack_suspending`, `_resumed`, `_interface_lost`, `_name_resolution_lost`, `_cold_start` |
 | `SipralAccount.freeze()`, `thaw(snapshot, asleepMs)`, `timeToReadyMs`, `pushEcho` | `sipral_account_freeze`, `_thaw`, `_time_to_ready`, `_push_echo` |
-| `SipralLifecycle(store)` | every registration a registrar accepts for a kept account written down with the wall-clock time, so the record never trails the sequence number the registrar last saw; `enteredBackground()` writes each down once more and then calls `suspending()`; `enteredForeground()` calls `resumed()`; `restore(account, key)` thaws with how long the record sat |
+| `SipralLifecycle(store)` | every registration a registrar accepts for a kept account written down with the wall-clock time, so the record never trails the sequence number the registrar last saw; `enteredBackground()` writes each down once more and then calls `suspending()`; `enteredForeground()` calls `resumed()`; `restore(account, key)` thaws with how long the record sat; the store written on the lifecycle's own thread, never the caller's, and `awaitWritten(timeoutMs)` to wait for it |
 | `wakeForPush(client, account, bridge, lifecycle, key, caller)` | the cold start after a push, in order: `coldStart()`; the record thawed (`RESTORED`, the same `Call-ID`, nothing sent); `TelecomBridge.pushArrived`, so the call rings before anything crosses the network, whose announce sends the REGISTER that confirms the binding; a registration from the beginning only when there was no record |
 | `SipralKeystoreStore` (Android) | the records, each sealed by `SipralKeystoreBox` in the application's private preferences; one that cannot be opened reads as absent |
 | `SipralAppLifecycle(application, lifecycle)` (Android) | `enteredBackground()` when the application's last activity stops (not for a configuration change), `enteredForeground()` when one starts again. `suspendInBackground = false` writes the records and tells the stack nothing, for an application with no push service that wants to refresh for as long as Android lets it run |
@@ -2420,9 +2438,9 @@ the repository, is below.
 |---|---|---|
 | Swift package, default (no Opus) | this repository, root `Package.swift`, over `CSipral.xcframework.zip` among the release's assets | 1.2.0 on, by tag |
 | `CSipral-opus.xcframework.zip` | an asset of the releases v1.2.1, v1.2.3, and v1.3.0 on, where the root `Package.swift`'s trait `Opus` names it | - |
-| `org.sipral:sipral`, `org.sipral:sipral-opus` (AAR) | Maven Central | 1.1.0, 1.2.0, 1.3.0, 1.3.1 |
-| `org.sipral:sipral-jvm`, `org.sipral:sipral-jvm-opus` | Maven Central | 1.1.0, 1.2.0, 1.3.0, 1.3.1 |
-| `org.sipral:sipral-telecom` (the telecom helper) | Maven Central | 1.3.0, 1.3.1 |
+| `org.sipral:sipral`, `org.sipral:sipral-opus` (AAR) | Maven Central | 1.1.0, 1.2.0, 1.3.0, 1.3.1, 1.3.2 |
+| `org.sipral:sipral-jvm`, `org.sipral:sipral-jvm-opus` | Maven Central | 1.1.0, 1.2.0, 1.3.0, 1.3.1, 1.3.2 |
+| `org.sipral:sipral-telecom` (the telecom helper) | Maven Central | 1.3.0, 1.3.1, 1.3.2 |
 | `Sipral.Maui` | NuGet | 1.2.0, 1.3.0, 1.3.1, 1.3.2 |
 
 Opus stays out of the default artefacts on purpose (`docs/05-media.md`,
@@ -2467,12 +2485,11 @@ targets: [
 ]
 ```
 
-**Gradle.** From Maven Central, 1.3.1 being the newest there (1.3.2 changed
-only the iOS layer; its Android and JVM artefacts follow later):
+**Gradle.** From Maven Central:
 
 ```kotlin
 dependencies {
-    implementation("org.sipral:sipral:1.3.1")        // or org.sipral:sipral-opus:1.3.1
+    implementation("org.sipral:sipral:1.3.2")        // or org.sipral:sipral-opus:1.3.2
 }
 ```
 
@@ -2486,10 +2503,10 @@ whose POM names `org.sipral:sipral`, `kotlinx-coroutines-android` and
 default one out:
 
 ```kotlin
-implementation("org.sipral:sipral-telecom:1.3.1")
+implementation("org.sipral:sipral-telecom:1.3.2")
 // with Opus instead:
-implementation("org.sipral:sipral-opus:1.3.1")
-implementation("org.sipral:sipral-telecom:1.3.1") { exclude(group = "org.sipral", module = "sipral") }
+implementation("org.sipral:sipral-opus:1.3.2")
+implementation("org.sipral:sipral-telecom:1.3.2") { exclude(group = "org.sipral", module = "sipral") }
 ```
 
 Its classes are compiled as Kotlin 2.2, like `sipral.aar`'s, so an

@@ -20,6 +20,54 @@ final class MemorySnapshotStore: SipralSnapshotStore, @unchecked Sendable {
     }
 }
 
+/// A store over a Keychain that is busy until `open()`, and that refuses
+/// the first `refusals` writes the way a failed one throws.
+final class SlowSnapshotStore: SipralSnapshotStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private let gate = DispatchSemaphore(value: 0)
+    private var opened = false
+    private var refusals: Int
+    private var values: [String: [UInt8]] = [:]
+    private var counts = (writes: 0, reads: 0)
+
+    init(refusals: Int = 0) {
+        self.refusals = refusals
+    }
+
+    var keys: [String] { lock.withLock { Array(values.keys) } }
+    var writes: Int { lock.withLock { counts.writes } }
+    var reads: Int { lock.withLock { counts.reads } }
+
+    func open() {
+        lock.withLock { opened = true }
+        gate.signal()
+    }
+
+    private func waitOpen() {
+        if lock.withLock({ opened }) { return }
+        gate.wait()
+        gate.signal()
+    }
+
+    func read(_ key: String) throws -> [UInt8]? {
+        lock.withLock { counts.reads += 1 }
+        waitOpen()
+        return lock.withLock { values[key] }
+    }
+
+    func write(_ value: [UInt8]?, for key: String) throws {
+        waitOpen()
+        try lock.withLock {
+            if refusals > 0 {
+                refusals -= 1
+                throw SipralSnapshotStoreError(status: -25308)
+            }
+            if value != nil { counts.writes += 1 }
+            values[key] = value
+        }
+    }
+}
+
 /// What a mobile application calls as it goes to the background and comes
 /// back, and the registration it carries into a later process
 /// (`docs/15-mobile.md`, "C3").
@@ -93,6 +141,7 @@ final class LifecycleTests: XCTestCase {
         lifecycle.keep(account, key: "alice")
         let suspended = try XCTUnwrap(lifecycle.enteredBackground())
         XCTAssertEqual(suspended.unverified, 1)
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
         XCTAssertEqual(store.keys, ["sipral.registration.alice"])
         let callId = FakeRegistrarHeader.header("Call-ID", registrar.registers.last ?? "")
         let sent = registrar.registers.count
@@ -141,6 +190,7 @@ final class LifecycleTests: XCTestCase {
         lifecycle.storageFailed = { failures.add("\($0)") }
         XCTAssertFalse(lifecycle.restore(bob, key: "alice"))
         XCTAssertEqual(failures.all.count, 1)
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
         XCTAssertEqual(store.keys, [], "a refused snapshot was kept")
         XCTAssertFalse(lifecycle.restore(bob, key: "nobody"))
     }
@@ -160,7 +210,57 @@ final class LifecycleTests: XCTestCase {
         lifecycle.stack = stack
         lifecycle.keep(account, key: "bob")
         XCTAssertNotNil(lifecycle.enteredBackground())
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
         XCTAssertEqual(store.keys, [])
+    }
+
+    /// The store is written off the calling thread: a busy Keychain holds
+    /// up neither a burst of records nor the move to the background, the
+    /// burst is merged into one write, a record still waiting is what a
+    /// restore reads, and a refused write is told and tried again.
+    func testABusyStoreHoldsNothingUpAndARefusedWriteIsTriedAgain() async throws {
+        let registrar = try DatagramRegistrar()
+        defer { registrar.stop() }
+        let stack = try SipralStack(audio: .application)
+        defer { stack.close() }
+        let account = try await registeredAccount(on: stack, registrar: registrar)
+
+        let refusing = SlowSnapshotStore(refusals: 2)
+        refusing.open()
+        let retrying = SipralAppLifecycle(store: refusing)
+        let failures = Written()
+        retrying.storageFailed = { failures.add("\($0)") }
+        retrying.stack = stack
+        retrying.keep(account, key: "alice")
+        retrying.writeDown()
+        let retried = await Task.detached { retrying.awaitWritten(timeout: 10) }.value
+        XCTAssertTrue(retried, "the refused record was not written on a later try")
+        XCTAssertEqual(failures.all.count, 2, "each refusal told")
+        XCTAssertEqual(refusing.writes, 1)
+        XCTAssertEqual(refusing.keys, ["sipral.registration.alice"])
+
+        let busy = SlowSnapshotStore()
+        let lifecycle = SipralAppLifecycle(store: busy)
+        lifecycle.stack = stack
+        lifecycle.keep(account, key: "alice")
+        let start = Date()
+        for _ in 0..<5 { lifecycle.writeDown() }
+        let other = try SipralStack(audio: .application)
+        defer { other.close() }
+        let added = try other.addAccount(
+            aor: "sip:alice@example.com", registrarAddress: registrar.address, registrar: "sip:example.com"
+        )
+        XCTAssertTrue(lifecycle.restore(added, key: "alice"), "the record waiting for the writer was not read back")
+        XCTAssertEqual(busy.reads, 0, "the store was read while a record waited")
+        lifecycle.keep(account, key: "alice")
+        XCTAssertNotNil(lifecycle.enteredBackground())
+        let held = Date().timeIntervalSince(start)
+        XCTAssertLessThan(held, 0.5, "held up \(held) s by a busy store")
+        XCTAssertFalse(lifecycle.awaitWritten(timeout: 0.2), "written while the store was busy")
+        busy.open()
+        let written = await Task.detached { lifecycle.awaitWritten(timeout: 5) }.value
+        XCTAssertTrue(written, "the writer did not finish once the store was free")
+        XCTAssertEqual(busy.writes, 2, "the first record, then everything after it merged into one")
     }
 
     func testBytesThatAreNotASnapshotAreRefusedAndTheAccountIsLeftAlone() throws {
@@ -262,6 +362,7 @@ final class LifecycleTests: XCTestCase {
         defer { new.close() }
         try lifecycle.launched(new)
         XCTAssertNotNil(lifecycle.enteredBackground(), "the new stack was not suspended")
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
         XCTAssertEqual(store.keys, [], "an account of the closed stack was written down")
 
         // handed to `stack` rather than `launched(_:)`, the same holds

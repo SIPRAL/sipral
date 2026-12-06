@@ -22,6 +22,9 @@ import org.sipral.idiomatic.SipralSnapshotStore
  * backup, a device read at rest) carries nothing readable. Not
  * `EncryptedSharedPreferences`, which AndroidX has deprecated; this is the
  * Keystore directly, which is what it was a wrapper over.
+ *
+ * Every call reaches the Keystore, which waits, retrying, for as long as it
+ * is busy, and throws when it has failed: off the main thread, always.
  */
 class SipralKeystoreBox(private val alias: String) {
     private fun key(): SecretKey {
@@ -90,15 +93,18 @@ class SipralKeystoreBox(private val alias: String) {
  * [name], every record sealed by a [SipralKeystoreBox]: where
  * `org.sipral.idiomatic.SipralLifecycle` keeps registrations between
  * processes on Android. A record that cannot be opened reads as absent, so
- * the account registers from the beginning.
+ * the account registers from the beginning. The lifecycle writes it from its
+ * own writer thread; reading it, in `SipralLifecycle.restore`, belongs off
+ * the main thread too.
  */
 class SipralKeystoreStore(context: Context, name: String = "sipral.registrations") : SipralSnapshotStore {
     private val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)
     private val box = SipralKeystoreBox("sipral.registrations")
 
     override fun write(key: String, record: ByteArray) {
-        // commit, not apply: this runs on the way into the background, and a
-        // process frozen right after must find the record on disk
+        // commit, not apply: the lifecycle's writer counts a record written
+        // once this returns, and a process frozen right after must find it
+        // on disk
         prefs.edit().putString(key, Base64.encodeToString(box.seal(record), Base64.NO_WRAP)).commit()
     }
 

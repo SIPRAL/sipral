@@ -198,7 +198,9 @@ platforms): into the background with no call up, every kept account's
 registration written down, then the stack told it is suspending; back,
 resumed; and in a process a push started, the snapshot read back into the
 new account, which comes up `.restored` and is confirmed by the push's own
-refresh (`docs/15-mobile.md`, "C3 in the Swift package").
+refresh (`docs/15-mobile.md`, "C3 in the Swift package"). The store is
+written on a queue of the lifecycle's own, so a busy Keychain never holds
+up the main thread; `awaitWritten(timeout:)` waits for it.
 
 `LiveCommunicationBridge` is the same for LiveCommunicationKit, Apple's
 newer system call service (iOS 17.4 and later), which an application may

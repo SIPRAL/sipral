@@ -89,17 +89,38 @@ public final class KeychainSnapshotStore: SipralSnapshotStore, @unchecked Sendab
 /// registrar's binding with the same `Call-ID` and sequence, and the push's
 /// own refresh (`PushKitBridge.handle`) confirms it, with no new
 /// registration for the registrar to hold beside the old one.
+///
+/// The store is written on a queue of its own, never on the thread that
+/// called: the Keychain can keep a caller waiting while it is busy, and on
+/// the main thread that is a frozen application. A registration is frozen
+/// where it is asked for and handed over; records for one key that arrive
+/// while the writer is busy are merged into the last of them. A write the
+/// store refuses is told to `storageFailed` and tried again after 1, 2, 4,
+/// 8, 16 and 32 seconds, and after that with the next record handed over;
+/// meanwhile `restore(_:key:)` reads the record still waiting. On iOS the
+/// process is held awake a few seconds at most while the writer finishes.
+/// `awaitWritten(timeout:)` waits for it, off the main thread.
 public final class SipralAppLifecycle: @unchecked Sendable {
     private let store: SipralSnapshotStore
     private let clock: @Sendable () -> UInt64
     private let stateQueue = DispatchQueue(label: "org.sipral.lifecycle.state")
+    private let writeQueue = DispatchQueue(label: "org.sipral.lifecycle.store")
     private var kept: [String: Handed<Account>] = [:]
     private var watched: [SipralHandle: Handed<SipralSubscription>] = [:]
     private var _stack: SipralStack?
     private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
+    /// Records not yet in the store, by store key; `nil` removes it.
+    private var pending: [String: [UInt8]?] = [:]
+    /// The batch the writer is putting into the store right now: still what
+    /// `restore(_:key:)` reads, until the store has it.
+    private var writing: [String: [UInt8]?] = [:]
+    private var draining = false
+    private var retries = 0
+    private static let retrySeconds: [Double] = [1, 2, 4, 8, 16, 32]
 
-    /// A snapshot that could not be written, read or used, or a
-    /// subscription that could not be ended; the stack carries on either way.
+    /// A snapshot that could not be written (told on the writer's queue),
+    /// read or used, or a subscription that could not be ended; the stack
+    /// carries on either way.
     public var storageFailed: (@Sendable (Error) -> Void)?
 
     /// `clock` is the wall clock in Unix milliseconds: how long a snapshot
@@ -142,7 +163,7 @@ public final class SipralAppLifecycle: @unchecked Sendable {
     /// user removed or changed.
     public func forget(key: String) {
         stateQueue.sync { _ = kept.removeValue(forKey: key) }
-        try? store.write(nil, for: Self.storeKey(key))
+        hand(nil, for: Self.storeKey(key))
     }
 
     /// Ends `subscription` on the next move to the background with no call
@@ -155,16 +176,24 @@ public final class SipralAppLifecycle: @unchecked Sendable {
 
     /// Reads back what was written under `key` onto `account`, added and
     /// not yet registered, and keeps it from now on. `false` when nothing
-    /// usable was there; the application then calls `register()`.
+    /// usable was there; the application then calls `register()`. A record
+    /// still waiting for the writer is read from memory; otherwise the store
+    /// is read on the calling thread.
     @discardableResult
     public func restore(_ account: Account, key: String) -> Bool {
         keep(account, key: key)
+        let storeKey = Self.storeKey(key)
+        let waiting: [UInt8]?? = stateQueue.sync { pending[storeKey] ?? writing[storeKey] }
         let stored: [UInt8]?
-        do {
-            stored = try store.read(Self.storeKey(key))
-        } catch {
-            storageFailed?(error)
-            return false
+        if let waiting {
+            stored = waiting
+        } else {
+            do {
+                stored = try store.read(storeKey)
+            } catch {
+                storageFailed?(error)
+                return false
+            }
         }
         guard let (writtenAt, snapshot) = stored.flatMap(Self.record(from:)) else { return false }
         let now = clock()
@@ -173,9 +202,22 @@ public final class SipralAppLifecycle: @unchecked Sendable {
             return true
         } catch {
             storageFailed?(error)
-            try? store.write(nil, for: Self.storeKey(key))
+            hand(nil, for: storeKey)
             return false
         }
+    }
+
+    /// Waits until every record handed over is in the store, or `timeout`
+    /// seconds have passed; `true` when nothing is left waiting. It blocks
+    /// the calling thread, so not the main one.
+    @discardableResult
+    public func awaitWritten(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while stateQueue.sync(execute: { !pending.isEmpty || draining }) {
+            if Date() >= deadline { return false }
+            usleep(10_000)
+        }
+        return true
     }
 
     /// The application is entering the background. Returns what the stack
@@ -187,13 +229,7 @@ public final class SipralAppLifecycle: @unchecked Sendable {
         if stack.callsUp > 0 {
             return nil
         }
-        // an account or a watch of a stack since closed holds that stack
-        // unowned: touching it would read a freed object, so only the
-        // applied stack's own are written down and ended
-        let now = clock()
-        for (key, account) in accounts where account.on(stack) {
-            write(key: key, account: account.value, now: now)
-        }
+        writeDown(accounts, on: stack)
         let ending = stateQueue.sync { () -> [SipralSubscription] in
             defer { watched = [:] }
             return watched.values.filter { $0.on(stack) }.map(\.value)
@@ -246,21 +282,100 @@ public final class SipralAppLifecycle: @unchecked Sendable {
         }
     }
 
+    /// Every kept account of the applied stack frozen now and handed to the
+    /// writer, the stack told nothing.
+    func writeDown() {
+        let (stack, accounts) = stateQueue.sync { (_stack, kept) }
+        if let stack { writeDown(accounts, on: stack) }
+    }
+
+    private func writeDown(_ accounts: [String: Handed<Account>], on stack: SipralStack) {
+        // an account or a watch of a stack since closed holds that stack
+        // unowned: touching it would read a freed object, so only the
+        // applied stack's own are written down and ended
+        let now = clock()
+        for (key, account) in accounts where account.on(stack) {
+            write(key: key, account: account.value, now: now)
+        }
+    }
+
     private func write(key: String, account: Account, now: UInt64) {
         let snapshot: [UInt8]
         do {
             snapshot = try account.freeze()
         } catch let refused as SipralError where refused.status == .wrongState {
-            try? store.write(nil, for: Self.storeKey(key))
+            hand(nil, for: Self.storeKey(key))
             return
         } catch {
             storageFailed?(error)
             return
         }
-        do {
-            try store.write(Self.record(writtenAt: now, snapshot: snapshot), for: Self.storeKey(key))
-        } catch {
-            storageFailed?(error)
+        hand(Self.record(writtenAt: now, snapshot: snapshot), for: Self.storeKey(key))
+    }
+
+    /// `record` (`nil`: a removal) is what `storeKey` should hold; the writer
+    /// takes it, merged with any other still waiting for the same key.
+    private func hand(_ record: [UInt8]?, for storeKey: String) {
+        let start = stateQueue.sync { () -> Bool in
+            pending.updateValue(record, forKey: storeKey)
+            guard !draining else { return false }
+            draining = true
+            retries = 0
+            return true
+        }
+        guard start else { return }
+        #if os(iOS)
+        // the process may be suspended right after entering the background:
+        // held awake, a few seconds at most, while the writer finishes
+        ProcessInfo.processInfo.performExpiringActivity(withReason: "org.sipral.lifecycle.store") { [weak self] expired in
+            if !expired { self?.awaitWritten(timeout: 5) }
+        }
+        #endif
+        writeQueue.async { [self] in drain() }
+    }
+
+    /// On the writer's queue: everything waiting, into the store; what it
+    /// refuses waits again, unless a newer record for its key came meanwhile.
+    private func drain() {
+        while true {
+            let batch = stateQueue.sync { () -> [String: [UInt8]?]? in
+                if pending.isEmpty {
+                    draining = false
+                    return nil
+                }
+                writing = pending
+                defer { pending = [:] }
+                return pending
+            }
+            guard let batch else { return }
+            var refused: [String: [UInt8]?] = [:]
+            for (storeKey, record) in batch {
+                do {
+                    try store.write(record, for: storeKey)
+                } catch {
+                    refused.updateValue(record, forKey: storeKey)
+                    storageFailed?(error)
+                }
+            }
+            stateQueue.sync { writing = [:] }
+            if refused.isEmpty { continue }
+            let delay = stateQueue.sync { () -> Double? in
+                for (storeKey, record) in refused where pending.index(forKey: storeKey) == nil {
+                    pending.updateValue(record, forKey: storeKey)
+                }
+                guard retries < Self.retrySeconds.count else {
+                    // given up for now: the next record handed over tries
+                    // everything still waiting again
+                    draining = false
+                    return nil
+                }
+                defer { retries += 1 }
+                return Self.retrySeconds[retries]
+            }
+            if let delay {
+                writeQueue.asyncAfter(deadline: .now() + delay) { [self] in drain() }
+            }
+            return
         }
     }
 

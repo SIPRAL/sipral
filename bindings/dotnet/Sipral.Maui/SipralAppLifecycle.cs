@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Maui.Hosting;
@@ -20,12 +21,30 @@ namespace Sipral;
 /// system ended the process meanwhile, <see cref="RestoreAsync"/> carries the
 /// registration into the new one with <see cref="Account.Thaw"/>, without a
 /// full handshake (<c>docs/16-lifecycle.md</c>).
+/// <para>
+/// Secure storage is reached only from a writer of the lifecycle's own,
+/// never from the thread that called: over the Android Keystore it can wait
+/// seconds while the Keystore is busy, and on the main thread that is an
+/// application not responding. A registration is frozen where it is asked
+/// for and handed over; records for one key that arrive while the writer is
+/// busy are merged into the last of them. A write the storage refuses is
+/// told to <see cref="StorageFailed"/> and tried again after 1, 2, 4, 8, 16
+/// and 32 seconds, and after that with the next record handed over;
+/// meanwhile <see cref="RestoreAsync"/> reads the record still waiting.
+/// </para>
 /// </summary>
 public sealed class SipralAppLifecycle
 {
     private const string KeyPrefix = "sipral.registration.";
+    private static readonly int[] RetrySeconds = [1, 2, 4, 8, 16, 32];
     private readonly object _gate = new();
     private readonly Dictionary<string, Account> _kept = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string?> _pending = new(StringComparer.Ordinal);
+    // the batch the writer is putting into storage right now: still what
+    // RestoreAsync reads, until storage has it
+    private Dictionary<string, string?> _writing = new(StringComparer.Ordinal);
+    private bool _draining;
+    private int _retries;
     private SipralStack? _stack;
 
     /// <summary>Raised on the way into the background, with what was
@@ -41,8 +60,8 @@ public sealed class SipralAppLifecycle
     /// <see cref="SipralStack.Resumed"/>.</summary>
     public event Action? Resumed;
 
-    /// <summary>Raised when a registration could not be written down or
-    /// read back; the stack itself carries on either way.</summary>
+    /// <summary>Raised when a registration could not be written down (on
+    /// the writer) or read back; the stack itself carries on either way.</summary>
     public event Action<Exception>? StorageFailed;
 
     /// <summary>The stack the lifecycle is applied to; <see langword="null"/>
@@ -75,7 +94,7 @@ public sealed class SipralAppLifecycle
         {
             _kept.Remove(key);
         }
-        SecureStorage.Default.Remove(KeyPrefix + key);
+        Hand(KeyPrefix + key, null);
     }
 
     /// <summary>Reads back what was written under <paramref name="key"/> onto
@@ -87,15 +106,24 @@ public sealed class SipralAppLifecycle
         ArgumentNullException.ThrowIfNull(account);
         ArgumentException.ThrowIfNullOrEmpty(key);
         Keep(account, key);
+        var storeKey = KeyPrefix + key;
         string? stored;
-        try
+        bool waiting;
+        lock (_gate)
         {
-            stored = await SecureStorage.Default.GetAsync(KeyPrefix + key).ConfigureAwait(false);
+            waiting = _pending.TryGetValue(storeKey, out stored) || _writing.TryGetValue(storeKey, out stored);
         }
-        catch (Exception failed)
+        if (!waiting)
         {
-            StorageFailed?.Invoke(failed);
-            return false;
+            try
+            {
+                stored = await Task.Run(() => SecureStorage.Default.GetAsync(storeKey)).ConfigureAwait(false);
+            }
+            catch (Exception failed)
+            {
+                StorageFailed?.Invoke(failed);
+                return false;
+            }
         }
         if (!SnapshotRecord.TryRead(stored, out var writtenAtMs, out var snapshot))
         {
@@ -111,9 +139,30 @@ public sealed class SipralAppLifecycle
         catch (SipralException refused)
         {
             StorageFailed?.Invoke(refused);
-            SecureStorage.Default.Remove(KeyPrefix + key);
+            Hand(storeKey, null);
             return false;
         }
+    }
+
+    /// <summary>Waits until every record handed over is in secure storage,
+    /// or <paramref name="timeout"/> has passed; <see langword="true"/> when
+    /// nothing is left waiting. It blocks the calling thread, so not the
+    /// main one.</summary>
+    public bool AwaitWritten(TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        lock (_gate)
+        {
+            while (_pending.Count > 0 || _draining)
+            {
+                var left = deadline - DateTime.UtcNow;
+                if (left <= TimeSpan.Zero || !Monitor.Wait(_gate, left))
+                {
+                    return _pending.Count == 0 && !_draining;
+                }
+            }
+        }
+        return true;
     }
 
     internal void EnteredBackground()
@@ -157,7 +206,7 @@ public sealed class SipralAppLifecycle
         }
         catch (SipralException refused) when (refused.Status == SipralStatus.WrongState)
         {
-            SecureStorage.Default.Remove(KeyPrefix + key);
+            Hand(KeyPrefix + key, null);
             return;
         }
         catch (SipralException refused)
@@ -165,14 +214,98 @@ public sealed class SipralAppLifecycle
             StorageFailed?.Invoke(refused);
             return;
         }
-        // secure storage is asynchronous; the platform grants a moment on
-        // the way into the background, and a write it cuts short leaves the
-        // previous snapshot, which RestoreAsync then reads as older
-        _ = SecureStorage.Default.SetAsync(KeyPrefix + key, SnapshotRecord.Write(nowMs, snapshot))
-            .ContinueWith(
-                written => StorageFailed?.Invoke(written.Exception!.GetBaseException()),
-                TaskContinuationOptions.OnlyOnFaulted);
+        // the platform grants a moment on the way into the background, and a
+        // write it cuts short leaves the previous snapshot, which
+        // RestoreAsync then reads as older
+        Hand(KeyPrefix + key, SnapshotRecord.Write(nowMs, snapshot));
         Frozen?.Invoke(key);
+    }
+
+    /// <summary><paramref name="record"/> (<see langword="null"/>: a removal)
+    /// is what <paramref name="storeKey"/> should hold; the writer takes it,
+    /// merged with any other still waiting for the same key.</summary>
+    private void Hand(string storeKey, string? record)
+    {
+        lock (_gate)
+        {
+            _pending[storeKey] = record;
+            if (_draining)
+            {
+                return;
+            }
+            _draining = true;
+            _retries = 0;
+        }
+        _ = Task.Run(DrainAsync);
+    }
+
+    /// <summary>On the writer: everything waiting, into secure storage; what
+    /// it refuses waits again, unless a newer record for its key came
+    /// meanwhile.</summary>
+    private async Task DrainAsync()
+    {
+        while (true)
+        {
+            Dictionary<string, string?> batch;
+            lock (_gate)
+            {
+                if (_pending.Count == 0)
+                {
+                    _draining = false;
+                    Monitor.PulseAll(_gate);
+                    return;
+                }
+                batch = new Dictionary<string, string?>(_pending, StringComparer.Ordinal);
+                _pending.Clear();
+                _writing = batch;
+            }
+            var refused = new Dictionary<string, string?>(StringComparer.Ordinal);
+            foreach (var (storeKey, record) in batch)
+            {
+                try
+                {
+                    if (record is null)
+                    {
+                        SecureStorage.Default.Remove(storeKey);
+                    }
+                    else
+                    {
+                        await SecureStorage.Default.SetAsync(storeKey, record).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception failed)
+                {
+                    refused[storeKey] = record;
+                    StorageFailed?.Invoke(failed);
+                }
+            }
+            lock (_gate)
+            {
+                _writing = new Dictionary<string, string?>(StringComparer.Ordinal);
+            }
+            if (refused.Count == 0)
+            {
+                continue;
+            }
+            int delay;
+            lock (_gate)
+            {
+                foreach (var (storeKey, record) in refused)
+                {
+                    _pending.TryAdd(storeKey, record);
+                }
+                if (_retries >= RetrySeconds.Length)
+                {
+                    // given up for now: the next record handed over tries
+                    // everything still waiting again
+                    _draining = false;
+                    Monitor.PulseAll(_gate);
+                    return;
+                }
+                delay = RetrySeconds[_retries++];
+            }
+            await Task.Delay(TimeSpan.FromSeconds(delay)).ConfigureAwait(false);
+        }
     }
 }
 

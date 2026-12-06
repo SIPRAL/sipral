@@ -14,6 +14,8 @@
 package org.sipral.telecom
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +36,7 @@ import org.sipral.idiomatic.SipralSnapshotStore
 
 private class MemoryStore : SipralSnapshotStore {
     val records = ConcurrentHashMap<String, ByteArray>()
+    @Volatile
     var writes = 0
 
     override fun write(key: String, record: ByteArray) {
@@ -45,6 +48,115 @@ private class MemoryStore : SipralSnapshotStore {
 
     override fun remove(key: String) {
         records.remove(key)
+    }
+}
+
+/** A store over a Keystore that is busy until [open], and that refuses the
+ * first [refusals] writes the way a failed one throws. */
+private class SlowStore(var refusals: Int = 0) : SipralSnapshotStore {
+    val records = ConcurrentHashMap<String, ByteArray>()
+    val gate = CountDownLatch(1)
+    val writes = AtomicInteger()
+    val reads = AtomicInteger()
+
+    fun open() = gate.countDown()
+
+    override fun write(key: String, record: ByteArray) {
+        gate.await()
+        synchronized(this) {
+            if (refusals > 0) {
+                refusals--
+                throw IllegalStateException("the Keystore is busy")
+            }
+        }
+        writes.incrementAndGet()
+        records[key] = record
+    }
+
+    override fun read(key: String): ByteArray? {
+        reads.incrementAndGet()
+        gate.await()
+        return records[key]
+    }
+
+    override fun remove(key: String) {
+        gate.await()
+        records.remove(key)
+    }
+}
+
+private inline fun millisOf(block: () -> Unit): Long {
+    val start = System.nanoTime()
+    block()
+    return (System.nanoTime() - start) / 1_000_000
+}
+
+/**
+ * The store written off the calling thread: a busy store holds nothing up,
+ * a burst for one account is merged into one write, a record still waiting
+ * is what a restore reads, and a refused write is told and tried again.
+ */
+internal suspend fun lifecycleWriterChecks(): String {
+    val aor = "sip:carol@example.com"
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    try {
+        DatagramRegistrar().use { registrar ->
+            val client = SipralClient.open(audio = SipralAudioMode.Application, bindHost = "127.0.0.1")
+            try {
+                val account = client.addAccount(aor, registrar.address, registrar = "sip:example.com")
+                account.register()
+                reaches(account, SipralRegistrationState.REGISTERED)
+
+                // a Keystore that refuses twice, then takes the record
+                val refusing = SlowStore(refusals = 2).apply { open() }
+                val told = AtomicInteger()
+                val retrying = SipralLifecycle(refusing).apply { failed = { told.incrementAndGet() } }
+                retrying.keep(account, aor)
+                val handed = millisOf { retrying.writeDown() }
+                assertTrue(handed < 500, "handed over in $handed ms")
+                assertTrue(retrying.awaitWritten(10_000), "the refused record was not written on a later try")
+                assertEquals(2, told.get(), "each refusal told")
+                assertEquals(1, refusing.writes.get(), "written once the store took it")
+                assertNotNull(refusing.records["sipral.registration.$aor"])
+
+                // a Keystore that stays busy
+                val busy = SlowStore()
+                val lifecycle = SipralLifecycle(busy)
+                lifecycle.keep(account, aor)
+                val burst = millisOf { repeat(5) { lifecycle.writeDown() } }
+                assertTrue(burst < 500, "five records handed over in $burst ms with the store busy")
+                assertFalse(lifecycle.awaitWritten(200), "the store is busy, nothing can be written yet")
+                val other = SipralClient.open(audio = SipralAudioMode.Application, bindHost = "127.0.0.1")
+                val readBack = try {
+                    val added = other.addAccount(aor, registrar.address, registrar = "sip:example.com")
+                    var carried = false
+                    val restoring = millisOf { carried = lifecycle.restore(added, aor) }
+                    assertTrue(carried, "the record waiting for the writer was read back")
+                    assertTrue(restoring < 500, "read back in $restoring ms with the store busy")
+                    assertEquals(0, busy.reads.get(), "the store was read while a record waited")
+                    restoring
+                } finally {
+                    other.close()
+                }
+                lifecycle.keep(account, aor)
+                lifecycle.attach(client, scope)
+                val background = millisOf { assertNotNull(lifecycle.enteredBackground()) }
+                assertTrue(background < 500, "into the background in $background ms with the store busy")
+                busy.open()
+                assertTrue(lifecycle.awaitWritten(5_000), "the writer did not finish once the store was free")
+                // the first record, held at the busy store, then everything
+                // after it merged into one
+                assertEquals(2, busy.writes.get(), "writes once the store was free")
+                lifecycle.attach(null, null)
+                return "with the store busy, five records and the move to the background handed over in " +
+                    "${burst + background} ms and a restore read the waiting record in $readBack ms; once free, " +
+                    "one merged write; two refusals told and the record written on the second retry"
+            } finally {
+                client.close()
+            }
+        }
+    } finally {
+        scope.cancel()
     }
 }
 
@@ -83,6 +195,7 @@ internal suspend fun lifecycleChecks(): String {
             wall += 60_000
             val suspended = assertNotNull(lifecycle.enteredBackground())
             assertEquals(1L, suspended.unverified, "the one binding stopped counting as live")
+            assertTrue(lifecycle.awaitWritten(5_000), "the writer did not finish")
             assertEquals(onAcceptance + 1, store.writes, "written once more on the way into the background")
             val firstCallId = callIdOf(registrar.registers.last())
             assertEquals(SipralRegistrationState.UNVERIFIED, account.registrationState)
@@ -123,6 +236,7 @@ internal suspend fun lifecycleChecks(): String {
                 assertEquals(TelecomPhase.RINGING, bridge.calls.value.single().phase)
                 bridge.reject(wake.id)
                 woken.forget(aor)
+                assertTrue(woken.awaitWritten(5_000), "the writer did not finish")
                 assertTrue(store.records.isEmpty(), "forgotten")
 
                 // a third process with nothing written down registers from the

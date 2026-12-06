@@ -4,6 +4,9 @@
 package org.sipral.idiomatic
 
 import java.nio.ByteBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -46,18 +49,40 @@ interface SipralSnapshotStore {
  *
  * The cold start after a push, in the order a push needs it, is
  * `org.sipral.telecom.wakeForPush`, over this.
+ *
+ * The store is written on a thread of the lifecycle's own, never on the
+ * thread that called: a store over the Android Keystore can wait seconds
+ * while the Keystore is busy, and on the main thread that is an application
+ * not responding. A registration is frozen where it is asked for, so the
+ * record holds the
+ * binding as it stood then, and handed over; records for one key that
+ * arrive while the writer is busy are merged into the last of them. A write
+ * the store refuses is told to [failed] and tried again, after 1, 2, 4, 8,
+ * 16 and 32 seconds, and after that with the next record handed over;
+ * meanwhile [restore] reads the record still waiting, never an older one
+ * from the store. [awaitWritten] waits for the writer, off the main thread.
  */
 class SipralLifecycle(
     private val store: SipralSnapshotStore,
     private val wallClockMs: () -> Long = System::currentTimeMillis,
 ) {
-    private val lock = Any()
+    private val writer: ScheduledExecutorService = storeWriter()
+    private val lock = Object()
     private val kept = LinkedHashMap<String, SipralAccount>()
     private var client: SipralClient? = null
     private var watching: Job? = null
 
-    /** Told when a record could not be written or read back; the stack
-     * carries on either way. */
+    /** Records not yet in the store, by store key; null removes it. */
+    private val pending = LinkedHashMap<String, ByteArray?>()
+    /** The batch the writer is putting into the store right now: still
+     * what [restore] reads, until the store has it. */
+    private var writing: Map<String, ByteArray?> = emptyMap()
+    private var draining = false
+    private var retries = 0
+
+    /** Told, on the writer, when a record could not be written, and on the
+     * calling thread when one could not be read back; the stack carries on
+     * either way. */
     @Volatile
     var failed: (Exception) -> Unit = {}
 
@@ -82,7 +107,7 @@ class SipralLifecycle(
                     ?: return@collect
                 when (state) {
                     SipralRegistrationState.REGISTERED -> write(entry.key, entry.value)
-                    SipralRegistrationState.UNREGISTERED, SipralRegistrationState.FAILED -> store.remove(PREFIX + entry.key)
+                    SipralRegistrationState.UNREGISTERED, SipralRegistrationState.FAILED -> hand(PREFIX + entry.key, null)
                     else -> Unit
                 }
             }
@@ -102,7 +127,7 @@ class SipralLifecycle(
      * user removed or unregistered. */
     fun forget(key: String) {
         synchronized(lock) { kept.remove(key) }
-        store.remove(PREFIX + key)
+        hand(PREFIX + key, null)
     }
 
     /**
@@ -112,17 +137,33 @@ class SipralLifecycle(
      * REGISTER, which [SipralAccount.refreshBinding] (or the announce a push
      * makes) sends at once. False when there was nothing usable: the
      * application registers from the beginning.
+     *
+     * A record still waiting for the writer is read from memory; otherwise
+     * the store is read on the calling thread, which over the Android
+     * Keystore must not be the main one (a push's `wakeForPush` runs on the
+     * messaging service's own thread).
      */
     fun restore(account: SipralAccount, key: String): Boolean {
         keep(account, key)
-        val record = try {
-            store.read(PREFIX + key)
-        } catch (unreadable: Exception) {
-            failed(unreadable)
-            null
+        val storeKey = PREFIX + key
+        val waiting = synchronized(lock) {
+            when {
+                pending.containsKey(storeKey) -> Waiting(pending[storeKey])
+                writing.containsKey(storeKey) -> Waiting(writing[storeKey])
+                else -> null
+            }
+        }
+        val record = when {
+            waiting != null -> waiting.record
+            else -> try {
+                store.read(storeKey)
+            } catch (unreadable: Exception) {
+                failed(unreadable)
+                null
+            }
         } ?: return false
         val (writtenAt, snapshot) = parse(record) ?: run {
-            store.remove(PREFIX + key)
+            hand(storeKey, null)
             return false
         }
         val asleep = (wallClockMs() - writtenAt).coerceAtLeast(0)
@@ -131,20 +172,40 @@ class SipralLifecycle(
             true
         } catch (refused: SipralException) {
             failed(refused)
-            store.remove(PREFIX + key)
+            hand(storeKey, null)
             false
         }
     }
 
-    /** Every kept account written down, then [SipralClient.suspending];
-     * null when no client is attached. */
+    /**
+     * Waits until every record handed over is in the store, or [timeoutMs]
+     * has passed; true when nothing is left waiting. It blocks the calling
+     * thread, so not the main one: for an application that has to know the
+     * records are on disk, a worker finishing, or a test.
+     */
+    fun awaitWritten(timeoutMs: Long): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        synchronized(lock) {
+            while (pending.isNotEmpty() || draining) {
+                val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                if (left <= 0) return false
+                lock.wait(left)
+            }
+        }
+        return true
+    }
+
+    /** Every kept account frozen and handed to the writer, then
+     * [SipralClient.suspending]; null when no client is attached. Neither
+     * waits for the store. */
     fun enteredBackground(): SipralSuspending? {
         val current = synchronized(lock) { client } ?: return null
         writeDown()
         return current.suspending()
     }
 
-    /** Every kept account written down now, the stack told nothing. */
+    /** Every kept account frozen now and handed to the writer, the stack
+     * told nothing. */
     fun writeDown() {
         val accounts = synchronized(lock) { kept.entries.map { it.key to it.value } }
         for ((key, account) in accounts) {
@@ -162,21 +223,86 @@ class SipralLifecycle(
             account.freeze()
         } catch (refused: SipralException) {
             if (refused.status == SipralStatus.WRONG_STATE) {
-                store.remove(PREFIX + key)
+                hand(PREFIX + key, null)
             } else {
                 failed(refused)
             }
             return
         }
-        try {
-            store.write(PREFIX + key, ByteBuffer.allocate(8 + snapshot.size).putLong(wallClockMs()).put(snapshot).array())
-        } catch (unwritable: Exception) {
-            failed(unwritable)
+        hand(PREFIX + key, ByteBuffer.allocate(8 + snapshot.size).putLong(wallClockMs()).put(snapshot).array())
+    }
+
+    /** [record] (null: a removal) is what [storeKey] should hold; the writer
+     * takes it, merged with any other still waiting for the same key. */
+    private fun hand(storeKey: String, record: ByteArray?) {
+        synchronized(lock) {
+            pending.remove(storeKey)
+            pending[storeKey] = record
+            if (!draining) {
+                draining = true
+                retries = 0
+                writer.execute(::drain)
+            }
         }
     }
 
+    /** On the writer: everything waiting, into the store; what it refuses
+     * waits again, unless a newer record for its key came meanwhile. */
+    private fun drain() {
+        while (true) {
+            val batch = synchronized(lock) {
+                if (pending.isEmpty()) {
+                    draining = false
+                    lock.notifyAll()
+                    return
+                }
+                LinkedHashMap(pending).also {
+                    pending.clear()
+                    writing = it
+                }
+            }
+            val refused = LinkedHashMap<String, ByteArray?>()
+            for ((storeKey, record) in batch) {
+                try {
+                    if (record == null) store.remove(storeKey) else store.write(storeKey, record)
+                } catch (unwritable: Exception) {
+                    refused[storeKey] = record
+                    failed(unwritable)
+                }
+            }
+            synchronized(lock) { writing = emptyMap() }
+            if (refused.isEmpty()) continue
+            synchronized(lock) {
+                for ((storeKey, record) in refused) {
+                    if (!pending.containsKey(storeKey)) pending[storeKey] = record
+                }
+                if (retries < RETRY_SECONDS.size) {
+                    // the Keystore is busy or has gone: the writer stays
+                    // claimed, and tries again later rather than at once
+                    writer.schedule(::drain, RETRY_SECONDS[retries++], TimeUnit.SECONDS)
+                } else {
+                    // given up for now: the next record handed over tries
+                    // everything still waiting again
+                    draining = false
+                    lock.notifyAll()
+                }
+            }
+            return
+        }
+    }
+
+    /** A record [restore] found waiting for the writer; null for a removal. */
+    private class Waiting(val record: ByteArray?)
+
     internal companion object {
         const val PREFIX = "sipral.registration."
+        private val RETRY_SECONDS = longArrayOf(1, 2, 4, 8, 16, 32)
+
+        /** One daemon thread per lifecycle: the store is only ever written
+         * from it, in the order records were handed over. */
+        fun storeWriter(): ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "sipral-lifecycle-store").apply { isDaemon = true }
+        }
 
         /** Eight bytes of wall-clock milliseconds, big-endian, then the
          * snapshot; null for anything shorter. */

@@ -45,7 +45,8 @@ fun main() {
         val engine = engineAudioSequences()
         val real = runBlocking { overLoopback() }
         val lifecycle = runBlocking { lifecycleChecks() }
-        "$fakes; $consults; $audio; $engine; $real; $lifecycle"
+        val writer = runBlocking { lifecycleWriterChecks() }
+        "$fakes; $consults; $audio; $engine; $real; $lifecycle; $writer"
     } catch (failure: Throwable) {
         failure.printStackTrace()
         exitProcess(1)

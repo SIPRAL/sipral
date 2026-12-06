@@ -758,7 +758,9 @@ the runtime looks already. Beside the binding, the package adds:
   `Account.Freeze()` into `SecureStorage` (the Keychain, the Android
   Keystore), then calls `SipralStack.Suspending()`, in that order: once
   suspending, no registration counts as bound and there is nothing to
-  write. On the way back it calls `SipralStack.Resumed()`. `Frozen` (with the
+  write. The snapshot is frozen there and then, and secure storage written
+  by a writer of the lifecycle's own, never on the main thread;
+  `AwaitWritten(timeout)` waits for it. On the way back it calls `SipralStack.Resumed()`. `Frozen` (with the
   key of each account written down), `Suspended` (with the stack's report)
   and `Resumed` are raised in that order, for an application's own log. After the system
   ended the process, `await lifecycle.RestoreAsync(account, key)` on a new

@@ -971,7 +971,9 @@ that reports the account registered); and over them
 start after a push in the order a push needs it. On Android,
 `SipralKeystoreStore` keeps the records sealed by the Keystore and
 `SipralAppLifecycle(application, lifecycle)` drives it from the
-application's screens:
+application's screens. The lifecycle writes the store on a thread of its
+own, so a busy Keystore never holds up the main one; `restore` reads it on
+the caller's, so call it off the main thread, as a push handler is:
 
 ```kotlin
 val lifecycle = SipralLifecycle(SipralKeystoreStore(context))
@@ -1013,8 +1015,8 @@ logs, the decision records, the state snapshot and the application's
 logcat, with no password in it.
 
 `org.sipral:sipral` and `org.sipral:sipral-opus`, the AAR without and with
-Opus, are on Maven Central, 1.3.1 the newest there (1.3.2 changed only the
-iOS layer); a version built from this tree is taken from the local Maven
+Opus, are on Maven Central, 1.3.2 the newest there; a version built from
+this tree is taken from the local Maven
 repository `android.sh` writes. The telecom helper is
 `org.sipral:sipral-telecom` from 1.3 on, with its POM and sources jar,
 compiled as Kotlin 2.2 like the AAR; `android.sh` puts it in the same local
