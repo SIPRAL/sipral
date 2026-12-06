@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """A phone agent: answers every call to one SIP account and talks with the
 caller through Deepgram (speech to text), OpenAI (the model) and OpenAI

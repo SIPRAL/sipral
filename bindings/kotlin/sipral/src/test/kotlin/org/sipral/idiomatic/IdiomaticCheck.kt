@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Two stacks on loopback, one dialling the other directly (no registrar):
 // answered, held, resumed, DTMF, real RTP throughout, hung up, then closed

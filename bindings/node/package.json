@@ -11,7 +11,7 @@
     "voice-agent"
   ],
   "license": "AGPL-3.0-only OR LicenseRef-Sipral-Commercial",
-  "author": "Sytek",
+  "author": "Sipral",
   "homepage": "https://sipral.org",
   "repository": {
     "type": "git",

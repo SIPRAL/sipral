@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A TLS server certificate an account trusts by its SHA-256 fingerprint
 //! (ABI 0.34), and the SIP domain a certificate names (ABI 1.8, with the

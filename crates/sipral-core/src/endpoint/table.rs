@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The transports the caller has opened: protocol, local address (for
 //! `sent-by`), and on a byte stream a framer, since RFC 3261 §18.3 makes

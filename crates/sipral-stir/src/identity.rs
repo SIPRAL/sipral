@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The Identity header field of RFC 8224 §4.1, read and written.
 //!

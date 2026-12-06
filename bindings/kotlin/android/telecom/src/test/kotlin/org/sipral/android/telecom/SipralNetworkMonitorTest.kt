@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // What SipralNetworkMonitor tells the stack a network is, from what Android
 // says of it: the kind, the address and the interface. The address is the

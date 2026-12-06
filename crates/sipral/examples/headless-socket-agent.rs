@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The SIP and RTP half of a socket-framed voice agent: it answers every call and carries audio,
 //! voice activity, DTMF and call state over TCP in `sipral-headless`'s wire protocol, for a

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The idiomatic Kotlin layer over org.sipral.Sipral (SipralAbi.kt, generated
 // by tools/abi-gen): classes over the handles, events as a Flow, and suspend

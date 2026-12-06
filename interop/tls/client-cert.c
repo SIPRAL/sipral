@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
- * Copyright (c) 2026 Sytek
+ * Copyright (c) 2026 Sipral
  *
  * SIP over TLS with a client certificate, through the C ABI, OpenSSL doing
  * the TLS and holding the key: scripts/lab.sh's `tls` step runs it against an

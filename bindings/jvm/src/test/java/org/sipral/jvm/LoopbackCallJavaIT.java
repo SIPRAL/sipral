@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The loopback call of LoopbackCallKotlinIT from plain Java: idiomatic
 // classes where their methods are plain, SipralJava for suspend functions,

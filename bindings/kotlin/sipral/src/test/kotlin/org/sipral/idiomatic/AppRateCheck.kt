@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The rate a call's frames cross at, chosen by the application through
 // org.sipral.idiomatic: both ends at 24 kHz hand out and take 480-sample

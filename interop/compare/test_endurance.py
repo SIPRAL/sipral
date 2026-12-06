@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 """interop/compare/endurance.py against samples written here, so what it
 says of a real run's rows is known to be arithmetic on them.
 

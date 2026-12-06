@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The `application/ISUP` body of a SIP message (RFC 3204 §3.1), alone or
 //! as one part of a `multipart/mixed` beside the session description

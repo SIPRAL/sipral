@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """A server whose `Contact` names an unreachable address (a mapped port, a
 NAT): the ACK and BYE must stay on the INVITE's path.

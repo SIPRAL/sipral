@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # The Rust artefacts: the `sipral` crate on crates.io, and the workspace
 # crates it depends on, which crates.io needs there before it takes `sipral`.

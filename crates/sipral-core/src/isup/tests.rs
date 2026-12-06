@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Messages written out octet by octet from Q.763's figures and tables, and
 //! read; the builder made to write the same octets from typed values.

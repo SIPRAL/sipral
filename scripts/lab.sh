@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # The interop lab: three real servers on default settings, and the flows run
 # against them, plus a fourth proxy brought up only for its own step. Every

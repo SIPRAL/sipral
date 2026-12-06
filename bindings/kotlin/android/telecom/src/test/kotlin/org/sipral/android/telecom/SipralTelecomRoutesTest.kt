@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // SipralTelecom.callRoutes while calls come and go on many threads at once,
 // as Core-Telecom adds and ends them on whatever threads its scope runs: a

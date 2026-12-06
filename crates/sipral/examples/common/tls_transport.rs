@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! One SIP connection over TLS for the examples that bring their own: a non-blocking `TcpStream`
 //! with a `rustls` client. `tls.rs` signals only over this; `agent-bridge.rs` opens one when the

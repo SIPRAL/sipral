@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Networking ready to use: the sockets, the TLS and the DNS lookups the sans-I/O core leaves to
 //! its caller, for an application that does not want to write them.

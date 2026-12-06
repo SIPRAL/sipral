@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // What the library says about itself, and what it reads for anybody: the
 // ABI version, what this build has, the codecs it knows, the names of its

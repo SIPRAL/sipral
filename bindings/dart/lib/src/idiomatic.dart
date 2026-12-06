@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The idiomatic Dart layer over the generated `sipral_abi.dart`: a stack with
 // its signalling socket, accounts, calls with their media, and events as a

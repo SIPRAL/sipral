@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // What an account carries beyond calls, against this test's own peer
 // writing RFC text by hand on loopback, or a second stack: presence

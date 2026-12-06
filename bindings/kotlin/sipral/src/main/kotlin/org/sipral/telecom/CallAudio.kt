@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // One call's audio device, kept alive through what a phone does mid-call:
 // hold for a cellular call, another calling app taking the audio, route

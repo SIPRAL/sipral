@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The library's audio engine as a CallAudio device: on Android API 28+ the
 // engine runs every call over AAudio, and a call's CallAudio only has to

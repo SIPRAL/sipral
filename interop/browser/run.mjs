@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 // The browser's half of scripts/lab.sh's `browser` step, run inside
 // interop/browser/Dockerfile's image: a headless Chromium, driven by

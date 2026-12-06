@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
- * Copyright (c) 2026 Sytek
+ * Copyright (c) 2026 Sipral
  *
  * A C program with no networking code of its own: no socket, no TLS, no
  * resolver. The library's networking component (sipral_network_*) finds the

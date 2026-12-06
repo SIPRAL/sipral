@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The `application/trickle-ice-sdpfrag` body that carries trickled
 //! candidates in SIP INFO requests (RFC 8840 §9), read and written.

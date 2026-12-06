@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # The browser of scripts/lab.sh's `browser` step: Playwright's own image,
 # which carries the Chromium build that Playwright release drives and the

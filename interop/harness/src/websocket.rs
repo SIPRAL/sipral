@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! SIP over a WebSocket the stack opens itself (RFC 7118), straight at
 //! Asterisk's `res_http_websocket`.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 // A headless voice agent: registers if SIPRAL_REGISTRAR is set, answers,
 // echoes audio, prints DTMF digits, hangs up on "#", then prints the call's

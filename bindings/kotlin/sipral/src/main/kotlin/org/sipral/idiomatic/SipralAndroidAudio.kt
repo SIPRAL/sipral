@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Hand-written, beside audio_routes.c: the call that gives the audio engine
 // an Android Context, to list devices and route calls. Typed Any because

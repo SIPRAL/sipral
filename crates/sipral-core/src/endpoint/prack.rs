@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The endpoint's half of RFC 3262. Bookkeeping lives in `reliable`; this is
 //! where it is touched: sending, a PRACK arriving (or a 481 when it matches

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A carrier gateway's calls: SIP-T and SIP-I, with the ISUP of the call
 //! carried beside the session description (RFC 3204, RFC 3372, ITU-T

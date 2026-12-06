@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // In-band signals and recording through org.sipral.idiomatic: a digit
 // written into the audio and detected by a call told to always listen,

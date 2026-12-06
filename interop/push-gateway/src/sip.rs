@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A SIP message a proxy can edit: parsed with the stack's own parser, then
 //! held as a start line, a list of header fields and a body.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The full agent: gathering, connectivity checks, nomination, role
 //! conflicts, restarts, keepalives and consent (RFC 8445 in the full role,

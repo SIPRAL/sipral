@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
- * Copyright (c) 2026 Sytek
+ * Copyright (c) 2026 Sipral
  *
  * A C program with no networking code of its own places a call that requires
  * ICE, its media socket mapped by STUN and relayed by TURN through the

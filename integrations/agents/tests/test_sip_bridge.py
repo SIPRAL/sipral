@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """The SIP bridge between three stacks on loopback: a PBX, the bridge and a
 SIP voice agent.

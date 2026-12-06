@@ -6,8 +6,8 @@
     <Nullable>enable</Nullable>
     <PackageId>Sipral</PackageId>
     <Version>1.3.2</Version>
-    <Authors>Sytek</Authors>
-    <Copyright>Copyright (c) 2026 Sytek</Copyright>
+    <Authors>Sipral</Authors>
+    <Copyright>Copyright (c) 2026 Sipral</Copyright>
     <Description>Sipral - Session Initiation Protocol Rust Audio Layer. The .NET binding over the C ABI, with the native library for Windows, macOS and Linux inside the package. Licensed under AGPL-3.0-only, or under the Sipral commercial licence for closed-source products: https://sipral.org/terms/</Description>
     <!-- the AGPL arm alone: nuget.org takes only licence identifiers the OSI
          or the FSF approved, so the commercial arm's LicenseRef- cannot be

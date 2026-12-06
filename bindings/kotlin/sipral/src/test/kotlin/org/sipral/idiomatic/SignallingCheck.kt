@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The signalling surface through org.sipral.idiomatic between two clients
 // on 127.0.0.1: end reasons (RFC 3326) both ways, caller identity behind

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The message hook: every message out passes it in `poll_transmit`, every message in passes it
 //! before the parser, on a datagram and on a connection alike, and [`Rewrite`] keeps

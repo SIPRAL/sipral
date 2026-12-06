@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! JSON Web Tokens (RFC 7519) in the compact serialization (RFC 7515 §7.1),
 //! signed with ES256 for APNs or RS256 for Google (RFC 7518 §3.4, §3.3).

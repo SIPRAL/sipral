@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The receiving half of a text conversation: RTP payloads in, typed
 //! characters out, in order, once each, with the gaps marked.

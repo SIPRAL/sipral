@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 // LiveCommunicationKit ships in the macOS SDK with every type unavailable;
 // `os(iOS)` covers iOS and Mac Catalyst, where it works from 17.4.

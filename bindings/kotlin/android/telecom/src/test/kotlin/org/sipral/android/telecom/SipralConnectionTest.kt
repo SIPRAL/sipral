@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // SipralConnection on a plain JVM against Android's stub jar, every method
 // returning its default (isReturnDefaultValues): what the connection tells

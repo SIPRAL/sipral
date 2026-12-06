@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """``python -m sipral_agents [--check] CONFIG.toml``: serve the accounts a
 configuration file names, each call to its account's agent."""

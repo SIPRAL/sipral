@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // CoreTelecomPlatform and SipralCoreCall on a plain JVM: CallsManager needs
 // a device, so a recorder stands in for addCall, and another for the call's

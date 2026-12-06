@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Just enough JSON (RFC 8259): objects of strings written, and any document
 //! read, for a payload, a JWT, a service account file and the answers APNs

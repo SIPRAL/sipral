@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! SHA-1 (FIPS 180-4 §6.1), for reading a `sha-1` certificate fingerprint.
 //!

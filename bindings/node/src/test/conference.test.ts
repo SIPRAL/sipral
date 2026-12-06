@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // A local conference on one stack, its far ends two other stacks on
 // 127.0.0.1: this end is its first member, what one far end says the other

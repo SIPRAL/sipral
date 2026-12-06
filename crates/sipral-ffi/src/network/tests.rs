@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The networking component end to end through the C ABI, against servers on loopback: a name
 //! server that knows the SIP domain only by its SRV record, a SIP server over TLS with a

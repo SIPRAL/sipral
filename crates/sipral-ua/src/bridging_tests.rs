@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! What an application bridging two calls needs to hear: a REFER of its own
 //! refused (RFC 3515 §2.4.2), the far end's BYE whole, and a REFER taken

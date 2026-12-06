@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """The network test before a call, between two stacks on loopback: the
 account's server asked with an OPTIONS, and an echo call measured and hung

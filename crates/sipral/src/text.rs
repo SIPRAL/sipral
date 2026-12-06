@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Real-time text in a call (RFC 4103): the `m=text` stream offered and answered beside the audio,
 //! what both descriptions agreed, and the stream itself.

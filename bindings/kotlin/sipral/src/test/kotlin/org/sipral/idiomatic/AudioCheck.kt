@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // SipralAudioMode.Device on this machine's real devices: the engine
 // listed, chosen, adjusted, opened and closed, and carrying a call to an

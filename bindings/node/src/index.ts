@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Sipral for Node.js: the idiomatic layer over `sipral_abi.ts`, which
 // tools/abi-gen prints and nothing here edits. A stack on UDP, TCP or TLS,

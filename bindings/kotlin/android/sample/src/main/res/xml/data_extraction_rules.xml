@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
 SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-Copyright (c) 2026 Sytek
+Copyright (c) 2026 Sipral
 
 Android 12 and later: nothing goes to a cloud backup or to a new device.
 The passwords are encrypted with a key only this device's Keystore holds,

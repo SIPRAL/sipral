@@ -1,6 +1,6 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # Two accounts, one per way a digit travels: baresip-dtmf sends and expects
 # RFC 4733 telephone events, baresip-dtmfinfo SIP INFO (application/dtmf-

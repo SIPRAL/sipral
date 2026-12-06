@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A call each way on a PBX WebRTC line: Asterisk's `webrtc=yes` endpoint
 //! (the lab's `labuser-webrtc`, and `labuser-webrtc-ws` over a WebSocket),

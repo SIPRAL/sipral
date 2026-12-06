@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Where the jar's natives come from. bindings/kotlin calls
 // System.loadLibrary("sipral_jni"), which searches only java.library.path;

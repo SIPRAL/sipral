@@ -1,6 +1,6 @@
 // swift-tools-version: 5.9
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The Swift half of the iOS module, for scripts/check.sh to build and test
 // on macOS. Applications use the podspec instead.

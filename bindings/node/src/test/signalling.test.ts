@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // SIP over TCP and TLS, against this test's own registrar on loopback: a
 // stack signalling over a connection registers on it, trusts a server by

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // SIP over TCP or TLS: which authorities a TLS connection trusts, one
 // connection opened and checked, and what a refused connection is called.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // What the account screen and the dial pad hand the library: a bare number
 // or name dialled at the account's domain, a URI as typed, and the

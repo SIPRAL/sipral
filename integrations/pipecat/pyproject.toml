@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 [build-system]
 requires = ["hatchling"]
@@ -13,7 +13,7 @@ readme = "README.md"
 # Pipecat itself needs 3.11
 requires-python = ">=3.11"
 license = "AGPL-3.0-only OR LicenseRef-Sipral-Commercial"
-authors = [{ name = "Sytek" }]
+authors = [{ name = "Sipral" }]
 keywords = ["sip", "voip", "telephony", "pipecat", "voice-agent"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 [build-system]
 requires = ["hatchling"]
@@ -12,7 +12,7 @@ description = "Sipral for voice-agent APIs: a SIP phone call joined to OpenAI Re
 readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-only OR LicenseRef-Sipral-Commercial"
-authors = [{ name = "Sytek" }]
+authors = [{ name = "Sipral" }]
 keywords = ["sip", "voip", "telephony", "voice-agent", "openai-realtime", "gemini-live", "elevenlabs", "vapi", "deepgram"]
 classifiers = [
     "Development Status :: 4 - Beta",

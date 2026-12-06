@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The lines a WebRTC peer puts around its streams: the BUNDLE group (RFC
 //! 8843 §7, written as RFC 5888's `a=group`), each stream's identification-tag

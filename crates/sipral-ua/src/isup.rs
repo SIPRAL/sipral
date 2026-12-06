@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! SIP-T and SIP-I: the ISUP a carrier gateway carries inside SIP, and what
 //! this agent makes of it.

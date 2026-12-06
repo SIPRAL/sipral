@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Two loopback stacks in one JVM through org.sipral.idiomatic: a direct
 // call, answered, RTP both ways, digits, hang-up. Run by failsafe against

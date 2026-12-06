@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The three seams TelecomBridge talks through: the telecom framework, one
 // call it shows, and the SIP side. Each is small enough to fake on a plain

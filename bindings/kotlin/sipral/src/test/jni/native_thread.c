@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
- * Copyright (c) 2026 Sytek
+ * Copyright (c) 2026 Sipral
  *
  * Two things BindingCheck.kt cannot do from Kotlin. First, poll a stack on
  * a thread no JVM made, so the shim must attach it before calling the

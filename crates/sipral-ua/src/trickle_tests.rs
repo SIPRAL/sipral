@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The `trickle-ice` Info Package (RFC 8840 §10, RFC 6086), scripted on a
 //! fake clock against a far end written here: what an INVITE and its

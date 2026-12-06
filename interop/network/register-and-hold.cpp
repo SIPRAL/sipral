@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
- * Copyright (c) 2026 Sytek
+ * Copyright (c) 2026 Sipral
  *
  * register-and-hold.c again, through the C++ layer (bindings/cpp): no socket,
  * no TLS, no resolver and no handle freed by hand. scripts/lab.sh's `network`

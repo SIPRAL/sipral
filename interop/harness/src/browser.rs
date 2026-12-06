@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A call each way between the stack's WebRTC line and a browser: a headless
 //! Chromium whose page is a phone made of JsSIP and the browser's own

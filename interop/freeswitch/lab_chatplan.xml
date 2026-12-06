@@ -1,6 +1,6 @@
 <!--
 SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-Copyright (c) 2026 Sytek
+Copyright (c) 2026 Sipral
 
 The lab's MESSAGE echo, 9006 as on Asterisk: mod_sms routes a MESSAGE that
 reaches the lab profile through the chatplan in the profile's own context,

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
- * Copyright (c) 2026 Sytek
+ * Copyright (c) 2026 Sipral
  *
  * Sipral from C++: the stack, its accounts and calls, its events and its
  * message hook as classes over the C ABI in sipral.h, header only, C++17.

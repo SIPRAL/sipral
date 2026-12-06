@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A relay on a TURN server (RFC 8656), allocated from a media socket before the call and handed to
 //! it as its relayed ICE candidate.

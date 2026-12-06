@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 // The device-mode sequence around a call, on real devices, repeated: open,
 // ring, stop, select the default speaker, close. Needs real devices, so it

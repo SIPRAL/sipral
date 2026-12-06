@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The longest a failed subscription of an account waits before trying again:
 // a value the record's 32 bits hold is taken, one past them is refused before

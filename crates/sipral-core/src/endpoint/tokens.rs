@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Unguessable strings (branch §8.1.1.7, `Call-ID` §8.1.1.4, tag §19.3,
 //! `cnonce`) from entropy the caller gives.

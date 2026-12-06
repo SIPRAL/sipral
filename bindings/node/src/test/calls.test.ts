@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // What a call does beyond placing, answering and hanging up, between stacks
 // on 127.0.0.1: a redirect followed or left to the application, ringing

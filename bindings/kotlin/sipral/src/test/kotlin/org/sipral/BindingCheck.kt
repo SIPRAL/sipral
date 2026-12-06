@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Run by scripts/check.sh against the shared library: load the binding and
 // check the ABI, build a stack from a class, hear its first event on a

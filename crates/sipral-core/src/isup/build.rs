@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Writing an ISUP message (Q.763 §1.4 to §1.8, §2.3), for the seven types
 //! [`super::parse`] reads into parts.

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # FusionPBX's own half of the lab's FusionPBX: its PostgreSQL database and
 # its PHP application, the one that writes the schema, the domain, the

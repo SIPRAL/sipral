@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // What the Diagnostics screen hands over, with no Android in it, so that the
 // JVM tests can hold it to what it promises: every line timestamped, a

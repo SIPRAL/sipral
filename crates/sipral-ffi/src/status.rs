@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! What every entry point returns. The code is the kind of failure; the
 //! sentence is in the thread's last error ([`crate::error`]).

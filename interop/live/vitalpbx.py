@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """Two extensions of a test tenant on a live VitalPBX 4.5 (Asterisk 20):
 `scripts/lab.sh vitalpbx-live` runs this, by hand only, never as part of a

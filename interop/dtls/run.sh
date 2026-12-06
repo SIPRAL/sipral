@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # DTLS-SRTP between this library and OpenSSL (scripts/lab.sh's
 # `dtls-interop` step), in one container, over its loopback: the Rust

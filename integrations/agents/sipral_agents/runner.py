@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """The ready-to-run bridge: a TOML file names the SIP accounts to take
 calls on and, for each, the agent that answers them -- one of the WebSocket

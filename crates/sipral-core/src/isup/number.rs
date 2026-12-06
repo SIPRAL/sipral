@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The number parameters (Q.763 §3.9, §3.10, §3.16, §3.26, §3.39, §3.44,
 //! §3.46).

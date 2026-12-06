@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # `scripts/soak.sh compare [HOURS]`: the clients interop/compare/compare.sh
 # compares, each registered and taking one call after another from the same

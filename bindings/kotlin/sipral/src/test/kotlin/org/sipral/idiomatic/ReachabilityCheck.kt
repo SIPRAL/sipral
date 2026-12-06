@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Reachability through org.sipral.idiomatic, the counterpart of
 // bindings/python/tests/test_reachability.py: the advertised address when

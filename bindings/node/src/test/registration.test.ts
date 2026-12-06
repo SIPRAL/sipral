@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Registration against a registrar simulated on a UDP socket: the first
 // REGISTER is challenged 401 with a digest nonce (RFC 3261 §22.4), the

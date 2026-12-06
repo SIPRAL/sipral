@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! End-of-call voice quality reports (RFC 6035), sent by PUBLISH (RFC 3903)
 //! rather than NOTIFY: §3 leaves the method open, and a one-shot report has

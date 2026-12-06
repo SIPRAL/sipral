@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The long runs: a minute of speech-like audio and of noise through every
 //! detector, counting what each finds that is not there, and the CPU cost

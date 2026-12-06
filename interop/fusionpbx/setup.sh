@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # Prepares FusionPBX for the lab's switch and then keeps its database up.
 # The steps are the ones FusionPBX's own installer documents for Debian

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // An account's RFC 5626 instance id and its own header fields on every
 // REGISTER it sends: a push proxy (RFC 8599) refuses one whose `Contact` has

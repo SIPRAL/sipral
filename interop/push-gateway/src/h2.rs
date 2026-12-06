@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! One HTTP/2 request on a connection of its own (RFC 9113), over TLS with
 //! ALPN `h2` (RFC 7301).

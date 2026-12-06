@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The calls a SipralReactCore holds for JavaScript, by the handle it knows
 // them as, and the one race between keeping a call and its end.

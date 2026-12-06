@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Measures echo return loss enhancement: how much quieter the echo is once
 //! [`WebrtcAec`] has had time to adapt, against the same signal run with

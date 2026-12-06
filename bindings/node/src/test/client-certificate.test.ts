@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // A client certificate on SIP over TLS, against servers on loopback that
 // require one: this test's registrar on Node's TLS, which takes a

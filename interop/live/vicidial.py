@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """An agent's phone on a live ViciBox 12 (VICIdial, Asterisk 18, chan_sip):
 `scripts/lab.sh vicidial-live` runs this, by hand only, never as part of a

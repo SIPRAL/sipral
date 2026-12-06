@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # The sample's store build, signed on the machine that holds the key:
 # scripts/package/android.sh --release builds sipral-sample[-opus]-release-

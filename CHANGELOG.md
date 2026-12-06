@@ -1,6 +1,6 @@
 <!--
 SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-Copyright (c) 2026 Sytek
+Copyright (c) 2026 Sipral
 -->
 
 # Changelog
@@ -28,6 +28,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 - **A call a push announced, ended elsewhere before its INVITE came, leaves the screen with its reason.** A push server that tells the phone such a call was answered on another phone, given up by the caller or never delivered now has the call screen taken down at once with that reason, nothing declined. Android: `TelecomBridge.endAnnounced(id, callId, cause)` with the new `TelecomDisconnect.ANSWERED_ELSEWHERE` (`DisconnectCause.ANSWERED_ELSEWHERE` through a `ConnectionService`, `REMOTE` through Core-Telecom, which takes no other) or `MISSED`, found by the id `pushArrived` returned or by the push's `Call-ID`, and nothing for a call whose INVITE is already here. iOS: `CallKitBridge.EndReason.answeredElsewhere` for `endShown(uuid:reason:)` (`CXCallEndedReason.answeredElsewhere`, `Conversation.EndedReason.joinedElsewhere`). On both, an INVITE that comes all the same is refused 480, not declined 603. A `switch` over `EndReason` or `when` over `TelecomDisconnect` that names every case needs the new one.
 
 - **The lab proves caller identity, diversion and a followed 302 against FreeSWITCH too.** `scripts/lab.sh identity` runs its three calls at Asterisk and then straight at FreeSWITCH's lab profile: a `P-Asserted-Identity` the caller wrote, asserted again to the callee with `sip_cid_type=pid` and read there from a trusted peer; a `Diversion` on the callee's leg; a 302 from the `redirect` application, followed to the tone it names. `interop/identity/scenarios.py` takes the PBX's domain (`SIPRAL_DOMAIN`) and how long to wait for its media to move (`SIPRAL_MOVE_WAIT_MS`).
+
+### Changed
+
+- **Blureon SRL holds the copyright in Sipral and grants the commercial licence, in place of Sytek.** `AUTHORS` and `LICENSE-COMMERCIAL.md` give its legal identity; every file's copyright line now reads `Copyright (c) 2026 Sipral`, and the package manifests name Sipral, at https://sipral.org, as author. Releases up to 1.3.2 keep the name they were published under.
 
 ### Fixed
 

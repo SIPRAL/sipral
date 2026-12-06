@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Versions checked 2026-10-18: the newest stable AGP, and the Kotlin
 // release matching the image's kotlinc, so sipral.aar and this build share

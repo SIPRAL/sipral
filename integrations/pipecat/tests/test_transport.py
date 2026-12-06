@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """Two stacks on 127.0.0.1: one serves calls through a Pipecat pipeline that
 echoes what it hears, the other places the call and listens.

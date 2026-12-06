@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // SipralLifecycle and wakeForPush on a plain JVM, over real stacks and the
 // loopback registrar of ReachabilityCheck.kt, with only the telecom

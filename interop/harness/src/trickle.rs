@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Trickle ICE (RFC 8838) between two stacks through the lab's proxy, each
 //! behind a NAT of its own, and half trickle against an Asterisk that does

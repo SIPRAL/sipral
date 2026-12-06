@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """Protocols beyond audio: real-time text, RTCP feedback, focus, L16
 between two stacks; and, against hand-written peers, conference state,

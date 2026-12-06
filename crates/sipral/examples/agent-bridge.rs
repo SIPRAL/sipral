@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A bridge from a PBX to a voice agent that answers SIP itself — a hosted
 //! realtime model, an agent platform's SIP trunk — with no vendor protocol

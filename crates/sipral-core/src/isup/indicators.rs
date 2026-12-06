@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The indicator parameters an endpoint reads: nature of connection (Q.763
 //! §3.35), forward and backward call indicators (§3.23, §3.5), event

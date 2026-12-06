@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A laptop moving between two networks behind one NAT, against a registrar
 //! that writes the source address into the `Contact`s it is sent.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // TelecomBridge on a plain JVM: driven through recording fakes of the
 // telecom framework and the SIP side, one sequence per race

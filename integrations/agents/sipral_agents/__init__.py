@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """Sipral for voice-agent WebSocket APIs: a SIP call joined to OpenAI
 Realtime, Gemini Live, ElevenLabs Agents, Vapi, Deepgram Voice Agent or a

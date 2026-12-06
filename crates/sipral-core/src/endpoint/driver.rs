@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The endpoint itself: `receive` and `handle_timeout` feed it, `poll_transmit`, `poll_event` and
 //! `poll_timeout` drain it. It never blocks, opens a socket or reads a clock.

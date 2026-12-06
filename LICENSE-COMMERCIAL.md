@@ -1,6 +1,6 @@
 <!--
 SPDX-License-Identifier: LicenseRef-Sipral-Commercial
-Copyright (c) 2026 Sytek
+Copyright (c) 2026 Sipral
 -->
 
 # Sipral Commercial Licence
@@ -10,8 +10,8 @@ grants nothing: rights under the commercial arm arise only from an agreement
 signed by the Licensor and the Licensee, which prevails over this description.
 `LICENSING.md` explains in plain words which arm applies to you.
 
-"Licensor" is Sytek Electro SRL (Str. Paraului 2B, 400651 Cluj-Napoca, Romania;
-CUI 36734431, J2016004065121), the holder of the copyright in Sipral. "Licensee" is
+"Licensor" is Blureon SRL (Str. Paraului 2B, 400651 Cluj-Napoca, Romania;
+CUI 49374555, J12/74/2024), the holder of the copyright in Sipral. "Licensee" is
 the company named in the signed agreement. "Software" is Sipral in source and binary form,
 as delivered.
 

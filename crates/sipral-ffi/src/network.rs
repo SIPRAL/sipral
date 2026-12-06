@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Networking ready to use (ABI 1.6): the sockets, the TLS and RFC 3263's lookups run for a
 //! stack by the library, for an application that would otherwise write them.

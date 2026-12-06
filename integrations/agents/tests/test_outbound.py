@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """Calls the agent places: a far end on loopback answers and plays a
 synthesised person, a machine's greeting, or a greeting and its beep, and

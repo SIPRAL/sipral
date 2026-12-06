@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // STIR/SHAKEN, per-account SRTP policy and the encryption report through
 // org.sipral.idiomatic, the counterpart of

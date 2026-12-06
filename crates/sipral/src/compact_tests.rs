@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The INVITE an account places, measured: every codec the default catalogue
 //! offers, SDES offered on the plain profile (`SrtpPolicy::BestEffort`),

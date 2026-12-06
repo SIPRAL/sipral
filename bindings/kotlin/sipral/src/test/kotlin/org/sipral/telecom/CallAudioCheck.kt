@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // CallAudio against a fake device whose streams fail as Android's do when
 // the audio server dies (negative read/write) or refuse to open: released

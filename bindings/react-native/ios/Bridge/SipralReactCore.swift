@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The iOS module's logic without React Native: one SipralStack, accounts
 // and calls keyed by JavaScript's handles, events flattened to the spec's

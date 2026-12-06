@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Hand-written, beside idiomatic_media.c: entry points for the structs a
 // caller part-fills with buffers, which SipralAbi.kt cannot build

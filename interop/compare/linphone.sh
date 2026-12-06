@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # Runs linphonec, the console client of Debian's linphone-cli package,
 # answering every call by itself (-a), with its console on a named pipe so

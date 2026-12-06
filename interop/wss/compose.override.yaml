@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # Gives the lab's Asterisk a TLS listener for SIP WebSockets on 8089, for
 # scripts/lab.sh's `wss` and `browser` steps alone: applied with `-f`, on top

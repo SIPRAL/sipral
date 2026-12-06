@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The skeleton sample: registration, a call, hold, DTMF and audio routes,
 // through the ConnectionService helper, with what a store build needs

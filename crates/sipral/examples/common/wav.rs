@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The smallest WAV writer for what a call heard: mono 16-bit PCM at the call's rate. A RIFF header
 //! is nine fields, so no dependency is pulled in for it.

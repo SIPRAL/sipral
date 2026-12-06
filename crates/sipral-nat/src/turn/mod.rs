@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! TURN: the relay of last resort (RFC 8656, which obsoletes RFC 5766 and
 //! RFC 6156).

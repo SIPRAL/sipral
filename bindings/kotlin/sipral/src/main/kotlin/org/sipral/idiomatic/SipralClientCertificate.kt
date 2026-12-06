@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The certificate this end presents when a TLS server asks for one, with its
 // private key left where the platform keeps it: an Android Keystore alias, or

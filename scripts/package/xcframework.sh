@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # The Apple artefact: one XCFramework carrying macOS (arm64+x86_64, universal),
 # iOS device (arm64) and iOS Simulator (arm64+x86_64, universal), built from
@@ -315,7 +315,7 @@ fi
 cat >"$SPM/Package.swift" <<EOF
 // swift-tools-version: 5.9
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Printed by scripts/package/xcframework.sh, over the $XCF_NAME.xcframework
 // beside it, for a consumer who links the built library instead of compiling

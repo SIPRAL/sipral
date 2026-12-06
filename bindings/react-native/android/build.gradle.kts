@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The Android half of sipral-react-native, included through autolinking.
 // The React Native plugin runs codegen over ../src/NativeSipral.ts and adds

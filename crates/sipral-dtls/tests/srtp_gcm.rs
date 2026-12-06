@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! What a DTLS-SRTP handshake exports, put to the use it is exported for:
 //! the SRTP suites `sipral-rtp` implements, keyed with it.

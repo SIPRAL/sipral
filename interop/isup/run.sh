@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # A carrier gateway's calls, SIP-I both ways (scripts/lab.sh's `isup` step):
 # interop/isup/gateway.py plays the gateway on this container's loopback,

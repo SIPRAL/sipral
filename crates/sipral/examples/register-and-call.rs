@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A softphone's shape: register an account, place a call, hold and resume it, and blind-transfer
 //! it, all of which `call.rs` skips.

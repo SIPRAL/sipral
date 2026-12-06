@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // OAuth 2.0 at the registrar (RFC 8898), through the C ABI: a registrar on a
 // loopback port that takes a Bearer token and nothing else asks for one,

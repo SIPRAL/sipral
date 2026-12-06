@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Trickle ICE between two stacks in process (RFC 8838, carried by RFC 8840's INFO): what the
 //! descriptions say under each stance, a candidate trickled after the call was described reaching

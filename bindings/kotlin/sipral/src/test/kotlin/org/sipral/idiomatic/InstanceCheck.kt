@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // An account's `+sip.instance` (RFC 5626 §4.1) and its own REGISTER header
 // fields through SipralClient.addAccount, as a push proxy that requires the

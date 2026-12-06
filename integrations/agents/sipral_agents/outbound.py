@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """Calls the agent places: ``dial`` rings a number, decides who answered,
 and joins the call to the agent only when the answer is one the

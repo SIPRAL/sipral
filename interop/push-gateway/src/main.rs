@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A push gateway for the lab: the proxy half of RFC 8599, placed in front of
 //! a PBX that has none, so that a call to a device that is asleep wakes it.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // org.sipral.idiomatic for Java callers. Plain methods (hangup, hold,
 // close, getters) need nothing; what Java cannot reach is Kotlin default

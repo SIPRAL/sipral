@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // C3 through org.sipral.idiomatic (docs/15-mobile.md): a registration
 // written down by one client and carried on by another, as a process killed

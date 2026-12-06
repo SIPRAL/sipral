@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The network against servers of its own on loopback: a TLS server with a throwaway authority,
 //! with and without a client certificate required, and a DNS server answering from a table.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // The names the native halves hand over: the library's enumerations in lower
 // camel case (SIPRAL_CALL_STATE_EARLY_MEDIA is "earlyMedia").

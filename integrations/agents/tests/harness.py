@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """Two Sipral stacks on 127.0.0.1 and a stand-in service on a local
 WebSocket: one stack serves calls through ``sipral_agents.serve``, the other

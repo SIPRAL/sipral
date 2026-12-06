@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # Everything Android, built for real inside the image
 # bindings/kotlin/android/Dockerfile describes:
@@ -376,9 +376,9 @@ cat >"$TELECOM_POM" <<EOF
   </licenses>
   <developers>
     <developer>
-      <name>Sytek</name>
-      <organization>Sytek</organization>
-      <organizationUrl>https://sytek.ro</organizationUrl>
+      <name>Sipral</name>
+      <organization>Sipral</organization>
+      <organizationUrl>https://sipral.org</organizationUrl>
     </developer>
   </developers>
   <scm>

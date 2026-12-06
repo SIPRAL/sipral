@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A WebRTC line between two stacks ([`CodecCatalog::with_webrtc`], `crate::webrtc`), and the
 //! offer a PBX's WebRTC endpoint sends answered — by a stack set up as such a line and by one that

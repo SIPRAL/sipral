@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! OAuth 2.0 access tokens at the account's server (RFC 8898): a `Bearer`
 //! challenge reported with where a token comes from, answered with the token

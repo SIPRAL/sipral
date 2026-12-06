@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
- * Copyright (c) 2026 Sytek
+ * Copyright (c) 2026 Sipral
  *
  * The C++ layer, compiled the way an integrator compiles it (C++17, warnings
  * fatal) and run against the shared library: a refused stack is an Error

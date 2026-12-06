@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Incoming text: a pointer and a length, never NUL-terminated, so an
 //! embedded NUL cannot silently truncate. Header text with CR or LF would

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """Per-account stream connections beside UDP accounts, per-call gain and
 mute in device mode (devices closed), and ``Stack.settings()``.

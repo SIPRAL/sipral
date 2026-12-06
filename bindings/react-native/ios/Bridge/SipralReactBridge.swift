@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // SipralReactCore for Objective-C: dictionaries in, promises settled on one
 // serial queue, so calls keep JavaScript's order and never block its thread.

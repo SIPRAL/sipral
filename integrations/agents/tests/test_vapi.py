@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """A Sipral call joined to a stand-in for Vapi's WebSocket transport: the
 call created over HTTP, then the audio over the WebSocket the answer

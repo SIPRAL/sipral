@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Two of this harness's own endpoints, dialling each other directly over
 //! real loopback sockets — no registrar, because there is none to run here.

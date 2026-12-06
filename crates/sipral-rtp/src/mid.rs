@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The identification-tag a bundled stream announces in its own packets (RFC
 //! 8843 §15): in an RTP header extension at the start of the stream (§15,

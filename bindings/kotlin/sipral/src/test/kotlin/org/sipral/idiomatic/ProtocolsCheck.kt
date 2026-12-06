@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // Real-time text, RTCP feedback, linear audio and conference focus between
 // two clients on 127.0.0.1; conference state, a watched line's dialogs,

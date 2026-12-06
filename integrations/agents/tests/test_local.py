@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """The local agent's server on a call, with stand-ins for the listening,
 thinking and speaking programs: no model, no Ollama, no whisper-server."""

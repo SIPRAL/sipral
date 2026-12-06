@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The `Bearer` scheme: OAuth 2.0 access tokens in SIP (RFC 8898, RFC 6750).
 //!

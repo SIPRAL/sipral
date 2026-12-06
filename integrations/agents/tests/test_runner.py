@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """The ready-to-run bridge: its configuration file read and checked, and a
 bridge started from one routing each account's calls to its own agent --

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
- * Copyright (c) 2026 Sytek
+ * Copyright (c) 2026 Sipral
  *
  * Hand-written shim beside the generated sipral_jni.c. The generated
  * binding passes structs a caller part-fills with buffers as bare

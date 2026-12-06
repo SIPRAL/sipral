@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A user agent and a media engine over a plain UDP SIP socket: the plumbing `call.rs`,
 //! `register-and-call.rs` and `headless-agent.rs` share. `tls.rs` uses another transport and has

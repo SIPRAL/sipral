@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! Asking an account's server whether it is there, without registering and
 //! without calling anybody: an `OPTIONS` (RFC 3261 §11) on the account's own

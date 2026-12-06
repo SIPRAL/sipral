@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A stream of frames through [`sipral_media::vad::Vad`], at whatever sample
 //! rate and whatever cadence the input names.

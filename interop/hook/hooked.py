@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 
 """The message hook on the wire: the Python layer registers at Asterisk with
 a hook that adds a header to every request it sends, changes another's value

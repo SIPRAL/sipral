@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 //
 // What the tests share: waiting, SIP written by hand for a peer this test
 // plays -- a registrar, a compositor, a notifier, a focus -- over UDP, TCP

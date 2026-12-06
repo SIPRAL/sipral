@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! The `trickle-ice` Info Package: trickled ICE candidates carried in INFO
 //! requests inside the call's dialog (RFC 8840 §10, on RFC 6086's Info

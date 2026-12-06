@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! A PBX call bridged to a voice agent that speaks SIP itself: the logic `agent-bridge.rs` runs on
 //! real sockets and `tests/agent_bridge.rs` on loopback.

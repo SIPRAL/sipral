@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! In-process proof that `examples/agent-bridge.rs`'s bridge carries a call
 //! from a PBX to a voice agent and back: three stacks on loopback, each on a

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-# Copyright (c) 2026 Sytek
+# Copyright (c) 2026 Sipral
 #
 # The .NET MAUI artefact: Sipral.Maui.<version>.nupkg, the binding in
 # bindings/dotnet/Sipral compiled for net10.0-ios and net10.0-android with

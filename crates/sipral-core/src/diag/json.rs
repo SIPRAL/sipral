@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
-// Copyright (c) 2026 Sytek
+// Copyright (c) 2026 Sipral
 
 //! JSON, written by hand: the crate has no dependencies. The care goes into
 //! escaping, since a `Call-ID` is whatever the peer sent.
