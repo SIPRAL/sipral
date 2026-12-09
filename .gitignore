@@ -1,5 +1,7 @@
 # internal, never published
 /intern/
+# the website, kept in its own repository
+/web/
 CLAUDE.md
 .claude/
 .vscode/
