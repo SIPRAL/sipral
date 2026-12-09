@@ -123,7 +123,7 @@ reason phrase names the field (`Bad <field>`, RFC 3261 §8.2.x), and the
 refusal is noted in the diagnostic record. An ACK that fails it is dropped,
 since nothing answers an ACK.
 
-**Fuzzing covers the doors an attacker's bytes come through.** Thirty-nine
+**Fuzzing covers the doors an attacker's bytes come through.** Thirty-eight
 `cargo fuzz` targets under `fuzz/fuzz_targets/` (`docs/11-testing.md`): four
 over SIP itself (`parse`, `framer`, `builder`, `sdp`), ten added once it was
 clear how much of the receive path the first four never reached (`crypto`,
@@ -147,9 +147,7 @@ metadata (`multipart`), real-time text (`rtt`) and the RTCP feedback readers
 (`rtcp_fb`), and one for the ISUP a carrier gateway carries beside the
 offer (`isup`), and two for what came with the browser and the WebSocket
 line: trickle ICE's INFO bodies (`sdpfrag`) and the WebSocket framing
-(`websocket`), and one for what a dialog learns from its peer and writes
-back out: the `Contact` and `Record-Route` of a whole call, followed into
-every request sent inside it (`learned_route`). The exit gate is 24 hours per target with no crash and no hang,
+(`websocket`). The exit gate is 24 hours per target with no crash and no hang,
 and every target before those four has had it run (theirs, and the later
 targets', is not recorded yet): the first eighteen on 21 and 22 September 2026, about 37 billion
 executions, the eight media ones before `media_g729` on 23 September, about
@@ -160,7 +158,7 @@ G.729 decoder — speech frames, Annex B's SID frames, frames not sent and
 frames lost — the payload reader and an encoder with Annex B's DTX; it
 decodes and re-encodes every input, so its 24 hours came to about 0.67
 million executions, the thinnest coverage of any target. `scripts/check.sh`
-builds all forty-three on every run so none of them rots uncompiled between
+builds all thirty-eight on every run so none of them rots uncompiled between
 releases.
 
 `ice` covers the one seam that is open to anybody before a

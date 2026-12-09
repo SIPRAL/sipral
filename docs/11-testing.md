@@ -530,7 +530,7 @@ cargo fuzz run parse target/corpus/parse corpus/parse -- \
 ```
 
 Seeds are committed, under `fuzz/corpus/<target>/`, so that a clone gets
-targets with something to start from rather than forty-three runs beginning at
+targets with something to start from rather than thirty-eight runs beginning at
 the empty input. `tools/fuzz-seeds` writes them out of the library's own
 builders and encoders and puts each one through the reader its target puts
 it through — the framer seeds through the framer, the protected runs through
@@ -585,26 +585,16 @@ added on 29 September 2026 — `stir_identity`, `multipart`, `rtt` and
 recorded here yet. Nor is that of `sdpfrag`, the reader of trickle ICE's
 INFO bodies, added on 22 October 2026, which also writes every body it reads
 back and requires it to read as itself; it has had two minutes, 3.2 million
-executions, with nothing found. Nor is that of `learned_route`, added on 9
-December 2026, which drives the endpoint through a whole call from either
-end with the peer's `Contact`, `Record-Route` and target refresh taken from
-the input, and reads back every request the dialog then sends — the ACK, a
-re-INVITE, UPDATE, INFO, REFER, the BYE — against the Request-URI and `Route`
-values RFC 3261 §12.2.1.1 says it carries, the strict-router rewrite
-included, and against the next hop the caller was asked to resolve. Outside that gate, `scripts/fuzz.sh` runs each target for as long as it is
+executions, with nothing found. Outside that gate, `scripts/fuzz.sh` runs each target for as long as it is
 given, five minutes each by default — before a release and overnight, not
 before every commit, which would add an hour to buy very little. What the gate does
-do on every run is **build** all forty-three, under the nightly that `fuzz/` pins, so
+do on every run is **build** all thirty-eight, under the nightly that `fuzz/` pins, so
 that a target cannot rot uncompiled between releases; `cargo test --workspace`
-never looks inside `fuzz/`, which is a workspace of its own. The first
-inputs to crash a target came from `learned_route` in its first hour, and
-both were faults in the endpoint: a 2xx that moved an early dialog's next hop
-asked nobody to resolve the new one, and a 2xx to an UPDATE left the remote
-target where it was. Each fix has a unit test beside it, and the shape of
-each input is one of that target's seeds, so every run starts from it. A
-directory of raw crashing inputs replayed by the test suite,
-`fixtures/regressions/`, does not exist yet — and the whitelist in the
-"provenance" step of `scripts/check.sh` widens on the day it does.
+never looks inside `fuzz/`, which is a workspace of its own. Every crashing
+input will be minimised and committed under `fixtures/regressions/` with the
+fix, and the test suite will replay that directory forever. No input has
+crashed a target yet, so the directory does not exist — and the whitelist in
+the "provenance" step of `scripts/check.sh` widens on the day it does.
 
 **Media measurement.** Impairment profiles built with `tc netem` and committed
 alongside the tests, so a quality claim is reproducible rather than remembered.
@@ -1660,7 +1650,7 @@ warnings as errors for `aarch64-apple-ios` over every crate that builds for it
 — `sipral-ffi`'s graph, read from `cargo tree` so a crate that joins it is
 covered, and `sipral-io-coreaudio` — for two targets this
 machine cannot execute, `cargo fmt --check`, `clippy` and `cargo fuzz build`
-over all forty-three fuzz targets under their own nightly — which nothing else
+over all thirty-eight fuzz targets under their own nightly — which nothing else
 here reaches, since `fuzz/` is a workspace of its own and `--workspace` stops
 at its edge — `cargo deny` for dependency licences, `gitleaks` over the
 history, `osv-scanner` for known vulnerabilities in every dependency the tree

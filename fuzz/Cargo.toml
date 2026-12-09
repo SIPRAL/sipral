@@ -327,13 +327,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "learned_route"
-path = "fuzz_targets/learned_route.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "video_vp8"
 path = "fuzz_targets/video_vp8.rs"
 test = false

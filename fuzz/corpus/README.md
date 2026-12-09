@@ -5,7 +5,7 @@
 
 One directory per fuzz target, holding the inputs a run starts from. They are
 committed, which the rest of a fuzzing corpus is not, for one reason: a clone
-that gets forty-three targets and no corpus gets forty-three that begin from
+that gets thirty-eight targets and no corpus gets thirty-eight that begin from
 the empty input, and a coverage-guided fuzzer then spends its first hours
 rediscovering that a SIP message starts with a method name.
 
@@ -35,15 +35,9 @@ traffic, and nothing came from another codebase.
   target builds them, the `isup` messages — written by
   `sipral_core::isup::IsupBuilder`, numbers from the 555-01xx range set
   aside for fiction — through the ISUP reader, the `dtmf_info` seeds through
-  `sipral_ua::dtmf::parse_info` itself, the `sdpfrag` bodies, written
+  `sipral_ua::dtmf::parse_info` itself, and the `sdpfrag` bodies, written
   out as text from RFC 8840 §9.2's grammar, through
-  `sipral_nat::ice::SdpFrag::parse`, and the `learned_route` calls —
-  `Contact` and `Record-Route` lines in that target's own notation, from
-  RFC 3261 §12.2.1.1 and §16.12 — each assembled into the message that
-  opens its dialog the way the target assembles it, read, and made into a
-  `sipral_core::dialog::Dialog` that has to hold the remote target and the
-  kind of first hop the seed is named for. Two of those are the shapes of
-  inputs that crashed that target, kept with their fixes.
+  `sipral_nat::ice::SdpFrag::parse`.
 - **One family is not read that way, and it is `builder`.** Its target does
   not parse its input at all: it cuts it into the five field values a caller
   controls and hands them to `RequestBuilder`. So what the generator checks

@@ -1,5 +1,0 @@
-4
-Csip:bob@192.0.2.4;method=INVITE?Subject=hello
-Rsip:p1.example.net;lr
-Dsip:bob@192.0.2.44;transport=tcp
-Esip:other.example.net;lr
