@@ -15,6 +15,14 @@ keywords.workspace = true
 categories.workspace = true
 publish = true
 
+[features]
+# Video's half of the session description: `sdp::video`, an `m=video` section
+# offered, answered and planned for, with VP8's and H.264's parameters (RFC
+# 7741 §6, RFC 6184 §8). Off by default, and off in every crate above this one
+# until the rest of video is there: a build that does not ask for it carries
+# none of it, and answers a video stream with port zero as it always has.
+video = []
+
 [dependencies]
 
 [lints]

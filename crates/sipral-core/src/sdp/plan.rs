@@ -226,6 +226,21 @@ impl SrtpSupport {
             Self::Dtls { .. } => "UDP/TLS/RTP/SAVP",
         }
     }
+
+    /// The lines an offer of this carries: the `a=crypto` lines in order, or
+    /// the fingerprint and the role, or nothing.
+    pub(super) fn attributes(&self) -> Vec<Attribute> {
+        match self {
+            Self::None => Vec::new(),
+            Self::Sdes(offered) | Self::SdesOnAvp(offered) => {
+                offered.iter().map(Crypto::attribute).collect()
+            }
+            Self::Dtls { fingerprint, setup } => vec![
+                Attribute::with_value("fingerprint", fingerprint),
+                Attribute::with_value("setup", setup),
+            ],
+        }
+    }
 }
 
 /// What this build can do, said before an offer is written.
@@ -372,22 +387,7 @@ impl MediaCapabilities {
                 .attributes
                 .push(Attribute::with_value("rtcp-xr", "voip-metrics"));
         }
-        match &self.srtp {
-            SrtpSupport::None => {}
-            SrtpSupport::Sdes(offered) | SrtpSupport::SdesOnAvp(offered) => {
-                stream
-                    .attributes
-                    .extend(offered.iter().map(Crypto::attribute));
-            }
-            SrtpSupport::Dtls { fingerprint, setup } => {
-                stream
-                    .attributes
-                    .push(Attribute::with_value("fingerprint", fingerprint));
-                stream
-                    .attributes
-                    .push(Attribute::with_value("setup", setup));
-            }
-        }
+        stream.attributes.extend(self.srtp.attributes());
         stream.attributes.push(Attribute::flag(direction.as_str()));
         stream
     }

@@ -20,6 +20,8 @@ mod media;
 mod parse;
 mod plan;
 mod session;
+#[cfg(feature = "video")]
+pub mod video;
 
 pub use answer::{AcceptedStream, StreamAnswer};
 pub use bundle::MID_EXTENSION;

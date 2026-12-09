@@ -517,8 +517,9 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Base64 as RFC 4648 §4 defines it, which is what RFC 3548 was.
-fn base64_encode(bytes: &[u8]) -> String {
+/// Base64 as RFC 4648 §4 defines it, which is what RFC 3548 was. Shared
+/// with H.264's `sprop-parameter-sets` (RFC 6184 §8.1), behind `video`.
+pub(super) fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let a = *chunk.first().unwrap_or(&0);
@@ -540,7 +541,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 /// The inverse. Trailing `=` is optional (§6.1); anything else outside the
 /// alphabet is refused.
-fn base64_decode(text: &str) -> Option<Decoded> {
+pub(super) fn base64_decode(text: &str) -> Option<Decoded> {
     let body = text.trim_end_matches('=');
     if body.len() % 4 == 1 {
         return None;
@@ -564,11 +565,11 @@ fn base64_decode(text: &str) -> Option<Decoded> {
 
 /// Decoded key material on its way into a [`KeySalt`], wiped on drop so a
 /// failed decode leaves nothing behind.
-struct Decoded(Vec<u8>);
+pub(super) struct Decoded(Vec<u8>);
 
 impl Decoded {
     /// The bytes, handed on to whatever wipes them next.
-    fn take(mut self) -> Vec<u8> {
+    pub(super) fn take(mut self) -> Vec<u8> {
         core::mem::take(&mut self.0)
     }
 }
