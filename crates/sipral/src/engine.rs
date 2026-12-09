@@ -6203,6 +6203,38 @@ mod answer_parameters {
         }
     }
 
+    /// A call answers video with port zero, in its place (RFC 3264 §6): this crate negotiates no
+    /// video, whatever `sipral-core` and `sipral-rtp` were built with. The audio section it writes
+    /// beside the refused one is byte for byte the one it writes when no video was offered.
+    #[test]
+    fn video_is_refused_in_place_and_the_audio_answer_does_not_change() {
+        let audio = "m=audio 40002 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\n\
+                     a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-16\r\na=sendrecv\r\n";
+        let video = "m=video 40004 RTP/AVP 102 103\r\na=rtpmap:102 VP8/90000\r\n\
+                     a=rtpmap:103 H264/90000\r\n\
+                     a=fmtp:103 profile-level-id=42e01f;packetization-mode=1\r\n\
+                     a=rtcp-fb:102 nack pli\r\na=rtcp-fb:103 ccm fir\r\na=sendrecv\r\n";
+        let catalog = CodecCatalog::new();
+        let alone = answered(&catalog, audio);
+        for offer in [format!("{audio}{video}"), format!("{video}{audio}")] {
+            let answer = answered(&catalog, &offer);
+            let (taken, refused): (Vec<_>, Vec<_>) = answer
+                .media
+                .iter()
+                .partition(|media| media.media == "audio");
+            assert_eq!(
+                taken.first().map(ToString::to_string),
+                alone.media.first().map(ToString::to_string),
+                "{offer}"
+            );
+            assert_eq!(
+                refused.first().map(ToString::to_string).as_deref(),
+                Some("m=video 0 RTP/AVP 102\r\n"),
+                "{offer}"
+            );
+        }
+    }
+
     /// A catalogue without G.729 does not keep the format.
     #[test]
     fn an_answer_that_drops_g729_says_nothing_about_it() {
