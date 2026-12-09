@@ -42,6 +42,7 @@ implementation is cheaper than the alternative.
 | RTP, RTCP, jitter buffer, loss concealment, DTMF | RFC 3550, 3551, 4733 | none |
 | SRTP and its SDES keying | RFC 3711, 4568, with errata 3712 and 6808 | none |
 | STUN, TURN, ICE-lite | RFC 8489, 8656, 8445 | none |
+| VP8 and H.264 payload formats, picture feedback, their SDP (behind a feature that is off by default) | RFC 7741, 6184, 4585, 5104, read as text | none |
 | G.711 A-law and µ-law | ITU-T G.711, and the companding law itself | none |
 | G.722 | the text of ITU-T G.722, with its tables read from the printed Recommendation and two of its own printing errors corrected against the closed form | none |
 | G.729 with Annexes A and B | the text of ITU-T G.729 (06/2012) and the Implementers' Guide G.Imp729 (10/2017); the trained tables the text does not print, copied mechanically from the table files of the software attachment; the arithmetic the text leaves open, settled against the ITU's conformance streams. See below | none |
