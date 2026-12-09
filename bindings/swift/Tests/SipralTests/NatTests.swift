@@ -426,6 +426,25 @@ final class NatTests: XCTestCase {
         }
     }
 
+    func testANewTurnCredentialIsTakenAndAnEmptyOneRefused() throws {
+        let stun = try FakeStunServer()
+        defer { stun.stop() }
+        let relaying = try SipralStack(
+            audio: .application, stunServer: stun.address,
+            turn: TurnServer(address: stun.address, username: "1765000000:alice", password: "first")
+        )
+        defer { relaying.close() }
+        try relaying.setTurnCredentials(username: "1765086400:alice", password: "next")
+        XCTAssertThrowsError(try relaying.setTurnCredentials(username: "1765086400:alice", password: "")) {
+            XCTAssertEqual(($0 as? SipralError)?.status, .invalidArgument)
+        }
+        let plain = try SipralStack(audio: .application)
+        defer { plain.close() }
+        XCTAssertThrowsError(try plain.setTurnCredentials(username: "1765086400:alice", password: "next")) {
+            XCTAssertEqual(($0 as? SipralError)?.status, .wrongState)
+        }
+    }
+
     func testTurnRelayIsAllocatedWithTheCredentialAndOffered() async throws {
         #if !canImport(CryptoKit)
         throw XCTSkip("the fake TURN server signs its answers with CryptoKit")

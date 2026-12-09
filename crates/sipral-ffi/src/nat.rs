@@ -1221,6 +1221,29 @@ impl Nat {
         Ok(())
     }
 
+    /// The credential every relay allocated from now on is made with.
+    #[cfg(feature = "ice")]
+    fn turn_credentials(
+        state: &mut StackState,
+        username: &str,
+        password: &str,
+    ) -> Result<(), Fail> {
+        let Some(relays) = state
+            .nat
+            .active
+            .as_mut()
+            .and_then(|active| active.relays.as_mut())
+        else {
+            return Err(fail(
+                SipralStatus::WrongState,
+                "this stack has no TURN server: a credential is for the turn_server its \
+                 configuration names",
+            ));
+        };
+        relays.set_credentials(username, password);
+        Ok(())
+    }
+
     /// A socket's TURN connection is open: its Allocate goes.
     #[cfg(feature = "ice")]
     fn connected(state: &mut StackState, local: SocketAddr, now: Instant) -> Result<(), Fail> {
@@ -1976,6 +1999,66 @@ entry! {
     }
 }
 
+entry! {
+    /// Replace the TURN credential, for every relay allocated from now on.
+    ///
+    /// For a credential that expires, such as the time-limited ones a TURN REST service hands out
+    /// (coturn's `use-auth-secret`, whose user name carries the expiry): once it has expired the
+    /// server answers a new Allocate with 401, and the socket's `SIPRAL_EVENT_KIND_NAT_RELAY`
+    /// says so. Hand in the next credential before then; the next `sipral_stack_nat_map` is
+    /// allocated with it.
+    ///
+    /// Relays already asked for, waiting for their call, or held by a call keep the credential
+    /// they were made with, through every Refresh, CreatePermission and ChannelBind: RFC 8656 §5
+    /// requires every request on an allocation to carry the user name that created it, and a
+    /// server answers another with 441. The server keeps honouring an allocation past its
+    /// credential's expiry for as long as it is refreshed, which is what coturn does, so a call
+    /// keeps its relay to the end.
+    ///
+    /// `password` is UTF-8 and need not end in a zero; it is copied and wiped from the stack's
+    /// memory when replaced or destroyed. `SIPRAL_STATUS_INVALID_ARGUMENT` for an empty
+    /// `username` or `password`; `SIPRAL_STATUS_WRONG_STATE` for a stack created without a
+    /// `turn_server`; `SIPRAL_STATUS_NOT_SUPPORTED` without `SIPRAL_FEATURE_ICE`.
+    ///
+    /// # Safety
+    ///
+    /// `username` must be readable for `username_len` bytes and `password` for `password_len`.
+    fn sipral_stack_turn_credentials(
+        stack: SipralHandle,
+        username: *const c_char,
+        username_len: usize,
+        password: *const c_char,
+        password_len: usize,
+    ) {
+        let username = unsafe { text(username, username_len, "username") }?;
+        // checked here, not by `text`, whose error would describe the password's shape
+        let password = unsafe {
+            crate::text::bytes(password.cast::<u8>(), password_len, "password")
+        }?;
+        let password = password.and_then(|raw| std::str::from_utf8(raw).ok());
+        let (Some(username), Some(password)) = (username, password) else {
+            return Err(fail(
+                SipralStatus::InvalidArgument,
+                "a TURN credential is a user name and a password, the password as UTF-8, and \
+                 neither may be empty",
+            ));
+        };
+        #[cfg(all(feature = "stun", feature = "ice"))]
+        {
+            with_stack(stack, |state| Nat::turn_credentials(state, username, password))
+        }
+        #[cfg(not(all(feature = "stun", feature = "ice")))]
+        {
+            let _ = (stack, username, password);
+            Err(fail(
+                SipralStatus::NotSupported,
+                "this build has no ICE, so no relay to allocate with a credential: \
+                 SIPRAL_FEATURE_ICE is clear in sipral_capabilities",
+            ))
+        }
+    }
+}
+
 /// The connection calls in a build without a relay.
 #[cfg(not(all(feature = "stun", feature = "ice")))]
 fn no_turn_streams() -> Fail {
@@ -2133,7 +2216,7 @@ mod tests {
     #[cfg(feature = "ice")]
     use super::{
         SipralNatRelay, SipralTurnStream, sipral_stack_turn_closed, sipral_stack_turn_connected,
-        sipral_stack_turn_receive,
+        sipral_stack_turn_credentials, sipral_stack_turn_receive,
     };
     use crate::account::sipral_account_register;
     use crate::account::tests::account_config;
@@ -3588,6 +3671,116 @@ mod tests {
         (named.turn_server, named.turn_server_len) = as_text("turn.example.com:3478");
         assert_eq!(create(&named).0, SipralStatus::InvalidArgument);
         assert!(!last_error_text().contains("correct horse"));
+    }
+
+    /// A TURN server's 401 to `request` (RFC 8489 §9.2.4): its realm and a nonce.
+    #[cfg(feature = "ice")]
+    fn turn_challenge(request: &[u8]) -> Vec<u8> {
+        let attribute = |kind: u16, value: &[u8]| -> Vec<u8> {
+            let mut out = kind.to_be_bytes().to_vec();
+            out.extend_from_slice(&u16::try_from(value.len()).expect("short").to_be_bytes());
+            out.extend_from_slice(value);
+            out.resize(out.len().next_multiple_of(4), 0);
+            out
+        };
+        let method = u16::from_be_bytes([request[0], request[1]]) & 0x3eef;
+        let mut body = attribute(0x0009, &[0, 0, 4, 1]);
+        body.extend(attribute(0x0014, b"lab.sipral.test"));
+        body.extend(attribute(0x0015, b"0123456789abcdef"));
+        let mut out = (method | 0x0110).to_be_bytes().to_vec();
+        out.extend_from_slice(&u16::try_from(body.len()).expect("short").to_be_bytes());
+        out.extend_from_slice(request.get(4..20).expect("a whole STUN header"));
+        out.extend(body);
+        out
+    }
+
+    /// The USERNAME `request` carries, if any.
+    #[cfg(feature = "ice")]
+    fn username_in(request: &[u8]) -> Option<String> {
+        let mut at = 20;
+        while let Some(head) = request.get(at..at + 4) {
+            let kind = u16::from_be_bytes([head[0], head[1]]);
+            let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+            let value = request.get(at + 4..at + 4 + len)?;
+            if kind == 0x0006 {
+                return String::from_utf8(value.to_vec()).ok();
+            }
+            at += 4 + len.next_multiple_of(4);
+        }
+        None
+    }
+
+    #[cfg(feature = "ice")]
+    fn turn_credentials(stack: SipralHandle, username: &str, password: &str) -> SipralStatus {
+        unsafe {
+            sipral_stack_turn_credentials(
+                stack,
+                username.as_ptr().cast::<c_char>(),
+                username.len(),
+                password.as_ptr().cast::<c_char>(),
+                password.len(),
+            )
+        }
+    }
+
+    #[cfg(feature = "ice")]
+    #[test]
+    fn a_new_turn_credential_signs_the_next_allocation() {
+        let mut observed = Observed::default();
+        let (status, stack) = create(&relaying(&mut observed));
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let _ = signalling_out(stack);
+        let _ = poll(stack, 5);
+
+        assert_eq!(
+            turn_credentials(stack, "", "fresh"),
+            SipralStatus::InvalidArgument
+        );
+        assert_eq!(
+            turn_credentials(stack, "1765086400:alice", ""),
+            SipralStatus::InvalidArgument
+        );
+        assert_eq!(
+            turn_credentials(stack, "1765086400:alice", "fresh"),
+            SipralStatus::Ok,
+            "{}",
+            last_error_text()
+        );
+
+        assert_eq!(map_media(stack, 10), SipralStatus::Ok);
+        let out = stun_out(stack);
+        let bare = out
+            .iter()
+            .find(|sent| is_allocate(&sent.0))
+            .expect("an Allocate");
+        assert_eq!(
+            username_in(&bare.0),
+            None,
+            "the first Allocate carries no credential"
+        );
+        assert_eq!(
+            on_media_socket(stack, &turn_challenge(&bare.0), SERVER, 20),
+            SipralStatus::Ok,
+            "{}",
+            last_error_text()
+        );
+        let _ = poll(stack, 20);
+        let signed = stun_out(stack);
+        let again = signed
+            .iter()
+            .find(|sent| is_allocate(&sent.0))
+            .expect("the Allocate again");
+        assert_eq!(username_in(&again.0).as_deref(), Some("1765086400:alice"));
+        assert!(!last_error_text().contains("fresh"));
+        assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
+
+        let stack = asking_stack(&mut observed);
+        assert_eq!(
+            turn_credentials(stack, "1765086400:alice", "fresh"),
+            SipralStatus::WrongState,
+            "a stack with no TURN server has no relay to allocate"
+        );
+        assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
     }
 
     #[cfg(feature = "ice")]

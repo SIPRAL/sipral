@@ -1212,7 +1212,11 @@ enum class SipralEventKind(val value: Int) {
      * The network changed and this call's media address is gone. Raised
      * per call by `sipral_stack_network_changed` on
      * `SIPRAL_RECOVERY_REBUILD`: after `sipral_account_rebind`, pass a new
-     * socket address to `sipral_call_media_readdress`.
+     * socket address to `sipral_call_media_readdress`. Raised too, since
+     * ABI 1.16, for each call on an account whose signalling mapping a
+     * STUN refresh found moved from one public address to another (the
+     * NAT gave the socket another port): name a new media socket with
+     * `sipral_stack_nat_map` and pass it with its public address.
      */
     CALL_ADDRESS_WANTED(45),
     /**
@@ -9186,7 +9190,7 @@ class SipralException(val status: SipralStatus?, message: String) :
 internal object SipralNative {
     init {
         System.loadLibrary("sipral_jni")
-        agree(1, 15)
+        agree(1, 16)
     }
 
     /**
@@ -9316,6 +9320,7 @@ internal object SipralNative {
     external fun sipral_stack_turn_connected(stack: Long, local: ByteArray, nowMs: Long): Int
     external fun sipral_stack_turn_receive(stack: Long, local: ByteArray, data: ByteArray, nowMs: Long): Int
     external fun sipral_stack_turn_closed(stack: Long, local: ByteArray, nowMs: Long): Int
+    external fun sipral_stack_turn_credentials(stack: Long, username: ByteArray, password: ByteArray): Int
     external fun sipral_event_kind_name(kind: Long): String?
     external fun sipral_message_header_count(message: ByteArray, name: ByteArray, count: LongArray): Int
     external fun sipral_message_header(message: ByteArray, name: ByteArray, index: Long, offset: LongArray, len: LongArray): Int
@@ -9435,7 +9440,7 @@ object Sipral {
      * The ABI's minor version, raised by anything the header gains. Rules:
      * Versioning section of `docs/08-ffi.md`.
      */
-    const val ABI_VERSION_MINOR: Long = 15
+    const val ABI_VERSION_MINOR: Long = 16
 
     /**
      * The ABI's patch version, raised by a fix that changes no declaration.
@@ -12245,6 +12250,37 @@ object Sipral {
     fun stackTurnClosed(stack: Long, local: String, nowMs: Long) {
         val localBytes = local.toByteArray(Charsets.UTF_8)
         check(SipralNative.sipral_stack_turn_closed(stack, localBytes, nowMs))
+    }
+
+    /**
+     * Replace the TURN credential, for every relay allocated from now on.
+     *
+     * For a credential that expires, such as the time-limited ones a TURN REST service hands out
+     * (coturn's `use-auth-secret`, whose user name carries the expiry): once it has expired the
+     * server answers a new Allocate with 401, and the socket's `SIPRAL_EVENT_KIND_NAT_RELAY`
+     * says so. Hand in the next credential before then; the next `sipral_stack_nat_map` is
+     * allocated with it.
+     *
+     * Relays already asked for, waiting for their call, or held by a call keep the credential
+     * they were made with, through every Refresh, CreatePermission and ChannelBind: RFC 8656 §5
+     * requires every request on an allocation to carry the user name that created it, and a
+     * server answers another with 441. The server keeps honouring an allocation past its
+     * credential's expiry for as long as it is refreshed, which is what coturn does, so a call
+     * keeps its relay to the end.
+     *
+     * `password` is UTF-8 and need not end in a zero; it is copied and wiped from the stack's
+     * memory when replaced or destroyed. `SIPRAL_STATUS_INVALID_ARGUMENT` for an empty
+     * `username` or `password`; `SIPRAL_STATUS_WRONG_STATE` for a stack created without a
+     * `turn_server`; `SIPRAL_STATUS_NOT_SUPPORTED` without `SIPRAL_FEATURE_ICE`.
+     *
+     * Safety
+     *
+     * `username` must be readable for `username_len` bytes and `password` for `password_len`.
+     */
+    fun stackTurnCredentials(stack: Long, username: String, password: String) {
+        val usernameBytes = username.toByteArray(Charsets.UTF_8)
+        val passwordBytes = password.toByteArray(Charsets.UTF_8)
+        check(SipralNative.sipral_stack_turn_credentials(stack, usernameBytes, passwordBytes))
     }
 
     /**

@@ -55,7 +55,7 @@ export const SIPRAL_ABI_VERSION_MAJOR = 1;
  * The ABI's minor version, raised by anything the header gains. Rules:
  * Versioning section of `docs/08-ffi.md`.
  */
-export const SIPRAL_ABI_VERSION_MINOR = 15;
+export const SIPRAL_ABI_VERSION_MINOR = 16;
 
 /**
  * The ABI's patch version, raised by a fix that changes no declaration.
@@ -1562,7 +1562,11 @@ export const SipralEventKind = Object.freeze({
    * The network changed and this call's media address is gone. Raised
    * per call by `sipral_stack_network_changed` on
    * `SIPRAL_RECOVERY_REBUILD`: after `sipral_account_rebind`, pass a new
-   * socket address to `sipral_call_media_readdress`.
+   * socket address to `sipral_call_media_readdress`. Raised too, since
+   * ABI 1.16, for each call on an account whose signalling mapping a
+   * STUN refresh found moved from one public address to another (the
+   * NAT gave the socket another port): name a new media socket with
+   * `sipral_stack_nat_map` and pass it with its public address.
    */
   CallAddressWanted: 45,
   /**
@@ -11741,6 +11745,33 @@ export class Sipral {
   readonly sipral_stack_turn_closed: (stack: Wide, local: Pointer, local_len: number, now_ms: Wide) => number;
 
   /**
+   * Replace the TURN credential, for every relay allocated from now on.
+   *
+   * For a credential that expires, such as the time-limited ones a TURN REST service hands out
+   * (coturn's `use-auth-secret`, whose user name carries the expiry): once it has expired the
+   * server answers a new Allocate with 401, and the socket's `SIPRAL_EVENT_KIND_NAT_RELAY`
+   * says so. Hand in the next credential before then; the next `sipral_stack_nat_map` is
+   * allocated with it.
+   *
+   * Relays already asked for, waiting for their call, or held by a call keep the credential
+   * they were made with, through every Refresh, CreatePermission and ChannelBind: RFC 8656 §5
+   * requires every request on an allocation to carry the user name that created it, and a
+   * server answers another with 441. The server keeps honouring an allocation past its
+   * credential's expiry for as long as it is refreshed, which is what coturn does, so a call
+   * keeps its relay to the end.
+   *
+   * `password` is UTF-8 and need not end in a zero; it is copied and wiped from the stack's
+   * memory when replaced or destroyed. `SIPRAL_STATUS_INVALID_ARGUMENT` for an empty
+   * `username` or `password`; `SIPRAL_STATUS_WRONG_STATE` for a stack created without a
+   * `turn_server`; `SIPRAL_STATUS_NOT_SUPPORTED` without `SIPRAL_FEATURE_ICE`.
+   *
+   * Safety
+   *
+   * `username` must be readable for `username_len` bytes and `password` for `password_len`.
+   */
+  readonly sipral_stack_turn_credentials: (stack: Wide, username: Pointer, username_len: number, password: Pointer, password_len: number) => number;
+
+  /**
    * The short name of an event kind, as a static NUL-terminated
    * string, or null for a number this build has no kind for
    * (reserved numbers included).
@@ -13351,6 +13382,7 @@ export class Sipral {
     this.sipral_stack_turn_connected = library.func('sipral_status_t sipral_stack_turn_connected(sipral_handle_t stack, const char *local, size_t local_len, uint64_t now_ms)');
     this.sipral_stack_turn_receive = library.func('sipral_status_t sipral_stack_turn_receive(sipral_handle_t stack, const char *local, size_t local_len, const uint8_t *data, size_t len, uint64_t now_ms)');
     this.sipral_stack_turn_closed = library.func('sipral_status_t sipral_stack_turn_closed(sipral_handle_t stack, const char *local, size_t local_len, uint64_t now_ms)');
+    this.sipral_stack_turn_credentials = library.func('sipral_status_t sipral_stack_turn_credentials(sipral_handle_t stack, const char *username, size_t username_len, const char *password, size_t password_len)');
     this.sipral_event_kind_name = library.func('const char *sipral_event_kind_name(sipral_event_kind_t kind)');
     this.sipral_message_header_count = library.func('sipral_status_t sipral_message_header_count(const uint8_t *message, size_t message_len, const char *name, size_t name_len, size_t *out_count)');
     this.sipral_message_header = library.func('sipral_status_t sipral_message_header(const uint8_t *message, size_t message_len, const char *name, size_t name_len, size_t index, size_t *out_offset, size_t *out_len)');

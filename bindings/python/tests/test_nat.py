@@ -540,6 +540,15 @@ class TurnAllocateRequestLeaves(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(msg_type, _ALLOCATE_REQUEST)
         media_socket.close()
 
+    async def test_a_new_credential_is_taken_and_an_empty_one_refused(self) -> None:
+        self.alice_stack.set_turn_credentials("1765086400:labuser", "next")
+        with self.assertRaises(SipralError) as caught:
+            self.alice_stack.set_turn_credentials("1765086400:labuser", "")
+        self.assertEqual(caught.exception.status, lib.SIPRAL_STATUS_INVALID_ARGUMENT)
+        with self.assertRaises(SipralError) as caught:
+            self.bob_stack.set_turn_credentials("1765086400:labuser", "next")
+        self.assertEqual(caught.exception.status, lib.SIPRAL_STATUS_WRONG_STATE)
+
 
 class TurnAllocationIsGivenBackWhenTheCallEnds(unittest.IsolatedAsyncioTestCase):
     """The zero-lifetime Refresh goes to the TURN server the farewell

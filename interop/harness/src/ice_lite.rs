@@ -43,6 +43,30 @@ const DWELL: Duration = Duration::from_secs(3);
 /// concealment reaches.
 const AUDIBLE_FRAMES: u32 = 10;
 
+/// Milliseconds from the environment variable `name`, when it holds a number.
+fn env_duration(name: &str) -> Option<Duration> {
+    std::env::var(name)
+        .ok()?
+        .parse()
+        .ok()
+        .map(Duration::from_millis)
+}
+
+/// How long the call stays up once a path is chosen: [`DWELL`], unless
+/// `SIPRAL_ICE_HOLD_MS` says longer, which `scripts/lab.sh turn-expiry` does
+/// to hold the call past its TURN credential's expiry. Both ends wait that
+/// much longer for the call to end.
+fn hold() -> Duration {
+    env_duration("SIPRAL_ICE_HOLD_MS").map_or(DWELL, |held| held.max(DWELL))
+}
+
+/// How far into the hold its last stretch starts, from `SIPRAL_ICE_LATE_MS`:
+/// the far end's tone has to come back during that stretch too, not only at
+/// the start of the call. `None` when unset or not inside the hold.
+fn late_mark() -> Option<Duration> {
+    env_duration("SIPRAL_ICE_LATE_MS").filter(|late| !late.is_zero() && *late < hold())
+}
+
 /// This flow's own endpoint identity, folded with the run's own entropy
 /// before anything binds with it (`run_folded`, `main.rs`). Listed in
 /// `main.rs`'s `tests::endpoint_identity_constants_are_distinct` alongside
@@ -60,6 +84,9 @@ pub(crate) struct Seen {
     pub(crate) chosen: Option<(SocketAddr, SocketAddr, Duration)>,
     pub(crate) failed: Option<String>,
     pub(crate) ended: bool,
+    /// How many audible frames had come back when the hold's last stretch
+    /// began ([`late_mark`]), once it has.
+    pub(crate) audible_before_late: Option<u32>,
 }
 
 /// Place the call at `target` (the far end's own SIP address), require ICE of
@@ -105,9 +132,10 @@ pub(crate) fn run(target: &str, remote: SocketAddr) -> Result<String, String> {
 }
 
 /// Drive `call` until it ends, fails, or runs out of patience, and say what
-/// it did. `ends_it` is the side that hangs up, [`DWELL`] after a path was
+/// it did. `ends_it` is the side that hangs up, [`hold`] after a path was
 /// chosen; the other waits for it. Either hangs up a call whose media
-/// failed.
+/// failed. With a [`late_mark`], what had come back when the hold's last
+/// stretch began is noted for [`verdict`].
 pub(crate) fn drive(
     endpoint: &mut Endpoint,
     call: CallHandle,
@@ -116,9 +144,10 @@ pub(crate) fn drive(
 ) -> Seen {
     let mut seen = Seen::default();
     let mut hung_up = false;
+    let (held, late) = (hold(), late_mark());
     loop {
         let now = Instant::now();
-        if now > offered + PATIENCE {
+        if now > offered + PATIENCE + held {
             break;
         }
         for event in endpoint.pump(now) {
@@ -126,10 +155,23 @@ pub(crate) fn drive(
         }
         endpoint.run_media(now);
         endpoint.timers(now);
+        if let (Some((_, _, after)), Some(late)) = (seen.chosen, late)
+            && seen.audible_before_late.is_none()
+            && now >= offered + after + late
+        {
+            seen.audible_before_late = Some(
+                endpoint
+                    .media
+                    .get(&call)
+                    .map(crate::audio::Media::heard)
+                    .unwrap_or_default()
+                    .audible,
+            );
+        }
         if let Some((_, _, after)) = seen.chosen
             && ends_it
             && !hung_up
-            && now >= offered + after + DWELL
+            && now >= offered + after + held
         {
             hung_up = true;
             let _ = endpoint.agent.hangup(call, now);
@@ -205,9 +247,33 @@ pub(crate) fn verdict(seen: &Seen, heard: Heard) -> Result<String, String> {
             heard.audible, heard.sent, heard.received, heard.refused
         ));
     }
+    let late = match (late_mark(), seen.audible_before_late) {
+        (None, _) => String::new(),
+        (Some(_), None) => {
+            return Err(format!(
+                "the call ended before the last stretch of its {} s hold",
+                hold().as_secs()
+            ));
+        }
+        (Some(mark), Some(before)) => {
+            let since = heard.audible.saturating_sub(before);
+            let stretch = hold().saturating_sub(mark).as_secs();
+            if since < AUDIBLE_FRAMES {
+                return Err(format!(
+                    "the tone stopped coming back: {since} audible frame(s) in the last \
+                     {stretch} s of the hold, {before} before it ({} sent, {} back, {} refused)",
+                    heard.sent, heard.received, heard.refused
+                ));
+            }
+            format!(
+                "; held {} s, {since} audible in its last {stretch} s",
+                hold().as_secs()
+            )
+        }
+    };
     Ok(format!(
         "   (path {local} -> {remote}, chosen {} ms after the offer and {} ms after the \
-         answer; {} sent, {} back, {} audible)",
+         answer; {} sent, {} back, {} audible{late})",
         after.as_millis(),
         after.saturating_sub(confirmed).as_millis(),
         heard.sent,

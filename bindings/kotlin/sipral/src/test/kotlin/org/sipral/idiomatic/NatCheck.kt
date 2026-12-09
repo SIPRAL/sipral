@@ -429,6 +429,26 @@ private fun turnRelayIsAllocatedAndOffered(host: String): String {
     }
 }
 
+private fun aNewTurnCredentialIsTaken(host: String): String {
+    FakeStunServer(host).use { stun ->
+        SipralClient.open(
+            audio = SipralAudioMode.Application,
+            bindHost = host,
+            stunServer = stun.address,
+            turn = SipralTurnServer(stun.address, "1765000000:alice", "first"),
+        ).use { client ->
+            client.setTurnCredentials("1765086400:alice", "next")
+            val empty = assertFailsWith<SipralException> { client.setTurnCredentials("1765086400:alice", "") }
+            assertEquals(SipralStatus.INVALID_ARGUMENT, empty.status)
+        }
+        SipralClient.open(audio = SipralAudioMode.Application, bindHost = host).use { client ->
+            val none = assertFailsWith<SipralException> { client.setTurnCredentials("1765086400:alice", "next") }
+            assertEquals(SipralStatus.WRONG_STATE, none.status)
+        }
+    }
+    return "a new TURN credential taken, an empty one refused, and none without a TURN server"
+}
+
 private suspend fun iceBehindStunCarriesAudio(host: String): String {
     FakeStunServer(host, publicHost = host).use { stun ->
         stun.open = true
@@ -993,6 +1013,7 @@ internal suspend fun natChecks(): String {
         aListNamedLaterMapsTheSignallingAndTheCalls(host),
         registrarFlowIsKeptOpenBehindTheNat(host),
         turnRelayIsAllocatedAndOffered(host),
+        aNewTurnCredentialIsTaken(host),
         iceBehindStunCarriesAudio(host),
         iceCallSaysWhichPathsItTriedAndRestarts(host),
         twoWebRtcLinesCallEachOtherKeyedByAHandshake(host),

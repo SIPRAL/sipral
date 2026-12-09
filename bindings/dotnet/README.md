@@ -315,7 +315,11 @@ state, the server, the one before it) says when the server in use changed or
 every one failed (`docs/06-nat.md`, "More than one server").
 `stack.SetStunServers(new[] { ... })` replaces the list on a running stack,
 and turns STUN on for one created without it; an empty list turns it off
-again.
+again. `stack.SetTurnCredentials(username, password)` hands in the next TURN
+credential, for every relay allocated after it: a time-limited one from a
+TURN REST service is refused for a new relay once it has expired, while
+relays already made keep theirs (`docs/06-nat.md`, "Credentials that
+expire").
 
 Behind a NAT, every account `stunServer` showed to be behind one keeps its
 registrar's flow open: a double CRLF, alone in a datagram, every 20 to 25

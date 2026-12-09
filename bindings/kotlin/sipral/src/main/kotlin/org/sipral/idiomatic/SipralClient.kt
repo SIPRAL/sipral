@@ -976,6 +976,19 @@ class SipralClient private constructor(
     }
 
     /**
+     * Allocate every relay from now on with this TURN credential
+     * (`sipral_stack_turn_credentials`, ABI 1.16): the next one from a TURN
+     * REST service, handed in before the old one expires, since the server
+     * refuses a new allocation under an expired one. Relays already made, and
+     * the calls holding them, keep the credential they were made with (RFC
+     * 8656 §5). Throws `SipralStatus.WRONG_STATE` without a TURN server and
+     * `SipralStatus.INVALID_ARGUMENT` for an empty user name or password.
+     */
+    fun setTurnCredentials(username: String, password: String) {
+        retryBusy { Sipral.stackTurnCredentials(handle, username, password) }
+    }
+
+    /**
      * `sipral_stack_network_test`: test the network without placing a call;
      * returns the test's number, and the result arrives as
      * `SIPRAL_EVENT_KIND_NETWORK_TEST` ([networkTestOf]). [account]'s server

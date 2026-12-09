@@ -342,7 +342,11 @@ event_kinds! {
         /// The network changed and this call's media address is gone. Raised
         /// per call by `sipral_stack_network_changed` on
         /// `SIPRAL_RECOVERY_REBUILD`: after `sipral_account_rebind`, pass a new
-        /// socket address to `sipral_call_media_readdress`.
+        /// socket address to `sipral_call_media_readdress`. Raised too, since
+        /// ABI 1.16, for each call on an account whose signalling mapping a
+        /// STUN refresh found moved from one public address to another (the
+        /// NAT gave the socket another port): name a new media socket with
+        /// `sipral_stack_nat_map` and pass it with its public address.
         45 = CallAddressWanted, c"call address wanted";
         /// The STUN server in use changed, or all failed
         /// (`payload.stun_server`). A server fails after 5.5 s and is skipped

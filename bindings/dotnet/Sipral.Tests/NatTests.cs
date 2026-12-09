@@ -508,6 +508,22 @@ public sealed class NatTests
     }
 
     [Fact]
+    public void ANewTurnCredentialIsTakenAndAnEmptyOneRefused()
+    {
+        using var server = new FakeStunServer("203.0.113.8", 40001);
+        using var relaying = new SipralStack(
+            audio: SipralAudio.Application, nat: SipralNat.Stun, stunServer: server.Address,
+            turnServer: server.Address, turnUsername: "1765000000:alice", turnPassword: "first");
+        relaying.SetTurnCredentials("1765086400:alice", "next");
+        var empty = Assert.Throws<SipralException>(() => relaying.SetTurnCredentials("1765086400:alice", ""));
+        Assert.Equal(SipralStatus.InvalidArgument, empty.Status);
+
+        using var plain = new SipralStack(audio: SipralAudio.Application);
+        var none = Assert.Throws<SipralException>(() => plain.SetTurnCredentials("1765086400:alice", "next"));
+        Assert.Equal(SipralStatus.WrongState, none.Status);
+    }
+
+    [Fact]
     public async Task AllocateRequestLeavesForTheConfiguredServer()
     {
         using var server = new FakeStunServer("203.0.113.8", 40001);

@@ -13129,6 +13129,90 @@ fn a_hold_after_the_mapping_moved_carries_the_new_contact_and_keeps_the_public_m
     assert!(held.contains("m=audio 41002 "), "{held}");
 }
 
+/// The calls the caller was asked to move since its events were last cleared.
+#[cfg(feature = "stun")]
+fn addresses_wanted(pair: &Pair) -> Vec<CallHandle> {
+    pair.caller
+        .heard
+        .iter()
+        .filter_map(|event| match event {
+            Event::Signalling(UaEvent::CallAddressWanted { call }) => Some(*call),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The NAT in front of a call moves its signalling mapping to another port:
+/// the far end still sends its requests to the old `Contact` and its audio to
+/// the old mapping, so the call is named for a new address as after a network
+/// change, and the re-offer on a new socket carries the new `Contact` and the
+/// new socket's public address. Going back to the socket's own address, which
+/// is the application giving up STUN rather than a NAT moving, names none.
+#[cfg(feature = "stun")]
+#[test]
+fn a_call_whose_nat_moved_its_mapping_is_asked_for_a_new_address() {
+    let catalog = CodecCatalog::with_order(&["PCMU"]).expect("an order");
+    let mut pair = Pair::new(catalog.clone());
+    let (call, _) = place_from_behind_the_nat(&mut pair, catalog);
+    pair.caller.heard.clear();
+
+    let moved: SocketAddr = "203.0.113.7:52000".parse().expect("an address");
+    assert_eq!(
+        pair.caller
+            .agent
+            .readdress(UDP, behind_the_nat(caller_sip()), moved, pair.now),
+        1,
+        "the account moves"
+    );
+    pair.caller.drain(pair.now, false);
+    assert_eq!(
+        addresses_wanted(&pair),
+        vec![call],
+        "the call is named, once"
+    );
+    let _ = pair.caller.outbound();
+
+    let public: SocketAddr = "203.0.113.7:52002".parse().expect("an address");
+    pair.caller
+        .engine
+        .readdress(
+            &mut pair.caller.agent,
+            call,
+            moved_media(),
+            Some(public),
+            pair.now,
+        )
+        .expect("the re-offer goes");
+    let reinvite = pair.caller.outbound();
+    assert_eq!(
+        contact_of_request(&reinvite, "INVITE").as_deref(),
+        Some("<sip:alice@203.0.113.7:52000>"),
+        "the re-offer is the target refresh"
+    );
+    let offer = parse(&wire_message_body(
+        reinvite
+            .iter()
+            .find(|datagram| datagram.starts_with(b"INVITE "))
+            .expect("a re-INVITE"),
+    ))
+    .expect("an offer that reads")
+    .to_string();
+    assert!(offer.contains("c=IN IP4 203.0.113.7\r\n"), "{offer}");
+    assert!(offer.contains("m=audio 52002 "), "{offer}");
+
+    pair.caller.heard.clear();
+    let _ = pair
+        .caller
+        .agent
+        .readdress(UDP, moved, caller_sip(), pair.now);
+    pair.caller.drain(pair.now, false);
+    assert_eq!(
+        addresses_wanted(&pair),
+        Vec::new(),
+        "back on its own address, the socket was not moved by a NAT"
+    );
+}
+
 #[cfg(all(feature = "stun", feature = "ice"))]
 #[test]
 fn a_public_address_is_the_reflexive_candidate_and_the_default_one() {

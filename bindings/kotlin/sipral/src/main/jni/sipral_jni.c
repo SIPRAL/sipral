@@ -4531,6 +4531,25 @@ Java_org_sipral_SipralNative_sipral_1stack_1turn_1closed(JNIEnv *env, jobject se
     return (jint)status;
 }
 
+JNIEXPORT jint JNICALL
+Java_org_sipral_SipralNative_sipral_1stack_1turn_1credentials(JNIEnv *env, jobject self, jlong stack, jbyteArray username, jbyteArray password)
+{
+    (void)env;
+    (void)self;
+    jbyte *username_data = username ? (*env)->GetByteArrayElements(env, username, NULL) : NULL;
+    jsize username_size = username ? (*env)->GetArrayLength(env, username) : 0;
+    jbyte *password_data = password ? (*env)->GetByteArrayElements(env, password, NULL) : NULL;
+    jsize password_size = password ? (*env)->GetArrayLength(env, password) : 0;
+    sipral_status_t status = sipral_stack_turn_credentials((sipral_handle_t)stack, (const char *)username_data, (size_t)username_size, (const char *)password_data, (size_t)password_size);
+    if (username) {
+        (*env)->ReleaseByteArrayElements(env, username, username_data, JNI_ABORT);
+    }
+    if (password) {
+        (*env)->ReleaseByteArrayElements(env, password, password_data, JNI_ABORT);
+    }
+    return (jint)status;
+}
+
 JNIEXPORT jstring JNICALL
 Java_org_sipral_SipralNative_sipral_1event_1kind_1name(JNIEnv *env, jobject self, jlong kind)
 {

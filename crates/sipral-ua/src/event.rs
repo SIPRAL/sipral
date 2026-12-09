@@ -812,8 +812,11 @@ pub enum UaEvent {
         /// How long until the next lookup.
         retry_in: Duration,
     },
-    /// The network changed ([`Recovery::Rebuild`](crate::Recovery::Rebuild))
-    /// and the far end still sends this call's audio to the old address.
+    /// The network changed ([`Recovery::Rebuild`](crate::Recovery::Rebuild)),
+    /// or the NAT in front of this end moved the signalling socket's mapping
+    /// ([`UserAgent::readdress`](crate::UserAgent::readdress) from one
+    /// public address to another), and the far end still sends this call's
+    /// audio and requests to the old address.
     ///
     /// One per call that can still take a new offer (up, or early with
     /// UPDATE). The application binds a socket on the new network and

@@ -490,20 +490,27 @@ impl UserAgent {
         let recovery = Recovery::choose(from, to);
         self.recover(recovery, now);
         if recovery == Recovery::Rebuild {
-            self.want_call_addresses();
+            self.want_call_addresses(None);
         }
         recovery
     }
 
     /// A [`UaEvent::CallAddressWanted`] for every call that can be offered a
-    /// new description, in handle order.
+    /// new description, in handle order; with `only`, for the calls of those
+    /// accounts alone.
     ///
-    /// Only on a change of address or interface: otherwise the media sockets
-    /// still work.
-    fn want_call_addresses(&mut self) {
+    /// Only on a change of address or interface, or a NAT that moved the
+    /// signalling socket's mapping: otherwise the media sockets still work.
+    fn want_call_addresses(&mut self, only: Option<&[AccountId]>) {
         let mut moving: Vec<CallHandle> = self
             .calls
             .iter()
+            .filter(|(_, held)| {
+                only.is_none_or(|accounts| {
+                    held.account
+                        .is_some_and(|account| accounts.contains(&account))
+                })
+            })
             .filter(|(_, held)| {
                 held.dialog.is_some()
                     && match held.state {
@@ -619,8 +626,17 @@ impl UserAgent {
     /// with [`RegistrationFailure::Unreachable`](crate::RegistrationFailure::Unreachable)
     /// and a retry on the back-off.
     ///
-    /// Calls already up switch `Contact` at their next target refresh
-    /// (RFC 3261 §12.2); none is sent just for this.
+    /// When `from` and `to` are both other than the socket's own address, the
+    /// NAT itself moved the mapping: the far end of a call on a moved account
+    /// still sends its requests to the old `Contact` (RFC 3261 §12.2.1.2) and,
+    /// since a NAT that lost one mapping has most likely lost the media
+    /// socket's as well, its audio to the old one. Each such call that
+    /// can take a new offer gets [`UaEvent::CallAddressWanted`], as after a
+    /// network change: the application binds a new media socket, asks STUN
+    /// where it appears from, and re-offers on it, which carries the new
+    /// `Contact` as the target refresh. On the first answer, and on going
+    /// back to the socket's own address, calls switch `Contact` at their next
+    /// target refresh instead.
     ///
     /// Returns how many accounts were rewritten.
     pub fn readdress(
@@ -646,13 +662,20 @@ impl UserAgent {
         let count = moved.len();
         // seen at an address other than the bound one: behind a NAT, so the
         // flow needs keep-alives (`crate::keepalive`)
-        let behind = self
+        let bound = self
             .endpoint
             .bound_transport(transport)
-            .is_some_and(|(_, local)| local != to);
+            .map(|(_, local)| local);
+        let behind = bound.is_some_and(|local| local != to);
         for (id, ..) in &moved {
             self.note_nat(*id, behind);
         }
+        // the NAT moved the mapping under the calls of these accounts
+        let renat: Vec<AccountId> = if bound.is_some_and(|local| local != from && local != to) {
+            moved.iter().map(|(id, ..)| *id).collect()
+        } else {
+            Vec::new()
+        };
         for (id, old, new) in moved {
             let Some(reg) = self.registrations.get_mut(&id) else {
                 continue;
@@ -668,6 +691,9 @@ impl UserAgent {
             if self.send_register(id, false, now).is_err() {
                 self.retry_later(id, None, None, None, now);
             }
+        }
+        if !renat.is_empty() {
+            self.want_call_addresses(Some(&renat));
         }
         self.drain(now);
         count

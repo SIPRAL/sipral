@@ -984,7 +984,11 @@ abstract final class SipralEventKind {
   /// The network changed and this call's media address is gone. Raised
   /// per call by `sipral_stack_network_changed` on
   /// `SIPRAL_RECOVERY_REBUILD`: after `sipral_account_rebind`, pass a new
-  /// socket address to `sipral_call_media_readdress`.
+  /// socket address to `sipral_call_media_readdress`. Raised too, since
+  /// ABI 1.16, for each call on an account whose signalling mapping a
+  /// STUN refresh found moved from one public address to another (the
+  /// NAT gave the socket another port): name a new media socket with
+  /// `sipral_stack_nat_map` and pass it with its public address.
   static const int callAddressWanted = 45;
 
   /// The STUN server in use changed, or all failed
@@ -7096,7 +7100,7 @@ final class Sipral {
 
   /// The ABI's minor version, raised by anything the header gains. Rules:
   /// Versioning section of `docs/08-ffi.md`.
-  static const int abiVersionMinor = 15;
+  static const int abiVersionMinor = 16;
 
   /// The ABI's patch version, raised by a fix that changes no declaration.
   static const int abiVersionPatch = 0;
@@ -9298,6 +9302,33 @@ final class Sipral {
   late final int Function(int stack, ffi.Pointer<ffi.Char> local, int localLen, int nowMs) stackTurnClosed = library.lookupFunction<
       ffi.Int32 Function(SipralHandle stack, ffi.Pointer<ffi.Char> local, ffi.Size localLen, ffi.Uint64 nowMs),
       int Function(int stack, ffi.Pointer<ffi.Char> local, int localLen, int nowMs)>('sipral_stack_turn_closed');
+
+  /// Replace the TURN credential, for every relay allocated from now on.
+  ///
+  /// For a credential that expires, such as the time-limited ones a TURN REST service hands out
+  /// (coturn's `use-auth-secret`, whose user name carries the expiry): once it has expired the
+  /// server answers a new Allocate with 401, and the socket's `SIPRAL_EVENT_KIND_NAT_RELAY`
+  /// says so. Hand in the next credential before then; the next `sipral_stack_nat_map` is
+  /// allocated with it.
+  ///
+  /// Relays already asked for, waiting for their call, or held by a call keep the credential
+  /// they were made with, through every Refresh, CreatePermission and ChannelBind: RFC 8656 §5
+  /// requires every request on an allocation to carry the user name that created it, and a
+  /// server answers another with 441. The server keeps honouring an allocation past its
+  /// credential's expiry for as long as it is refreshed, which is what coturn does, so a call
+  /// keeps its relay to the end.
+  ///
+  /// `password` is UTF-8 and need not end in a zero; it is copied and wiped from the stack's
+  /// memory when replaced or destroyed. `SIPRAL_STATUS_INVALID_ARGUMENT` for an empty
+  /// `username` or `password`; `SIPRAL_STATUS_WRONG_STATE` for a stack created without a
+  /// `turn_server`; `SIPRAL_STATUS_NOT_SUPPORTED` without `SIPRAL_FEATURE_ICE`.
+  ///
+  /// Safety
+  ///
+  /// `username` must be readable for `username_len` bytes and `password` for `password_len`.
+  late final int Function(int stack, ffi.Pointer<ffi.Char> username, int usernameLen, ffi.Pointer<ffi.Char> password, int passwordLen) stackTurnCredentials = library.lookupFunction<
+      ffi.Int32 Function(SipralHandle stack, ffi.Pointer<ffi.Char> username, ffi.Size usernameLen, ffi.Pointer<ffi.Char> password, ffi.Size passwordLen),
+      int Function(int stack, ffi.Pointer<ffi.Char> username, int usernameLen, ffi.Pointer<ffi.Char> password, int passwordLen)>('sipral_stack_turn_credentials');
 
   /// The short name of an event kind, as a static NUL-terminated
   /// string, or null for a number this build has no kind for

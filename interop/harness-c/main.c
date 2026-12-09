@@ -148,6 +148,20 @@
 #define ICE_DWELL_MS 3000u
 #define ICE_AUDIBLE 10u
 
+/* A whole number of milliseconds from the environment variable `name`, or
+ * `fallback` when it is unset or not a number. */
+static unsigned env_ms(const char *name, unsigned fallback)
+{
+    const char *text = getenv(name);
+    char *stop = NULL;
+    unsigned long value;
+    if (text == NULL || text[0] == '\0') {
+        return fallback;
+    }
+    value = strtoul(text, &stop, 10);
+    return stop != NULL && *stop == '\0' && value <= 0xffffffffUL ? (unsigned)value : fallback;
+}
+
 /* The digit this harness presses, and how long it holds it. */
 #define TEST_DIGIT "5"
 #define DIGIT_MS 200u
@@ -419,6 +433,8 @@ struct seen {
     int media_mapped;
     uint32_t media_mapping;
     char media_public[SIPRAL_ADDRESS_BYTES];
+    /* `FLOW_NAT_LOSE`: the stack asked for a new address for the call */
+    int address_wanted;
     /* SIPRAL_STUN_FALLBACKS: the server in use moved, as the last
      * `SIPRAL_EVENT_KIND_STUN_SERVER` said, from `stun_before` to
      * `stun_now`; `stun_all_failed` when one said every server had */
@@ -579,6 +595,9 @@ static void on_event(const sipral_event_t *event, void *user_data)
             keep(seen->verified_orig, sizeof seen->verified_orig,
                  event->payload.verification.orig, event->payload.verification.orig_len);
         }
+        break;
+    case SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED:
+        seen->address_wanted = 1;
         break;
     case SIPRAL_EVENT_KIND_CALL_CONFIRMED:
         seen->confirmed = 1;
@@ -2124,6 +2143,11 @@ enum flow {
      * SIPRAL_FLOWS names it, with a STUN server: scripts/lab.sh's own
      * `natmove` step, which calls the account once the move is done. */
     FLOW_NAT_MOVE,
+    /* 8.12.28: registered behind the NAT, and the NAT forgetting the mapping
+     * or moving it to another port, between calls and in one. Run only when
+     * SIPRAL_FLOWS names it, with a STUN server: scripts/lab.sh's own
+     * `nat-lose` step, which does to the NAT what the flow asks for. */
+    FLOW_NAT_LOSE,
     FLOW_COUNT
 };
 
@@ -2206,6 +2230,8 @@ static const char *flow_name(enum flow which)
         return "a server under two realms, one unnamed, declined";
     case FLOW_NAT_MOVE:
         return "moved behind a NAT, at a registrar that rewrites Contacts";
+    case FLOW_NAT_LOSE:
+        return "behind a NAT that forgets or moves the mapping";
     case FLOW_COUNT:
     default:
         return "?";
@@ -2269,6 +2295,8 @@ static const char *flow_key(enum flow which)
         return "realmunnamed";
     case FLOW_NAT_MOVE:
         return "natmove";
+    case FLOW_NAT_LOSE:
+        return "natlose";
     case FLOW_COUNT:
     default:
         return "?";
@@ -2535,6 +2563,14 @@ static int runs_against(enum flow which, const char *server, int for_baresip)
         const char *wanted = getenv("SIPRAL_FLOWS");
         const char *stun = getenv("SIPRAL_STUN_SERVER");
         return wanted != NULL && selected(wanted, "natmove") && stun != NULL
+               && stun[0] != '\0';
+    }
+    case FLOW_NAT_LOSE: {
+        /* the same, for scripts/lab.sh's own `nat-lose` step, which is what
+         * does anything to the NAT */
+        const char *wanted = getenv("SIPRAL_FLOWS");
+        const char *stun = getenv("SIPRAL_STUN_SERVER");
+        return wanted != NULL && selected(wanted, "natlose") && stun != NULL
                && stun[0] != '\0';
     }
     case FLOW_ACCOUNT_SDES:
@@ -3087,39 +3123,10 @@ static void contact_of(const char *message, char *out, size_t room)
 #define CALLED_PATIENCE_MS 30000u
 #define CALLED_ENDS_MS 20000u
 
-/* Called from behind a NAT, with the stack asking a STUN server where each of
- * its sockets appears from, and answering the way a phone's own layer does:
- * the media socket named with `sipral_stack_nat_map` when the call rings, and
- * the call answered on it with `sipral_call_answer_media`.
- *
- * `flow_nat` above proves the half a phone starts; this is the half the
- * network starts, and every step of it goes to an address this end wrote. The
- * INVITE arrives at the `Contact` the registrar holds, which has to be the
- * one STUN reported. The 2xx's own `Contact` is where Asterisk sends its ACK
- * and, eight seconds on, its BYE (RFC 3261 §12.1.2: Asterisk, as UAC, sets
- * its remote target from the `Contact` of the response that made the
- * dialog), so it has to name the
- * public address too -- the address the INVITE arrived on is on a network
- * Asterisk has no route to. The answer's `c=`/`m=` is where Asterisk sends
- * the echo, and `rtp_symmetric` is off in interop/asterisk, so an echo that
- * comes back at all found that address. The call is confirmed only by the
- * ACK, and it ends only by the BYE: both are checked, not assumed.
- *
- * scripts/lab.sh calls the URI printed on the `waiting` line, which is the
- * binding this run registered, rather than the account as a whole: the
- * account holds ten bindings, and an earlier run's that was never given back
- * would otherwise take the call.
- */
-static int flow_nat_incoming(struct endpoint *end)
+/* Registered behind the NAT at the address the STUN server reported for the
+ * signalling socket, with that address checked to be a translation. */
+static int registered_behind_nat(struct endpoint *end)
 {
-    char binding[SIPRAL_ADDRESS_BYTES + 2];
-    char contact[192];
-    const char *user_at;
-    const char *user_end;
-    const char *patience = getenv("SIPRAL_CALLED_PATIENCE_MS");
-    unsigned called_patience = patience != NULL ? (unsigned)strtoul(patience, NULL, 10)
-                                                : CALLED_PATIENCE_MS;
-    int stray = 0;
     sipral_status_t status;
 
     /* nothing is held back here: the REGISTER that takes a private binding
@@ -3143,6 +3150,21 @@ static int flow_nat_incoming(struct endpoint *end)
         return -1;
     }
     printf("  nat   signalling %s appears as %s\n", end->sip_address, end->seen.sip_public);
+    return 0;
+}
+
+/* Say which binding to call, and answer the call that arrives there within
+ * `called_patience` milliseconds, as `flow_nat_incoming` above says: the 2xx
+ * naming the public address, the ACK and the far end's BYE reaching it, and
+ * the echo coming back to the answer's `c=`. */
+static int answer_behind_nat(struct endpoint *end, unsigned called_patience)
+{
+    char binding[SIPRAL_ADDRESS_BYTES + 2];
+    char contact[192];
+    const char *user_at;
+    const char *user_end;
+    int stray = 0;
+    sipral_status_t status;
 
     /* the account's user part, off its own address of record */
     user_at = strchr(end->aor, ':');
@@ -3225,6 +3247,377 @@ static int flow_nat_incoming(struct endpoint *end)
     return stray ? -1 : 0;
 }
 
+/* Called from behind a NAT, with the stack asking a STUN server where each of
+ * its sockets appears from, and answering the way a phone's own layer does:
+ * the media socket named with `sipral_stack_nat_map` when the call rings, and
+ * the call answered on it with `sipral_call_answer_media`.
+ *
+ * `flow_nat` above proves the half a phone starts; this is the half the
+ * network starts, and every step of it goes to an address this end wrote. The
+ * INVITE arrives at the `Contact` the registrar holds, which has to be the
+ * one STUN reported. The 2xx's own `Contact` is where Asterisk sends its ACK
+ * and, eight seconds on, its BYE (RFC 3261 §12.1.2: Asterisk, as UAC, sets
+ * its remote target from the `Contact` of the response that made the
+ * dialog), so it has to name the
+ * public address too -- the address the INVITE arrived on is on a network
+ * Asterisk has no route to. The answer's `c=`/`m=` is where Asterisk sends
+ * the echo, and `rtp_symmetric` is off in interop/asterisk, so an echo that
+ * comes back at all found that address. The call is confirmed only by the
+ * ACK, and it ends only by the BYE: both are checked, not assumed.
+ *
+ * scripts/lab.sh calls the URI printed on the `waiting` line, which is the
+ * binding this run registered, rather than the account as a whole: the
+ * account holds ten bindings, and an earlier run's that was never given back
+ * would otherwise take the call.
+ */
+static int flow_nat_incoming(struct endpoint *end)
+{
+    if (registered_behind_nat(end) != 0) {
+        return -1;
+    }
+    return answer_behind_nat(end, env_ms("SIPRAL_CALLED_PATIENCE_MS", CALLED_PATIENCE_MS));
+}
+
+/* `FLOW_NAT_LOSE`: how long the stack is given, once the NAT has forgotten
+ * its mapping, before anybody calls -- longer than the registrar keep-alive's
+ * 25 s, the one thing that opens the NAT towards Asterisk again -- and how
+ * long, once the NAT has moved the signalling socket, until the stack has
+ * seen the move and registered at the new address: the STUN refresh's 25 s,
+ * its answer, and the REGISTERs that follow. */
+#define NAT_LOSE_SETTLE_MS 35000u
+#define NAT_LOSE_MOVE_PATIENCE_MS 60000u
+
+/* How long the echo is listened to after each thing the NAT does to a call,
+ * and how many frames of it have to come back in that time. */
+#define NAT_LOSE_HEARD_MS 10000u
+#define NAT_LOSE_AUDIBLE 25u
+
+/* The file scripts/lab.sh creates in this container once it has done to the
+ * NAT what `nat_lose_told` asked for. */
+static char nat_lose_file[64];
+
+static int nat_lose_done(const struct endpoint *end)
+{
+    (void)end;
+    return access(nat_lose_file, F_OK) == 0;
+}
+
+/* Say that this end is ready for the NAT to `what` -- forget, remap, or for
+ * the far end to hang up -- and wait for scripts/lab.sh to say it has, the
+ * stack running all the while. */
+static int nat_lose_told(struct endpoint *end, const char *what)
+{
+    (void)snprintf(nat_lose_file, sizeof nat_lose_file, "/tmp/sipral-nat-%s", what);
+    printf("  lose  ready: %s\n", what);
+    (void)fflush(stdout);
+    if (!wait_until(end, nat_lose_done, 60000u)) {
+        (void)snprintf(trouble, sizeof trouble, "nobody did %s to the NAT", what);
+        return -1;
+    }
+    return 0;
+}
+
+/* The signalling socket's mapping is no longer `nat_lose_before`, and the
+ * registrar holds the binding at the one it is now. */
+static char nat_lose_before[SIPRAL_ADDRESS_BYTES];
+
+static int moved_and_registered(const struct endpoint *end)
+{
+    return end->seen.sip_mapped && strcmp(end->seen.sip_public, nat_lose_before) != 0
+           && registered_at_public(end);
+}
+
+/* The NAT moved the signalling socket to another public port: wait for the
+ * stack to see it and register there, and check the registrar let the old
+ * binding go. */
+static int nat_lose_moved(struct endpoint *end)
+{
+    char binding[SIPRAL_ADDRESS_BYTES + 2];
+    uint64_t from = now_ms();
+
+    keep(nat_lose_before, sizeof nat_lose_before, end->seen.sip_public,
+         strlen(end->seen.sip_public));
+    if (nat_lose_told(end, "remap") != 0) {
+        return -1;
+    }
+    if (!wait_until(end, moved_and_registered, NAT_LOSE_MOVE_PATIENCE_MS)
+        || end->seen.registration != SIPRAL_REGISTRATION_STATE_REGISTERED) {
+        (void)snprintf(trouble, sizeof trouble,
+                       "the NAT moved the signalling socket and the stack never registered at "
+                       "the new address (still %s)",
+                       end->seen.sip_public);
+        printf("%s\n", end->seen.registered_with);
+        return -1;
+    }
+    printf("  lose  the NAT moved the signalling socket from %s to %s; registered there %u s "
+           "later\n",
+           nat_lose_before, end->seen.sip_public, (unsigned)((now_ms() - from) / 1000u));
+    (void)snprintf(binding, sizeof binding, "@%s>", nat_lose_before);
+    if (strstr(end->seen.registered_with, binding) != NULL) {
+        wrong_text("the registrar still holds the binding at the address the NAT gave up");
+        printf("%s\n", end->seen.registered_with);
+        return -1;
+    }
+    return 0;
+}
+
+/* How much of the echo comes back in the next `millis`. */
+static unsigned heard_in(struct endpoint *end, unsigned millis)
+{
+    unsigned before = end->audible;
+    dwell(end, millis);
+    return end->audible - before;
+}
+
+static int address_wanted(const struct endpoint *end)
+{
+    return end->seen.address_wanted || end->seen.ended;
+}
+
+/* What an application does with `SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED`: a
+ * new media socket bound, the STUN server asked where it appears from while
+ * the call goes on on the old one, and the call re-offered there with
+ * `sipral_call_media_readdress`, whose re-INVITE carries the account's new
+ * `Contact`. The old socket is closed once the re-offer has gone. */
+static int move_media(struct endpoint *end)
+{
+    static uint8_t buffer[DATAGRAM];
+    static char destination[SIPRAL_ADDRESS_BYTES];
+    static char source[SIPRAL_ADDRESS_BYTES];
+    struct sockaddr_in local;
+    char host[INET_ADDRSTRLEN];
+    char moved[SIPRAL_ADDRESS_BYTES];
+    uint64_t deadline = now_ms() + FLOW_PATIENCE_MS;
+    sipral_status_t status;
+    int fd;
+
+    if (split_address(end->rtp_address, host, sizeof host) == NULL
+        || (fd = bind_udp(&local)) < 0) {
+        wrong_text("cannot bind a socket to move the call's media to");
+        return -1;
+    }
+    (void)snprintf(moved, sizeof moved, "%s:%u", host, (unsigned)ntohs(local.sin_port));
+    end->seen.media_mapped = 0;
+    status = sipral_stack_nat_map(end->stack, moved, strlen(moved), now_ms());
+    if (status != SIPRAL_STATUS_OK) {
+        (void)close(fd);
+        wrong("sipral_stack_nat_map", status);
+        return -1;
+    }
+    while (!end->seen.media_mapped && now_ms() < deadline) {
+        pump(end, now_ms());
+        for (;;) {
+            sipral_transmit_t request;
+            memset(&request, 0, sizeof request);
+            request.size = sizeof request;
+            request.data = buffer;
+            request.capacity = sizeof buffer;
+            request.destination = destination;
+            request.destination_capacity = sizeof destination;
+            request.source = source;
+            request.source_capacity = sizeof source;
+            if (sipral_stack_poll_stun(end->stack, &request) != SIPRAL_STATUS_OK
+                || request.len == 0) {
+                break;
+            }
+            if (strcmp(source, moved) == 0) {
+                struct sockaddr_in to;
+                if (address_of(destination, &to) == 0) {
+                    (void)sendto(fd, buffer, request.len, 0, (const struct sockaddr *)&to,
+                                 sizeof to);
+                }
+            }
+        }
+        for (;;) {
+            struct sockaddr_in from;
+            socklen_t length = sizeof from;
+            char from_text[SIPRAL_ADDRESS_BYTES];
+            ssize_t got = recvfrom(fd, buffer, sizeof buffer, 0, (struct sockaddr *)&from,
+                                   &length);
+            if (got <= 0) {
+                break;
+            }
+            if (address_text(&from, from_text, sizeof from_text) == 0) {
+                (void)sipral_stack_receive_stun(end->stack, buffer, (size_t)got, from_text,
+                                                strlen(from_text), moved, strlen(moved),
+                                                now_ms());
+            }
+        }
+        sleep_ms(5);
+    }
+    if (!end->seen.media_mapped || end->seen.media_mapping != SIPRAL_NAT_MAPPING_LEARNED) {
+        (void)close(fd);
+        wrong_text("the STUN server never said where the call's new media socket is");
+        return -1;
+    }
+    end->changes_before = end->seen.session_changes;
+    status = sipral_call_media_readdress(end->stack, end->call, moved, strlen(moved),
+                                         end->seen.media_public,
+                                         strlen(end->seen.media_public), now_ms());
+    if (status != SIPRAL_STATUS_OK) {
+        (void)close(fd);
+        wrong("sipral_call_media_readdress", status);
+        return -1;
+    }
+    (void)close(end->rtp_fd);
+    end->rtp_fd = fd;
+    keep(end->rtp_address, sizeof end->rtp_address, moved, strlen(moved));
+    if (!wait_until(end, change_settled, FLOW_PATIENCE_MS) || end->seen.change_refused
+        || end->seen.ended) {
+        wrong_text("the far end never took the call's new address");
+        return -1;
+    }
+    printf("  lose  the call moved to %s, which appears as %s; the far end took it\n", moved,
+           end->seen.media_public);
+    return 0;
+}
+
+/* 8.12.28: a NAT that forgets this end, or moves it to another port, between
+ * calls and in one. scripts/lab.sh's `nat-lose` step runs this three times,
+ * SIPRAL_NAT_LOSE naming the case, behind interop/nat's NAT, and does to the
+ * NAT what each `ready:` line asks before it creates the file this end waits
+ * for (`nat_lose_told`).
+ *
+ * `forget`: registered at the address STUN reported, the NAT's table is
+ * flushed, so every mapping and every filter entry is gone, and the call
+ * Asterisk places NAT_LOSE_SETTLE_MS later has to arrive. The NAT gives the
+ * socket the same port again when it is next used (interop/nat/route.sh's
+ * fixed SNAT), so what has to reopen the way in is this end's own traffic to
+ * the registrar: the keep-alive RFC 5626 §3.5 describes.
+ *
+ * `remap`: the same, with the NAT now putting the signalling socket at
+ * another port. The STUN refresh has to see the move, the stack has to
+ * register at the new address and take the old binding back, and the call
+ * to the new binding has to arrive.
+ *
+ * `call`: a call to Asterisk's echo, 9008, and the NAT flushed and then moved
+ * during it, both sockets to new ports. The echo has to come back after the
+ * flush as it is. After the move it cannot: Asterisk sends to the call's
+ * `c=`, which the NAT no longer maps, and its requests to the old `Contact`.
+ * So once the STUN refresh has seen the move, the stack has to ask for a new
+ * address for the call (`SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED`), which this
+ * end answers as an application does (`move_media`); then the echo has to
+ * come back on the new socket, and the far end's BYE has to reach this end
+ * at the end of it: Asterisk sends it to the dialog's remote target, the
+ * `Contact` this end last gave it (RFC 3261 §12.2.1.2), which the re-offer
+ * carried.
+ */
+static int flow_nat_lose(struct endpoint *end, const char *server, const char *extension)
+{
+    const char *which = getenv("SIPRAL_NAT_LOSE");
+    unsigned heard;
+    sipral_status_t status;
+
+    if (which == NULL) {
+        wrong_text("SIPRAL_NAT_LOSE names no case: forget, remap or call");
+        return -1;
+    }
+    if (registered_behind_nat(end) != 0) {
+        return -1;
+    }
+    if (strcmp(which, "forget") == 0) {
+        if (nat_lose_told(end, "forget") != 0) {
+            return -1;
+        }
+        dwell(end, NAT_LOSE_SETTLE_MS);
+        if (end->seen.registration != SIPRAL_REGISTRATION_STATE_REGISTERED) {
+            wrong_text("no longer registered after the NAT forgot the mapping");
+            return -1;
+        }
+        printf("  lose  the NAT forgot every mapping %u s ago\n", NAT_LOSE_SETTLE_MS / 1000u);
+        return answer_behind_nat(end, CALLED_PATIENCE_MS);
+    }
+    if (strcmp(which, "remap") == 0) {
+        if (nat_lose_moved(end) != 0) {
+            return -1;
+        }
+        return answer_behind_nat(end, CALLED_PATIENCE_MS);
+    }
+    if (strcmp(which, "call") != 0) {
+        wrong_text("SIPRAL_NAT_LOSE is none of forget, remap or call");
+        return -1;
+    }
+
+    status = sipral_stack_nat_map(end->stack, end->rtp_address, strlen(end->rtp_address),
+                                  now_ms());
+    if (status != SIPRAL_STATUS_OK) {
+        wrong("sipral_stack_nat_map", status);
+        return -1;
+    }
+    end->mapping_media = 1;
+    if (!wait_until(end, media_mapped, FLOW_PATIENCE_MS)
+        || end->seen.media_mapping != SIPRAL_NAT_MAPPING_LEARNED) {
+        wrong_text("the STUN server never said where the RTP socket is");
+        return -1;
+    }
+    printf("  nat   media %s appears as %s\n", end->rtp_address, end->seen.media_public);
+    if (place(end, server, extension, 0u, &end->call) != 0) {
+        return -1;
+    }
+    if (!wait_until(end, answered, FLOW_PATIENCE_MS) || end->seen.ended) {
+        wrong_text("the call to the echo was never answered");
+        return -1;
+    }
+    if (open_media(end, end->call) != 0) {
+        return -1;
+    }
+    heard = heard_in(end, NAT_LOSE_HEARD_MS);
+    printf("  lose  in the call: %u frame(s) of the echo before anything happened\n", heard);
+    if (heard < NAT_LOSE_AUDIBLE) {
+        wrong_text("the echo never came back, before the NAT did anything");
+        return -1;
+    }
+
+    if (nat_lose_told(end, "forget") != 0) {
+        return -1;
+    }
+    heard = heard_in(end, NAT_LOSE_HEARD_MS);
+    printf("  lose  in the call: %u frame(s) of the echo after the NAT forgot the mapping\n",
+           heard);
+    if (heard < NAT_LOSE_AUDIBLE || end->seen.ended) {
+        wrong_text("the echo stopped when the NAT forgot the mapping");
+        return -1;
+    }
+
+    if (nat_lose_moved(end) != 0) {
+        return -1;
+    }
+    /* what comes back with nothing done about the move yet: Asterisk sends
+     * to the call's `c=` and nowhere else (`rtp_symmetric` is off for this
+     * account), which the NAT now holds no mapping for */
+    printf("  lose  in the call: %u frame(s) of the echo after the NAT moved it, before the call "
+           "moved\n",
+           heard_in(end, NAT_LOSE_HEARD_MS / 2u));
+    if (!wait_until(end, address_wanted, 1000u) || end->seen.ended) {
+        wrong_text("the NAT moved the call's mappings and the stack never asked for a new "
+                   "address for it, so the far end goes on sending to the old ones");
+        return -1;
+    }
+    if (move_media(end) != 0) {
+        return -1;
+    }
+    heard = heard_in(end, NAT_LOSE_HEARD_MS);
+    printf("  lose  in the call: %u frame(s) of the echo once the call moved\n", heard);
+    if (heard < NAT_LOSE_AUDIBLE || end->seen.ended) {
+        (void)snprintf(trouble, sizeof trouble,
+                       "the echo stopped when the NAT moved the call to other ports: %u frame(s) "
+                       "in %u s (%u sent, %u back, %u refused in all)",
+                       heard, NAT_LOSE_HEARD_MS / 1000u, end->sent, end->received, end->refused);
+        return -1;
+    }
+
+    if (nat_lose_told(end, "hangup") != 0) {
+        return -1;
+    }
+    if (!wait_until(end, hung_up, CALLED_ENDS_MS)
+        || end->seen.end_reason != SIPRAL_CALL_END_REASON_REMOTE_HANGUP) {
+        wrong_text("the far end's BYE never reached this end at its new address");
+        return -1;
+    }
+    printf("  lose  the far end's BYE reached this end at %s\n", end->seen.sip_public);
+    return 0;
+}
+
 /* Whether two `host:port`s name the same host, whatever their ports. */
 static int same_host(const char *one, const char *other)
 {
@@ -3248,6 +3641,104 @@ static int media_ready(const struct endpoint *end)
     return end->seen.media_mapped && (turn_for_this_flow == NULL || end->seen.relay_seen);
 }
 
+/* A relay asked for on a socket of its own, bound now beside the call's, with
+ * the stack's credential as it stands: the media socket the call spent is
+ * closed, the new one takes its place, and what the TURN server said is in
+ * `end->seen` once this returns 0. The call is over and its media handle is
+ * not read again, so the loop drives the new socket's STUN as it drove the
+ * first one's before the call. */
+static int relay_on_a_new_socket(struct endpoint *end)
+{
+    struct sockaddr_in local;
+    char host[INET_ADDRSTRLEN];
+    sipral_status_t status;
+    int fd;
+
+    if (split_address(end->rtp_address, host, sizeof host) == NULL
+        || (fd = bind_udp(&local)) < 0) {
+        wrong_text("cannot bind a socket for another relay");
+        return -1;
+    }
+    if (end->mapping_media && end->call == SIPRAL_HANDLE_NONE) {
+        (void)sipral_stack_nat_unmap(end->stack, end->rtp_address, strlen(end->rtp_address),
+                                     now_ms());
+    }
+    (void)close(end->rtp_fd);
+    end->rtp_fd = fd;
+    (void)snprintf(end->rtp_address, sizeof end->rtp_address, "%s:%u", host,
+                   (unsigned)ntohs(local.sin_port));
+    end->media = SIPRAL_HANDLE_NONE;
+    end->call = SIPRAL_HANDLE_NONE;
+    end->seen.media_mapped = 0;
+    end->seen.relay_seen = 0;
+    end->seen.relay_outcome = 0;
+    end->seen.relay_code = 0;
+    end->seen.relayed[0] = '\0';
+    end->seen.relay_reason[0] = '\0';
+    status = sipral_stack_nat_map(end->stack, end->rtp_address, strlen(end->rtp_address),
+                                  now_ms());
+    if (status != SIPRAL_STATUS_OK) {
+        wrong("sipral_stack_nat_map", status);
+        return -1;
+    }
+    end->mapping_media = 1;
+    if (!wait_until(end, media_ready, FLOW_PATIENCE_MS)) {
+        wrong_text("the TURN server never said whether there is another relay");
+        return -1;
+    }
+    return 0;
+}
+
+/* The credential's expiry, after the call that outlived it: scripts/lab.sh's
+ * `turn-expiry` step hands this end a credential that expired while the call
+ * ran, and with SIPRAL_TURN_FRESH_USER and SIPRAL_TURN_FRESH_PASSWORD the one
+ * its web service would hand out next. A relay asked for now with the old
+ * one has to be refused with 401 -- the server holding the call's allocation
+ * to the end is not the server taking the credential for ever -- and one
+ * asked for after `sipral_stack_turn_credentials` has to be allocated, on the
+ * same stack. That one is given back by `finish`, as every named socket is. */
+static int relay_after_expiry(struct endpoint *end)
+{
+    const char *user = getenv("SIPRAL_TURN_FRESH_USER");
+    const char *password = getenv("SIPRAL_TURN_FRESH_PASSWORD");
+    sipral_status_t status;
+
+    if (user == NULL || password == NULL) {
+        return 0;
+    }
+    if (relay_on_a_new_socket(end) != 0) {
+        return -1;
+    }
+    if (end->seen.relay_outcome == SIPRAL_NAT_RELAY_ALLOCATED || end->seen.relay_code != 401u) {
+        (void)snprintf(trouble, sizeof trouble,
+                       "a relay asked for with the expired credential was not refused with 401 "
+                       "(outcome %u, code %u, relay %s)",
+                       (unsigned)end->seen.relay_outcome, (unsigned)end->seen.relay_code,
+                       end->seen.relayed[0] != '\0' ? end->seen.relayed : "none");
+        return -1;
+    }
+    printf("  ice   a new relay with the expired credential: refused, %u %s\n",
+           (unsigned)end->seen.relay_code, end->seen.relay_reason);
+    status = sipral_stack_turn_credentials(end->stack, user, strlen(user), password,
+                                           strlen(password));
+    if (status != SIPRAL_STATUS_OK) {
+        wrong("sipral_stack_turn_credentials", status);
+        return -1;
+    }
+    if (relay_on_a_new_socket(end) != 0) {
+        return -1;
+    }
+    if (end->seen.relay_outcome != SIPRAL_NAT_RELAY_ALLOCATED) {
+        (void)snprintf(trouble, sizeof trouble,
+                       "a relay asked for with the fresh credential was refused (%u): %s",
+                       (unsigned)end->seen.relay_code, end->seen.relay_reason);
+        return -1;
+    }
+    printf("  ice   a new relay after sipral_stack_turn_credentials: %s allocated as %s\n",
+           end->seen.relayed, user);
+    return 0;
+}
+
 /* The calling half of two stacks behind two NATs finding each other with full
  * ICE, through this ABI: interop/harness/src/ice_nat.rs's own `call`, with the
  * Rust harness's `answer` behind the second NAT.
@@ -3266,6 +3757,12 @@ static int media_ready(const struct endpoint *end)
  * that does not use it, through `sipral_stack_poll_farewell` when the call's
  * end is what released it. coturn's own log is scripts/lab.sh's half of that
  * check.
+ *
+ * SIPRAL_ICE_HOLD_MS holds the call on its path that long instead, and
+ * SIPRAL_ICE_LATE_MS says how far into the hold its last stretch starts: the
+ * far end's tone has to come back during that stretch as well. That is the
+ * `turn-expiry` step's call, held past its TURN credential's expiry, after
+ * which `relay_after_expiry` asks for two relays more.
  */
 static int flow_ice_nat(struct endpoint *end, const char *server, const char *extension)
 {
@@ -3274,6 +3771,9 @@ static int flow_ice_nat(struct endpoint *end, const char *server, const char *ex
     char callee_nat[SIPRAL_ADDRESS_BYTES] = "?";
     uint64_t mapping_from;
     uint64_t offered;
+    unsigned hold_ms;
+    unsigned late_ms;
+    unsigned audible_before_late;
     sipral_status_t status;
 
     mapping_from = now_ms();
@@ -3379,10 +3879,31 @@ static int flow_ice_nat(struct endpoint *end, const char *server, const char *ex
                        end->sent, end->received);
         return -1;
     }
-    dwell(end, ICE_DWELL_MS);
+    hold_ms = env_ms("SIPRAL_ICE_HOLD_MS", ICE_DWELL_MS);
+    late_ms = env_ms("SIPRAL_ICE_LATE_MS", 0u);
+    if (late_ms >= hold_ms) {
+        late_ms = 0u;
+    }
+    dwell(end, late_ms);
+    audible_before_late = end->audible;
+    dwell(end, hold_ms - late_ms);
     if (end->seen.ended) {
         wrong_text("the call ended while the tone was running on its path");
         return -1;
+    }
+    if (late_ms > 0u && end->audible - audible_before_late < ICE_AUDIBLE) {
+        (void)snprintf(trouble, sizeof trouble,
+                       "the tone stopped coming back: %u audible frame(s) in the last %u s of a "
+                       "%u s call, %u before it (%u sent, %u back, %u refused)",
+                       end->audible - audible_before_late, (hold_ms - late_ms) / 1000u,
+                       hold_ms / 1000u, audible_before_late, end->sent, end->received,
+                       end->refused);
+        return -1;
+    }
+    if (late_ms > 0u) {
+        printf("  ice   held %u s on the path; %u audible frame(s) came back in its last %u s\n",
+               hold_ms / 1000u, end->audible - audible_before_late,
+               (hold_ms - late_ms) / 1000u);
     }
     if (end->audible < ICE_AUDIBLE) {
         (void)snprintf(trouble, sizeof trouble,
@@ -3467,6 +3988,9 @@ static int flow_ice_nat(struct endpoint *end, const char *server, const char *ex
                    "in, the tone that came back among them; %u datagram(s) came back on the "
                    "media socket\n",
                    end->turn_bytes_out, end->turn_bytes_in, end->received);
+        }
+        if (turn_transport_for_this_flow == 0u && relay_after_expiry(end) != 0) {
+            return -1;
         }
     }
     return 0;
@@ -3911,6 +4435,9 @@ static int run_flow(enum flow which, struct endpoint *end, const char *server,
 {
     if (which == FLOW_NAT_MOVE) {
         return flow_nat_move(end, server);
+    }
+    if (which == FLOW_NAT_LOSE) {
+        return flow_nat_lose(end, server, extension);
     }
     if (which == FLOW_REGISTER) {
         return flow_register(end);
@@ -7064,7 +7591,7 @@ int main(int argc, char **argv)
         }
         account_for(flow, server, &flow_user, &flow_pass);
         stun_for_this_flow = flow == FLOW_NAT || flow == FLOW_NAT_INCOMING || flow == FLOW_ICE_NAT
-                                     || flow == FLOW_NAT_MOVE
+                                     || flow == FLOW_NAT_MOVE || flow == FLOW_NAT_LOSE
                                  ? getenv("SIPRAL_STUN_SERVER")
                                  : NULL;
         calling_a_peer = flow == FLOW_ICE_NAT;

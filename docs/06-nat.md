@@ -377,15 +377,33 @@ The decisions, and why each one is what it is:
   `Contact` at all (§10.2.4 says it lists what is bound) is asked once more
   before the account reads as registered; a registrar that never lists any is
   believed the second time. For a media socket still waiting, the call is
-  described by the new address. A call already up is not re-INVITEd just for this. Its next
-  re-INVITE or UPDATE — a hold, a resume, the session timer's own refresh —
-  carries the account's `Contact` as it is then, which is the target refresh
-  RFC 3261 §12.2 describes, and until then the far end reaches this end along
-  the flow the dialog is already on. A media mapping is not watched during a
-  call: nothing refreshes it, and a far end that latches follows it, while one
-  that does not is the case ICE, or TURN, exists for. Rebinding a transport at
-  the same address — what an application does after a network change — asks
-  again at once rather than at the next refresh.
+  described by the new address. A call already up on a moved account, when
+  the move is from one public address to another — the NAT itself handing
+  the socket another port, not the first answer — is asked for a new address
+  with `SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED`, the event a network change
+  gives (`UaEvent::CallAddressWanted`). The far end still sends its requests
+  to the old `Contact` (RFC 3261 §12.2.1.2) and its audio to the old media
+  mapping, which a NAT that lost one mapping has most likely lost too, and a
+  far end that does not latch onto where the audio now comes from — Asterisk
+  without `rtp_symmetric` — sends it nowhere. The application answers as it
+  does after a network change: a new media socket, named with
+  `sipral_stack_nat_map`, and `sipral_call_media_readdress` with its public
+  address, whose re-INVITE moves `c=` and `m=` and carries the account's new
+  `Contact`, the target refresh RFC 3261 §12.2 describes. A call that is not
+  moved still switches `Contact` at its next re-INVITE or UPDATE — a hold, a
+  resume, the session timer's own refresh. A media mapping is not watched
+  during a call: RTP holds it, and the signalling socket's refresh is what
+  notices a NAT that moved. Rebinding a transport at the same address — what
+  an application does after a network change — asks again at once rather
+  than at the next refresh. `scripts/lab.sh nat-lose` is the proof: behind
+  the lab's NAT, registered, the NAT's table flushed and the call 35 seconds
+  later arriving, the registrar keep-alive having opened the way in again;
+  the NAT moving the signalling socket to another port, the stack
+  registering there once the refresh saw it, the old binding taken back, and
+  the call to the new binding arriving; and in a call to Asterisk's echo, the
+  echo surviving a flush as it is, and after a move to other ports coming
+  back only once the call was asked for and given a new address, the far
+  end's BYE then reaching the new `Contact`.
 - **Multiplexing.** A call described by a public address asks for
   `a=rtcp-mux`, because one mapping describes one port. A far end that
   declines sends RTCP to the public port plus one, which a NAT that keeps ports
@@ -491,6 +509,40 @@ still gets its one retry. The derived key is overwritten as it is
 dropped, with the password's own best effort — no volatile write without
 `unsafe`, and a move leaves the bytes it moved from — and neither it nor the
 password reaches a `Debug`.
+
+### Credentials that expire
+
+A TURN server run beside a web service usually hands out time-limited
+credentials rather than accounts: coturn's `use-auth-secret`, which its
+documentation calls the TURN REST API, takes a user name of the form
+`<expiry>:<user>`, the expiry in seconds since 1970, and a password that is
+the Base64 of an HMAC-SHA1 of that user name under a secret the server and
+the web service share. Two things then happen at the expiry, and they are
+not the same thing.
+
+- **An allocation outlives its credential.** RFC 8656 §5 requires every
+  request after the Allocate to carry the user name that created the
+  allocation, and a server answers any other with 441, so no credential
+  handed in later could be used on it anyway — and since the expiry is part
+  of the user name, the next credential is always another user name. coturn
+  keeps a session's original password for as long as the session is
+  maintained, its documentation says, and in the lab it takes requests
+  signed with an expired credential on the allocation it made. So
+  the client keeps the credential each allocation was made with, through
+  every Refresh, CreatePermission and ChannelBind and through every 438 that
+  hands it a new nonce, and a call keeps its relay to the end.
+- **A new allocation does not.** An Allocate under an expired user name is
+  answered 401 ("credentials ... have expired", coturn logs), which the
+  client cannot answer again with the same credential (RFC 8489 §9.2.5), so
+  the socket gets `SIPRAL_EVENT_KIND_NAT_RELAY` with code 401 and a call on
+  it goes without a relay. An application whose stack lives longer than its
+  credential hands in the next one before the old one expires:
+  `sipral_stack_turn_credentials` in C (ABI 1.16), `Relays::set_credentials`
+  in Rust, and the Swift, Kotlin, .NET and Python layers' own setters
+  (`docs/08-ffi.md`, "What ABI 1.16 added"). Only relays allocated after it
+  take it.
+
+`scripts/lab.sh turn-expiry` is the proof of both, below.
 
 ### Joined to a call
 
@@ -796,6 +848,26 @@ answers; each branch's path has to go through coturn, each end has to hear
 the other on it before the answer, the desk is cancelled and the caller's
 branch to it ends lost to the fork, and coturn has to count all three relays
 given back once the kept call ends.
+
+`scripts/lab.sh turn-expiry` puts the same blocked pair behind a coturn that
+takes time-limited credentials (`interop/turn/compose.expiry.yaml`, a nonce
+lasting three minutes) and gives the C caller a credential that expires two
+minutes after the step starts, with a relay for it alone. The call is held
+five minutes, and both ends have to hear the other's tone in its last
+minute, three minutes past the expiry. coturn's log past the expiry has to
+show what the client signed on its allocation with the expired credential
+taken — the permission installed again at four minutes, answered with a 438
+and signed again under the new nonce, and the Refresh of lifetime zero that
+gives the relay back — and nothing refused. That Refresh is sent once, as
+the call's farewell, with nothing left to read its answer, so a 438 to it —
+a nonce gone stale since the call's last request — leaves the allocation to
+lapse at the end of its lifetime instead (RFC 8656 §8.3 has the client retry
+with the new nonce); the step's nonce is fresh when the call ends. Then, on the same stack, a new relay asked for with the
+same credential has to be refused with 401, and one asked for after
+`sipral_stack_turn_credentials` has handed in the next credential has to be
+allocated. The allocation's own renewal falls at nine minutes, coturn
+granting its default ten when the client asks for no lifetime, so it is not
+in this step.
 
 ## ICE-lite
 

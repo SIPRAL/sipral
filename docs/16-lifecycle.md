@@ -240,7 +240,12 @@ until 8.10.
 So a `Rebuild` also raises `UaEvent::CallAddressWanted` for every call that
 can still be offered a new description: up, or early in a dialog that allows
 UPDATE. A roam that keeps the address raises nothing, because every socket
-bound to it still receives. What the application does, in this order:
+bound to it still receives. A NAT that hands the signalling socket another
+outside port, which a STUN refresh finds (`UserAgent::readdress` from one
+public address to another), raises it too, for the calls of the accounts it
+moved: only the media socket is then new, since the transport and the
+accounts have already moved (`docs/06-nat.md`, "When the mapping changes").
+After a network change, what the application does, in this order:
 
 1. bind the SIP transport at the new address and say so
    (`Input::TransportBound`, same `TransportId`), and answer the ladder's

@@ -165,6 +165,22 @@ impl Relays {
         self
     }
 
+    /// Allocate every relay from now on as `username`/`password`, in place of the credential
+    /// [`Relays::new`] was given.
+    ///
+    /// For a credential that expires, such as the time-limited ones a TURN REST service hands out
+    /// (coturn's `use-auth-secret`, where the user name carries the expiry): once it has expired
+    /// the server refuses a new Allocate with 401, so hand in the next one before then.
+    ///
+    /// Only new allocations take it. An Allocate already sent, a relay waiting for its call and a
+    /// relay a call holds keep the credential they were made with, because every request on an
+    /// allocation must carry the user name that created it and a server answers another with 441
+    /// (RFC 8656 §5). Nor do they need a new one: the server keeps honouring the allocation it
+    /// made, and coturn keeps the original password for as long as the allocation is refreshed.
+    pub fn set_credentials(&mut self, username: &str, password: &str) {
+        self.credentials = LongTermCredentials::new(username, password);
+    }
+
     /// The server every relay is allocated on.
     #[must_use]
     pub const fn server(&self) -> SocketAddr {
@@ -992,6 +1008,65 @@ pub(crate) mod tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(refresh_lifetime(&sent[0].payload), Some(0));
         assert_eq!(sent[0].transport, Transport::Tcp);
+    }
+
+    /// What a server that knows its users answers a bare Allocate with: 401, its realm and a
+    /// nonce (RFC 8489 §9.2.4).
+    fn challenge(request: &[u8]) -> Vec<u8> {
+        let message = Message::parse(request).expect("STUN");
+        let mut builder =
+            MessageBuilder::new(Class::Error, message.method(), message.transaction_id());
+        builder
+            .add_error_code(401, b"Unauthorized")
+            .expect("a code");
+        builder
+            .add(AttributeType::REALM, b"lab.sipral.test")
+            .expect("a realm");
+        builder
+            .add(AttributeType::NONCE, b"0123456789abcdef")
+            .expect("a nonce");
+        builder.finish()
+    }
+
+    /// The user name `relays` answers the challenge to `local`'s bare Allocate with.
+    fn answered_as(relays: &mut Relays, local: SocketAddr, now: Instant) -> Vec<u8> {
+        relays.allocate(local, now);
+        let bare = drain(relays);
+        assert_eq!(bare.len(), 1, "one bare Allocate");
+        let unsigned = Message::parse(&bare[0].payload).expect("STUN");
+        assert_eq!(
+            unsigned.username(),
+            None,
+            "the first Allocate carries no credential"
+        );
+        assert!(relays.receive(local, at(SERVER), &challenge(&bare[0].payload), now));
+        let signed = drain(relays);
+        assert_eq!(signed.len(), 1, "the Allocate again, signed");
+        let message = Message::parse(&signed[0].payload).expect("STUN");
+        assert_eq!(message.method(), method::ALLOCATE);
+        message.username().expect("a USERNAME").to_vec()
+    }
+
+    #[test]
+    fn a_new_credential_signs_the_next_allocation_and_leaves_one_in_flight_alone() {
+        let now = Instant::now();
+        let first = at(MEDIA);
+        let second = SocketAddr::new(first.ip(), 40_002);
+        let mut relays = Relays::new(at(SERVER), "1765000000:alice", "first", [5; 32]);
+        relays.allocate(first, now);
+        let bare = drain(&mut relays);
+        // the credential expires while the first socket's Allocate waits for its challenge
+        relays.set_credentials("1765086400:alice", "second");
+        assert!(relays.receive(first, at(SERVER), &challenge(&bare[0].payload), now));
+        let signed = drain(&mut relays);
+        let message = Message::parse(&signed[0].payload).expect("STUN");
+        assert_eq!(
+            message.username(),
+            Some(&b"1765000000:alice"[..]),
+            "an Allocate already sent keeps the user name it was started with (RFC 8656 §5)"
+        );
+        assert_eq!(answered_as(&mut relays, second, now), b"1765086400:alice");
+        assert!(!format!("{relays:?}").contains("second"));
     }
 
     #[test]

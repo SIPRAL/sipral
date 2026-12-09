@@ -1229,6 +1229,19 @@ public final class SipralStack: @unchecked Sendable {
         natQueue.sync { currentStunServer = servers.first }
     }
 
+    /// Replace the TURN credential every relay is allocated with from now on
+    /// (`sipral_stack_turn_credentials`, ABI 1.16): the next one from a TURN
+    /// REST service, handed in before the old one expires, since the server
+    /// refuses a new allocation under an expired one. Relays already made,
+    /// and the calls holding them, keep the credential they were made with
+    /// (RFC 8656 §5). Throws `.wrongState` without a TURN server and
+    /// `.invalidArgument` for an empty user name or password.
+    public func setTurnCredentials(username: String, password: String) throws {
+        try retryingBusy {
+            try Sipral.stackTurnCredentials(stack: handle, username: username, password: password)
+        }
+    }
+
     /// `sipral_stack_network_test`: test the network before a call; returns
     /// the test's number, and the result arrives as
     /// `SipralEventKind.networkTest`. `account`'s server gets an `OPTIONS`;

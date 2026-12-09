@@ -1140,7 +1140,11 @@ public enum SipralEventKind : uint
     /// The network changed and this call's media address is gone. Raised
     /// per call by `sipral_stack_network_changed` on
     /// `SIPRAL_RECOVERY_REBUILD`: after `sipral_account_rebind`, pass a new
-    /// socket address to `sipral_call_media_readdress`.
+    /// socket address to `sipral_call_media_readdress`. Raised too, since
+    /// ABI 1.16, for each call on an account whose signalling mapping a
+    /// STUN refresh found moved from one public address to another (the
+    /// NAT gave the socket another port): name a new media socket with
+    /// `sipral_stack_nat_map` and pass it with its public address.
     /// </summary>
     CallAddressWanted = 45,
     /// <summary>
@@ -9390,6 +9394,9 @@ internal static class NativeMethods
     internal static extern SipralStatus sipral_stack_turn_closed(ulong stack, sbyte[] local, nuint localLen, ulong nowMs);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_stack_turn_credentials(ulong stack, sbyte[] username, nuint usernameLen, sbyte[] password, nuint passwordLen);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern IntPtr sipral_event_kind_name(uint kind);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
@@ -9739,7 +9746,7 @@ public static partial class Sipral
     /// The ABI's minor version, raised by anything the header gains. Rules:
     /// Versioning section of `docs/08-ffi.md`.
     /// </summary>
-    public const uint AbiVersionMinor = 15;
+    public const uint AbiVersionMinor = 16;
 
     /// <summary>
     /// The ABI's patch version, raised by a fix that changes no declaration.
@@ -12586,6 +12593,42 @@ public static partial class Sipral
         var localSigned = new sbyte[localBytes.Length];
         Buffer.BlockCopy(localBytes, 0, localSigned, 0, localBytes.Length);
         Check(NativeMethods.sipral_stack_turn_closed(stack, localSigned, (nuint)localSigned.Length, nowMs));
+    }
+
+    /// <summary>
+    /// Replace the TURN credential, for every relay allocated from now on.
+    ///
+    /// For a credential that expires, such as the time-limited ones a TURN REST service hands out
+    /// (coturn's `use-auth-secret`, whose user name carries the expiry): once it has expired the
+    /// server answers a new Allocate with 401, and the socket's `SIPRAL_EVENT_KIND_NAT_RELAY`
+    /// says so. Hand in the next credential before then; the next `sipral_stack_nat_map` is
+    /// allocated with it.
+    ///
+    /// Relays already asked for, waiting for their call, or held by a call keep the credential
+    /// they were made with, through every Refresh, CreatePermission and ChannelBind: RFC 8656 §5
+    /// requires every request on an allocation to carry the user name that created it, and a
+    /// server answers another with 441. The server keeps honouring an allocation past its
+    /// credential's expiry for as long as it is refreshed, which is what coturn does, so a call
+    /// keeps its relay to the end.
+    ///
+    /// `password` is UTF-8 and need not end in a zero; it is copied and wiped from the stack's
+    /// memory when replaced or destroyed. `SIPRAL_STATUS_INVALID_ARGUMENT` for an empty
+    /// `username` or `password`; `SIPRAL_STATUS_WRONG_STATE` for a stack created without a
+    /// `turn_server`; `SIPRAL_STATUS_NOT_SUPPORTED` without `SIPRAL_FEATURE_ICE`.
+    ///
+    /// Safety
+    ///
+    /// `username` must be readable for `username_len` bytes and `password` for `password_len`.
+    /// </summary>
+    public static void StackTurnCredentials(ulong stack, string username, string password)
+    {
+        var usernameBytes = Encoding.UTF8.GetBytes(username);
+        var usernameSigned = new sbyte[usernameBytes.Length];
+        Buffer.BlockCopy(usernameBytes, 0, usernameSigned, 0, usernameBytes.Length);
+        var passwordBytes = Encoding.UTF8.GetBytes(password);
+        var passwordSigned = new sbyte[passwordBytes.Length];
+        Buffer.BlockCopy(passwordBytes, 0, passwordSigned, 0, passwordBytes.Length);
+        Check(NativeMethods.sipral_stack_turn_credentials(stack, usernameSigned, (nuint)usernameSigned.Length, passwordSigned, (nuint)passwordSigned.Length));
     }
 
     /// <summary>

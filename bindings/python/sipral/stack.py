@@ -1513,6 +1513,28 @@ class Stack:
         )
         self._nat = lib.SIPRAL_NAT_STUN if text else lib.SIPRAL_NAT_OFF
 
+    def set_turn_credentials(self, username: str, password: str) -> None:
+        """Allocate every relay from now on with this TURN credential
+        (``sipral_stack_turn_credentials``, ABI 1.16).
+
+        The next one from a TURN REST service, handed in before the old one
+        expires, since the server refuses a new allocation under an expired
+        one. Relays already made, and the calls holding them, keep the
+        credential they were made with (RFC 8656 §5). Raises
+        ``SIPRAL_STATUS_WRONG_STATE`` without a TURN server and
+        ``SIPRAL_STATUS_INVALID_ARGUMENT`` for an empty user name or password.
+        """
+        user = username.encode("utf-8")
+        secret = password.encode("utf-8")
+        user_buf = ffi.new("char[]", user) if user else ffi.NULL
+        secret_buf = ffi.new("char[]", secret) if secret else ffi.NULL
+        _retry(
+            lambda: lib.sipral_stack_turn_credentials(
+                self.handle, user_buf, len(user), secret_buf, len(secret)
+            ),
+            "sipral_stack_turn_credentials",
+        )
+
     def reject_call(self, event: _events.Event, code: int = 486) -> None:
         """Reject an unanswered incoming call; no :class:`Call` or socket needed."""
         _retry(

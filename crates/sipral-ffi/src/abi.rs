@@ -903,6 +903,7 @@ pub const SURFACE: Surface = Surface {
         crate::nat::sipral_stack_turn_connected::ABI,
         crate::nat::sipral_stack_turn_receive::ABI,
         crate::nat::sipral_stack_turn_closed::ABI,
+        crate::nat::sipral_stack_turn_credentials::ABI,
         crate::event::sipral_event_kind_name::ABI,
         crate::header::sipral_message_header_count::ABI,
         crate::header::sipral_message_header::ABI,

@@ -750,6 +750,33 @@ public sealed partial class SipralStack : IDisposable
         _nat = listed.Length == 0 ? SipralNat.Off : SipralNat.Stun;
     }
 
+    /// <summary>Allocate every relay from now on with this TURN credential
+    /// (<c>sipral_stack_turn_credentials</c>, ABI 1.16): the next one from a
+    /// TURN REST service, handed in before the old one expires, since the
+    /// server refuses a new allocation under an expired one. Relays already
+    /// made, and the calls holding them, keep the credential they were made
+    /// with (RFC 8656 §5). Throws with <see cref="SipralStatus.WrongState"/>
+    /// without a TURN server and <see cref="SipralStatus.InvalidArgument"/>
+    /// for an empty user name or password.</summary>
+    public void SetTurnCredentials(string username, string password)
+    {
+        ArgumentNullException.ThrowIfNull(username);
+        ArgumentNullException.ThrowIfNull(password);
+        var user = ToSBytes(username);
+        var secret = ToSBytes(password);
+        try
+        {
+            SipralErrors.Call(
+                () => NativeMethods.sipral_stack_turn_credentials(
+                    Handle, user, (nuint)user.Length, secret, (nuint)secret.Length),
+                "sipral_stack_turn_credentials");
+        }
+        finally
+        {
+            Array.Clear(secret);
+        }
+    }
+
     /// <summary><c>sipral_stack_network_test</c>: test the network before a
     /// call and return the test's number; results arrive as
     /// <see cref="SipralEventKind.NetworkTest"/>. <paramref name="account"/>'s

@@ -48,6 +48,19 @@
 #                               nothing) and then off, which the NAT's filter
 #                               has to drop for the lab to prove anything --
 #                               about twelve minutes
+#   scripts/lab.sh nat-lose     only the NAT that forgets or moves the C
+#                               harness: registered, the NAT's mappings all
+#                               flushed, and Asterisk's call arriving once the
+#                               registrar keep-alive has opened the way in
+#                               again; registered, the NAT moving the
+#                               signalling socket to another port, and the
+#                               call arriving at the binding the stack
+#                               registered there once STUN saw the move; and
+#                               in a call to the echo, the NAT flushed and
+#                               then moving both sockets, the echo heard
+#                               after each and the far end's BYE reaching
+#                               the new address. About five minutes; part of
+#                               a run that names nothing
 #   scripts/lab.sh referral     only a REFER from outside any call, sent at a
 #                               stack driven through the C ABI: refused while
 #                               it does not take them, taken when it does,
@@ -130,6 +143,19 @@
 #                               C ABI, over TLS from Python, over TCP and TLS
 #                               from Kotlin, .NET and the networking
 #                               component, and over TCP from Swift
+#   scripts/lab.sh turn-expiry  only a relay whose TURN credential expires
+#                               mid-call: coturn's time-limited (REST API)
+#                               credentials, two minutes long, and the C ABI
+#                               caller of the relay step's blocked pair
+#                               holding its call through its own relay for
+#                               five minutes, the tone heard both ways to the
+#                               end and coturn taking every request signed
+#                               with it past the expiry; then a new relay on
+#                               the same stack,
+#                               refused with the expired credential and
+#                               allocated with the next one handed in by
+#                               sipral_stack_turn_credentials. About seven
+#                               minutes; part of a run that names nothing
 #   scripts/lab.sh tls          only SIP over a connection through the four
 #                               idiomatic layers: the Python, Kotlin and
 #                               .NET agents over TLS to Asterisk, each first
@@ -808,7 +834,8 @@ fi
 step "the socket-framed agent"
 if [ "$WANT" = compare ] || [ "$WANT" = security ] || [ "$WANT" = bridge ] \
     || [ "$WANT" = vitalpbx-live ] || [ "$WANT" = pbx-live ] || [ "$WANT" = vicidial-live ] \
-    || [ "$WANT" = freepbx-live ] || [ "$WANT" = push ] || [ "$WANT" = network ]; then
+    || [ "$WANT" = freepbx-live ] || [ "$WANT" = push ] || [ "$WANT" = network ] \
+    || [ "$WANT" = turn-expiry ] || [ "$WANT" = nat-lose ]; then
     HEADLESS_APP=""
     HEADLESS_CLIENT=""
     printf '  note  not used by the %s step\n' "$WANT"
@@ -847,7 +874,8 @@ elif [ -z "$HARNESS_C" ]; then
     printf '  note  no libsipral_ffi to link against; that step is skipped\n'
 elif [ "$WANT" = security ] || [ "$WANT" = bridge ] || [ "$WANT" = vitalpbx-live ] \
     || [ "$WANT" = pbx-live ] || [ "$WANT" = vicidial-live ] || [ "$WANT" = freepbx-live ] \
-    || [ "$WANT" = push ] || [ "$WANT" = network ]; then
+    || [ "$WANT" = push ] || [ "$WANT" = network ] || [ "$WANT" = turn-expiry ] \
+    || [ "$WANT" = nat-lose ]; then
     SWIFT_AGENT=""
     printf '  note  not used by the %s step\n' "$WANT"
 elif ! command -v docker >/dev/null 2>&1; then
@@ -2426,6 +2454,85 @@ nat_idle_called_flow() {
     fi
 }
 
+# 8.12.28's step: the NAT in front of the C harness forgetting its mappings,
+# or moving the harness to other outside ports, while it is registered and
+# while it is in a call (interop/harness-c's flow_nat_lose says what each case
+# proves and how). `$1` names the case: forget, remap or call. The harness
+# prints a `ready:` line when it is ready for the next thing to be done to
+# the NAT (interop/nat/lose.sh) or, at the end of the call, for Asterisk to
+# hang up, and waits for the file that says it was done; this loop reads its
+# log, does each thing once, and creates the file. A `waiting for a call`
+# line is answered by Asterisk calling that binding into 9010, eight seconds
+# of echo. The moved ports are NAT_LOSE_PORTS, past the ones route.sh uses.
+NAT_LOSE_NAME=sipral-lab-nat-lose
+NAT_LOSE_PORTS="15162 45162"
+nat_lose_case() {
+    local which="$1" beside status natbox said line count handled=0 tries=0 channel
+    local project="${COMPOSE_PROJECT_NAME:-sipral-interop}"
+    beside=$(cd "$(dirname "$HARNESS_C")" && pwd)
+    nat_up || return 1
+    natbox=$(cd interop && docker compose --profile nat ps -q natbox)
+    printf '  behind %s, STUN at %s:3478, Asterisk at %s\n' "$NAT_GATEWAY" "$NAT_STUN" "$NAT_ASTERISK"
+    docker rm -f "$NAT_LOSE_NAME" >/dev/null 2>&1
+    docker run -d --name "$NAT_LOSE_NAME" --network "${project}_inside" \
+        --cap-add NET_ADMIN \
+        --add-host "asterisk:$NAT_ASTERISK" \
+        -e SIPRAL_REQUIRE_AUDIO=1 -e SIPRAL_FLOWS=natlose -e "SIPRAL_NAT_LOSE=$which" \
+        -e "SIPRAL_STUN_SERVER=$NAT_STUN:3478" \
+        -e LD_LIBRARY_PATH=/lib-sipral \
+        ${SIPRAL_HARNESS_SEED:+-e SIPRAL_HARNESS_SEED} \
+        -v "$HARNESS_C:/harness-c:ro" \
+        -v "$beside:/lib-sipral:ro" \
+        sipral-lab-nat sh -c "
+            ip route replace default via $NAT_GATEWAY || exit 1
+            exec /harness-c asterisk 5060 9008" >/dev/null \
+        || { printf '  could not start the harness\n'; nat_down; return 1; }
+    # every case is over in well under four minutes; past that it is stuck
+    while [ "$(docker inspect -f '{{.State.Running}}' "$NAT_LOSE_NAME" 2>/dev/null)" = true ] \
+        && [ "$tries" -lt 240 ]; do
+        said=$(docker logs "$NAT_LOSE_NAME" 2>&1 | sed -n \
+            -e 's/^  lose  ready: \(.*\)$/\1/p' \
+            -e 's/^  nat   waiting for a call to \(sip:[^ ]*\)$/call \1/p')
+        count=$(printf '%s' "$said" | grep -c .)
+        while [ "$handled" -lt "$count" ]; do
+            handled=$((handled + 1))
+            line=$(printf '%s\n' "$said" | sed -n "${handled}p")
+            case "$line" in
+            forget)
+                docker exec "$natbox" sipral-nat-lose forget 2>&1 | sed 's/^/  /'
+                ;;
+            remap)
+                # shellcheck disable=SC2086
+                docker exec "$natbox" sipral-nat-lose move $NAT_LOSE_PORTS 2>&1 | sed 's/^/  /'
+                ;;
+            hangup)
+                channel=$( (cd interop && docker compose exec -T asterisk asterisk -rx \
+                    "core show channels concise") 2>/dev/null | sed -n 's/^\(PJSIP\/labuser-[^!]*\)!.*/\1/p' \
+                    | head -1)
+                printf '  asterisk hangs up %s\n' "${channel:-nothing: no channel of labuser is up}"
+                [ -z "$channel" ] || ( cd interop && docker compose exec -T asterisk asterisk -rx \
+                    "channel request hangup $channel" ) >/dev/null 2>&1
+                ;;
+            "call "*)
+                ( cd interop && docker compose exec -T asterisk asterisk -rx \
+                    "channel originate PJSIP/labuser/${line#call } extension 9010@lab" ) >/dev/null 2>&1
+                ;;
+            esac
+            case "$line" in
+            "call "*) ;;
+            *) docker exec "$NAT_LOSE_NAME" touch "/tmp/sipral-nat-$line" ;;
+            esac
+        done
+        tries=$((tries + 1))
+        sleep 1
+    done
+    status=$(timeout 30 docker wait "$NAT_LOSE_NAME" 2>/dev/null || echo 1)
+    docker logs "$NAT_LOSE_NAME" 2>&1
+    docker rm -f "$NAT_LOSE_NAME" >/dev/null 2>&1
+    nat_down
+    [ "$status" = 0 ]
+}
+
 # 8.5.5's ICE-lite steps: the headless application answering as an ICE-lite
 # endpoint (`headless-socket-agent --ice-lite`, sipral::IcePolicy::Lite),
 # with the reference agent behind its socket echoing what it hears. The lab
@@ -2842,6 +2949,9 @@ nat_pair_call() {
     local callee callee_status status=0 tries=0 beside
     local -a caller_only=()
     local turn_port=3478
+    # a call held longer than the usual one (NAT_PAIR_HOLD_S, the
+    # `turn-expiry` step's) is waited for that much longer at both ends
+    local held="${NAT_PAIR_HOLD_S:-0}"
     # TURN over TLS is 5349, the port the "turns" scheme implies (RFC 8656
     # §4.1); TCP shares 3478 with UDP
     [ "${NAT_PAIR_TURN_TRANSPORT:-udp}" = tls ] && turn_port=5349
@@ -2849,10 +2959,14 @@ nat_pair_call() {
         caller_only=(-e "SIPRAL_TURN_SERVER=$NAT_PAIR_COTURN:$turn_port"
             -e "SIPRAL_TURN_USER=$SIPRAL_TURN_USER"
             -e "SIPRAL_TURN_PASSWORD=$SIPRAL_TURN_PASSWORD"
-            -e "SIPRAL_TURN_TRANSPORT=${NAT_PAIR_TURN_TRANSPORT:-udp}"
-            -e "SIPRAL_TURN_NAME=$TURN_TLS_NAME"
+            -e "SIPRAL_TURN_TRANSPORT=${NAT_PAIR_TURN_TRANSPORT:-udp}")
+        # the relay step's TLS listener, when the step made one
+        [ -z "${SIPRAL_TURN_CERTS:-}" ] || caller_only+=(-e "SIPRAL_TURN_NAME=$TURN_TLS_NAME"
             -e SIPRAL_TURN_CA=/turn-certs/ca.pem
             -v "$SIPRAL_TURN_CERTS:/turn-certs:ro")
+        # the credential the `turn-expiry` step's caller is handed next
+        [ -z "${SIPRAL_TURN_FRESH_USER:-}" ] \
+            || caller_only+=(-e SIPRAL_TURN_FRESH_USER -e SIPRAL_TURN_FRESH_PASSWORD)
     fi
     docker rm -f "$ICE_CALLEE_NAME" >/dev/null 2>&1
     docker run -d --name "$ICE_CALLEE_NAME" --network "${project}_inside2" \
@@ -2899,7 +3013,7 @@ nat_pair_call() {
 
     if [ "$status" -eq 0 ] && [ "${NAT_PAIR_CALLER:-rust}" = c ]; then
         beside=$(cd "$(dirname "$HARNESS_C")" && pwd)
-        lab_run "the C harness's call across the NAT pair" $((LAB_START_S + LAB_CALL_S)) \
+        lab_run "the C harness's call across the NAT pair" $((LAB_START_S + LAB_CALL_S + held)) \
             --network "${project}_inside" \
             --cap-add NET_ADMIN \
             -e SIPRAL_FLOWS=icenat \
@@ -3116,7 +3230,7 @@ nat_pair_call() {
     fi
     # the callee's own patience for the call is two of them (ice_nat.rs's
     # CALLEE_PATIENCE); past that it is stuck, and only it is removed
-    callee_status=$(timeout $((LAB_CALL_S * 2)) docker wait "$ICE_CALLEE_NAME" 2>/dev/null || echo 1)
+    callee_status=$(timeout $((LAB_CALL_S * 2 + held)) docker wait "$ICE_CALLEE_NAME" 2>/dev/null || echo 1)
     # kept for turn_blocked, which reads the callee's own verdict
     NAT_PAIR_CALLEE_SAID=$(docker logs "$ICE_CALLEE_NAME" 2>&1)
     [ -z "$NAT_PAIR_CALLEE_SAID" ] || printf '%s\n' "$NAT_PAIR_CALLEE_SAID" | sed 's/^/    callee  /'
@@ -3321,13 +3435,7 @@ ice_turn_flow() {
     printf '  caller behind %s (%s outside), callee behind %s (%s outside), TURN at %s:3478\n' \
         "$NAT_PAIR_GATEWAY" "$NAT_PAIR_OUTSIDE" "$NAT_PAIR_GATEWAY2" "$NAT_PAIR_OUTSIDE2" \
         "$NAT_PAIR_COTURN"
-    docker exec "$NAT_PAIR_BOX" sh -c "
-        iptables -I FORWARD -d $NAT_PAIR_OUTSIDE2 -p udp ! --dport 5060 -j DROP
-        iptables -I FORWARD -s $NAT_PAIR_OUTSIDE2 -p udp ! --sport 5060 -j DROP" \
-        && docker exec "$NAT_PAIR_BOX2" sh -c "
-        iptables -I FORWARD -s $NAT_PAIR_OUTSIDE -p udp ! --dport 5060 -j DROP
-        iptables -I FORWARD -d $NAT_PAIR_OUTSIDE -p udp ! --sport 5060 -j DROP" \
-        || { printf '  could not block the path between the two NATs\n'; status=1; }
+    nat_pair_blocked || status=1
 
     if [ "$status" -eq 0 ]; then
         printf '  without TURN: the call has to find no path\n'
@@ -3384,6 +3492,118 @@ ice_turn_flow() {
     rm -rf "$SIPRAL_TURN_CERTS"
     unset SIPRAL_TURN_USER SIPRAL_TURN_PASSWORD SIPRAL_TURN_CERTS
     return "$status"
+}
+
+# The two NATs of the pair told to drop every datagram between them but SIP,
+# so that a relay is the one path left for media.
+nat_pair_blocked() {
+    docker exec "$NAT_PAIR_BOX" sh -c "
+        iptables -I FORWARD -d $NAT_PAIR_OUTSIDE2 -p udp ! --dport 5060 -j DROP
+        iptables -I FORWARD -s $NAT_PAIR_OUTSIDE2 -p udp ! --sport 5060 -j DROP" \
+        && docker exec "$NAT_PAIR_BOX2" sh -c "
+        iptables -I FORWARD -s $NAT_PAIR_OUTSIDE -p udp ! --dport 5060 -j DROP
+        iptables -I FORWARD -d $NAT_PAIR_OUTSIDE -p udp ! --sport 5060 -j DROP" \
+        || { printf '  could not block the path between the two NATs\n'; return 1; }
+}
+
+# 8.12.28's step: a TURN credential that expires in the middle of the call it
+# relays. coturn as interop/turn/compose.expiry.yaml sets it up, with the
+# time-limited credentials of its TURN REST API: the user name
+# `<expiry>:sipral-lab`, the expiry TURN_EXPIRY_TTL seconds after the step
+# starts, and the password the Base64 of its HMAC-SHA1 under a secret drawn
+# for the run. The pair's path is blocked as in the relay step, and the C
+# harness behind the first NAT calls the Rust one behind the second with
+# TURN at the caller alone, so its relay is the call's one path; the call is
+# held TURN_EXPIRY_HOLD_S seconds, well past the expiry.
+#
+# What RFC 8656 and coturn's documentation say, and what this proves: every
+# request on an allocation carries the user name that created it (§5, or 441),
+# so a credential handed in later could not be used on it anyway, and coturn
+# keeps a session's original password for as long as the session is kept up.
+# So the stack signs every request on its allocation with the credential it
+# allocated with -- the permission it installs again at four minutes, signed
+# again under a new nonce after coturn's 438, and the Refresh of lifetime zero
+# that gives the relay back -- and the server goes on honouring them. Both ends
+# require the far end's tone in the hold's last minute (SIPRAL_ICE_LATE_MS),
+# three minutes past the expiry, and coturn's own log, read past the expiry,
+# has to show a CreatePermission and a 438 answered, the relay given back,
+# and nothing refused but the new relay below. The allocation's own renewal
+# falls at nine minutes (compose.expiry.yaml), outside the call.
+#
+# After the call, a relay asked for on a new socket of the same stack with
+# the same credential is refused with 401 -- a new allocation is where the
+# expiry bites -- and one asked for after sipral_stack_turn_credentials has
+# handed in the next credential, valid for an hour, is allocated
+# (interop/harness-c's relay_after_expiry). Every relay is given back.
+TURN_EXPIRY_TTL=120
+TURN_EXPIRY_HOLD_S=300
+turn_expiry_flow() {
+    local status=0 expires said after permitted stale released refused
+    if [ -z "$HARNESS_C" ]; then
+        printf '  there is no C harness to place the call through the C ABI\n'
+        return 1
+    fi
+    SIPRAL_TURN_SECRET=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    export SIPRAL_TURN_SECRET
+    nat_pair_up -f compose.yaml -f turn/compose.expiry.yaml || { unset SIPRAL_TURN_SECRET; return 1; }
+    nat_pair_blocked || status=1
+    expires=$(($(date +%s) + TURN_EXPIRY_TTL))
+    SIPRAL_TURN_USER="$expires:sipral-lab"
+    SIPRAL_TURN_PASSWORD=$(turn_rest_password "$SIPRAL_TURN_USER")
+    SIPRAL_TURN_FRESH_USER="$(($(date +%s) + 3600)):sipral-lab"
+    SIPRAL_TURN_FRESH_PASSWORD=$(turn_rest_password "$SIPRAL_TURN_FRESH_USER")
+    export SIPRAL_TURN_USER SIPRAL_TURN_PASSWORD SIPRAL_TURN_FRESH_USER SIPRAL_TURN_FRESH_PASSWORD
+    printf '  caller behind %s, callee behind %s, TURN at %s:3478; the credential %s expires at %s\n' \
+        "$NAT_PAIR_GATEWAY" "$NAT_PAIR_GATEWAY2" "$NAT_PAIR_COTURN" "$SIPRAL_TURN_USER" \
+        "$(date -u -d "@$expires" +%H:%M:%S)"
+
+    if [ "$status" -eq 0 ]; then
+        NAT_PAIR_CALLER=c NAT_PAIR_CALLER_TURN=1 NAT_PAIR_HOLD_S="$TURN_EXPIRY_HOLD_S" nat_pair_call \
+            -e "SIPRAL_ICE_HOLD_MS=$((TURN_EXPIRY_HOLD_S * 1000))" \
+            -e "SIPRAL_ICE_LATE_MS=$(((TURN_EXPIRY_HOLD_S - 60) * 1000))" \
+            || status=1
+    fi
+    said=$( (cd interop && docker compose -f compose.yaml -f turn/compose.expiry.yaml \
+        --profile nat logs --no-color --no-log-prefix coturn) 2>/dev/null )
+    # coturn's own words for each request after the expiry, its time read
+    # off the start of the line
+    after=$(printf '%s\n' "$said" | grep -F "<$SIPRAL_TURN_USER>" | while IFS= read -r line; do
+        at=$(date -d "$(printf '%s' "$line" | cut -d' ' -f1)" +%s 2>/dev/null) || continue
+        [ "$at" -gt "$expires" ] && printf '%s\n' "$line"
+    done)
+    printf '%s\n' "$after" | grep 'allocation refreshed\|CREATE_PERMISSION\|REFRESH\|error\|expired' \
+        | tail -30 | sed 's/^/    coturn  /'
+    permitted=$(printf '%s\n' "$after" | grep -c 'CREATE_PERMISSION processed, success')
+    stale=$(printf '%s\n' "$after" | grep -c 'error 438')
+    released=$(printf '%s\n' "$after" | grep -c 'allocation refreshed,.*lifetime=0[ ,]')
+    # coturn names the expiry once for each request it refuses for it, and
+    # 441 is a user name other than the allocation's
+    refused=$(printf '%s\n' "$after" | grep -c 'have expired\|error 441')
+    printf '  coturn, after the expiry: %s permission(s) installed, %s stale nonce(s) answered, %s allocation(s) given back, %s request(s) refused for the credential\n' \
+        "$permitted" "$stale" "$released" "$refused"
+    if [ "$status" -eq 0 ] && { [ "$permitted" -lt 1 ] || [ "$stale" -lt 1 ] || [ "$released" -lt 1 ]; }; then
+        printf '  the allocation was not asked anything signed past the expiry -- a permission installed again, a new nonce taken, the relay given back: the step proved nothing\n'
+        status=1
+    fi
+    # the one refusal expected is the new relay's Allocate, after the call
+    if [ "$status" -eq 0 ] && [ "$refused" -ne 1 ]; then
+        printf '  coturn refused %s request(s) for the credential, and only the new relay'"'"'s Allocate after the call should have been\n' "$refused"
+        status=1
+    fi
+    if [ "$status" -eq 0 ]; then
+        TURN_ALLOCATED=2
+        turn_given_back "$TURN_ALLOCATED" || status=1
+    fi
+    nat_pair_down -f compose.yaml -f turn/compose.expiry.yaml
+    unset SIPRAL_TURN_SECRET SIPRAL_TURN_USER SIPRAL_TURN_PASSWORD SIPRAL_TURN_FRESH_USER \
+        SIPRAL_TURN_FRESH_PASSWORD
+    return "$status"
+}
+
+# The password coturn's TURN REST API pairs with the user name $1: the Base64
+# of its HMAC-SHA1 under SIPRAL_TURN_SECRET.
+turn_rest_password() {
+    printf '%s' "$1" | openssl dgst -sha1 -hmac "$SIPRAL_TURN_SECRET" -binary | base64
 }
 
 # The call a proxy forks, across the blocked pair (interop/harness/src/fork_ice.rs):
@@ -4434,6 +4654,27 @@ if [ "$WANT" = all ] || [ "$WANT" = nat-idle ]; then
     fi
 fi
 
+if [ "$WANT" = all ] || [ "$WANT" = nat-lose ]; then
+    if [ -n "$HARNESS_C" ]; then
+        step "registered behind a NAT that forgets every mapping, then called, in C"
+        nat_lose_case forget \
+            && pass "the NAT forgot the mapping; the registrar keep-alive opened it again and the call arrived" \
+            || fail "behind a NAT that forgets the mapping"
+        step "registered behind a NAT that moves the signalling socket to another port, then called, in C"
+        nat_lose_case remap \
+            && pass "the STUN refresh saw the move, the stack registered at the new port and gave the old binding back, and the call arrived" \
+            || fail "behind a NAT that moves the mapping"
+        step "in a call behind a NAT that forgets the mapping, then moves both sockets, in C"
+        nat_lose_case call \
+            && pass "the echo came back after the NAT forgot the call and after it moved it, and the far end's BYE reached the new address" \
+            || fail "in a call behind a NAT that forgets or moves the mapping"
+    elif [ "$WANT" = nat-lose ]; then
+        fail "behind a NAT that forgets or moves the mapping: there is no C harness to run it with"
+    else
+        printf '  note  no C harness, so the NAT that forgets or moves is skipped with the other C flows\n'
+    fi
+fi
+
 if [ "$WANT" = all ] || [ "$WANT" = ice ]; then
     step "ICE-lite -- a call that requires ICE, placed at the headless agent answering as lite"
     if [ -n "$HEADLESS_APP" ] && [ -n "$HEADLESS_CLIENT" ]; then
@@ -4480,6 +4721,13 @@ if [ "$WANT" = all ] || [ "$WANT" = ice ] || [ "$WANT" = turn ]; then
     step "full ICE through a relay -- the path between the two NATs blocked, coturn as TURN"
     ice_turn_flow && pass "no path without TURN; with it, every call went through coturn and every relay was given back" \
         || fail "full ICE through a TURN relay"
+fi
+
+if [ "$WANT" = all ] || [ "$WANT" = turn-expiry ]; then
+    step "a relay past its credential's expiry -- coturn's time-limited credentials, a ${TURN_EXPIRY_HOLD_S} s call through the C ABI"
+    turn_expiry_flow \
+        && pass "the tone crossed the relay both ways to the end, every request on it past the expiry signed with the credential it was made with; a new relay took the next credential" \
+        || fail "a relay past its credential's expiry"
 fi
 
 # The field failures that need a network to show, docs/11-testing.md's table

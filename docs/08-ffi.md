@@ -4700,3 +4700,55 @@ and `privacy`, with the `SIPRAL_PRIVACY_*` constants now exported; Dart
 number and nothing keeps the account's. C++'s `Account::place_call` takes a
 target and a media address only, as before; a call with options of its own
 fills `sipral_call_config_t` itself.
+
+## What ABI 1.16 added
+
+### A TURN credential handed in after the stack is made
+
+One entry point, no struct member, no event kind and no status code. Every
+pin stays where it was.
+
+`sipral_stack_turn_credentials(stack, username, username_len, password,
+password_len)` replaces the credential `turn_username` and `turn_password`
+gave the stack, for every relay allocated from then on. It exists for the
+time-limited credentials a TURN REST service hands out (coturn's
+`use-auth-secret`: the user name is `<expiry>:<user>`, the password an HMAC of
+it): once the expiry has passed the server answers a new Allocate with 401,
+and the socket's `SIPRAL_EVENT_KIND_NAT_RELAY` says so, so an application that
+keeps its stack longer than a credential lasts hands in the next one before
+then. Relays already asked for, waiting for their call or held by a call keep
+the credential they were made with, through every Refresh, CreatePermission
+and ChannelBind: RFC 8656 §5 requires every request on an allocation to carry
+the user name that created it, and a server answers another with 441. They do
+not need another one either: coturn keeps a session's original password for
+as long as the session is kept up, and `scripts/lab.sh turn-expiry` holds a
+relayed call three minutes past its credential's expiry, the permission
+installed again under a new nonce and the relay given back, all under the
+first credential.
+`SIPRAL_STATUS_INVALID_ARGUMENT` for an empty user name or password,
+`SIPRAL_STATUS_WRONG_STATE` on a stack without a `turn_server`, and
+`SIPRAL_STATUS_NOT_SUPPORTED` without `SIPRAL_FEATURE_ICE`. The password is
+copied and wiped when it is replaced or the stack goes.
+
+### A call whose NAT moved it is asked for a new address
+
+No declaration changes. `SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED` is raised too
+for each call that can take a new offer on an account whose signalling
+mapping a STUN refresh found moved from one public address to another: the
+NAT handed the socket another port, the far end still sends its requests to
+the old `Contact` and its audio to the old media mapping, and nothing else
+would tell it. The answer is the one a network change takes, without the
+transport bind and the rebind, which the moved mapping has already done: a
+new media socket named with `sipral_stack_nat_map`, and
+`sipral_call_media_readdress` with its public address once
+`SIPRAL_EVENT_KIND_NAT_MAPPING` has said it (`06-nat.md`, "When the mapping
+changes"). An application that ignores the event is where it was before.
+
+A binding printed at 1.15 loads against a 1.16 library and works as it did.
+One printed at 1.16 is refused by a 1.15 library, with both versions named.
+
+**In the layers.** Swift `SipralStack.setTurnCredentials(username:password:)`,
+Kotlin `SipralClient.setTurnCredentials(username, password)`, .NET
+`SipralStack.SetTurnCredentials`, Python `Stack.set_turn_credentials`. The
+Dart, Node, C++ and React Native layers reach it through their printed
+bindings only. In Rust it is `sipral::Relays::set_credentials`.
