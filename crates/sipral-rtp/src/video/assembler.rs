@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
+// Copyright (c) 2026 Sipral
+
+//! Packets in the order the network delivers them, frames in the order they
+//! were sent.
+//!
+//! A packet that arrives ahead of its turn waits, and the ones it jumped
+//! over become holes. A hole is reported once, as a Generic NACK (RFC 4585
+//! §6.2.1), so the sender can send it again; a hole still open after
+//! [`AssemblerConfig::give_up_after`], or one that leaves more packets
+//! waiting than [`AssemblerConfig::capacity`], is given up. What was waiting
+//! behind it goes on to the depacketizer, which throws away the frame the
+//! hole cut through, and a keyframe is asked for: after a loss "the
+//! prediction chain may be broken" (RFC 4585 §6.3.1), and nothing but a
+//! picture that refers to none before it repairs that.
+//!
+//! Sequence numbers are sixteen bits and wrap; inside, each is extended to
+//! sixty-four by its distance from the highest seen, so the order is the
+//! order sent across any number of wraps.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use super::{Depacketizer, DepacketizerEvent, EncodedFrame, Incomplete, VideoPacket};
+use crate::avpf::NackEntry;
+
+/// Where the first sequence number is placed in the extended space, far
+/// enough from zero that nothing reordered before it goes negative.
+const ORIGIN: u64 = 1 << 32;
+
+/// How the assembler waits and when it stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AssemblerConfig {
+    /// The most packets held behind a hole. One past it gives the oldest
+    /// hole up. It also bounds a jump: a packet further ahead than this, or
+    /// further behind, is a source that started its numbering again.
+    pub capacity: usize,
+    /// How long a hole is waited for.
+    pub give_up_after: Duration,
+    /// Whether holes are reported as Generic NACKs: only when both
+    /// descriptions named `nack` (RFC 4585 §4.2).
+    pub nack: bool,
+    /// The least time between two keyframe requests while one is awaited,
+    /// the way RFC 5104 §4.3.1.3 spaces a repeated FIR.
+    pub keyframe_retry: Duration,
+    /// Whether a frame that arrives after a loss, and is not a keyframe, is
+    /// thrown away rather than handed to a decoder that would show garbage.
+    pub hold_until_keyframe: bool,
+}
+
+impl Default for AssemblerConfig {
+    fn default() -> Self {
+        Self {
+            capacity: 512,
+            give_up_after: Duration::from_millis(250),
+            nack: true,
+            keyframe_retry: Duration::from_millis(500),
+            hold_until_keyframe: true,
+        }
+    }
+}
+
+impl AssemblerConfig {
+    /// The same, with Generic NACKs on or off.
+    #[must_use]
+    pub const fn with_nack(mut self, nack: bool) -> Self {
+        self.nack = nack;
+        self
+    }
+
+    /// The same, with another wait for a hole.
+    #[must_use]
+    pub const fn with_give_up_after(mut self, give_up_after: Duration) -> Self {
+        self.give_up_after = give_up_after;
+        self
+    }
+
+    /// The same, holding at most `capacity` packets, never fewer than one.
+    #[must_use]
+    pub fn with_capacity(mut self, capacity: usize) -> Self {
+        self.capacity = capacity.max(1);
+        self
+    }
+}
+
+/// What the assembler has for its caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssemblerEvent {
+    /// A frame to decode.
+    Frame(EncodedFrame),
+    /// A frame thrown away, and why.
+    Incomplete {
+        /// Its RTP timestamp.
+        timestamp: u32,
+        /// Why.
+        reason: Incomplete,
+    },
+    /// Holes to report: the entries of a Generic NACK, ready for
+    /// [`GenericNackBuilder`](crate::avpf::GenericNackBuilder).
+    Nack(Vec<NackEntry>),
+    /// A keyframe is needed: a PLI to send, or a FIR where only that was
+    /// negotiated (RFC 4585 §6.3.1, RFC 5104 §4.3.1).
+    KeyframeRequest,
+}
+
+/// One packet waiting for its turn.
+#[derive(Clone, Debug)]
+struct Held {
+    sequence: u16,
+    timestamp: u32,
+    marker: bool,
+    payload: Vec<u8>,
+}
+
+/// Puts the packets of one source back in order and hands them to a
+/// depacketizer.
+#[derive(Debug)]
+pub struct FrameAssembler<D> {
+    depacketizer: D,
+    config: AssemblerConfig,
+    /// The extended number the depacketizer takes next.
+    next: Option<u64>,
+    /// The highest extended number seen.
+    highest: u64,
+    held: BTreeMap<u64, Held>,
+    /// Holes, by extended number, with when each was noticed.
+    holes: BTreeMap<u64, Instant>,
+    /// Whether frames are thrown away until a keyframe arrives.
+    awaiting_keyframe: bool,
+    last_request: Option<Instant>,
+    events: VecDeque<AssemblerEvent>,
+}
+
+impl<D: Depacketizer> FrameAssembler<D> {
+    /// An assembler feeding `depacketizer`. It starts out waiting for a
+    /// keyframe, which is the first thing a decoder needs, and asks for one
+    /// only if a frame arrives that is not.
+    #[must_use]
+    pub const fn new(depacketizer: D, config: AssemblerConfig) -> Self {
+        Self {
+            depacketizer,
+            config,
+            next: None,
+            highest: 0,
+            held: BTreeMap::new(),
+            holes: BTreeMap::new(),
+            awaiting_keyframe: true,
+            last_request: None,
+            events: VecDeque::new(),
+        }
+    }
+
+    /// The configuration.
+    #[must_use]
+    pub const fn config(&self) -> &AssemblerConfig {
+        &self.config
+    }
+
+    /// How many packets are waiting behind a hole.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+
+    /// The sequence numbers still missing, oldest first.
+    #[must_use]
+    pub fn missing(&self) -> Vec<u16> {
+        self.holes
+            .keys()
+            .map(|&extended| low_bits(extended))
+            .collect()
+    }
+
+    /// Take one packet that arrived at `now`.
+    pub fn insert(&mut self, packet: VideoPacket<'_>, now: Instant) {
+        let Some(next) = self.next else {
+            let first = ORIGIN + u64::from(packet.sequence);
+            self.next = Some(first + 1);
+            self.highest = first;
+            self.feed(packet, now);
+            return;
+        };
+        let extended = self.extend(packet.sequence);
+        let limit = u64::try_from(self.config.capacity).unwrap_or(u64::MAX);
+        if extended < next {
+            // late, or a repeat of one already handed on; unless it is so far
+            // behind that the source started its numbering again
+            if next - extended > limit {
+                self.restart(packet, now);
+            }
+            return;
+        }
+        if extended > self.highest.saturating_add(limit) {
+            self.restart(packet, now);
+            return;
+        }
+        if self.held.contains_key(&extended) {
+            return;
+        }
+        if extended > self.highest {
+            let fresh: Vec<u64> = (self.highest + 1..extended).collect();
+            for &hole in &fresh {
+                self.holes.insert(hole, now);
+            }
+            if self.config.nack && !fresh.is_empty() {
+                let entries = NackEntry::pack(fresh.iter().map(|&hole| low_bits(hole)));
+                self.events.push_back(AssemblerEvent::Nack(entries));
+            }
+            self.highest = extended;
+        } else {
+            self.holes.remove(&extended);
+        }
+        if extended == next {
+            self.next = Some(next + 1);
+            self.feed(packet, now);
+            self.release(now);
+        } else {
+            self.held.insert(
+                extended,
+                Held {
+                    sequence: packet.sequence,
+                    timestamp: packet.timestamp,
+                    marker: packet.marker,
+                    payload: packet.payload.to_vec(),
+                },
+            );
+        }
+        while self.held.len() > self.config.capacity {
+            self.give_up(now);
+        }
+    }
+
+    /// When [`FrameAssembler::handle_timeout`] has something to do: the
+    /// oldest hole's deadline.
+    #[must_use]
+    pub fn poll_timeout(&self) -> Option<Instant> {
+        self.holes
+            .values()
+            .min()
+            .map(|noticed| *noticed + self.config.give_up_after)
+    }
+
+    /// Give up every hole whose time has run out.
+    pub fn handle_timeout(&mut self, now: Instant) {
+        while self.poll_timeout().is_some_and(|deadline| deadline <= now) {
+            self.give_up(now);
+        }
+    }
+
+    /// The next thing to act on, oldest first.
+    pub fn poll_event(&mut self) -> Option<AssemblerEvent> {
+        self.events.pop_front()
+    }
+
+    /// The 64-bit number of a 16-bit one: the nearest to the highest seen.
+    fn extend(&self, sequence: u16) -> u64 {
+        let reference = low_bits(self.highest);
+        let distance = i64::from(sequence.wrapping_sub(reference).cast_signed());
+        self.highest.saturating_add_signed(distance)
+    }
+
+    /// Hand the packets waiting for no one on to the depacketizer.
+    fn release(&mut self, now: Instant) {
+        while let Some(next) = self.next
+            && let Some(held) = self.held.remove(&next)
+        {
+            self.next = Some(next + 1);
+            self.feed(
+                VideoPacket {
+                    sequence: held.sequence,
+                    timestamp: held.timestamp,
+                    marker: held.marker,
+                    payload: &held.payload,
+                },
+                now,
+            );
+        }
+    }
+
+    /// Stop waiting for the oldest hole: everything up to the first packet
+    /// held goes, and the depacketizer sees the jump.
+    fn give_up(&mut self, now: Instant) {
+        let Some((&first_held, _)) = self.held.first_key_value() else {
+            // no packet behind a hole means no hole either
+            self.holes.clear();
+            return;
+        };
+        self.holes.retain(|&hole, _| hole > first_held);
+        self.next = Some(first_held);
+        self.release(now);
+        self.request_keyframe(now);
+    }
+
+    /// A source whose numbering jumped: drop what was waiting and start
+    /// again from this packet.
+    fn restart(&mut self, packet: VideoPacket<'_>, now: Instant) {
+        self.held.clear();
+        self.holes.clear();
+        self.depacketizer.reset();
+        let first = ORIGIN + u64::from(packet.sequence);
+        self.next = Some(first + 1);
+        self.highest = first;
+        self.feed(packet, now);
+        self.request_keyframe(now);
+    }
+
+    /// One packet to the depacketizer, and what it made of it.
+    fn feed(&mut self, packet: VideoPacket<'_>, now: Instant) {
+        self.depacketizer.push(packet);
+        while let Some(event) = self.depacketizer.poll() {
+            match event {
+                DepacketizerEvent::Frame(frame) => self.frame(frame, now),
+                DepacketizerEvent::Incomplete { timestamp, reason } => {
+                    self.events
+                        .push_back(AssemblerEvent::Incomplete { timestamp, reason });
+                    self.awaiting_keyframe = true;
+                    self.request_keyframe(now);
+                }
+            }
+        }
+    }
+
+    fn frame(&mut self, frame: EncodedFrame, now: Instant) {
+        if frame.keyframe {
+            self.awaiting_keyframe = false;
+            self.last_request = None;
+        } else if frame.after_loss {
+            self.awaiting_keyframe = true;
+        }
+        if self.awaiting_keyframe && self.config.hold_until_keyframe {
+            self.events.push_back(AssemblerEvent::Incomplete {
+                timestamp: frame.timestamp,
+                reason: Incomplete::NeedsKeyframe,
+            });
+            self.request_keyframe(now);
+            return;
+        }
+        self.events.push_back(AssemblerEvent::Frame(frame));
+    }
+
+    /// Ask for a keyframe, unless one was asked for too recently.
+    fn request_keyframe(&mut self, now: Instant) {
+        self.awaiting_keyframe = true;
+        let due = self
+            .last_request
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.config.keyframe_retry);
+        if due {
+            self.last_request = Some(now);
+            self.events.push_back(AssemblerEvent::KeyframeRequest);
+        }
+    }
+}
+
+/// The sixteen bits on the wire of an extended number.
+fn low_bits(extended: u64) -> u16 {
+    u16::try_from(extended & 0xffff).unwrap_or_default()
+}

@@ -20,7 +20,10 @@
 //! bytes, a destination and when to call again.
 //!
 //! Written from RFC 3550, RFC 3551, RFC 4733 and RFC 5761; see
-//! `docs/02-clean-room.md` for why that matters here.
+//! `docs/02-clean-room.md` for why that matters here. Behind the `video`
+//! feature, the `video` module adds the VP8 and H.264 payload formats from
+//! RFC 7741 and RFC 6184, and [`avpf`] the picture feedback of RFC 4585 and
+//! RFC 5104.
 
 #![doc(
     html_logo_url = "https://sipral.org/brand/sipral-mark-256.png",
@@ -50,6 +53,8 @@ mod rtcp_xr;
 pub mod rtt;
 mod source;
 pub mod srtp;
+#[cfg(feature = "video")]
+pub mod video;
 mod voip_metrics;
 mod wire;
 
