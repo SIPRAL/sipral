@@ -1,0 +1,5 @@
+O
+A|sip:bob@192.0.2.4|expires=60
+Rsip:p1.example.net;lr
+FCarol|sip:carol@example.com
+Dsip:%62ob@192.0.2.45

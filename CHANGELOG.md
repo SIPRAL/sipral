@@ -33,6 +33,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **The lab proves caller identity, diversion and a followed 302 against FreeSWITCH too.** `scripts/lab.sh identity` runs its three calls at Asterisk and then straight at FreeSWITCH's lab profile: a `P-Asserted-Identity` the caller wrote, asserted again to the callee with `sip_cid_type=pid` and read there from a trusted peer; a `Diversion` on the callee's leg; a 302 from the `redirect` application, followed to the tone it names. `interop/identity/scenarios.py` takes the PBX's domain (`SIPRAL_DOMAIN`) and how long to wait for its media to move (`SIPRAL_MOVE_WAIT_MS`).
 
+- **A fuzz target for what a dialog learns from its peer and sends back out.** `learned_route` takes the `Contact`, `Record-Route`, display names, escapes and target refresh of a whole call from its input, from either end, and reads back every request the dialog then sends against the Request-URI, `Route` values and next hop RFC 3261 §12.2.1.1 asks for, strict routers included. It found the two faults fixed below.
+
 ### Changed
 
 - **Blureon SRL holds the copyright in Sipral and grants the commercial licence, in place of Sytek.** `AUTHORS` and `LICENSE-COMMERCIAL.md` give its legal identity; every file's copyright line now reads `Copyright (c) 2026 Sipral`, and the package manifests name Sipral, at https://sipral.org, as author. Releases up to 1.3.2 keep the name they were published under.
