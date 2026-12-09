@@ -338,60 +338,6 @@ fn a_2xx_to_a_reinvite_moves_the_remote_target() {
 }
 
 #[test]
-fn a_2xx_to_an_update_moves_the_remote_target_too() {
-    // RFC 3311 5.1 makes UPDATE a target refresh, and 12.2.1.2 has its 2xx
-    // replace the remote target: the BYE then goes where the peer moved to
-    let t0 = Instant::now();
-    let mut endpoint = endpoint(t0);
-    let (dialog, _) = call_up(&mut endpoint, t0);
-    let update = OutgoingInDialogRequest::new(Method::Update).contact(b"<sip:alice@192.0.2.1>");
-    endpoint
-        .request_in_dialog(dialog, &update, t0)
-        .expect("the UPDATE goes");
-    let sent_update = sent(&mut endpoint);
-    deliver(
-        &mut endpoint,
-        &reply(
-            &sent_update,
-            200,
-            "OK",
-            "desk",
-            Some("<sip:bob@192.0.2.78>"),
-        ),
-        t0,
-    );
-    events(&mut endpoint);
-    assert_eq!(
-        endpoint.dialog(dialog).map(|d| d.remote_target.to_string()),
-        Some("sip:bob@192.0.2.78".to_owned())
-    );
-    endpoint.bye(dialog, t0).expect("the BYE goes");
-    let bye = sent(&mut endpoint);
-    assert!(
-        bye.starts_with(b"BYE sip:bob@192.0.2.78 SIP/2.0\r\n"),
-        "{}",
-        String::from_utf8_lossy(&bye)
-    );
-
-    // a 2xx to a request that refreshes nothing leaves the target where it is
-    let (dialog, _) = call_up(&mut endpoint, t0);
-    endpoint
-        .request_in_dialog(dialog, &OutgoingInDialogRequest::new(Method::Info), t0)
-        .expect("the INFO goes");
-    let info = sent(&mut endpoint);
-    deliver(
-        &mut endpoint,
-        &reply(&info, 200, "OK", "desk", Some("<sip:bob@192.0.2.79>")),
-        t0,
-    );
-    events(&mut endpoint);
-    assert_eq!(
-        endpoint.dialog(dialog).map(|d| d.remote_target.to_string()),
-        Some("sip:bob@192.0.2.9".to_owned())
-    );
-}
-
-#[test]
 fn a_refused_renegotiation_leaves_the_call_standing() {
     // 14.1: "the session parameters MUST remain unchanged, as if no re-INVITE
     // had been issued"

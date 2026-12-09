@@ -18,8 +18,7 @@ use super::driver::Endpoint;
 use super::event::Event;
 use super::table::Flow;
 use super::transport::{Host, TransportProtocol};
-use crate::dialog::DialogKey;
-use crate::msg::{RawMessage, Uri};
+use crate::msg::Uri;
 use crate::transaction::{AnyTransactionId, DialogId, NonInviteClient, TransactionId};
 
 impl Endpoint {
@@ -35,39 +34,6 @@ impl Endpoint {
             .get(dialog)
             .is_some_and(|held| held.remote_target().as_str() != before);
         if moved {
-            self.ask_to_resolve(dialog);
-        }
-    }
-
-    /// Where a dialog's requests go next, as written, so that a response
-    /// that moves it can be told apart. `None` once the dialog is gone.
-    pub(super) fn next_hop_of(&self, dialog: DialogId) -> Option<String> {
-        self.dialogs
-            .get(dialog)
-            .map(|held| next_hop(held).as_str().to_owned())
-    }
-
-    /// [`Endpoint::next_hop_of`] the dialog a response to our INVITE belongs
-    /// to, when it has one already.
-    pub(super) fn next_hop_named_by(&self, response: &RawMessage<'_>) -> Option<String> {
-        let key = DialogKey::as_uac(response).ok()?;
-        self.next_hop_of(self.dialogs.find(&key)?)
-    }
-
-    /// Ask again when a response moved a dialog's next hop: the 2xx that
-    /// confirms an early dialog replaces its route set and may replace its
-    /// target (§13.2.2.4, §12.2.1.2). An answer given for the early hop would
-    /// otherwise keep the ACK and the BYE going where the provisional said,
-    /// around the proxies the 2xx asked to stay on the path. `before` is
-    /// [`Endpoint::next_hop_of`] from before the response.
-    pub(super) fn resolve_if_next_hop_moved(&mut self, dialog: DialogId, before: Option<&str>) {
-        let Some(before) = before else {
-            return;
-        };
-        if self
-            .next_hop_of(dialog)
-            .is_some_and(|after| after != before)
-        {
             self.ask_to_resolve(dialog);
         }
     }

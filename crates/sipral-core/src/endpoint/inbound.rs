@@ -440,9 +440,6 @@ impl Endpoint {
         match notify {
             Some(Notify::Response) => {
                 if let Some(status) = response.status() {
-                    if status.is_success() {
-                        self.refresh_target(id, response);
-                    }
                     self.push(Event::Response {
                         transaction: id,
                         status,
@@ -481,29 +478,6 @@ impl Endpoint {
         if let Some(reason) = ending {
             self.retire(AnyTransactionId::NonInviteClient(id), reason);
         }
-    }
-
-    /// §12.2.1.2: "When a UAC receives a 2xx response to a target refresh
-    /// request, it MUST replace the dialog's remote target URI with the URI
-    /// from the Contact header field in that response, if present." UPDATE
-    /// is one (RFC 3311 §5.1), and so are SUBSCRIBE and NOTIFY (RFC 6665);
-    /// a 2xx to any other request leaves the target alone in
-    /// [`crate::dialog::Dialog::on_response`]. Without this the requests
-    /// after an UPDATE kept going to the address its 2xx moved the peer
-    /// away from.
-    fn refresh_target(&mut self, id: TransactionId<NonInviteClient>, response: &RawMessage<'_>) {
-        let Some(dialog) = self.dialog_of(AnyTransactionId::NonInviteClient(id)) else {
-            return;
-        };
-        let before = self
-            .dialogs
-            .get(dialog)
-            .map(|held| held.remote_target().as_str().to_owned());
-        if let Some(held) = self.dialogs.get_mut(dialog) {
-            // a Contact that does not read changes nothing (§12.2.1.2 "if present")
-            let _ = held.on_response(response);
-        }
-        self.resolve_if_target_moved(dialog, before.as_deref());
     }
 
     fn on_invite_response(
@@ -583,8 +557,6 @@ impl Endpoint {
             return;
         };
         let room = self.fork_has_room(set, status);
-        // the 2xx that confirms an early dialog brings its own route set and target (§13.2.2.4)
-        let before = self.next_hop_named_by(response);
         let Some(branches) = self.dialogs.set_mut(set) else {
             return;
         };
@@ -599,8 +571,6 @@ impl Endpoint {
                 if fresh {
                     self.note_wire(response, Reason::DialogCreated, Direction::Inbound, flow);
                     self.ask_to_resolve(dialog);
-                } else {
-                    self.resolve_if_next_hop_moved(dialog, before.as_deref());
                 }
                 if status.is_success() {
                     self.dialogs.answered(set);
