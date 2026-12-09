@@ -351,6 +351,48 @@ fn an_h264_frame_ends_at_a_new_timestamp_when_no_marker_came() {
 }
 
 #[test]
+fn a_frame_that_never_ends_is_thrown_away_at_the_limit_and_the_next_one_is_taken() {
+    // a sender that keeps one timestamp and never sets the marker: without a
+    // limit the frame being put together grows for as long as it sends
+    let mut depacketizer = H264Depacketizer::new();
+    let slice_len = 60_000;
+    let packets = super::MAX_FRAME_OCTETS / slice_len + 2;
+    let mut sequence = 1_u16;
+    for n in 0..packets {
+        let mut payload = if n == 0 {
+            vec![0x65, 0x88]
+        } else {
+            vec![0x41, 0x08]
+        };
+        payload.resize(slice_len, 7);
+        depacketizer.push(VideoPacket {
+            sequence,
+            timestamp: 10,
+            marker: false,
+            payload: &payload,
+        });
+        sequence = sequence.wrapping_add(1);
+    }
+    let events = drain(&mut depacketizer);
+    assert!(frames(&events).is_empty());
+    assert!(events.contains(&DepacketizerEvent::Incomplete {
+        timestamp: 10,
+        reason: Incomplete::TooLarge,
+    }));
+    depacketizer.push(VideoPacket {
+        sequence,
+        timestamp: 20,
+        marker: true,
+        payload: &[0x65, 0x88, 1],
+    });
+    let events = drain(&mut depacketizer);
+    let got = frames(&events);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].timestamp, 20);
+    assert_eq!(got[0].data, [0, 0, 0, 1, 0x65, 0x88, 1]);
+}
+
+#[test]
 fn h264_payloads_that_cannot_be_read_throw_their_frame_away() {
     for (payload, reason) in [
         (vec![0x78, 0x00, 0x05, 0x65], Incomplete::Malformed),

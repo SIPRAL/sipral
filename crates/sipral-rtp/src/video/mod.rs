@@ -123,7 +123,16 @@ pub enum Incomplete {
     /// It does not decode without a frame that was lost, and the assembler
     /// is holding out for a keyframe.
     NeedsKeyframe,
+    /// It grew past [`MAX_FRAME_OCTETS`] without ending: a sender that never
+    /// changes the timestamp or sets the marker would otherwise grow one
+    /// frame without bound.
+    TooLarge,
 }
+
+/// The most payload one frame may gather before it is thrown away. A
+/// keyframe of a 4K picture at a high quality is well under this; a frame
+/// that reaches it is a sender out of order, not a picture.
+pub const MAX_FRAME_OCTETS: usize = 8 * 1024 * 1024;
 
 impl fmt::Display for Incomplete {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -133,6 +142,7 @@ impl fmt::Display for Incomplete {
             Self::Malformed => "a payload could not be read",
             Self::Unsupported => "a payload structure of the interleaved mode",
             Self::NeedsKeyframe => "a frame that depends on one that was lost",
+            Self::TooLarge => "a frame that grew past the largest one taken",
         })
     }
 }

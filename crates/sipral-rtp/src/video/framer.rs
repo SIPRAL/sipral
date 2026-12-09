@@ -15,7 +15,9 @@
 
 use std::collections::VecDeque;
 
-use super::{DepacketizerEvent, EncodedFrame, FrameInfo, Incomplete, VideoPacket};
+use super::{
+    DepacketizerEvent, EncodedFrame, FrameInfo, Incomplete, MAX_FRAME_OCTETS, VideoPacket,
+};
 
 /// One payload format's part of the walk.
 pub(crate) trait FrameBuilder {
@@ -53,6 +55,8 @@ pub(crate) struct Framer<B> {
     discarding: Option<u32>,
     /// Whether anything was lost since the last frame handed out.
     lost: bool,
+    /// Payload octets taken into the frame being put together.
+    octets: usize,
     events: VecDeque<DepacketizerEvent>,
 }
 
@@ -64,6 +68,7 @@ impl<B: FrameBuilder> Framer<B> {
             open: None,
             discarding: None,
             lost: false,
+            octets: 0,
             events: VecDeque::new(),
         }
     }
@@ -111,6 +116,7 @@ impl<B: FrameBuilder> Framer<B> {
             None => match self.builder.opens(packet.payload, uncertain) {
                 Ok(true) => {
                     self.builder.begin();
+                    self.octets = 0;
                     Open {
                         timestamp: packet.timestamp,
                         first: packet.sequence,
@@ -127,6 +133,15 @@ impl<B: FrameBuilder> Framer<B> {
                 }
             },
         };
+        self.octets = self.octets.saturating_add(packet.payload.len());
+        if self.octets > MAX_FRAME_OCTETS {
+            // begun again so that nothing of it is carried into the next one;
+            // what it held stays bounded by the limit just reached
+            self.builder.begin();
+            self.open = None;
+            self.throw_away(packet.timestamp, Incomplete::TooLarge, packet.marker);
+            return;
+        }
         if let Err(reason) = self.builder.add(packet.payload) {
             self.open = None;
             self.throw_away(packet.timestamp, reason, packet.marker);
