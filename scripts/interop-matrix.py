@@ -114,6 +114,22 @@ FLOW_SECTIONS = {
         "browser_kamailio",
         "rust",
     ),
+    "Firefox's calls through Asterisk -- JsSIP over a secure WebSocket, the media through Asterisk": (
+        "browser_asterisk_firefox",
+        "rust",
+    ),
+    "Firefox's calls through Kamailio -- JsSIP over a WebSocket, the media end to end, trickle ICE": (
+        "browser_kamailio_firefox",
+        "rust",
+    ),
+    "WebKit's calls through Asterisk -- JsSIP over a secure WebSocket, the media through Asterisk": (
+        "browser_asterisk_webkit",
+        "rust",
+    ),
+    "WebKit's calls through Kamailio -- JsSIP over a WebSocket, the media end to end, trickle ICE": (
+        "browser_kamailio_webkit",
+        "rust",
+    ),
 }
 # The FLOW_SECTIONS headers whose harness prints no "lab: ..." line before
 # its flows: the STIR/SHAKEN step runs two stacks of the C harness against
@@ -389,8 +405,12 @@ PEER_LABELS = {
     "openssl_dtls": "OpenSSL (DTLS-SRTP alone, no SIP)",
     "vitalpbx_live": "VitalPBX, live (a test tenant, over the internet)",
     "vicibox_live": "ViciBox (VICIdial), on the LAN",
-    "browser_asterisk": "Chromium with JsSIP, through Asterisk (secure WebSocket)",
-    "browser_kamailio": "Chromium with JsSIP, through Kamailio (WebSocket, media end to end)",
+    "browser_asterisk": "Chrome with JsSIP, through Asterisk (secure WebSocket)",
+    "browser_kamailio": "Chrome with JsSIP, through Kamailio (WebSocket, media end to end)",
+    "browser_asterisk_firefox": "Firefox with JsSIP, through Asterisk (secure WebSocket)",
+    "browser_kamailio_firefox": "Firefox with JsSIP, through Kamailio (WebSocket, media end to end)",
+    "browser_asterisk_webkit": "WebKit with JsSIP, through Asterisk (secure WebSocket)",
+    "browser_kamailio_webkit": "WebKit with JsSIP, through Kamailio (WebSocket, media end to end)",
     "trickle_pair": "sipral, self-to-self through Kamailio (each behind its own NAT)",
     "push_gateway": "Asterisk, behind the lab's RFC 8599 push gateway",
     "isup_gateway": "a SIP-I carrier gateway scripted from ITU-T Q.763, not a carrier's trunk",
@@ -877,8 +897,9 @@ def parse_turn_relay_section(lines: list[str], versions: dict[str, str], date: s
 def read_versions(root: Path) -> dict[str, str]:
     """Peer versions, read from the same files that pin them for the lab
     itself rather than kept here a second time: interop/compose.yaml's own
-    image tags for the three servers built as images, and the two Dockerfiles
-    for the two peers built from source. A version not found is an empty
+    image tags for the three servers built as images, the Dockerfiles for the
+    peers built from source, and interop/browser/'s package.json and
+    Dockerfile for the browsers. A version not found is an empty
     string rather than a guess, and shows in the table as "unknown" -- read
     as "the pin moved and this file was not told", not as "untested".
     """
@@ -908,6 +929,10 @@ def read_versions(root: Path) -> dict[str, str]:
     for package in ("playwright", "jssip"):
         m = re.search(rf'"{package}":\s*"([0-9]+(?:\.[0-9]+){{1,3}})"', browser)
         versions[package] = m.group(1) if m else ""
+    engines = (root / "interop/browser/Dockerfile").read_text(encoding="utf-8")
+    for engine in ("chrome", "firefox"):
+        m = re.search(rf"^ARG {engine.upper()}_VERSION=([0-9]+(?:\.[0-9]+){{1,3}})$", engines, re.M)
+        versions[engine] = m.group(1) if m else ""
 
     return versions
 
@@ -928,11 +953,19 @@ def peer_version_label(peer_key: str, versions: dict[str, str]) -> str:
         return f"{v('fusionpbx')} (FusionPBX) / {v('freeswitch')} (FreeSWITCH)"
     if peer_key == "baresip":
         return f"{v('baresip')} (baresip) / {v('kamailio')} (proxy)"
-    if peer_key == "browser_asterisk":
-        # Playwright's release pins the Chromium build it drives
-        return f"Playwright {v('playwright')}, JsSIP {v('jssip')} / {v('asterisk')} (Asterisk)"
-    if peer_key == "browser_kamailio":
-        return f"Playwright {v('playwright')}, JsSIP {v('jssip')} / {v('kamailio')} (proxy)"
+    if peer_key.startswith("browser_"):
+        # Chrome and Firefox are their makers' builds, pinned by version in
+        # interop/browser/Dockerfile; WebKit is the build Playwright's own
+        # release pins
+        engine = {
+            "": f"Chrome {v('chrome')}",
+            "_firefox": f"Firefox {v('firefox')}",
+            "_webkit": f"WebKit of Playwright {v('playwright')}",
+        }[peer_key.removeprefix("browser_asterisk").removeprefix("browser_kamailio")]
+        server = (
+            f"{v('asterisk')} (Asterisk)" if peer_key.startswith("browser_asterisk") else f"{v('kamailio')} (proxy)"
+        )
+        return f"{engine}, JsSIP {v('jssip')} / {server}"
     if peer_key == "nat_stun":
         return v("asterisk")
     if peer_key in ("ice_lite", "full_ice"):

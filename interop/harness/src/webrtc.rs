@@ -114,7 +114,9 @@ enum Stage {
 
 /// What the server's description of one call said, as the report puts it:
 /// refused unless it is a WebRTC line's, `UDP/TLS/RTP/SAVPF` multiplexed and
-/// keyed by a fingerprint.
+/// keyed by a fingerprint. The fingerprint may be the stream's own or the
+/// session's (RFC 8122 §5), as Firefox writes it, and so may the ICE
+/// credentials (RFC 8839 §5.4).
 pub(crate) fn described(far: &SessionDescription) -> Result<String, String> {
     let Some(stream) = far
         .media
@@ -126,7 +128,9 @@ pub(crate) fn described(far: &SessionDescription) -> Result<String, String> {
     if stream.proto != "UDP/TLS/RTP/SAVPF" {
         return Err(format!("the far end's description is on {}", stream.proto));
     }
-    if !stream.has_rtcp_mux() || stream.attribute("fingerprint").is_none() {
+    if !stream.has_rtcp_mux()
+        || (stream.attribute("fingerprint").is_none() && far.attribute("fingerprint").is_none())
+    {
         return Err(
             "the far end's description does not multiplex or names no fingerprint".to_owned(),
         );
@@ -144,7 +148,7 @@ pub(crate) fn described(far: &SessionDescription) -> Result<String, String> {
         said.push("mux only".to_owned());
     }
     said.push(
-        if stream.attribute("ice-ufrag").is_some() {
+        if far.carries_ice(stream) {
             "ICE"
         } else {
             "no ICE"

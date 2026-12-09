@@ -760,7 +760,9 @@ reason that did not exist when they went in.
   step, a headless Chromium with JsSIP through Asterisk's secure WebSocket
   and through Kamailio's, media end to end and trickled both ways there
   (`scripts/lab.sh browser`, `docs/11-testing.md`), passed in the full lab
-  on 23 October 2026.
+  on 23 October 2026. Firefox and WebKit joined Chrome in the step on 9
+  December 2026, and Firefox showed a third thing, now fixed: a session id
+  past 2^63 - 1, which it refuses (RFC 8829 §5.2.1).
 - **SIP-T and SIP-I (1.3).** A carrier gateway carries the ISUP of the call
   inside SIP (RFC 3204's `application/ISUP` body, RFC 3372's SIP-T, ITU-T
   Q.1912.5's SIP-I). An endpoint on such a trunk reads the calling number,

@@ -2,17 +2,24 @@
 // Copyright (c) 2026 Sipral
 
 // The browser's end of scripts/lab.sh's `browser` step: a phone in a page,
-// JsSIP (MIT) for the SIP over WebSocket and Chromium's own RTCPeerConnection
-// for the media, the same two any web softphone is made of. interop/browser/
-// run.mjs opens the page in a headless Chromium and drives it through
-// `window.lab`; this file holds what only the page can see.
+// JsSIP (MIT) for the SIP over WebSocket and the browser's own
+// RTCPeerConnection for the media, the same two any web softphone is made of.
+// interop/browser/run.mjs opens the page in a headless Chrome, Firefox or
+// WebKit and drives it through `window.lab`; this file holds what only the
+// page can see, written once for the three.
 //
-// The microphone is Chromium's fake capture device playing run.mjs's tone,
-// SENT_HZ, with every voice processing stage off, so what reaches the far end
-// is the tone as written. What arrives is read off the received track a frame
-// at a time and measured at HEARD_HZ, the harness's own tone
-// (interop/harness/src/audio.rs), and at SENT_HZ: a window counts as heard
-// only when the far end's tone is there and this end's is not the louder.
+// The microphone is a sine at SENT_HZ made by the page's own audio graph, so
+// what reaches the far end is the tone as written in every engine, whatever
+// its fake capture device would have played; the capture device is still
+// opened, since a page that captures is the one a browser shows its host
+// addresses to. What arrives is read off the received track in the audio
+// graph (interop/browser/meter.js), in 20 ms windows, and measured at
+// HEARD_HZ, the harness's own tone (interop/harness/src/audio.rs), and at
+// SENT_HZ: a window counts as heard only when the far end's tone is there and
+// this end's is not the louder. The graph runs at 48 kHz, WebRTC's own rate.
+// The track is taken into the graph once the browser reports samples decoded
+// from it: WebKit gives a graph that takes a G.711 track before then silence
+// for the rest of the call, while one that takes it after hears it.
 //
 // Trickle ICE (RFC 8838) over the `trickle-ice` Info Package (RFC 8840),
 // when the run asks for it: every description this phone sends goes without
@@ -27,13 +34,18 @@ import JsSIP from 'jssip';
 
 const HEARD_HZ = 444;
 const SENT_HZ = 1000;
+const SENT_LEVEL = 0.33;
 const WINDOW_MS = 20;
 const HEARD_LEVEL = 0.05;
+const GRAPH_RATE = 48000;
+const DECODED_POLL_MS = 50;
 const TRICKLE_TYPE = 'application/trickle-ice-sdpfrag';
 const TRICKLE_HEADERS = ['Recv-Info: trickle-ice', 'Supported: trickle-ice'];
 const INFO_HEADERS = ['Info-Package: trickle-ice', 'Content-Disposition: Info-Package'];
 
 let ua = null;
+let graph = null;
+let capture = null;
 let microphone = null;
 let trickling = false;
 let current = null;
@@ -53,33 +65,58 @@ function level(samples, rate, hz) {
   return (2 * Math.sqrt(Math.max(power, 0))) / Math.max(samples.length, 1);
 }
 
+// Whether the browser has decoded samples from the call's received audio
+async function decoded(call) {
+  const report = await call.pc.getStats();
+  let samples = 0;
+  report.forEach((entry) => {
+    if (entry.type === 'inbound-rtp' && entry.kind === 'audio') samples += entry.totalSamplesReceived || 0;
+  });
+  return samples > 0;
+}
+
+// The received track into the audio graph once samples have been decoded
+// from it, and through meter.js, which hands its samples back here; the
+// graph's output goes nowhere audible (a gain of zero) but keeps the meter
+// pulled in every engine
 async function measure(call, track) {
-  const processor = new MediaStreamTrackProcessor({ track });
-  const reader = processor.readable.getReader();
-  let held = [];
-  let rate = 48000;
-  for (;;) {
-    const { value: frame, done } = await reader.read();
-    if (done || call.over) {
-      if (frame) frame.close();
-      break;
+  while (!call.over && !(await decoded(call))) {
+    await new Promise((resolve) => {
+      setTimeout(resolve, DECODED_POLL_MS);
+    });
+  }
+  if (call.over) return;
+  const rate = graph.sampleRate;
+  const window = Math.round((rate * WINDOW_MS) / 1000);
+  const source = graph.createMediaStreamSource(new MediaStream([track]));
+  const meter = new AudioWorkletNode(graph, 'lab-meter');
+  const silent = graph.createGain();
+  silent.gain.value = 0;
+  source.connect(meter).connect(silent).connect(graph.destination);
+  let held = new Float32Array(0);
+  meter.port.onmessage = (event) => {
+    if (call.over) {
+      meter.port.onmessage = null;
+      source.disconnect();
+      meter.disconnect();
+      silent.disconnect();
+      return;
     }
-    rate = frame.sampleRate;
-    const plane = new Float32Array(frame.numberOfFrames);
-    frame.copyTo(plane, { planeIndex: 0, format: 'f32-planar' });
-    frame.close();
-    held = held.concat(Array.from(plane));
-    const window = Math.round((rate * WINDOW_MS) / 1000);
-    while (held.length >= window) {
-      const samples = held.slice(0, window);
-      held = held.slice(window);
+    const joined = new Float32Array(held.length + event.data.length);
+    joined.set(held);
+    joined.set(event.data, held.length);
+    let from = 0;
+    while (joined.length - from >= window) {
+      const samples = joined.subarray(from, from + window);
+      from += window;
       call.windows += 1;
       const heard = level(samples, rate, HEARD_HZ);
       const own = level(samples, rate, SENT_HZ);
       if (heard >= HEARD_LEVEL && heard > own) call.heard += 1;
       if (own >= HEARD_LEVEL && own > heard) call.own += 1;
     }
-  }
+    held = joined.slice(from);
+  };
 }
 
 function credentials(sdp) {
@@ -196,8 +233,8 @@ function watch(call, pc) {
   pc.addEventListener('track', (event) => {
     if (event.track.kind === 'audio' && !call.measuring) {
       call.measuring = true;
-      // Chromium decodes a received track only while something plays it out,
-      // as an ear would: an audio element, whose output headless Chromium
+      // Chrome decodes a received track only while something plays it out,
+      // as an ear would: an audio element, whose output a headless browser
       // sends to no device
       const earpiece = new Audio();
       earpiece.srcObject = new MediaStream([event.track]);
@@ -265,7 +302,8 @@ function newCall(session, direction) {
   });
   call.confirmed = new Promise((resolve, reject) => {
     session.on('confirmed', () => resolve());
-    session.on('failed', (event) => reject(new Error(`${event.originator} ${event.cause}`)));
+    session.on('failed', (event) => reject(new Error(`${event.originator} ${event.cause}`
+      + `${call.story.length > 0 ? ` (${call.story.join(', ')})` : ''}`)));
   });
   // a call this phone places has its peer connection made inside ua.call(),
   // before anything here could listen for it; one it answers, in answer()
@@ -284,6 +322,13 @@ function newCall(session, direction) {
   session.on('icecandidate', (event) => {
     if (trickling) event.ready();
   });
+  // what the browser's own RTCPeerConnection refused, which JsSIP reports
+  // only as a "WebRTC Error"
+  for (const step of ['createoffer', 'createanswer', 'setlocaldescription', 'setremotedescription']) {
+    session.on(`peerconnection:${step}failed`, (error) => {
+      call.story.push(`${step} failed: ${error && error.message ? error.message : error}`);
+    });
+  }
   session.on('accepted', (event) => {
     if (direction === 'out') call.farListed = farListsPackage(event.response);
   });
@@ -315,24 +360,30 @@ async function stats(call) {
   const report = await call.pc.getStats();
   const all = new Map();
   report.forEach((entry) => all.set(entry.id, entry));
-  const said = {};
+  const said = { transportReported: false };
+  const describe = (pair) => {
+    if (!pair) return;
+    const local = all.get(pair.localCandidateId);
+    const remote = all.get(pair.remoteCandidateId);
+    // WebKit gives a candidate's port and type but withholds its address
+    const named = (candidate) => `${candidate.candidateType} ${candidate.address ?? 'withheld'}:${candidate.port}`;
+    said.local = local ? named(local) : null;
+    said.remote = remote ? named(remote) : null;
+  };
   for (const entry of all.values()) {
     if (entry.type === 'transport') {
+      said.transportReported = true;
       said.dtlsState = entry.dtlsState;
       said.dtlsRole = entry.dtlsRole;
       said.tlsVersion = entry.tlsVersion;
       said.dtlsCipher = entry.dtlsCipher;
       said.srtpCipher = entry.srtpCipher;
-      const pair = all.get(entry.selectedCandidatePairId);
-      if (pair) {
-        const local = all.get(pair.localCandidateId);
-        const remote = all.get(pair.remoteCandidateId);
-        said.local = local ? `${local.candidateType} ${local.address}:${local.port}` : null;
-        said.remote = remote ? `${remote.candidateType} ${remote.address}:${remote.port}` : null;
-      }
+      describe(all.get(entry.selectedCandidatePairId));
     }
     if (entry.type === 'inbound-rtp' && entry.kind === 'audio') {
       said.packetsReceived = entry.packetsReceived;
+      said.samplesReceived = entry.totalSamplesReceived;
+      said.samplesConcealed = entry.concealedSamples;
       const codec = all.get(entry.codecId);
       said.codec = codec ? `${codec.mimeType}/${codec.clockRate}` : null;
     }
@@ -341,7 +392,31 @@ async function stats(call) {
       said.remoteCandidates = (said.remoteCandidates || 0) + 1;
     }
   }
+  // Firefox gives no `transport` entry (webrtc-stats' RTCTransportStats):
+  // the DTLS state is then the sender's RTCDtlsTransport's, the pair the one
+  // its candidate-pair entries mark selected, and the suites go unreported
+  if (!said.transportReported) {
+    const dtls = call.pc.getSenders().map((sender) => sender.transport).find(Boolean);
+    said.dtlsState = dtls ? dtls.state : 'not reported';
+    const pairs = [...all.values()].filter((entry) => entry.type === 'candidate-pair');
+    describe(pairs.find((pair) => pair.selected)
+      || pairs.find((pair) => pair.nominated && pair.state === 'succeeded'));
+  }
   return said;
+}
+
+// How this browser wrote its own side of the call, in the ways the three
+// engines differ: where its fingerprint stands, and which of its candidates
+// are TCP (RFC 6544) or RTCP's, component 2
+function written(call) {
+  const sdp = call.pc && call.pc.localDescription ? call.pc.localDescription.sdp : '';
+  const session = sdp.split(/\r\nm=/)[0];
+  const fields = call.gathered.map((candidate) => candidate.line.split(' '));
+  return {
+    sessionFingerprint: /^a=fingerprint:/m.test(session),
+    tcpCandidates: fields.filter((field) => (field[2] || '').toLowerCase() === 'tcp').length,
+    rtcpCandidates: fields.filter((field) => field[1] === '2').length,
+  };
 }
 
 function summary(call, measured) {
@@ -350,6 +425,7 @@ function summary(call, measured) {
     windows: call.windows,
     heard: call.heard,
     own: call.own,
+    written: written(call),
     offeredCandidates: call.offeredCandidates,
     sentCandidates: call.sentCandidates,
     trickle: {
@@ -378,9 +454,20 @@ function within(promise, ms, what) {
 window.lab = {
   async start({ socket, uri, user, password, trickle }) {
     trickling = trickle;
-    microphone = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
-    });
+    capture = await navigator.mediaDevices.getUserMedia({ audio: true });
+    graph = new AudioContext({ sampleRate: GRAPH_RATE });
+    await within(graph.resume(), 20000, 'the audio graph');
+    if (graph.state !== 'running') throw new Error(`the audio graph is ${graph.state}`);
+    await graph.audioWorklet.addModule('/meter.js');
+    const sine = graph.createOscillator();
+    sine.frequency.value = SENT_HZ;
+    const volume = graph.createGain();
+    volume.gain.value = SENT_LEVEL;
+    const line = graph.createMediaStreamDestination();
+    line.channelCount = 1;
+    sine.connect(volume).connect(line);
+    sine.start();
+    microphone = line.stream;
     ua = new JsSIP.UA({
       sockets: [new JsSIP.WebSocketInterface(socket)],
       uri,
@@ -461,6 +548,8 @@ window.lab = {
     ua.unregister();
     const said = await within(unregistered, ms, 'the unregistration');
     ua.stop();
+    capture.getTracks().forEach((track) => track.stop());
+    await graph.close();
     return said;
   },
 };

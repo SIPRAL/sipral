@@ -1530,10 +1530,11 @@ not in the lab.
 
 A browser's SIP client registers over a WebSocket and describes its audio as
 the WebRTC line above does; the difference is the far end's media stack, which
-is now Chromium's own and not a PBX's. `scripts/lab.sh browser`
-(`docs/11-testing.md`) puts a headless Chromium with JsSIP in the page on
-both of the lab's WebSocket servers, and the stack's WebRTC line beside it.
-Two things in the stack did not hold against it, and both are fixed:
+is now the browser's own and not a PBX's. `scripts/lab.sh browser`
+(`docs/11-testing.md`) puts headless Chrome, Firefox and WebKit in turn, each
+with JsSIP in the page, on both of the lab's WebSocket servers, and the
+stack's WebRTC line beside it. Two things in the stack did not hold against
+Chromium when it was the first, and both are fixed:
 
 - **Its ClientHello does not fit a datagram.** Chromium 156 offers DTLS 1.3
   beside 1.2 (`supported_versions`), with the hybrid X25519MLKEM768 group and
@@ -1573,6 +1574,39 @@ telephone-event and, of the extensions, the MID one alone, under the offer's
 number. Each SRTP profile it offers is
 taken: `AEAD_AES_256_GCM` where the stack is the DTLS server and chooses,
 `AES_CM_128_HMAC_SHA1_80` where Chromium is and does.
+
+**Firefox and WebKit.** Firefox 162 (Mozilla's release build) and WebKit
+27.2 (Playwright's build, the engine of Safari 27.2) were added to the step
+on 9 December 2026. One thing in the stack did not hold against Firefox, and
+it is fixed:
+
+- **The session id of `o=` stays under 2^63 - 1.** RFC 3264 §5 has it
+  representable as a 64-bit signed integer and RFC 8829 §5.2.1 has it less
+  than 2^63 - 1; the stack drew all 64 bits of a call's token, so about one
+  description in two carried an id past that. Chrome and WebKit took it;
+  Firefox refuses any id from 2^63 up, offer or answer ("Invalid owner
+  session id specified for o="), so a call with it failed whichever end
+  offered, and JsSIP ended it at once. The id is now the token's first 64
+  bits brought under the limit.
+
+What else Firefox sends is taken as it was, and the lab's run prints it as a
+`note` through Kamailio, where it reaches the stack: its fingerprint stands
+at session level rather than on the stream (RFC 8122 §5 allows either, and
+the stack reads both); it gathers TCP candidates (RFC 6544) and trickles
+them with the rest, which the stack, gathering and pairing UDP alone (the one
+transport RFC 8839 §5.1 defines), passes over; and an offer of its own
+carries RTCP candidates, component 2, beside `a=rtcp-mux`, the fallback RFC
+5761 §5.1.3 has an offer carry, while the stack answers multiplexed and pairs
+component 1 alone. It writes its addresses rather than `.local` names when
+`media.peerconnection.ice.obfuscate_host_addresses` is off, as the lab sets
+it. WebKit writes its addresses to a page that captures, and nothing it sends
+needed anything of the stack. Two things in the lab's page are the browsers'
+and not the stack's: Firefox runs no audio graph without an audio output, so
+the lab gives it PulseAudio's null sink; and WebKit gives an audio graph that
+takes a received G.711 track before samples are decoded from it silence for
+the rest of the call, so the page takes the track in once `getStats()`
+reports decoded samples. WebKit's `getStats()` also withholds candidate
+addresses, giving their type and port alone.
 
 **What it is not.** Video, data channels, several streams in one group and
 SFU or simulcast lines are out: this is a SIP stack carrying audio. Trickled

@@ -126,11 +126,12 @@ fn telephone_event_is_offered_only_on_the_clocks_of_the_codecs_offered() {
 }
 
 /// An INVITE of the shape an application reported, measured: in full it is
-/// 1082 bytes, and the one answering the lab's Asterisk challenge 1373 — past
+/// 1081 bytes, and the one answering the lab's Asterisk challenge 1372 — past
 /// the 1300 of RFC 3261 §18.1.1, so the endpoint asked for a stream, and a
-/// server on UDP alone never got the call. Compact, the first is 1008 and the answer
-/// 1298, over the datagram with its `Allow` kept; without `a=rtcp-xr`,
-/// 1274. A real INVITE is longer than this one — longer addresses than the
+/// server on UDP alone never got the call. Compact, the first is 1007 and the answer
+/// 1297, over the datagram with its `Allow` kept; without `a=rtcp-xr`,
+/// 1273. Each is a byte shorter than before the session id was kept under
+/// 2^63 - 1 (RFC 8829 §5.2.1): this test's token gave a 20-digit id, now 19. A real INVITE is longer than this one — longer addresses than the
 /// documentation ranges', a display name, a `User-Agent` — and the endpoint
 /// then takes `Allow` out too, about eighty bytes more, before it gives up
 /// on the datagram.
@@ -144,17 +145,17 @@ fn the_answered_invite_of_a_best_effort_call_fits_a_datagram_once_compact() {
         Compaction::WhenOversize,
     );
 
-    assert_eq!(first_full.len(), 1_082);
-    assert_eq!(first_compact.len(), 1_008);
-    assert_eq!(answered_full, Err(1_373), "in full, a stream is asked for");
+    assert_eq!(first_full.len(), 1_081);
+    assert_eq!(first_compact.len(), 1_007);
+    assert_eq!(answered_full, Err(1_372), "in full, a stream is asked for");
 
     let answered = answered.expect("compact, the answer goes over the datagram");
-    assert_eq!(answered.len(), 1_298);
+    assert_eq!(answered.len(), 1_297);
     let text = String::from_utf8_lossy(&answered).into_owned();
     for line in [
         "\r\nv:SIP/2.0/UDP ",
         "\r\nk:timer,replaces,100rel\r\n",
-        "\r\nl:556\r\n",
+        "\r\nl:555\r\n",
     ] {
         assert!(text.contains(line), "no {line:?} in {text}");
     }
@@ -163,7 +164,7 @@ fn the_answered_invite_of_a_best_effort_call_fits_a_datagram_once_compact() {
     assert!(text.contains("a=rtcp-xr:voip-metrics\r\n"), "{text}");
 
     let lean = lean.expect("the answer goes over the datagram");
-    assert_eq!(lean.len(), 1_274);
+    assert_eq!(lean.len(), 1_273);
     assert!(!String::from_utf8_lossy(&lean).contains("a=rtcp-xr"));
 }
 

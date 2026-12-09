@@ -5501,7 +5501,18 @@ fn draw(agent: &mut UserAgent) -> (StreamIdentity, u64) {
         timestamp: u32::try_from(hex(&token, 8, 8)).unwrap_or(0),
         seed: hex(&token, 20, 12),
     };
-    (identity, hex(&token, 0, 16))
+    (identity, session_id(&token))
+}
+
+/// Below this every session id falls: RFC 3264 §5 has the id representable as a 64-bit signed
+/// integer, and RFC 8829 §5.2.1 has it less than 2^63 - 1. Firefox refuses a description whose id
+/// is 2^63 or more, offer or answer, so a call with it failed whenever the token's first bit was
+/// set.
+const SESSION_ID_LIMIT: u64 = u64::MAX >> 1;
+
+/// The `o=` session id from a call's token: its first 64 bits, brought under [`SESSION_ID_LIMIT`].
+fn session_id(token: &[u8]) -> u64 {
+    hex(token, 0, 16) % SESSION_ID_LIMIT
 }
 
 /// The widest key plus salt any suite needs: `Aes256Cm80`, 32 + 14 octets (8.2.4). Two 32-byte
@@ -6671,6 +6682,32 @@ mod counter_wiring {
             1,
             "session_event's branch of poll_event has to feed the counters too, not only \
              the branch that drains self.events"
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_id_tests {
+    use super::{SESSION_ID_LIMIT, session_id};
+
+    #[test]
+    fn a_session_id_is_a_signed_64_bit_number_below_its_largest() {
+        // RFC 3264 §5 and RFC 8829 §5.2.1: every token, the largest included, gives an id under
+        // 2^63 - 1, so it never reads as negative to a peer that parses it as signed
+        for token in [
+            b"ffffffffffffffff".as_slice(),
+            b"8000000000000000",
+            b"7ffffffffffffffe",
+        ] {
+            let id = session_id(token);
+            assert!(id < SESSION_ID_LIMIT, "{id} from {token:?}");
+            assert!(i64::try_from(id).is_ok());
+        }
+        assert_eq!(session_id(b"7ffffffffffffffe"), 0x7fff_ffff_ffff_fffe);
+        assert_eq!(
+            session_id(b"0123456789abcdef"),
+            0x0123_4567_89ab_cdef,
+            "an id already in range is the token's own"
         );
     }
 }
