@@ -15,6 +15,14 @@ keywords.workspace = true
 categories.workspace = true
 publish = true
 
+[features]
+# Video's half of RTP: the VP8 and H.264 payload formats (RFC 7741, RFC 6184),
+# the frame assembler, the PLI and FIR (RFC 4585 §6.3.1, RFC 5104 §4.3.1) and
+# the `a=rtcp-fb` lines that name them, with `sipral-core`'s half of the
+# session description beside it. Off by default, for the reason given there:
+# a build that does not ask for video carries none of it.
+video = ["sipral-core/video"]
+
 [dependencies]
 # The one primitive that is not written in-tree. A table-driven AES leaks its
 # key through the cache, and the headless mode is meant to run on machines

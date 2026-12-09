@@ -15,8 +15,9 @@ use crate::wire::{VERSION, put};
 /// The packet type of a transport layer feedback message (RFC 4585 §6.1).
 pub const RTPFB: u8 = 205;
 /// The packet type of a payload-specific feedback message (RFC 4585 §6.1).
-/// Every format defined for it concerns pictures, so it is only ever walked
-/// past here.
+/// Every format defined for it concerns pictures, so a build without the
+/// `video` feature only ever walks past it; with it, `picture` reads PLI
+/// and FIR.
 pub const PSFB: u8 = 206;
 /// The FMT value of a Generic NACK inside an [`RTPFB`] packet (§6.2.1).
 pub const FMT_GENERIC_NACK: u8 = 1;
@@ -197,27 +198,13 @@ impl<'a> FeedbackPacket<'a> {
     /// # Errors
     /// [`FeedbackError`], naming what is missing or inconsistent.
     pub fn parse(packet: &'a [u8]) -> Result<Self, FeedbackError> {
-        let Some((head, rest)) = packet.split_first_chunk::<HEADER_LEN>() else {
-            return Err(FeedbackError::TooShort { got: packet.len() });
-        };
-        let [flags, packet_type, _, _] = *head;
-        let version = flags >> 6;
-        if version != VERSION {
-            return Err(FeedbackError::Version(version));
-        }
-        if !Self::is_feedback(packet_type) {
-            return Err(FeedbackError::NotFeedback(packet_type));
-        }
-        let fmt = flags & 0b0001_1111;
-        let body = strip_padding(rest, flags & 0b0010_0000 != 0)?;
-        let Some((sender, rest)) = body.split_first_chunk::<4>() else {
-            return Err(FeedbackError::TooShort { got: packet.len() });
-        };
-        let Some((media, fci)) = rest.split_first_chunk::<4>() else {
-            return Err(FeedbackError::TooShort { got: packet.len() });
-        };
-        let sender_ssrc = u32::from_be_bytes(*sender);
-        let media_ssrc = u32::from_be_bytes(*media);
+        let Common {
+            packet_type,
+            fmt,
+            sender_ssrc,
+            media_ssrc,
+            fci,
+        } = Common::parse(packet)?;
         if packet_type == RTPFB && fmt == FMT_GENERIC_NACK {
             if fci.is_empty() || !fci.len().is_multiple_of(NACK_ENTRY_LEN) {
                 return Err(FeedbackError::NackLength(fci.len()));
@@ -233,6 +220,56 @@ impl<'a> FeedbackPacket<'a> {
             fmt,
             sender_ssrc,
             media_ssrc,
+        })
+    }
+}
+
+/// The common packet format every feedback message shares (§6.1), read: the
+/// header, the two SSRCs, and the Feedback Control Information after them.
+/// [`FeedbackPacket::parse`] reads every message through it, and so does
+/// the reader of the picture messages (`super::picture`).
+pub(super) struct Common<'a> {
+    /// [`RTPFB`] or [`PSFB`].
+    pub(super) packet_type: u8,
+    /// The feedback message type.
+    pub(super) fmt: u8,
+    /// Whoever sent the feedback.
+    pub(super) sender_ssrc: u32,
+    /// The source it is about.
+    pub(super) media_ssrc: u32,
+    /// The FCI, padding removed.
+    pub(super) fci: &'a [u8],
+}
+
+impl<'a> Common<'a> {
+    /// Read one individual feedback packet, exactly as long as its length
+    /// field says.
+    pub(super) fn parse(packet: &'a [u8]) -> Result<Self, FeedbackError> {
+        let Some((head, rest)) = packet.split_first_chunk::<HEADER_LEN>() else {
+            return Err(FeedbackError::TooShort { got: packet.len() });
+        };
+        let [flags, packet_type, _, _] = *head;
+        let version = flags >> 6;
+        if version != VERSION {
+            return Err(FeedbackError::Version(version));
+        }
+        if !FeedbackPacket::is_feedback(packet_type) {
+            return Err(FeedbackError::NotFeedback(packet_type));
+        }
+        let fmt = flags & 0b0001_1111;
+        let body = strip_padding(rest, flags & 0b0010_0000 != 0)?;
+        let Some((sender, rest)) = body.split_first_chunk::<4>() else {
+            return Err(FeedbackError::TooShort { got: packet.len() });
+        };
+        let Some((media, fci)) = rest.split_first_chunk::<4>() else {
+            return Err(FeedbackError::TooShort { got: packet.len() });
+        };
+        Ok(Self {
+            packet_type,
+            fmt,
+            sender_ssrc: u32::from_be_bytes(*sender),
+            media_ssrc: u32::from_be_bytes(*media),
+            fci,
         })
     }
 }

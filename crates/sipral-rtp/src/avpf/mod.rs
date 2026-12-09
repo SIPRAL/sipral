@@ -16,18 +16,32 @@
 //!   [`RtpSession::use_feedback`](crate::RtpSession::use_feedback) turns it
 //!   on.
 //!
+//! Behind the `video` feature, the feedback a picture needs as well:
+//! `picture`, the Picture Loss Indication (RFC 4585 §6.3.1) and the Full
+//! Intra Request (RFC 5104 §4.3.1), and `video_sdp`, the `a=rtcp-fb` lines
+//! that name them.
+//!
 //! Sans-I/O like the rest of the crate: no clock, no socket, no random
-//! number drawn here. Written from RFC 4585 and RFC 5506 alone.
+//! number drawn here. Written from RFC 4585, RFC 5104 and RFC 5506 alone.
 
 pub mod feedback;
+#[cfg(feature = "video")]
+pub mod picture;
 pub mod rsize;
 pub mod sdp;
 pub mod session;
 pub mod timing;
+#[cfg(feature = "video")]
+pub mod video_sdp;
 
 pub use feedback::{
     FMT_GENERIC_NACK, FeedbackBuildError, FeedbackError, FeedbackPacket, GenericNack,
     GenericNackBuilder, NackEntries, NackEntry, PSFB, RTPFB,
+};
+#[cfg(feature = "video")]
+pub use picture::{
+    FMT_FIR, FMT_PLI, FirEntry, FirSeen, FirSequence, FullIntraRequest, FullIntraRequestBuilder,
+    PictureError, PictureFeedback, PictureLossIndication,
 };
 pub use rsize::{
     RawPacket, RawPackets, ReceiveError, ReceivedRtcp, ReducedSize, ReducedSizeBuilder, RtcpForm,
@@ -39,3 +53,8 @@ pub use sdp::{
 };
 pub use session::{FeedbackCounts, Negotiated};
 pub use timing::{AvpfConfig, AvpfTimer, FeedbackTiming, RegularPacket};
+#[cfg(feature = "video")]
+pub use video_sdp::{
+    PictureFeedbackSupport, PictureFeedbackValue, VideoRtcpFb, picture_feedback_negotiated,
+    video_answer_attributes, video_rtcp_fb,
+};

@@ -135,6 +135,13 @@ impl<'a> RawPacket<'a> {
     pub fn feedback(&self) -> Option<FeedbackPacket<'a>> {
         FeedbackPacket::parse(self.bytes).ok()
     }
+
+    /// The packet as a PLI or a FIR, when it is one that reads.
+    #[cfg(feature = "video")]
+    #[must_use]
+    pub fn picture(&self) -> Option<super::PictureFeedback<'a>> {
+        super::PictureFeedback::parse(self.bytes).ok().flatten()
+    }
 }
 
 /// Split one individual packet off the front of `datagram` by its length
@@ -254,6 +261,12 @@ impl<'a> ReceivedRtcp<'a> {
     /// The feedback messages, in order.
     pub fn feedback(&self) -> impl Iterator<Item = FeedbackPacket<'a>> + use<'a> {
         self.packets().filter_map(|packet| packet.feedback())
+    }
+
+    /// The PLIs and FIRs, in order.
+    #[cfg(feature = "video")]
+    pub fn picture_feedback(&self) -> impl Iterator<Item = super::PictureFeedback<'a>> + use<'a> {
+        self.packets().filter_map(|packet| packet.picture())
     }
 }
 

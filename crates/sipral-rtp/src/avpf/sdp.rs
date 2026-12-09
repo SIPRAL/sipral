@@ -139,11 +139,7 @@ impl RtcpFb {
     /// (§4.2) rather than refuse the description.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        let mut tokens = value.split(' ');
-        let payload = match tokens.next()? {
-            "*" => FeedbackPayload::All,
-            pt => FeedbackPayload::Type(parse_payload(pt)?),
-        };
+        let (payload, mut tokens) = split_payload(value)?;
         let value = match (tokens.next()?, tokens.next(), tokens.next()) {
             ("nack", None, None) => FeedbackValue::GenericNack,
             ("trr-int", Some(ms), None) => FeedbackValue::TrrInt(parse_digits(ms)?),
@@ -175,6 +171,18 @@ impl RtcpFb {
     pub fn to_attribute(&self) -> Attribute {
         Attribute::with_value(RTCP_FB, &self.to_value())
     }
+}
+
+/// The `rtcp-fb-pt` at the front of a line's value, and the tokens of the
+/// `rtcp-fb-val` after it, each separated by one space (§4.2). Shared with
+/// the reader of the picture feedback lines, behind `video`.
+pub(super) fn split_payload(value: &str) -> Option<(FeedbackPayload, core::str::Split<'_, char>)> {
+    let mut tokens = value.split(' ');
+    let payload = match tokens.next()? {
+        "*" => FeedbackPayload::All,
+        pt => FeedbackPayload::Type(parse_payload(pt)?),
+    };
+    Some((payload, tokens))
 }
 
 /// A payload type in decimal, without the sign or leading `+` that
