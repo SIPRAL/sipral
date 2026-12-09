@@ -56,6 +56,10 @@ use sipral_core::msg::{
     ParseScratch, Part, RequestBuilder, ResponseBuilder, StatusCode, StreamFramer, parse,
 };
 use sipral_core::replay::Recording;
+use sipral_core::sdp::video::{
+    H264Format, PacketizationMode, ProfileLevelId, VideoCapabilities, VideoCodec, VideoFormat,
+    Vp8Format,
+};
 use sipral_core::sdp::{self, Crypto};
 use sipral_dtls::handshake::{
     HandshakeMessage, HandshakeType, HelloVerifyRequest, SrtpProtectionProfile,
@@ -72,11 +76,17 @@ use sipral_nat::stun::{
 };
 use sipral_nat::turn::{ChannelData, ChannelNumber, StreamFraming, Transport};
 use sipral_rtp::avpf::{
-    FeedbackPacket, GenericNackBuilder, NackEntry, ReceivedRtcp, ReducedSize, ReducedSizeBuilder,
-    RtcpFb, RtcpForm, write_compound_with_feedback,
+    FeedbackPacket, FeedbackPayload, GenericNackBuilder, NackEntry, PictureFeedbackSupport,
+    ReceivedRtcp, ReducedSize, ReducedSizeBuilder, RtcpFb, RtcpForm, write_compound_with_feedback,
 };
 use sipral_rtp::rtt::{ReceiverConfig, SenderConfig, TextEvent, TextReceiver, TextSender};
 use sipral_rtp::srtp::{Master, Policy, Protector, SrtpError, Suite, Unprotector};
+use sipral_rtp::video::vp8::TemporalLayer;
+use sipral_rtp::video::{
+    AssemblerConfig, AssemblerEvent, Depacketizer, DepacketizerEvent, FrameAssembler,
+    H264Depacketizer, H264Packetizer, PictureId, VideoPacket, VideoPayload, Vp8Depacketizer,
+    Vp8FrameOptions, Vp8Packetizer,
+};
 use sipral_rtp::{
     CNAME, ChunkBuilder, CompoundBuilder, CompoundPacket, Frame, GoodbyeBuilder,
     JitterBufferAdaptive, PacketBuilder, PacketLossConcealment, ReceiverReportBuilder, RtpHeader,
@@ -3733,6 +3743,568 @@ fn through_websocket(name: &str, seed: &[u8], expected: usize) -> Result<(), Wro
     )))
 }
 
+// ---------------------------------------------------------------- video
+
+/// The payload type the video seeds are sent under: a dynamic one, since
+/// neither VP8 nor H.264 has a static number.
+const VIDEO_PAYLOAD_TYPE: u8 = 96;
+
+/// Payloads as RTP packets, numbered on from `sequence`, all at one
+/// timestamp.
+fn video_packets(
+    payloads: &[VideoPayload],
+    sequence: &mut u16,
+    timestamp: u32,
+) -> Result<Vec<Vec<u8>>, Wrong> {
+    payloads
+        .iter()
+        .map(|payload| {
+            let header = RtpHeader {
+                marker: payload.marker,
+                payload_type: VIDEO_PAYLOAD_TYPE,
+                sequence: *sequence,
+                timestamp,
+                ssrc: SSRC,
+            };
+            *sequence = sequence.wrapping_add(1);
+            rtp_packet(header, &payload.data)
+        })
+        .collect()
+}
+
+/// A VP8 frame of `len` octets. Only its first octet means anything here:
+/// the low bit of the payload header is P, clear on a key frame (RFC 7741
+/// §4.3).
+fn vp8_frame(len: usize, key: bool) -> Vec<u8> {
+    let mut frame: Vec<u8> = (0..len)
+        .map(|n| u8::try_from(n % 251).unwrap_or(0))
+        .collect();
+    if let Some(first) = frame.first_mut() {
+        *first = if key { 0x50 } else { 0x51 };
+    }
+    frame
+}
+
+/// One VP8 frame through a packetizer, as RTP packets.
+fn vp8_packets(
+    packetizer: &mut Vp8Packetizer,
+    frame: &[u8],
+    options: Vp8FrameOptions,
+    (budget, sequence, timestamp): (usize, &mut u16, u32),
+) -> Result<Vec<Vec<u8>>, Wrong> {
+    let payloads = packetizer
+        .packetize(frame, options, budget)
+        .map_err(|why| Wrong(format!("a VP8 seed frame does not packetize: {why}")))?;
+    video_packets(&payloads, sequence, timestamp)
+}
+
+/// An H.264 NAL unit of `len` octets after its header, none of them zero, so
+/// that no start code can appear inside it.
+fn h264_unit(header: u8, first: u8, len: usize) -> Vec<u8> {
+    let mut unit = vec![header, first];
+    unit.extend((0..len).map(|n| u8::try_from(1 + n % 250).unwrap_or(1)));
+    unit
+}
+
+/// One access unit through a packetizer, as RTP packets.
+fn h264_packets(
+    mode: PacketizationMode,
+    units: &[Vec<u8>],
+    (budget, sequence, timestamp): (usize, &mut u16, u32),
+) -> Result<Vec<Vec<u8>>, Wrong> {
+    let refs: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+    let payloads = H264Packetizer::new(mode)
+        .packetize(&refs, budget)
+        .map_err(|why| Wrong(format!("an H.264 seed does not packetize: {why}")))?;
+    video_packets(&payloads, sequence, timestamp)
+}
+
+/// Length-prefixed datagrams, in the order given.
+fn run_of(packets: &[&Vec<u8>]) -> Result<Vec<u8>, Wrong> {
+    let mut out = Vec::new();
+    for packet in packets {
+        push_datagram(&mut out, packet)?;
+    }
+    Ok(out)
+}
+
+/// A run read as the depacketizer targets read one: how many frames it
+/// hands out, and how many it throws away, must be what the seed is for.
+fn through_depacketizer(
+    name: &str,
+    run: &[u8],
+    mut depacketizer: impl Depacketizer,
+    expected: (usize, usize),
+) -> Result<(), Wrong> {
+    let mut counts = (0, 0);
+    for datagram in datagrams(run) {
+        let packet = RtpPacket::parse(datagram)
+            .map_err(|why| Wrong(format!("a datagram of the {name} seed: {why:?}")))?;
+        depacketizer.push(VideoPacket::from_rtp(&packet));
+        while let Some(event) = depacketizer.poll() {
+            match event {
+                DepacketizerEvent::Frame(_) => counts.0 += 1,
+                DepacketizerEvent::Incomplete { .. } => counts.1 += 1,
+            }
+        }
+    }
+    if counts == expected {
+        return Ok(());
+    }
+    Err(Wrong(format!(
+        "the {name} seed made {counts:?} frames and frames thrown away, not {expected:?}"
+    )))
+}
+
+/// VP8 runs: a key frame in one packet, a frame across four and an
+/// interframe after it, a frame with a packet lost, and the layer fields.
+fn video_vp8_seeds() -> Result<Vec<Seed>, Wrong> {
+    let mut sequence = 1000;
+    let mut short = Vp8Packetizer::new(Some(PictureId::Short(17)));
+    let one = vp8_packets(
+        &mut short,
+        &vp8_frame(60, true),
+        Vp8FrameOptions::default(),
+        (200, &mut sequence, 90_000),
+    )?;
+
+    let mut long = Vp8Packetizer::new(Some(PictureId::Long(4711)));
+    let mut four = vp8_packets(
+        &mut long,
+        &vp8_frame(400, true),
+        Vp8FrameOptions::default(),
+        (120, &mut sequence, 93_000),
+    )?;
+    four.extend(vp8_packets(
+        &mut long,
+        &vp8_frame(100, false),
+        Vp8FrameOptions::default(),
+        (120, &mut sequence, 96_000),
+    )?);
+
+    let mut lossy = vp8_packets(
+        &mut long,
+        &vp8_frame(300, true),
+        Vp8FrameOptions::default(),
+        (120, &mut sequence, 99_000),
+    )?;
+    lossy.remove(1);
+    lossy.extend(vp8_packets(
+        &mut long,
+        &vp8_frame(50, false),
+        Vp8FrameOptions::default(),
+        (120, &mut sequence, 102_000),
+    )?);
+
+    let layered = vp8_packets(
+        &mut long,
+        &vp8_frame(80, false),
+        Vp8FrameOptions {
+            non_reference: true,
+            tl0_pic_idx: Some(9),
+            temporal: Some(TemporalLayer {
+                tid: 1,
+                layer_sync: true,
+            }),
+            key_index: Some(3),
+        },
+        (200, &mut sequence, 105_000),
+    )?;
+
+    let mut out = Vec::new();
+    for (name, packets, expected) in [
+        ("key-frame-in-one-packet", one, (1, 0)),
+        ("a-frame-in-four-packets", four, (2, 0)),
+        ("a-packet-lost", lossy, (1, 1)),
+        ("every-layer-field", layered, (1, 0)),
+    ] {
+        let run = run_of(&packets.iter().collect::<Vec<_>>())?;
+        through_depacketizer(name, &run, Vp8Depacketizer::new(), expected)?;
+        out.push((name, run));
+    }
+    Ok(out)
+}
+
+/// The parameter sets and an IDR slice of `len` octets.
+fn idr_units(len: usize) -> Vec<Vec<u8>> {
+    vec![
+        vec![0x67, 0x42, 0xe0, 0x1f],
+        vec![0x68, 0xce, 0x3c, 0x80],
+        h264_unit(0x65, 0x88, len),
+    ]
+}
+
+/// H.264 runs: STAP-A and FU-A, mode 0's one unit a packet, a STAP-B the
+/// receiver refuses, and an FU-A whose start never came.
+fn video_h264_seeds() -> Result<Vec<Seed>, Wrong> {
+    let mut sequence = 65_530;
+    let mut aggregated = h264_packets(
+        PacketizationMode::NonInterleaved,
+        &idr_units(400),
+        (150, &mut sequence, 3000),
+    )?;
+    aggregated.extend(h264_packets(
+        PacketizationMode::NonInterleaved,
+        &[h264_unit(0x41, 0x9a, 80)],
+        (150, &mut sequence, 6000),
+    )?);
+
+    let single = h264_packets(
+        PacketizationMode::SingleNalUnit,
+        &idr_units(100),
+        (1200, &mut sequence, 9000),
+    )?;
+
+    // RFC 6184 §5.7.1: a STAP-B is a DON and then the units, and belongs to
+    // the interleaved mode this stack does not receive
+    let mut stap_b = vec![0x79, 0x00, 0x01, 0x00, 0x04];
+    stap_b.extend_from_slice(&[0x65, 0x88, 0x01, 0x02]);
+    let refused = video_packets(
+        &[VideoPayload {
+            data: stap_b,
+            marker: true,
+        }],
+        &mut sequence,
+        12_000,
+    )?;
+
+    let mut headless = h264_packets(
+        PacketizationMode::NonInterleaved,
+        &[h264_unit(0x65, 0x88, 300)],
+        (120, &mut sequence, 15_000),
+    )?;
+    headless.remove(0);
+    headless.extend(h264_packets(
+        PacketizationMode::NonInterleaved,
+        &[h264_unit(0x41, 0x9a, 40)],
+        (120, &mut sequence, 18_000),
+    )?);
+
+    let mut out = Vec::new();
+    for (name, packets, expected) in [
+        ("stap-a-and-fu-a", aggregated, (2, 0)),
+        ("single-nal-unit-mode", single, (1, 0)),
+        ("interleaved-refused", refused, (0, 1)),
+        ("fu-a-without-its-start", headless, (1, 1)),
+    ] {
+        let run = run_of(&packets.iter().collect::<Vec<_>>())?;
+        through_depacketizer(name, &run, H264Depacketizer::new(), expected)?;
+        out.push((name, run));
+    }
+    Ok(out)
+}
+
+/// The first octet of an `video_assembler` input: capacity 64, NACKs on,
+/// holes given up after 40 ms when `quick`, 250 otherwise.
+fn assembler_setup(quick: bool) -> u8 {
+    0x3f | 0x40 | if quick { 0x80 } else { 0 }
+}
+
+/// An assembler input: the setup octet, then for each packet, by its index
+/// in `packets`, the wait before it in milliseconds and the datagram,
+/// length-prefixed.
+fn assembler_run(setup: u8, packets: &[Vec<u8>], order: &[(usize, u8)]) -> Result<Vec<u8>, Wrong> {
+    let mut out = vec![setup];
+    for &(index, wait) in order {
+        let packet = packets.get(index).ok_or_else(|| {
+            Wrong(format!(
+                "an assembler seed names packet {index} of {}",
+                packets.len()
+            ))
+        })?;
+        out.push(wait);
+        push_datagram(&mut out, packet)?;
+    }
+    Ok(out)
+}
+
+/// Frames an assembler handed out, and whether it asked for a keyframe.
+type Assembled = (usize, bool);
+
+/// Take what an assembler has, into its tally.
+fn tally<D: Depacketizer>(assembler: &mut FrameAssembler<D>, into: &mut Assembled) {
+    while let Some(event) = assembler.poll_event() {
+        match event {
+            AssemblerEvent::Frame(_) => into.0 += 1,
+            AssemblerEvent::KeyframeRequest => into.1 = true,
+            AssemblerEvent::Incomplete { .. } | AssemblerEvent::Nack(_) => {}
+        }
+    }
+}
+
+/// What the target's two assemblers make of a run: the VP8 one's tally,
+/// then the H.264 one's.
+fn through_assemblers(run: &[u8]) -> Result<(Assembled, Assembled), Wrong> {
+    let Some((&setup, mut rest)) = run.split_first() else {
+        return Err(Wrong("an assembler seed with no setup octet".to_owned()));
+    };
+    let config = AssemblerConfig::default()
+        .with_capacity(1 + usize::from(setup & 0x3f))
+        .with_nack(setup & 0x40 != 0)
+        .with_give_up_after(Duration::from_millis(if setup & 0x80 != 0 {
+            40
+        } else {
+            250
+        }));
+    let start = Instant::now();
+    let mut vp8 = FrameAssembler::new(Vp8Depacketizer::new(), config);
+    let mut h264 = FrameAssembler::new(H264Depacketizer::new(), config);
+    let mut now = start;
+    let (mut vp8_tally, mut h264_tally) = ((0, false), (0, false));
+    while let [wait, len, tail @ ..] = rest {
+        let take = usize::from(*len).min(tail.len());
+        let (datagram, tail) = tail.split_at(take);
+        rest = tail;
+        now += Duration::from_millis(u64::from(*wait));
+        let packet = RtpPacket::parse(datagram)
+            .map_err(|why| Wrong(format!("an assembler seed's datagram: {why:?}")))?;
+        let packet = VideoPacket::from_rtp(&packet);
+        vp8.handle_timeout(now);
+        vp8.insert(packet, now);
+        h264.handle_timeout(now);
+        h264.insert(packet, now);
+        tally(&mut vp8, &mut vp8_tally);
+        tally(&mut h264, &mut h264_tally);
+    }
+    Ok((vp8_tally, h264_tally))
+}
+
+/// Assembler runs: VP8 reordered across the wrap, a hole given up and the
+/// keyframe that repairs it, and H.264 reordered.
+fn video_assembler_seeds() -> Result<Vec<Seed>, Wrong> {
+    let mut sequence = 65_534;
+    let mut packetizer = Vp8Packetizer::new(Some(PictureId::Short(1)));
+    let mut wrap = vp8_packets(
+        &mut packetizer,
+        &vp8_frame(300, true),
+        Vp8FrameOptions::default(),
+        (120, &mut sequence, 0),
+    )?;
+    wrap.extend(vp8_packets(
+        &mut packetizer,
+        &vp8_frame(200, false),
+        Vp8FrameOptions::default(),
+        (120, &mut sequence, 3000),
+    )?);
+    let reordered = assembler_run(
+        assembler_setup(false),
+        &wrap,
+        &[(0, 0), (2, 5), (1, 5), (4, 5), (3, 5)],
+    )?;
+
+    let mut given_up = vp8_packets(
+        &mut packetizer,
+        &vp8_frame(150, true),
+        Vp8FrameOptions::default(),
+        (120, &mut sequence, 6000),
+    )?;
+    given_up.extend(vp8_packets(
+        &mut packetizer,
+        &vp8_frame(150, false),
+        Vp8FrameOptions::default(),
+        (120, &mut sequence, 9000),
+    )?);
+    given_up.extend(vp8_packets(
+        &mut packetizer,
+        &vp8_frame(100, true),
+        Vp8FrameOptions::default(),
+        (120, &mut sequence, 12_000),
+    )?);
+    let hole = assembler_run(
+        assembler_setup(true),
+        &given_up,
+        &[(0, 0), (1, 5), (3, 5), (4, 100)],
+    )?;
+
+    let mut sequence = 200;
+    let mut h264 = h264_packets(
+        PacketizationMode::NonInterleaved,
+        &idr_units(200),
+        (120, &mut sequence, 0),
+    )?;
+    h264.extend(h264_packets(
+        PacketizationMode::NonInterleaved,
+        &[h264_unit(0x41, 0x9a, 60)],
+        (120, &mut sequence, 3000),
+    )?);
+    // the parameter sets aggregated, the slice in two fragments that arrive
+    // the wrong way round, then the next picture
+    let order: Vec<(usize, u8)> = [0, 2, 1, 3].map(|index| (index, 5)).to_vec();
+    if order.len() != h264.len() {
+        return Err(Wrong(format!(
+            "the H.264 assembler seed has {} packets, not {}",
+            h264.len(),
+            order.len()
+        )));
+    }
+    let h264_run = assembler_run(assembler_setup(false), &h264, &order)?;
+
+    // each read through the two assemblers the target runs, and doing what
+    // it is there for, by the assembler of its own format: the other one
+    // reads a stream that is not its format, which is the target's business
+    for (name, run, h264_seed, wanted) in [
+        (
+            "vp8-reordered-across-the-wrap",
+            &reordered,
+            false,
+            (2, false),
+        ),
+        ("vp8-a-hole-given-up", &hole, false, (2, true)),
+        ("h264-reordered", &h264_run, true, (2, false)),
+    ] {
+        let (vp8, h264) = through_assemblers(run)?;
+        let got = if h264_seed { h264 } else { vp8 };
+        if got != wanted {
+            return Err(Wrong(format!(
+                "the {name} seed made {got:?}, not {wanted:?}"
+            )));
+        }
+    }
+    Ok(vec![
+        ("vp8-reordered-across-the-wrap", reordered),
+        ("vp8-a-hole-given-up", hole),
+        ("h264-reordered", h264_run),
+    ])
+}
+
+/// The capabilities the `sdp_video` target answers with.
+fn video_capabilities() -> VideoCapabilities {
+    VideoCapabilities::new(vec![
+        VideoFormat::new(96, VideoCodec::Vp8(Vp8Format::new(30, 3600))),
+        VideoFormat::new(
+            97,
+            VideoCodec::H264(H264Format::new(
+                ProfileLevelId::CONSTRAINED_BASELINE_3_1,
+                PacketizationMode::NonInterleaved,
+            )),
+        ),
+        VideoFormat::new(
+            98,
+            VideoCodec::H264(
+                H264Format::new(
+                    ProfileLevelId::parse("42001f").unwrap_or(ProfileLevelId::DEFAULT),
+                    PacketizationMode::SingleNalUnit,
+                )
+                .with_level_asymmetry(true),
+            ),
+        ),
+    ])
+    .with_rtcp_mux(true)
+}
+
+/// An offer this stack writes with video: audio, and a video section from
+/// the capabilities above with the picture feedback lines spliced in before
+/// the direction, which an offer writes last.
+fn video_offer() -> Vec<u8> {
+    let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let mut offer = sdp::SessionDescription::new(
+        sdp::Origin::new(1, 1, address),
+        sdp::Connection::new(address),
+    );
+    offer.media.push(
+        sdp::MediaCapabilities::new(vec![sdp::NegotiatedCodec::new(sdp::RtpMap::new(
+            0, "PCMU", 8000, None,
+        ))])
+        .offer("audio", 4000, sdp::Direction::SendRecv),
+    );
+    let mut video = video_capabilities().offer(4002, sdp::Direction::SendRecv);
+    let at = video.attributes.len().saturating_sub(1);
+    video.attributes.splice(
+        at..at,
+        PictureFeedbackSupport::ALL.offer_attributes(FeedbackPayload::All),
+    );
+    offer.media.push(video);
+    offer.to_bytes()
+}
+
+/// Descriptions with video, each read as the target reads it and each
+/// video section in it one the target's capabilities take: one of ours; the
+/// shapes FreeSWITCH and Asterisk give a video offer in their documented
+/// SDP, written here from RFC 4566's grammar; and RFC 6184 §8.3's
+/// asymmetric levels with out-of-band parameter sets.
+fn sdp_video_seeds() -> Result<Vec<Seed>, Wrong> {
+    let freeswitch = "v=0\r\n\
+o=FreeSWITCH 1733400000 1733400001 IN IP4 192.0.2.20\r\n\
+s=FreeSWITCH\r\n\
+c=IN IP4 192.0.2.20\r\n\
+t=0 0\r\n\
+m=audio 21234 RTP/AVP 0 101\r\n\
+a=rtpmap:0 PCMU/8000\r\n\
+a=rtpmap:101 telephone-event/8000\r\n\
+a=fmtp:101 0-16\r\n\
+a=sendrecv\r\n\
+a=rtcp:21235 IN IP4 192.0.2.20\r\n\
+m=video 21236 RTP/AVP 102 103\r\n\
+b=AS:1024\r\n\
+a=rtpmap:102 VP8/90000\r\n\
+a=rtpmap:103 H264/90000\r\n\
+a=fmtp:103 profile-level-id=42e01f;packetization-mode=1\r\n\
+a=sendrecv\r\n\
+a=rtcp-fb:102 ccm fir\r\n\
+a=rtcp-fb:102 ccm tmmbr\r\n\
+a=rtcp-fb:102 nack\r\n\
+a=rtcp-fb:102 nack pli\r\n\
+a=rtcp-fb:103 ccm fir\r\n\
+a=rtcp-fb:103 nack pli\r\n\
+a=rtcp:21237 IN IP4 192.0.2.20\r\n";
+    let asterisk = "v=0\r\n\
+o=- 1102 1102 IN IP4 192.0.2.30\r\n\
+s=Asterisk\r\n\
+c=IN IP4 192.0.2.30\r\n\
+t=0 0\r\n\
+m=audio 10000 RTP/AVP 0\r\n\
+a=rtpmap:0 PCMU/8000\r\n\
+a=sendrecv\r\n\
+m=video 10002 RTP/AVP 99 100\r\n\
+a=rtpmap:99 H264/90000\r\n\
+a=fmtp:99 packetization-mode=1\r\n\
+a=rtpmap:100 VP8/90000\r\n\
+a=rtcp-fb:* ccm fir\r\n\
+a=rtcp-fb:* nack\r\n\
+a=rtcp-fb:* nack pli\r\n\
+a=sendrecv\r\n";
+    let asymmetric = "v=0\r\n\
+o=- 7 7 IN IP4 192.0.2.40\r\n\
+s=-\r\n\
+c=IN IP4 192.0.2.40\r\n\
+t=0 0\r\n\
+m=video 5004 RTP/AVPF 98\r\n\
+a=rtpmap:98 H264/90000\r\n\
+a=fmtp:98 profile-level-id=42A014; packetization-mode=0; level-asymmetry-allowed=1; \
+sprop-parameter-sets=Z0IACpZTBYmI,aMljiA==\r\n\
+a=rtcp-fb:98 nack pli\r\n\
+a=rtcp-mux\r\n\
+a=recvonly\r\n";
+    let ours = video_capabilities();
+    let mut out = Vec::new();
+    for (name, bytes) in [
+        ("offer-of-ours", video_offer()),
+        ("freeswitch-shape", freeswitch.as_bytes().to_vec()),
+        ("asterisk-shape", asterisk.as_bytes().to_vec()),
+        ("asymmetric-levels", asymmetric.as_bytes().to_vec()),
+    ] {
+        let read = sdp::parse(&bytes)
+            .map_err(|why| Wrong(format!("the {name} seed is not a description: {why:?}")))?;
+        let videos: Vec<_> = read
+            .media
+            .iter()
+            .filter(|stream| stream.media == "video")
+            .collect();
+        if videos.is_empty()
+            || videos.iter().any(|stream| {
+                ours.accept(stream, 5000, sdp::Direction::SendRecv)
+                    .is_none()
+            })
+        {
+            return Err(Wrong(format!(
+                "the {name} seed has a video section the target's capabilities do not take"
+            )));
+        }
+        out.push((name, bytes));
+    }
+    Ok(out)
+}
+
 // ---------------------------------------------------------------- writing
 
 /// Every target, and the seeds it starts from.
@@ -3775,6 +4347,10 @@ fn corpus() -> Result<Vec<(&'static str, Vec<Seed>)>, Wrong> {
         ("stun", stun_seeds()?),
         ("turn", turn_seeds()?),
         ("turn_client", turn_client_seeds()?),
+        ("video_assembler", video_assembler_seeds()?),
+        ("video_h264", video_h264_seeds()?),
+        ("video_vp8", video_vp8_seeds()?),
+        ("sdp_video", sdp_video_seeds()?),
         ("websocket", websocket_seeds()?),
     ])
 }

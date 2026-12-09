@@ -1,0 +1,16 @@
+v=0
+o=- 1102 1102 IN IP4 192.0.2.30
+s=Asterisk
+c=IN IP4 192.0.2.30
+t=0 0
+m=audio 10000 RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+a=sendrecv
+m=video 10002 RTP/AVP 99 100
+a=rtpmap:99 H264/90000
+a=fmtp:99 packetization-mode=1
+a=rtpmap:100 VP8/90000
+a=rtcp-fb:* ccm fir
+a=rtcp-fb:* nack
+a=rtcp-fb:* nack pli
+a=sendrecv
