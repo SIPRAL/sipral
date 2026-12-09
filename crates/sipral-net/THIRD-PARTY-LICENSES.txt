@@ -14111,7 +14111,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----------------------------------
-serde 1.0.229 -- MIT OR Apache-2.0
+serde 1.0.230 -- MIT OR Apache-2.0
 ----------------------------------
 
 [LICENSE-APACHE]
@@ -14320,7 +14320,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ---------------------------------------
-serde_core 1.0.229 -- MIT OR Apache-2.0
+serde_core 1.0.230 -- MIT OR Apache-2.0
 ---------------------------------------
 
 [LICENSE-APACHE]
@@ -14529,7 +14529,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 -----------------------------------------
-serde_derive 1.0.229 -- MIT OR Apache-2.0
+serde_derive 1.0.230 -- MIT OR Apache-2.0
 -----------------------------------------
 
 [LICENSE-APACHE]
