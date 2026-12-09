@@ -397,8 +397,13 @@ final class ProtocolsTests: XCTestCase {
         ), as: UTF8.self)
             .replacingOccurrences(of: "CSeq: 1 NOTIFY", with: "CSeq: 2 NOTIFY")
             .replacingOccurrences(of: "active;expires=3600", with: "terminated;reason=deactivated")
+        // only what comes after the farewell: a state the subscription passed
+        // through on its way up (pending, between the 200 and the first
+        // NOTIFY) is in the record too, and on a loaded machine it was taken
+        // for the lapse
+        let beforeFarewell = events.elements.count
         notifier.send(Array(farewell.utf8), to: alice.bindAddress)
-        let lapsed = await events.first(within: 10) {
+        let lapsed = await events.first(within: 10, after: beforeFarewell) {
             $0.kind == .subscriptionChanged && $0.subscriptionData?.subscription == watched.handle
                 && $0.subscriptionData?.state != .active
         }
