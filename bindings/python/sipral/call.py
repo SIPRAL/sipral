@@ -642,7 +642,7 @@ class Call:
         else:
             # Media never started: unmap the socket before closing it.
             self.stack._forget_media_socket(self._media_address)
-            self._media_socket.close()
+            self.stack._close_media_socket(self._media_socket, self._media_address)
             if self._text_socket is not None:
                 self.stack._close_socket(self._text_socket)
         self.stack.forget_call(self.handle)

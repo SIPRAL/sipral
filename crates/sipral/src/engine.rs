@@ -100,6 +100,11 @@ const FAREWELL_CEILING: usize = 256;
 #[cfg(feature = "ice")]
 const RETURNED_CEILING: usize = 256;
 
+/// How many relays given back wait for [`MediaEngine::poll_releasing_relay`] before the oldest is
+/// dropped, its deletion then followed by nobody: one per ended call that held a relay.
+#[cfg(feature = "ice")]
+const RELEASING_CEILING: usize = 256;
+
 /// How long a kept check is still worth answering. With the RFC 8489 §6.2.1 defaults (Rc 7, Rm 16,
 /// RTO 500 ms) the far end gives up after 39.5 s.
 #[cfg(feature = "ice")]
@@ -401,6 +406,10 @@ pub struct MediaEngine {
     /// Relays from refused descriptions, waiting for [`MediaEngine::poll_returned_relay`].
     #[cfg(feature = "ice")]
     returned: VecDeque<crate::Relay>,
+    /// Relays of ended calls whose deletion has no answer yet, waiting for
+    /// [`MediaEngine::poll_releasing_relay`].
+    #[cfg(feature = "ice")]
+    releasing: VecDeque<crate::Relay>,
     /// Each branch of a forked call, mapped to the call the first description was written for.
     #[cfg(feature = "ice")]
     branches: BTreeMap<CallHandle, CallHandle>,
@@ -569,6 +578,8 @@ impl MediaEngine {
             early: BTreeMap::new(),
             #[cfg(feature = "ice")]
             returned: VecDeque::new(),
+            #[cfg(feature = "ice")]
+            releasing: VecDeque::new(),
             #[cfg(feature = "ice")]
             branches: BTreeMap::new(),
             #[cfg(feature = "ice")]
@@ -1020,7 +1031,7 @@ impl MediaEngine {
 
     /// Give a relay back to its server among `call`'s farewells.
     #[cfg(feature = "ice")]
-    fn relay_farewell(&mut self, call: CallHandle, relay: crate::Relay, now: Instant) {
+    fn relay_farewell(&mut self, call: CallHandle, mut relay: crate::Relay, now: Instant) {
         let (local, server, transport) = (relay.local(), relay.server(), relay.transport());
         let released = relay
             .release(now)
@@ -1028,6 +1039,9 @@ impl MediaEngine {
             .map(|payload| (server, transport, payload))
             .collect();
         self.farewells_of(call, local, released);
+        if relay.is_releasing() {
+            self.keep_releasing([relay]);
+        }
     }
 
     /// Give back every relay `ice` holds among `call`'s farewells.
@@ -1036,6 +1050,17 @@ impl MediaEngine {
         let local = ice.local();
         let said = ice.release(now);
         self.farewells_of(call, local, said);
+        self.keep_releasing(ice.into_releasing());
+    }
+
+    /// Keep relays whose deletion has no answer yet for [`MediaEngine::poll_releasing_relay`],
+    /// dropping the oldest past [`RELEASING_CEILING`].
+    #[cfg(feature = "ice")]
+    fn keep_releasing(&mut self, relays: impl IntoIterator<Item = crate::Relay>) {
+        self.releasing.extend(relays);
+        while self.releasing.len() > RELEASING_CEILING {
+            self.releasing.pop_front();
+        }
     }
 
     /// Queue `call`'s farewells from socket `local`, routing relay-connection traffic to
@@ -2980,6 +3005,22 @@ impl MediaEngine {
         self.returned.pop_front()
     }
 
+    /// A relay an ended call gave back whose deletion the server has not answered yet.
+    ///
+    /// Its zero-lifetime Refresh is among the farewells ([`MediaEngine::poll_farewell`]). Hand it
+    /// to [`Relays::see_off`](crate::Relays::see_off), which hears the answer and, after a 438 (a
+    /// nonce gone stale since the call's last request), sends the Refresh again under the new
+    /// nonce (RFC 8656 §8.3); keep the socket open while
+    /// [`Relays::holds`](crate::Relays::holds) says so. A relay nobody collects lapses at its
+    /// server at the end of its lifetime, up to ten minutes; at most 256 wait here.
+    ///
+    /// Ask after every call that ends.
+    #[cfg(feature = "ice")]
+    #[must_use]
+    pub fn poll_releasing_relay(&mut self) -> Option<crate::Relay> {
+        self.releasing.pop_front()
+    }
+
     /// Keepalives and refreshes for calls described with a relay and still waiting for a session,
     /// with the socket to send from.
     ///
@@ -3877,10 +3918,12 @@ impl MediaEngine {
         let _ = address;
         // a call that ended before its session opened still holds its relay, unless another fork
         // branch does
+        // the fork's own hold on its relay goes first, so a deletion still waiting for its answer
+        // can be handed on whole
         #[cfg(feature = "ice")]
         {
-            self.let_go(call, now);
             self.forget_branch(call);
+            self.let_go(call, now);
         }
         let Some(held) = self.sessions.remove(&call) else {
             return;
@@ -3941,6 +3984,13 @@ impl MediaEngine {
         }
         self.events
             .push_back((call, MediaEvent::Ended(session.statistics(now))));
+        // last, with everything that read the agent done: a deletion the server has not answered
+        // goes on outside the call
+        #[cfg(feature = "ice")]
+        {
+            let releasing = session.take_releasing();
+            self.keep_releasing(releasing);
+        }
     }
 }
 

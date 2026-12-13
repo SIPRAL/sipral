@@ -667,6 +667,12 @@ export class Stack extends EventEmitter<StackEvents> {
   private readonly turnTrust: TlsTrust;
   private readonly turnClientCertificate: ClientCertificate | null;
   private readonly stunSockets = new Map<string, MappedSocket>();
+  /**
+   * Sockets no call uses any more, kept while the stack waits for the TURN
+   * server to answer the Refresh that gave their relay back; read through
+   * {@link stunSockets}, and closed by {@link seeOff}.
+   */
+  private readonly seeingOff = new Map<string, DatagramSocket>();
   private readonly probes = new Map<number, { address: string; socket: DatagramSocket }>();
   private readonly turnStreams = new Map<string, StreamSocket>();
   private readonly turnSockets = new Map<bigint, string>();
@@ -1524,6 +1530,10 @@ export class Stack extends EventEmitter<StackEvents> {
     for (const address of [...this.stunSockets.keys()]) {
       this.forgetMediaSocket(address);
     }
+    for (const socket of this.seeingOff.values()) {
+      this.closeMediaSocket(socket);
+    }
+    this.seeingOff.clear();
     this.closed = true;
     clearInterval(this.ticker);
     clearTimeout(this.reconnectTimer);
@@ -1569,6 +1579,7 @@ export class Stack extends EventEmitter<StackEvents> {
       this.drainTransmit();
       this.drainStun();
       this.drainFarewells();
+      this.seeOff();
     }
     this.deliver();
   }
@@ -1653,6 +1664,58 @@ export class Stack extends EventEmitter<StackEvents> {
       return;
     }
     this.giveBackPort(port);
+  }
+
+  /**
+   * @internal Close a call's media socket, or keep it while the stack still
+   * gives its relay back: a server whose nonce went stale answers that
+   * Refresh with a 438, and it goes again under the new nonce (RFC 8656
+   * §8.3), so what arrives goes to the stack and {@link seeOff} closes the
+   * socket once the server has answered.
+   */
+  closeCallSocket(socket: DatagramSocket, address: string): void {
+    if (this.closed || !this.natHeld(address)) {
+      this.closeMediaSocket(socket);
+      return;
+    }
+    this.releaseStunSocket(address);
+    this.watchStun(socket, address);
+    this.seeingOff.set(address, socket);
+  }
+
+  /** @internal A datagram on the socket of a call that has ended, for the stack: the TURN server's answer to its relay's deletion. */
+  receiveAfterCall(data: Buffer, from: string, address: string): void {
+    if (this.closed) {
+      return;
+    }
+    const [source, sourceLength] = text(from);
+    const [to, toLength] = text(address);
+    retryingClockBehind(() =>
+      this.sipral.sipral_stack_receive_stun(this.stackHandle, data, data.length, source, sourceLength, to, toLength, this.nowMs()),
+    );
+    this.poll();
+  }
+
+  /** `sipral_stack_nat_held`: whether the stack still waits for the TURN server to answer the Refresh that gave `address`'s relay back. */
+  private natHeld(address: string): boolean {
+    if (!this.natStun) {
+      return false;
+    }
+    const [local, length] = text(address);
+    const held = new Uint32Array(1);
+    return this.sipral.sipral_stack_nat_held(this.stackHandle, local, length, held) === SipralStatus.Ok && held[0] === 1;
+  }
+
+  /** Close the sockets kept for a relay's deletion once it is answered. */
+  private seeOff(): void {
+    for (const [address, socket] of [...this.seeingOff]) {
+      if (this.natHeld(address)) {
+        continue;
+      }
+      this.seeingOff.delete(address);
+      this.releaseStunSocket(address);
+      this.closeMediaSocket(socket);
+    }
   }
 
   /**

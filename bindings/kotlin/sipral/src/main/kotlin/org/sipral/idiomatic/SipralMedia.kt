@@ -388,10 +388,12 @@ class SipralMedia internal constructor(
             thread.join(5000)
         }
         Sipral.mediaRelease(handle)
-        val copies = synchronized(ioLock) {
-            socket.close()
-            recordingSockets.also { recordingSockets = null }
+        val (rtp, copies) = synchronized(ioLock) {
+            socket to recordingSockets.also { recordingSockets = null }
         }
+        // kept open while the stack waits for the TURN server's answer to its
+        // relay's deletion
+        client.closeMediaSocket(rtp, formatAddress(rtp.localAddress.hostAddress, rtp.localPort))
         textSocket?.close()
         copies?.first?.close()
         copies?.second?.close()
@@ -425,12 +427,19 @@ class SipralMedia internal constructor(
             }
             val from = InetSocketAddress(packet.address, packet.port)
             remoteAddress = from
-            Sipral.mediaReceive(
-                handle,
-                packet.data.copyOfRange(0, packet.length),
-                "${packet.address.hostAddress}:${packet.port}",
-                client.nowMs(),
-            )
+            val data = packet.data.copyOfRange(0, packet.length)
+            val fromText = "${packet.address.hostAddress}:${packet.port}"
+            try {
+                Sipral.mediaReceive(handle, data, fromText, client.nowMs())
+            } catch (ended: SipralException) {
+                if (ended.status != SipralStatus.WRONG_STATE) {
+                    throw ended
+                }
+                // the call has ended: what still arrives is the TURN server's
+                // answer to the Refresh that gave its relay back, which the
+                // stack follows while `sipral_stack_nat_held` says so
+                client.receiveAfterCall(data, fromText, localAddress)
+            }
         }
     }
 

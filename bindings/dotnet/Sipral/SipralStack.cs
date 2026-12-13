@@ -99,6 +99,11 @@ public sealed partial class SipralStack : IDisposable
     // and _natWaiters.
     private readonly Dictionary<string, Socket> _stunSockets = new();
 
+    // Sockets no call uses any more, kept while the stack waits for the TURN
+    // server to answer the Refresh that gave their relay back; also in
+    // _stunSockets, and closed by SeeOff. _natLock guards it.
+    private readonly Dictionary<string, Socket> _seeingOff = new();
+
     // Per socket, a wait for NatMapping and one for NatRelay. With a TURN
     // server a call waits for both, without one only for the first.
     private readonly Dictionary<string, (ManualResetEventSlim Mapping, ManualResetEventSlim Relay)> _natWaiters = new();
@@ -1055,7 +1060,7 @@ public sealed partial class SipralStack : IDisposable
             catch
             {
                 ForgetMediaSocket(mediaAddress);
-                mediaSocket.Dispose();
+                CloseMediaSocket(mediaSocket, mediaAddress);
                 if (textSocket is not null)
                 {
                     CloseSocket(textSocket);
@@ -1100,7 +1105,7 @@ public sealed partial class SipralStack : IDisposable
         {
             ForgetCall(call.Handle);
             ForgetMediaSocket(mediaAddress);
-            mediaSocket.Dispose();
+            CloseMediaSocket(mediaSocket, mediaAddress);
             if (textSocket is not null)
             {
                 CloseSocket(textSocket);
@@ -1178,7 +1183,7 @@ public sealed partial class SipralStack : IDisposable
             {
                 ForgetCall(call.Handle);
                 ForgetMediaSocket(mediaAddress);
-                mediaSocket.Dispose();
+                CloseMediaSocket(mediaSocket, mediaAddress);
                 throw;
             }
         }
@@ -1322,7 +1327,7 @@ public sealed partial class SipralStack : IDisposable
             catch
             {
                 ForgetMediaSocket(mediaAddress);
-                mediaSocket.Dispose();
+                CloseMediaSocket(mediaSocket, mediaAddress);
                 throw;
             }
         }
@@ -1771,6 +1776,61 @@ public sealed partial class SipralStack : IDisposable
         }
     }
 
+    // sipral_stack_nat_held: whether the stack still waits for the TURN
+    // server to answer the Refresh that gave this socket's relay back.
+    private bool NatHeld(string address)
+    {
+        if (_nat != SipralNat.Stun)
+        {
+            return false;
+        }
+        var localBytes = ToSBytes(address);
+        return NativeMethods.sipral_stack_nat_held(Handle, localBytes, (nuint)localBytes.Length, out var held) == SipralStatus.Ok
+            && held == 1;
+    }
+
+    // Close a media socket no call uses any more, or keep it while the stack
+    // still gives its relay back: a server whose nonce went stale answers
+    // that Refresh with a 438, and it goes again under the new nonce (RFC
+    // 8656 section 8.3), so the poll thread hands what arrives to the stack
+    // and SeeOff closes the socket once the server has answered.
+    internal void CloseMediaSocket(Socket socket, string address)
+    {
+        if (_closed.IsSet || !NatHeld(address))
+        {
+            socket.Dispose();
+            return;
+        }
+        lock (_natLock)
+        {
+            _stunSockets[address] = socket;
+            _seeingOff[address] = socket;
+        }
+    }
+
+    // Close the sockets kept for a relay's deletion once it is answered.
+    private void SeeOff()
+    {
+        List<KeyValuePair<string, Socket>> waiting;
+        lock (_natLock)
+        {
+            waiting = _seeingOff.ToList();
+        }
+        foreach (var (address, socket) in waiting)
+        {
+            if (NatHeld(address))
+            {
+                continue;
+            }
+            lock (_natLock)
+            {
+                _seeingOff.Remove(address);
+                _stunSockets.Remove(address);
+            }
+            socket.Dispose();
+        }
+    }
+
     // sipral_stack_nat_unmap for a mapped socket that will carry no call
     // (place/answer refused it, or Dispose). No-op for unmapped sockets.
     internal void ForgetMediaSocket(string address)
@@ -1958,6 +2018,7 @@ public sealed partial class SipralStack : IDisposable
             DrainTransmit();
             DrainStun();
             DrainFarewells();
+            SeeOff();
             ActOnTurnStreams();
             ActOnStreamsWanted();
             ActOnMainLetGo();
@@ -2223,6 +2284,16 @@ public sealed partial class SipralStack : IDisposable
 
         CloseLink();
         _handle.Dispose();
+        List<Socket> seeingOff;
+        lock (_natLock)
+        {
+            seeingOff = _seeingOff.Values.ToList();
+            _seeingOff.Clear();
+        }
+        foreach (var socket in seeingOff)
+        {
+            socket.Dispose();
+        }
         _socket?.Dispose();
         Marshal.FreeHGlobal(_transmitData);
         Marshal.FreeHGlobal(_transmitDestination);

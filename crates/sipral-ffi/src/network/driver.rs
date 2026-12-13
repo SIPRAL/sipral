@@ -42,9 +42,9 @@ use crate::media::{
     sipral_stack_poll_farewell,
 };
 use crate::nat::{
-    SipralTurnStream, sipral_stack_nat_map, sipral_stack_nat_unmap, sipral_stack_poll_stun,
-    sipral_stack_receive_stun, sipral_stack_turn_closed, sipral_stack_turn_connected,
-    sipral_stack_turn_receive,
+    SipralTurnStream, sipral_stack_nat_held, sipral_stack_nat_map, sipral_stack_nat_unmap,
+    sipral_stack_poll_stun, sipral_stack_receive_stun, sipral_stack_turn_closed,
+    sipral_stack_turn_connected, sipral_stack_turn_receive,
 };
 use crate::ports::{sipral_stack_rtp_port_release, sipral_stack_rtp_port_reserve};
 use crate::stack::{
@@ -132,6 +132,10 @@ enum Naming {
     /// Closed by the application while named: released with `sipral_stack_nat_unmap` at the
     /// next turn, then closed.
     Releasing,
+    /// Done with, and kept open while `sipral_stack_nat_held` says the stack is still giving its
+    /// relay back: what arrives goes to the stack, which sends the deletion again after a 438
+    /// (RFC 8656 §8.3). Closed at the first turn after the server has answered.
+    SeeingOff,
     /// Not named: the stack asks no STUN server.
     Never,
 }
@@ -823,6 +827,7 @@ fn turn(shared: &Shared, clock: &Clock) -> Result<Duration, Fail> {
     let released = name(shared, &mut driver, clock);
     stun(shared, &mut driver, clock);
     close_released(shared, &mut driver, &released);
+    see_off(shared, &mut driver);
     media(shared, &mut driver, clock);
     act(shared, &mut driver);
     flush(stack, &mut driver, clock);
@@ -864,17 +869,55 @@ fn name(shared: &Shared, driver: &mut Driver, clock: &Clock) -> Vec<SocketAddr> 
     released
 }
 
-/// Close the media sockets released this turn, now that their release has been sent.
+/// Close the media sockets released this turn, now that their release has been sent, unless the
+/// server's answer to it is still awaited.
 fn close_released(shared: &Shared, driver: &mut Driver, released: &[SocketAddr]) {
     for local in released {
-        let Some(media) = driver.media.remove(local) else {
-            continue;
-        };
-        driver.network.close_media(*local);
-        if let Some(port) = media.reserved {
-            let _ = patiently(|| unsafe { sipral_stack_rtp_port_release(shared.stack, port) });
-        }
+        close_when_answered(shared, driver, *local);
     }
+}
+
+/// Close a media socket nothing uses any more, or keep it while the stack still gives its relay
+/// back ([`Naming::SeeingOff`]).
+fn close_when_answered(shared: &Shared, driver: &mut Driver, local: SocketAddr) {
+    locked(&shared.senders).retain(|_, (at, _)| *at != local);
+    if held(shared.stack, local) {
+        if let Some(media) = driver.media.get_mut(&local) {
+            media.attached = None;
+            media.named = Naming::SeeingOff;
+        }
+        return;
+    }
+    let Some(media) = driver.media.remove(&local) else {
+        return;
+    };
+    driver.network.close_media(local);
+    if let Some(port) = media.reserved {
+        let _ = patiently(|| unsafe { sipral_stack_rtp_port_release(shared.stack, port) });
+    }
+}
+
+/// Close the sockets kept for a relay's deletion once the server has answered it.
+fn see_off(shared: &Shared, driver: &mut Driver) {
+    let waiting: Vec<SocketAddr> = driver
+        .media
+        .iter()
+        .filter(|(_, media)| media.named == Naming::SeeingOff)
+        .map(|(local, _)| *local)
+        .collect();
+    for local in waiting {
+        close_when_answered(shared, driver, local);
+    }
+}
+
+/// Whether the stack still needs `local` for a relay's deletion; no on any failure, which closes
+/// the socket as before.
+fn held(stack: SipralHandle, local: SocketAddr) -> bool {
+    let text = local.to_string();
+    let mut held = 0_u32;
+    let status =
+        unsafe { sipral_stack_nat_held(stack, text.as_ptr().cast(), text.len(), &raw mut held) };
+    status == SipralStatus::Ok && held == 1
 }
 
 /// Send what the stack's STUN and TURN clients queued for the media sockets: their mappings,
@@ -966,10 +1009,8 @@ fn act(shared: &Shared, driver: &mut Driver) {
                     .map(|(local, _)| *local)
                     .collect();
                 for local in ended {
-                    // the port came back to the range with the call
-                    driver.media.remove(&local);
-                    driver.network.close_media(local);
-                    locked(&shared.senders).retain(|_, (at, _)| *at != local);
+                    // the port came back to the range with the call; the farewells went first
+                    close_when_answered(shared, driver, local);
                 }
             }
             Seen::Turn {

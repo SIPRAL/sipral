@@ -1583,6 +1583,21 @@ impl Ice {
         out
     }
 
+    /// The relays this agent gave back whose deletion has no answer yet, for an agent whose call
+    /// has ended ([`sipral_nat::ice::IceAgent::into_releasing`]). A lite end holds none.
+    pub(crate) fn into_releasing(self) -> Vec<crate::relay::Relay> {
+        let local = self.local;
+        match self.running {
+            Running::Full(full) => full
+                .agent
+                .into_releasing()
+                .into_iter()
+                .map(|(server, client)| crate::relay::Relay::from_parts(local, server, client))
+                .collect(),
+            Running::Lite(_) => Vec::new(),
+        }
+    }
+
     /// The relays this agent holds, still live, for an agent whose description was refused. A lite
     /// end holds none.
     pub(crate) fn into_relays(self) -> Vec<crate::relay::Relay> {

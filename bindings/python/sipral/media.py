@@ -454,7 +454,9 @@ class Media:
             self._thread.join(timeout=5.0)
         lib.sipral_media_release(self.handle)
         self._selector.close()
-        self._socket.close()
+        # kept open while the stack waits for the TURN server's answer to its
+        # relay's deletion
+        self.stack._close_media_socket(self._socket, self.local_address)
         if self._text_socket is not None:
             self.stack._close_socket(self._text_socket)
         self.detach_recording()
@@ -481,7 +483,7 @@ class Media:
                     return
             self.remote_address = _format_address(*from_address)
             from_text = self.remote_address.encode("utf-8")
-            lib.sipral_media_receive(
+            status = lib.sipral_media_receive(
                 self.handle,
                 data,
                 len(data),
@@ -490,6 +492,21 @@ class Media:
                 self.stack.now_ms(),
                 out_arrival,
             )
+            if status == lib.SIPRAL_STATUS_WRONG_STATE:
+                # The call has ended: what still arrives is the TURN server's
+                # answer to the Refresh that gave its relay back, which the
+                # stack follows while `sipral_stack_nat_held` says so.
+                to_text = self.local_address.encode("utf-8")
+                lib.sipral_stack_receive_stun(
+                    self.stack.handle,
+                    data,
+                    len(data),
+                    from_text,
+                    len(from_text),
+                    to_text,
+                    len(to_text),
+                    self.stack.now_ms(),
+                )
 
     def _drain_packets(self, poll, sock: socket_module.socket | None = None) -> None:
         packet = ffi.new("sipral_media_packet_t *")

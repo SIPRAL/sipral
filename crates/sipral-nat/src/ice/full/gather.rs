@@ -502,6 +502,30 @@ impl IceAgent {
         }
     }
 
+    /// Hand over every allocation this agent gave back whose deletion has no
+    /// answer yet, each with the server it is on, for an agent about to be
+    /// dropped once its call has ended.
+    ///
+    /// The zero-lifetime Refresh already left ([`IceAgent::release_relays`]).
+    /// Whoever takes the client hands it the server's answer and sends what
+    /// it queues next: after a 438 the Refresh goes again under the new nonce
+    /// (RFC 8656 §8.3), which a dropped client could not do, leaving the
+    /// allocation to lapse at the end of its lifetime. One that other ICE
+    /// sessions still hold is not handed over.
+    #[must_use]
+    pub fn into_releasing(self) -> Vec<(SocketAddr, TurnClient)> {
+        self.relays
+            .into_iter()
+            .filter(|entry| entry.progress == Progress::Freed)
+            .filter_map(|entry| {
+                let relay = entry.client.relay().clone();
+                drop(entry);
+                relay.into_parts().ok()
+            })
+            .filter(|(_, client)| client.is_deleting())
+            .collect()
+    }
+
     /// Hand back every allocation this agent holds and has not given back,
     /// each with the server it is on, for an agent that will never run.
     ///

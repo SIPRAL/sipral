@@ -647,7 +647,7 @@ public sealed class Call : IDisposable
         {
             // no media ever started: unmap before closing the socket
             _stack.ForgetMediaSocket(_mediaAddress);
-            _mediaSocket.Dispose();
+            _stack.CloseMediaSocket(_mediaSocket, _mediaAddress);
             if (_textSocket is not null)
             {
                 _stack.CloseSocket(_textSocket);

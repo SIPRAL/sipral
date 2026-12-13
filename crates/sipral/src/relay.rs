@@ -38,7 +38,7 @@
 //! and its derived key are overwritten on drop, with the best effort `sipral-nat`'s `Password`
 //! documents (a volatile write would need `unsafe`).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -115,6 +115,15 @@ struct Pending {
     keepalive_at: Option<Instant>,
 }
 
+/// A socket's allocation on its way out: an Allocate still in flight when the socket was released,
+/// or a zero-lifetime Refresh waiting for its answer.
+struct Leaving {
+    /// The server it is on, which is [`Relays::server`] unless the credential or server changed
+    /// while a call held it.
+    server: SocketAddr,
+    client: TurnClient,
+}
+
 /// The relays allocated on one TURN server, one per media socket, until each is handed to its call.
 ///
 /// Sans-I/O: `now` is passed in, the application's sockets do the I/O, and nothing reads a clock or
@@ -125,9 +134,14 @@ pub struct Relays {
     credentials: LongTermCredentials,
     keys: KeySource,
     sockets: BTreeMap<SocketAddr, Pending>,
-    /// Sockets released while their Allocate was in flight. The server may still allocate, so the
-    /// client waits for the answer to release it ([`Relays::release`]).
-    leaving: BTreeMap<SocketAddr, TurnClient>,
+    /// Sockets released while their Allocate was in flight, and allocations given back whose
+    /// zero-lifetime Refresh has no answer yet. The server may still allocate, or answer the
+    /// deletion with a 438 that has to be answered under the new nonce (RFC 8656 §8.3), so each
+    /// client stays until it is done ([`Relays::release`], [`Relays::see_off`]).
+    leaving: BTreeMap<SocketAddr, Leaving>,
+    /// Sockets asked for again while their old allocation was still being given back: the server
+    /// knows an allocation by its 5-tuple (RFC 8656 §2.2), so the new Allocate waits.
+    wanted: BTreeSet<SocketAddr>,
     outbox: VecDeque<RelayDatagram>,
     events: VecDeque<RelayEvent>,
 }
@@ -148,6 +162,7 @@ impl Relays {
             keys: KeySource::new(seed),
             sockets: BTreeMap::new(),
             leaving: BTreeMap::new(),
+            wanted: BTreeSet::new(),
             outbox: VecDeque::new(),
             events: VecDeque::new(),
         }
@@ -198,22 +213,34 @@ impl Relays {
     /// No-op if it has one or is getting one. A server of the other address family is never asked:
     /// the socket gets [`RelayEvent::Failed`] at once with
     /// [`TurnError::AddressFamilyNotSupported`]. Over TCP or TLS, call only once `local`'s
-    /// connection is open ([`Relays::over`]).
+    /// connection is open ([`Relays::over`]). A socket whose last allocation is still being given
+    /// back asks once the server has answered that.
     pub fn allocate(&mut self, local: SocketAddr, now: Instant) {
         if self.sockets.contains_key(&local) {
             return;
         }
-        // released while the Allocate was in flight and wanted again: reuse that request, since a
-        // second one from the same socket would be refused as a mismatch (RFC 8656 §7.2)
-        if let Some(client) = self.leaving.remove(&local) {
-            self.sockets.insert(
-                local,
-                Pending {
-                    client,
-                    keepalive_at: None,
-                },
-            );
-            return;
+        match self.leaving.get(&local) {
+            // a second Allocate from the same 5-tuple before the deletion is answered would be
+            // refused as a mismatch (RFC 8656 §7.2)
+            Some(leaving) if leaving.client.is_deleting() => {
+                self.wanted.insert(local);
+                return;
+            }
+            // released while the Allocate was in flight and wanted again: reuse that request, for
+            // the same reason
+            Some(_) => {
+                if let Some(Leaving { client, .. }) = self.leaving.remove(&local) {
+                    self.sockets.insert(
+                        local,
+                        Pending {
+                            client,
+                            keepalive_at: None,
+                        },
+                    );
+                }
+                return;
+            }
+            None => {}
         }
         if local.is_ipv4() != self.server.is_ipv4() {
             queue_event(
@@ -269,14 +296,19 @@ impl Relays {
         data: &[u8],
         now: Instant,
     ) -> bool {
-        if from != self.server
-            || self.transport.is_stream()
-            || Message::parse(data).is_ok_and(|message| message.method() == Method::BINDING)
-        {
+        if Message::parse(data).is_ok_and(|message| message.method() == Method::BINDING) {
+            return false;
+        }
+        if self.leaving.get(&local).is_some_and(|leaving| {
+            leaving.server == from && !leaving.client.transport().is_stream()
+        }) {
+            return self.receive_leaving(local, from, data, now);
+        }
+        if from != self.server || self.transport.is_stream() {
             return false;
         }
         let Some(pending) = self.sockets.get_mut(&local) else {
-            return self.receive_leaving(local, data, now);
+            return false;
         };
         top_up(&mut self.keys, &mut pending.client);
         let input = pending.client.handle_input(data, now);
@@ -324,17 +356,21 @@ impl Relays {
                 }
             }
         }
-        let Some(client) = self.leaving.get_mut(&local) else {
+        let Some(leaving) = self
+            .leaving
+            .get_mut(&local)
+            .filter(|leaving| leaving.client.transport().is_stream())
+        else {
             return Ok(false);
         };
-        client.push_stream(bytes);
+        leaving.client.push_stream(bytes);
         let mut frame = Vec::new();
         loop {
-            let Some(client) = self.leaving.get_mut(&local) else {
+            let Some(leaving) = self.leaving.get_mut(&local) else {
                 return Ok(true);
             };
-            top_up(&mut self.keys, client);
-            match client.poll_stream(&mut frame, now) {
+            top_up(&mut self.keys, &mut leaving.client);
+            match leaving.client.poll_stream(&mut frame, now) {
                 Ok(Some(Input::Foreign)) => {}
                 Ok(Some(_)) => {
                     self.settle_leaving(local, now);
@@ -357,6 +393,15 @@ impl Relays {
             return;
         }
         self.leaving.remove(&local);
+        if self.wanted.remove(&local) {
+            queue_event(
+                &mut self.events,
+                RelayEvent::Failed {
+                    local,
+                    failure: TurnError::ConnectionLost,
+                },
+            );
+        }
         if let Some(pending) = self.sockets.get_mut(&local) {
             pending.client.stream_closed();
             self.drain(local, now);
@@ -382,7 +427,10 @@ impl Relays {
             .sockets
             .values()
             .flat_map(|pending| [pending.client.deadline(), pending.keepalive_at]);
-        let leaving = self.leaving.values().map(TurnClient::deadline);
+        let leaving = self
+            .leaving
+            .values()
+            .map(|leaving| leaving.client.deadline());
         waiting.chain(leaving).flatten().min()
     }
 
@@ -418,51 +466,103 @@ impl Relays {
             }
             self.drain(local, now);
         }
-        // a released socket's Allocate is not retransmitted; its answer is awaited only as long as
-        // the transaction would have waited
-        self.leaving.retain(|_, client| {
-            if client.deadline().is_some_and(|at| at <= now) {
-                client.handle_timeout(now);
-                while client.poll_transmit().is_some() {}
+        let due: Vec<SocketAddr> = self
+            .leaving
+            .iter()
+            .filter(|(_, leaving)| leaving.client.deadline().is_some_and(|at| at <= now))
+            .map(|(local, _)| *local)
+            .collect();
+        for local in due {
+            let Some(leaving) = self.leaving.get_mut(&local) else {
+                continue;
+            };
+            top_up(&mut self.keys, &mut leaving.client);
+            leaving.client.handle_timeout(now);
+            if leaving.client.is_deleting() {
+                // a deletion is retransmitted like any request
+                self.send_leaving(local);
+                continue;
             }
-            let closed = std::iter::from_fn(|| client.poll_event())
+            // a released socket's Allocate is not retransmitted; its answer is awaited only as
+            // long as the transaction would have waited
+            while leaving.client.poll_transmit().is_some() {}
+            let closed = std::iter::from_fn(|| leaving.client.poll_event())
                 .any(|event| matches!(event, Event::Closed(_)));
-            !closed && client.deadline().is_some()
-        });
+            if closed || leaving.client.deadline().is_none() {
+                self.left(local, now);
+            }
+        }
     }
 
-    /// Handle the answer to a released socket's in-flight Allocate, and say whether it was one. A
-    /// reported allocation is released at once; the client is done either way, since a refusal (401
-    /// included) allocated nothing.
-    fn receive_leaving(&mut self, local: SocketAddr, data: &[u8], now: Instant) -> bool {
-        let Some(client) = self.leaving.get_mut(&local) else {
+    /// Handle what the server said to a socket on its way out, and say whether it was the
+    /// server's: the answer to a released socket's in-flight Allocate, or to a deletion.
+    fn receive_leaving(
+        &mut self,
+        local: SocketAddr,
+        from: SocketAddr,
+        data: &[u8],
+        now: Instant,
+    ) -> bool {
+        let Some(leaving) = self
+            .leaving
+            .get_mut(&local)
+            .filter(|leaving| leaving.server == from && !leaving.client.transport().is_stream())
+        else {
             return false;
         };
-        top_up(&mut self.keys, client);
-        if client.handle_input(data, now) == Input::Foreign {
+        top_up(&mut self.keys, &mut leaving.client);
+        if leaving.client.handle_input(data, now) == Input::Foreign {
             return false;
         }
         self.settle_leaving(local, now);
         true
     }
 
-    /// A released socket's Allocate was answered: the client is done, and any allocation goes
-    /// straight back.
+    /// The server answered a socket on its way out. An Allocate's answer ends that client either
+    /// way, since a refusal (401 included) allocated nothing, and an allocation it reports goes
+    /// straight back. A deletion stays until it is answered, sending again what a 438 asks for.
     fn settle_leaving(&mut self, local: SocketAddr, now: Instant) {
-        let Some(mut client) = self.leaving.remove(&local) else {
+        let Some(leaving) = self.leaving.get_mut(&local) else {
             return;
         };
-        while client.poll_transmit().is_some() {}
-        if client.is_allocated() {
-            let _unallocated = client.delete(now);
-            while let Some(payload) = client.poll_transmit() {
-                self.outbox.push_back(RelayDatagram {
-                    local,
-                    destination: self.server,
-                    payload,
-                    transport: self.transport,
-                });
-            }
+        if !leaving.client.is_deleting() {
+            // what a refused Allocate would send next is not sent
+            while leaving.client.poll_transmit().is_some() {}
+        }
+        if leaving.client.is_allocated() && !leaving.client.is_deleting() {
+            top_up(&mut self.keys, &mut leaving.client);
+            let _unallocated = leaving.client.delete(now);
+        }
+        if leaving.client.is_deleting() {
+            self.send_leaving(local);
+        } else {
+            self.left(local, now);
+        }
+    }
+
+    /// Queue what a client on its way out sends, and drop what it reports: nobody holds its relay.
+    fn send_leaving(&mut self, local: SocketAddr) {
+        let Some(leaving) = self.leaving.get_mut(&local) else {
+            return;
+        };
+        let transport = leaving.client.transport();
+        while let Some(payload) = leaving.client.poll_transmit() {
+            self.outbox.push_back(RelayDatagram {
+                local,
+                destination: leaving.server,
+                payload,
+                transport,
+            });
+        }
+        while leaving.client.poll_event().is_some() {}
+    }
+
+    /// `local` has nothing more on its way out: forget it, and ask for the relay it was asked for
+    /// again meanwhile.
+    fn left(&mut self, local: SocketAddr, now: Instant) {
+        self.leaving.remove(&local);
+        if self.wanted.remove(&local) {
+            self.allocate(local, now);
         }
     }
 
@@ -472,17 +572,25 @@ impl Relays {
     /// §6.2.1), usually two round trips.
     #[must_use]
     pub fn pending(&self, local: SocketAddr) -> bool {
-        self.sockets
-            .get(&local)
-            .is_some_and(|pending| !pending.client.is_allocated())
+        self.wanted.contains(&local)
+            || self
+                .sockets
+                .get(&local)
+                .is_some_and(|pending| !pending.client.is_allocated())
     }
 
     /// Whether a relay is in progress or held for `local` here: requested, allocated and waiting,
-    /// or released before its answer. `false` after [`Relays::take`] and for sockets that never had
-    /// one.
+    /// released before its answer, or given back and waiting for the server to say so. `false`
+    /// after [`Relays::take`] until the call gives it back, and for sockets that never had one.
+    ///
+    /// While this holds, keep the socket open and hand in what arrives on it: closed earlier, a
+    /// 438 to the deletion leaves the allocation to lapse at the end of its lifetime, up to ten
+    /// minutes, instead of going at once.
     #[must_use]
     pub fn holds(&self, local: SocketAddr) -> bool {
-        self.sockets.contains_key(&local) || self.leaving.contains_key(&local)
+        self.sockets.contains_key(&local)
+            || self.leaving.contains_key(&local)
+            || self.wanted.contains(&local)
     }
 
     /// The relay for `local`, for the call about to be placed, rung or answered there; `None`
@@ -523,15 +631,7 @@ impl Relays {
             || !client.is_allocated()
         {
             let _unallocated = client.delete(now);
-            let transport = client.transport();
-            while let Some(payload) = client.poll_transmit() {
-                self.outbox.push_back(RelayDatagram {
-                    local,
-                    destination: server,
-                    payload,
-                    transport,
-                });
-            }
+            self.see_off_client(local, server, client);
             return;
         }
         self.sockets.insert(
@@ -545,28 +645,68 @@ impl Relays {
     }
 
     /// Release `local`'s relay because the socket will carry no call: a zero-lifetime Refresh from
-    /// [`Relays::poll_transmit`]. If the Allocate is still in flight nothing more is sent, but its
-    /// answer (handed in through [`Relays::receive`]) still releases any allocation;
-    /// [`Relays::allocate`] before then reuses that request.
+    /// [`Relays::poll_transmit`], followed until the server answers it ([`Relays::holds`]). If the
+    /// Allocate is still in flight nothing more is sent, but its answer (handed in through
+    /// [`Relays::receive`]) still releases any allocation; [`Relays::allocate`] before then reuses
+    /// that request.
     pub fn release(&mut self, local: SocketAddr, now: Instant) {
+        self.wanted.remove(&local);
         let Some(mut pending) = self.sockets.remove(&local) else {
             return;
         };
         if !pending.client.is_allocated() {
             if pending.client.deadline().is_some() {
-                self.leaving.insert(local, pending.client);
+                self.leaving.insert(
+                    local,
+                    Leaving {
+                        server: self.server,
+                        client: pending.client,
+                    },
+                );
             }
             return;
         }
         top_up(&mut self.keys, &mut pending.client);
         let _unallocated = pending.client.delete(now);
-        while let Some(payload) = pending.client.poll_transmit() {
+        self.see_off_client(local, self.server, pending.client);
+    }
+
+    /// Follow a relay a call gave back, from
+    /// [`MediaEngine::poll_releasing_relay`](crate::MediaEngine::poll_releasing_relay), until the
+    /// server answers its deletion.
+    ///
+    /// The zero-lifetime Refresh already went among the call's farewells. The server may answer it
+    /// with a 438, a nonce gone stale since the call's last request, and then the Refresh has to
+    /// go again under the new nonce (RFC 8656 §8.3): that leaves through [`Relays::poll_transmit`].
+    /// Hand in what arrives on the socket through [`Relays::receive`] or
+    /// [`Relays::receive_stream`] while [`Relays::holds`] says so; usually one round trip, at most
+    /// the 39.5 s a request waits (RFC 8489 §6.2.1).
+    pub fn see_off(&mut self, relay: Relay) {
+        let Relay {
+            local,
+            server,
+            mut client,
+        } = relay;
+        top_up(&mut self.keys, &mut client);
+        self.see_off_client(local, server, client);
+    }
+
+    /// Send what a client being given back queued, and keep it until its deletion is answered;
+    /// what it reported was its holder's. One per socket: a second one on the same socket is sent
+    /// and not followed.
+    fn see_off_client(&mut self, local: SocketAddr, server: SocketAddr, mut client: TurnClient) {
+        let transport = client.transport();
+        while let Some(payload) = client.poll_transmit() {
             self.outbox.push_back(RelayDatagram {
                 local,
-                destination: self.server,
+                destination: server,
                 payload,
-                transport: self.transport,
+                transport,
             });
+        }
+        if client.is_deleting() && !self.leaving.contains_key(&local) {
+            while client.poll_event().is_some() {}
+            self.leaving.insert(local, Leaving { server, client });
         }
     }
 
@@ -695,13 +835,20 @@ impl Relay {
 
     /// Release the allocation for a call that will not use it: the zero-lifetime Refresh to send to
     /// [`Relay::server`] from its socket.
-    pub(crate) fn release(mut self, now: Instant) -> Vec<Vec<u8>> {
+    ///
+    /// The relay stays for [`Relays::see_off`] while [`Relay::is_releasing`].
+    pub(crate) fn release(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let _unallocated = self.client.delete(now);
         let mut out = Vec::new();
         while let Some(payload) = self.client.poll_transmit() {
             out.push(payload);
         }
         out
+    }
+
+    /// Whether its deletion has gone and has no answer yet.
+    pub(crate) fn is_releasing(&self) -> bool {
+        self.client.is_deleting()
     }
 }
 
@@ -1130,11 +1277,158 @@ pub(crate) mod tests {
             "a socket let go hears nothing"
         );
         assert!(relays.take(at(MEDIA)).is_none());
+        // the server's, so it goes nowhere else, but it gives nothing back twice
+        let _repeated = relays.receive(at(MEDIA), at(SERVER), &reply, now);
+        assert!(drain(&mut relays).is_empty(), "answered once");
+        assert!(relays.holds(at(MEDIA)), "the deletion waits for its answer");
+        let deleted = answer(&sent[0].payload).expect("an answer");
+        assert!(relays.receive(at(MEDIA), at(SERVER), &deleted, now));
+        assert!(!relays.holds(at(MEDIA)));
         assert_eq!(relays.poll_timeout(), None, "nothing left to wait for");
+    }
+
+    /// RFC 8489 §9.2.2's long-term key for `alice` and `correct horse` in [`REALM`]:
+    /// MD5("alice:sipral.test:correct horse").
+    const KEY: [u8; 16] = [
+        0xb8, 0x4d, 0x80, 0xd8, 0x79, 0x94, 0xeb, 0xd5, 0xb1, 0x09, 0xb4, 0x10, 0xa0, 0x99, 0x9d,
+        0xd1,
+    ];
+    const REALM: &[u8] = b"sipral.test";
+
+    /// A 438 to `request` naming `nonce`: the nonce it carried went stale (RFC 8489 §9.2.5).
+    fn stale(request: &[u8], nonce: &[u8]) -> Vec<u8> {
+        let message = Message::parse(request).expect("a request");
+        let mut builder =
+            MessageBuilder::new(Class::Error, message.method(), message.transaction_id());
+        builder.add_error_code(438, b"Stale Nonce").expect("room");
+        builder.add(AttributeType::REALM, REALM).expect("room");
+        builder.add(AttributeType::NONCE, nonce).expect("room");
+        builder.finish()
+    }
+
+    /// The success to a deletion signed with [`KEY`], as a server answers once the client signs.
+    fn signed_deletion(request: &[u8]) -> Vec<u8> {
+        let message = Message::parse(request).expect("a request");
+        let mut builder =
+            MessageBuilder::new(Class::Success, message.method(), message.transaction_id());
+        builder.add_u32(AttributeType::LIFETIME, 0).expect("room");
+        builder.add_message_integrity(&KEY).expect("room");
+        builder.finish()
+    }
+
+    /// Answer `deletion`, the Refresh that gave back `local`'s relay, with a 438, check it goes
+    /// again from the same socket under the new nonce, and answer that.
+    pub(crate) fn answer_stale_then_deleted(
+        relays: &mut Relays,
+        local: SocketAddr,
+        deletion: &[u8],
+        now: Instant,
+    ) {
+        assert_eq!(refresh_lifetime(deletion), Some(0));
+        let refusal = stale(deletion, b"nonce-two");
+        assert!(relays.receive(local, at(SERVER), &refusal, now));
+        let again = drain(relays);
+        assert_eq!(again.len(), 1, "the Refresh goes again: {again:?}");
+        assert_eq!(refresh_lifetime(&again[0].payload), Some(0));
+        let message = Message::parse(&again[0].payload).expect("a request");
+        assert_eq!(message.nonce(), Some(&b"nonce-two"[..]));
+        assert_eq!((again[0].local, again[0].destination), (local, at(SERVER)));
+        assert!(relays.holds(local), "still waiting for the second answer");
+        assert!(relays.receive(local, at(SERVER), &signed_deletion(&again[0].payload), now));
+        assert!(!relays.holds(local), "the server let the allocation go");
+        assert_eq!(relays.poll_timeout(), None);
+        assert!(drain(relays).is_empty());
+        assert!(events(relays).is_empty(), "a socket let go hears nothing");
+    }
+
+    #[test]
+    fn a_deletion_answered_438_goes_again_under_the_new_nonce() {
+        let now = Instant::now();
+        let mut relays = allocated(now);
+        let _ = events(&mut relays);
+        relays.release(at(MEDIA), now);
         assert!(
-            !relays.receive(at(MEDIA), at(SERVER), &reply, now),
-            "answered once"
+            relays.holds(at(MEDIA)),
+            "the socket stays open for the answer"
         );
+        let sent = drain(&mut relays);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            (sent[0].local, sent[0].destination),
+            (at(MEDIA), at(SERVER))
+        );
+        answer_stale_then_deleted(&mut relays, at(MEDIA), &sent[0].payload, now);
+    }
+
+    #[test]
+    fn a_relay_a_call_gave_back_is_followed_until_the_server_answers() {
+        let now = Instant::now();
+        let mut relays = allocated(now);
+        let _ = events(&mut relays);
+        let mut relay = relays.take(at(MEDIA)).expect("the relay");
+        assert!(!relays.holds(at(MEDIA)), "the call holds it");
+        // the call's farewell
+        let farewell = relay.release(now);
+        assert_eq!(farewell.len(), 1);
+        assert!(relay.is_releasing());
+        relays.see_off(relay);
+        assert!(relays.holds(at(MEDIA)));
+        assert!(
+            drain(&mut relays).is_empty(),
+            "the Refresh already went among the farewells"
+        );
+        answer_stale_then_deleted(&mut relays, at(MEDIA), &farewell[0], now);
+    }
+
+    #[test]
+    fn a_socket_asked_for_again_while_its_relay_is_given_back_asks_once_that_is_answered() {
+        let now = Instant::now();
+        let mut relays = allocated(now);
+        let _ = events(&mut relays);
+        relays.release(at(MEDIA), now);
+        let deletion = drain(&mut relays).remove(0);
+        relays.allocate(at(MEDIA), now);
+        assert!(
+            drain(&mut relays).is_empty(),
+            "an Allocate before the deletion is answered would be a mismatch"
+        );
+        assert!(relays.pending(at(MEDIA)));
+        let deleted = answer(&deletion.payload).expect("an answer");
+        assert!(relays.receive(at(MEDIA), at(SERVER), &deleted, now));
+        let asked = drain(&mut relays);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let message = Message::parse(&asked[0].payload).expect("a request");
+        assert_eq!(message.method(), method::ALLOCATE);
+        let reply = answer(&asked[0].payload).expect("an answer");
+        assert!(relays.receive(at(MEDIA), at(SERVER), &reply, now));
+        assert!(relays.take(at(MEDIA)).is_some(), "the new relay");
+    }
+
+    #[test]
+    fn a_deletion_never_answered_goes_again_and_is_then_forgotten() {
+        let mut now = Instant::now();
+        let start = now;
+        let mut relays = allocated(now);
+        let _ = events(&mut relays);
+        relays.release(at(MEDIA), now);
+        assert_eq!(drain(&mut relays).len(), 1);
+        let mut again = 0;
+        let mut rounds = 0;
+        while let Some(due) = relays.poll_timeout() {
+            rounds += 1;
+            assert!(rounds < 32, "still waiting at {:?}", due - now);
+            now = due;
+            relays.handle_timeout(now);
+            for datagram in drain(&mut relays) {
+                assert_eq!(refresh_lifetime(&datagram.payload), Some(0));
+                again += 1;
+            }
+        }
+        // RFC 8489 §6.2.1: seven sends in all, the last answer awaited 39.5 s from the first
+        assert_eq!(again, 6);
+        assert_eq!(now - start, Duration::from_millis(39_500));
+        assert!(!relays.holds(at(MEDIA)));
+        assert!(events(&mut relays).is_empty());
     }
 
     #[test]

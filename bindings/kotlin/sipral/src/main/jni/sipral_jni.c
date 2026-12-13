@@ -4452,6 +4452,25 @@ Java_org_sipral_SipralNative_sipral_1stack_1nat_1unmap(JNIEnv *env, jobject self
 }
 
 JNIEXPORT jint JNICALL
+Java_org_sipral_SipralNative_sipral_1stack_1nat_1held(JNIEnv *env, jobject self, jlong stack, jbyteArray local, jlongArray held)
+{
+    (void)env;
+    (void)self;
+    jbyte *local_data = local ? (*env)->GetByteArrayElements(env, local, NULL) : NULL;
+    jsize local_size = local ? (*env)->GetArrayLength(env, local) : 0;
+    uint32_t held_value = 0;
+    sipral_status_t status = sipral_stack_nat_held((sipral_handle_t)stack, (const char *)local_data, (size_t)local_size, &held_value);
+    if (local) {
+        (*env)->ReleaseByteArrayElements(env, local, local_data, JNI_ABORT);
+    }
+    {
+        jlong slot = (jlong)held_value;
+        (*env)->SetLongArrayRegion(env, held, 0, 1, &slot);
+    }
+    return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
 Java_org_sipral_SipralNative_sipral_1stack_1poll_1stun(JNIEnv *env, jobject self, jlong stack, jlong transmit)
 {
     (void)env;

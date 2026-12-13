@@ -902,7 +902,7 @@ impl TurnClient {
         for entry in &self.transactions {
             earliest = sooner(earliest, Some(entry.deadline));
         }
-        if self.state == State::Allocated {
+        if self.state == State::Allocated && !self.is_deleting() {
             earliest = sooner(earliest, self.refresh_at);
             // a renewal already on the wire is due at its own retransmission,
             // not at the instant it left, which stays in the past until the
@@ -954,6 +954,22 @@ impl TurnClient {
     #[must_use]
     pub fn is_allocated(&self) -> bool {
         self.state == State::Allocated
+    }
+
+    /// Whether [`TurnClient::delete`]'s Refresh is still waiting for its
+    /// answer, a retry under a new nonce after a 438 included (§8.3).
+    ///
+    /// Keep handing in what arrives and sending what
+    /// [`TurnClient::poll_transmit`] returns until this is `false`: dropped
+    /// earlier, a 438 leaves the allocation to lapse at the end of its
+    /// lifetime instead.
+    #[must_use]
+    pub fn is_deleting(&self) -> bool {
+        self.state == State::Allocated
+            && self
+                .transactions
+                .iter()
+                .any(|entry| matches!(entry.kind, Kind::Refresh(Some(0))))
     }
 
     /// The channel bound to a peer, once the server has confirmed it.
@@ -1682,7 +1698,8 @@ impl TurnClient {
     /// Start whatever the clock says is due: the allocation renewal, the
     /// permissions, the channel bindings.
     fn schedule(&mut self, now: Instant) {
-        if self.state != State::Allocated {
+        // an allocation being given back renews nothing while it waits
+        if self.state != State::Allocated || self.is_deleting() {
             return;
         }
         self.lapse(now);
@@ -2149,6 +2166,62 @@ mod tests {
         client.handle_input(&response, now);
         assert_eq!(events(&mut client), vec![Event::Deleted]);
         assert!(!client.is_allocated());
+    }
+
+    #[test]
+    fn a_deletion_answered_438_goes_again_under_the_new_nonce_and_renews_nothing_meanwhile() {
+        let now = Instant::now();
+        let (mut client, mut ids) = ready(now);
+        ids.feed(&mut client);
+        client.permit(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), now);
+        let asked = sent(&mut client);
+        let asked = Message::parse(&asked).unwrap();
+        assert_eq!(asked.method(), method::CREATE_PERMISSION);
+        client.handle_input(&success(&asked, |_| {}), now);
+        let _installed = events(&mut client);
+        assert!(!client.is_deleting());
+
+        // given back five seconds before the permission falls due
+        let leaving = now + Duration::from_secs(235);
+        ids.feed(&mut client);
+        client.delete(leaving).unwrap();
+        assert!(client.is_deleting());
+        let first = sent(&mut client);
+        let first = Message::parse(&first).unwrap();
+
+        // RFC 8656 §8.3 has the client retry with the nonce the 438 names
+        client.handle_input(&challenge(&first, 438, b"nonce-two"), leaving);
+        ids.feed(&mut client);
+        let again = sent(&mut client);
+        let again = Message::parse(&again).unwrap();
+        assert_eq!(again.method(), method::REFRESH);
+        assert_eq!(again.nonce(), Some(&b"nonce-two"[..]));
+        assert_eq!(again.find(AttributeType::LIFETIME), Some(&[0, 0, 0, 0][..]));
+        assert_ne!(again.transaction_id(), first.transaction_id());
+        assert!(client.is_deleting(), "still waiting for the second answer");
+
+        // past the permission's renewal: an allocation being given back asks
+        // for nothing more, so only the deletion is sent again
+        let past = now + Duration::from_secs(241);
+        client.handle_timeout(past);
+        ids.feed(&mut client);
+        let mut resent = 0;
+        while let Some(bytes) = client.poll_transmit() {
+            let request = Message::parse(&bytes).unwrap();
+            assert_eq!(
+                request.method(),
+                method::REFRESH,
+                "only the deletion goes out"
+            );
+            resent += 1;
+        }
+        assert_eq!(resent, 1, "the unanswered retry is retransmitted");
+
+        client.handle_input(&success(&again, |_| {}), past);
+        assert!(!client.is_deleting());
+        assert!(!client.is_allocated());
+        assert_eq!(events(&mut client), vec![Event::Deleted]);
+        assert_eq!(client.deadline(), None);
     }
 
     #[test]

@@ -659,7 +659,7 @@ export class Media extends EventEmitter<{ frame: [Int16Array] }> {
     }
     this.remoteAddress = formatAddress(from.address, from.port);
     const [source, length] = text(this.remoteAddress);
-    this.call.stack.sipral.sipral_media_receive(
+    const status = this.call.stack.sipral.sipral_media_receive(
       this.handle,
       data,
       data.length,
@@ -668,6 +668,12 @@ export class Media extends EventEmitter<{ frame: [Int16Array] }> {
       this.call.stack.nowMs(),
       this.arrival,
     );
+    if (status === SipralStatus.WrongState) {
+      // the call has ended: what still arrives is the TURN server's answer to
+      // the Refresh that gave its relay back, which the stack follows while
+      // `sipral_stack_nat_held` says so
+      this.call.stack.receiveAfterCall(data, this.remoteAddress, this.call.mediaAddress);
+    }
   }
 
   private receiveText(data: Buffer, from: { address: string; port: number }): void {

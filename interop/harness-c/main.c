@@ -1314,6 +1314,7 @@ static void run_media(struct endpoint *end, uint64_t now)
     static int16_t samples[MAX_FRAME_SAMPLES];
     static int16_t heard[MAX_FRAME_SAMPLES];
     sipral_media_packet_t packet;
+    sipral_status_t status;
 
     if (end->media == SIPRAL_HANDLE_NONE) {
         return;
@@ -1332,9 +1333,18 @@ static void run_media(struct endpoint *end, uint64_t now)
         if (address_text(&from, from_text, sizeof from_text) != 0) {
             continue;
         }
-        if (sipral_media_receive(end->media, in, (size_t)got, from_text,
-                                 strlen(from_text), now, &arrival)
-            != SIPRAL_STATUS_OK) {
+        status = sipral_media_receive(end->media, in, (size_t)got, from_text,
+                                      strlen(from_text), now, &arrival);
+        if (status == SIPRAL_STATUS_WRONG_STATE && end->mapping_media) {
+            /* the call has ended, and what still arrives is the TURN
+             * server's answer to the Refresh that gave its relay back,
+             * which the stack follows while sipral_stack_nat_held says so */
+            (void)sipral_stack_receive_stun(end->stack, in, (size_t)got, from_text,
+                                            strlen(from_text), end->rtp_address,
+                                            strlen(end->rtp_address), now);
+            continue;
+        }
+        if (status != SIPRAL_STATUS_OK) {
             continue;
         }
         if (arrival == SIPRAL_ARRIVAL_QUEUED) {
@@ -1448,7 +1458,11 @@ static void run_stun(struct endpoint *end, uint64_t now)
     static char source[SIPRAL_ADDRESS_BYTES];
     sipral_status_t taken;
 
-    if (!end->mapping_media || end->media != SIPRAL_HANDLE_NONE) {
+    /* before the media handle, and again once the call has ended: then the
+     * Refresh that gives its relay back goes again here after a 438 (RFC 8656
+     * section 8.3). While the call runs the queue is whoever asked it, like
+     * `move_media` for the socket it moves the call to */
+    if (!end->mapping_media || (end->media != SIPRAL_HANDLE_NONE && !end->seen.ended)) {
         return;
     }
     for (;;) {
@@ -1473,6 +1487,11 @@ static void run_stun(struct endpoint *end, uint64_t now)
             continue;
         }
         send_marked(end, out, request.len, destination, request.protocol, now);
+        note_given_back(end, out, request.len, destination, request.protocol);
+    }
+    /* with a media handle, `run_media` reads the socket */
+    if (end->media != SIPRAL_HANDLE_NONE) {
+        return;
     }
     for (;;) {
         struct sockaddr_in from;
@@ -1586,6 +1605,18 @@ static int answered(const struct endpoint *end)
 static int hung_up(const struct endpoint *end)
 {
     return end->seen.ended;
+}
+
+/* Whether the stack is done with the media socket's relay: the server has
+ * answered the Refresh that gave it back, or there was none to give back. */
+static int relay_let_go(const struct endpoint *end)
+{
+    uint32_t still = 1u;
+    if (sipral_stack_nat_held(end->stack, end->rtp_address, strlen(end->rtp_address), &still)
+        != SIPRAL_STATUS_OK) {
+        return 1;
+    }
+    return still == 0u;
 }
 
 static int held(const struct endpoint *end)
@@ -2475,7 +2506,9 @@ static void finish(struct endpoint *end)
     if (end->mapping_media && end->call == SIPRAL_HANDLE_NONE) {
         (void)sipral_stack_nat_unmap(end->stack, end->rtp_address, strlen(end->rtp_address),
                                      now_ms());
-        (void)wait_until(end, NULL, 400u);
+        /* the socket stays open for the server's answer, which a 438 makes
+         * two round trips */
+        (void)wait_until(end, relay_let_go, 2000u);
     }
     if (end->account != SIPRAL_HANDLE_NONE) {
         (void)sipral_account_unregister(end->stack, end->account, now_ms());
@@ -3980,6 +4013,18 @@ static int flow_ice_nat(struct endpoint *end, const char *server, const char *ex
         printf("  ice   relay given back: a Refresh of lifetime zero to %s%s\n",
                end->given_back_to,
                end->given_back_over == SIPRAL_TRANSPORT_TCP ? ", on the connection" : "");
+        /* the socket stays open until the server has answered that Refresh:
+         * a nonce gone stale since the call's last request is a 438, and the
+         * Refresh goes again under the new one (RFC 8656 section 8.3) */
+        if (!wait_until(end, relay_let_go, FLOW_PATIENCE_MS)) {
+            wrong_text("the stack still waits for the TURN server to answer the Refresh that "
+                       "gave the relay back");
+            return -1;
+        }
+        printf("  ice   the TURN server answered the relay's deletion: %u Refresh(es) of "
+               "lifetime zero sent%s\n",
+               end->relays_given_back,
+               end->relays_given_back > 1u ? ", the later after a 438 under the new nonce" : "");
         if (turn_transport_for_this_flow == SIPRAL_TRANSPORT_TCP) {
             /* what came back on the connection reaches the library through
              * sipral_stack_turn_receive, which counts no packets: `back`

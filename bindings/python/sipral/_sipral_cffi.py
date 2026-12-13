@@ -58,7 +58,7 @@ typedef uint64_t sipral_handle_t;
  * The ABI's minor version, raised by anything the header gains. Rules:
  * Versioning section of `docs/08-ffi.md`.
  */
-#define SIPRAL_ABI_VERSION_MINOR 16
+#define SIPRAL_ABI_VERSION_MINOR 17
 
 /**
  * The ABI's patch version, raised by a fix that changes no declaration.
@@ -10567,10 +10567,11 @@ sipral_status_t sipral_stack_nat_map(sipral_handle_t stack, const char *local, s
  * Allocate is still unanswered, a late answer is accepted through
  * sipral_stack_receive_stun for up to forty seconds and released the same way. Without
  * this call the server holds the allocation until its lifetime expires, up to ten minutes
- * after `sipral_stack_destroy`.
+ * after `sipral_stack_destroy`. Keep the socket open while sipral_stack_nat_held says
+ * so, for the server's answer.
  *
- * Use it for a closed socket, a call not placed, and every named socket before destroy. A
- * socket already used by a call, or never named, is a no-op.
+ * Use it before closing a named socket that carried no call: a call not placed, and every
+ * named socket before destroy. A socket already used by a call, or never named, is a no-op.
  *
  * `SIPRAL_STATUS_WRONG_STATE` without `SIPRAL_NAT_STUN`; `SIPRAL_STATUS_INVALID_ARGUMENT`
  * for one of the stack's own signalling sockets.
@@ -10580,6 +10581,33 @@ sipral_status_t sipral_stack_nat_map(sipral_handle_t stack, const char *local, s
  * `local` must be readable for `local_len` bytes.
  */
 sipral_status_t sipral_stack_nat_unmap(sipral_handle_t stack, const char *local, size_t local_len, uint64_t now_ms);
+
+/**
+ * Whether the stack still needs a media socket after its call ended or
+ * sipral_stack_nat_unmap: `*out_held` is 1 while the TURN relay made on it is being
+ * given back and the server has not answered yet, and 0 once the socket can close.
+ *
+ * The relay goes back with a Refresh of lifetime zero (RFC 8656 §8) among the call's
+ * farewells or in sipral_stack_poll_stun. A server whose nonce went stale since the
+ * call's last request answers it with a 438, and the Refresh has to go again under the new
+ * nonce (§8.3); closed before that answer, the socket leaves the allocation to lapse at the
+ * end of its lifetime, up to ten minutes, holding the account's quota meanwhile. So while
+ * this says 1, keep the socket open, hand what arrives on it to
+ * sipral_stack_receive_stun (an ended call's `sipral_media_receive` answers
+ * `SIPRAL_STATUS_WRONG_STATE`), send what sipral_stack_poll_stun names from it, and ask
+ * again after each `sipral_stack_poll`. Usually one round trip; at most 39.5 seconds, the
+ * time a request waits for its answer (RFC 8489 §6.2.1).
+ *
+ * Also 1 for a socket whose relay waits for its call. 0 for a socket that never had a relay,
+ * for one a live call holds, and on a stack without a TURN server or without
+ * `SIPRAL_NAT_STUN`.
+ *
+ * Safety
+ *
+ * `local` must be readable for `local_len` bytes, and `out_held` must point at one
+ * `uint32_t`.
+ */
+sipral_status_t sipral_stack_nat_held(sipral_handle_t stack, const char *local, size_t local_len, uint32_t *out_held);
 
 /**
  * Take the next STUN request a media socket has to send.
@@ -12189,7 +12217,10 @@ sipral_status_t sipral_network_media_capture(sipral_handle_t stack, sipral_handl
  * range. For a socket whose call never came to media; one whose call ended has closed
  * already. A socket the stack's STUN client was told of is released at the next
  * sipral_network_run with `sipral_stack_nat_unmap`, its relay given back from it with
- * a Refresh of lifetime zero (RFC 8656 §8), and closed then (ABI 1.9).
+ * a Refresh of lifetime zero (RFC 8656 §8), and closed then (ABI 1.9). While the server has
+ * not answered that Refresh, the socket stays open so that a 438 to it is answered (§8.3),
+ * and closes at the first run after the answer; the same for an ended call's socket
+ * (ABI 1.17).
  * `SIPRAL_STATUS_INVALID_ARGUMENT` for an address the component has no socket at.
  *
  * Safety

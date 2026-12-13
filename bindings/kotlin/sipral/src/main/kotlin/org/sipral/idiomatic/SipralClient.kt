@@ -2061,6 +2061,11 @@ class SipralClient private constructor(
     private val stunSockets = HashMap<String, DatagramSocket>()
     private val natWaiters = ConcurrentHashMap<String, NatWaiter>()
 
+    // Sockets no call uses any more, kept while the stack waits for the TURN
+    // server to answer the Refresh that gave their relay back; also in
+    // `stunSockets`, and closed by [seeOff]. Under `natLock`.
+    private val seeingOff = HashMap<String, DatagramSocket>()
+
     /** One media socket's wait for `SIPRAL_EVENT_KIND_NAT_MAPPING` and,
      * with a TURN server, `SIPRAL_EVENT_KIND_NAT_RELAY`. */
     private class NatWaiter(needsRelay: Boolean) {
@@ -2141,11 +2146,68 @@ class SipralClient private constructor(
             }
             drainStun()
         }
-        synchronized(natLock) {
-            stunSockets.remove(local)
-            mediaSocket.close()
-        }
+        closeMediaSocket(mediaSocket, local)
         giveBackPort(parseHostPort(local).port)
+    }
+
+    /** `sipral_stack_nat_held`: whether the stack still waits for the TURN
+     * server to answer the Refresh that gave [local]'s relay back. */
+    private fun natHeld(local: String): Boolean {
+        if (stunServer == null) {
+            return false
+        }
+        return try {
+            Sipral.stackNatHeld(handle, local) == 1L
+        } catch (_: SipralException) {
+            false
+        }
+    }
+
+    /**
+     * Close a media socket no call uses any more, or keep it while the stack
+     * still gives its relay back: a server whose nonce went stale answers that
+     * Refresh with a 438, and it goes again under the new nonce (RFC 8656
+     * §8.3), so the poll thread hands what arrives to the stack and [seeOff]
+     * closes the socket once the server has answered.
+     */
+    internal fun closeMediaSocket(mediaSocket: DatagramSocket, local: String) {
+        if (closed.get() || !natHeld(local)) {
+            synchronized(natLock) {
+                stunSockets.remove(local)
+                mediaSocket.close()
+            }
+            return
+        }
+        mediaSocket.soTimeout = 1
+        synchronized(natLock) {
+            stunSockets[local] = mediaSocket
+            seeingOff[local] = mediaSocket
+        }
+    }
+
+    /** A datagram on the socket of a call that has ended, for the stack: the
+     * TURN server's answer to the Refresh that gave the call's relay back. */
+    internal fun receiveAfterCall(data: ByteArray, from: String, local: String) {
+        try {
+            retryBusy { Sipral.stackReceiveStun(handle, data, from, local, nowMs()) }
+        } catch (_: SipralException) {
+            // anything else the far end still sends: refused, one datagram's worth
+        }
+    }
+
+    /** Close the sockets kept for a relay's deletion once it is answered. */
+    private fun seeOff() {
+        val waiting = synchronized(natLock) { seeingOff.toList() }
+        for ((local, mediaSocket) in waiting) {
+            if (natHeld(local)) {
+                continue
+            }
+            synchronized(natLock) {
+                seeingOff.remove(local)
+                stunSockets.remove(local)
+                mediaSocket.close()
+            }
+        }
     }
 
     /**
@@ -2643,6 +2705,7 @@ class SipralClient private constructor(
             drainTransmit()
             drainStun()
             drainFarewells()
+            seeOff()
             actOnTurnStreams()
             // where a server was located before a connection to it is made: the
             // connection's name, pin and certificate are those of the account
@@ -2686,7 +2749,10 @@ class SipralClient private constructor(
         }
         // A socket mapped for a call never placed still holds a relay the server
         // keeps for up to ten minutes; `sipral_stack_destroy` sends nothing.
-        val unspent = synchronized(natLock) { stunSockets.toList() }
+        val unspent = synchronized(natLock) {
+            seeingOff.clear()
+            stunSockets.toList()
+        }
         for ((local, mediaSocket) in unspent) {
             giveBackMediaSocket(mediaSocket, local)
         }

@@ -2052,6 +2052,16 @@ impl MediaSession {
             .unwrap_or_default()
     }
 
+    /// The relays [`Session::release_relays`] gave back whose deletion has no answer yet, taking
+    /// the agent: for a session whose call has ended.
+    #[cfg(feature = "ice")]
+    pub(crate) fn take_releasing(&mut self) -> Vec<crate::Relay> {
+        self.ice
+            .take()
+            .map(crate::ice::Ice::into_releasing)
+            .unwrap_or_default()
+    }
+
     /// Whether this session runs an ICE agent.
     #[cfg(feature = "ice")]
     pub(crate) const fn runs_ice(&self) -> bool {

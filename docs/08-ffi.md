@@ -4752,3 +4752,42 @@ Kotlin `SipralClient.setTurnCredentials(username, password)`, .NET
 `SipralStack.SetTurnCredentials`, Python `Stack.set_turn_credentials`. The
 Dart, Node, C++ and React Native layers reach it through their printed
 bindings only. In Rust it is `sipral::Relays::set_credentials`.
+
+## What ABI 1.17 added
+
+### A relay's deletion followed to its answer
+
+One entry point, no struct member, no event kind and no status code. Every
+pin stays where it was.
+
+A relay goes back to its TURN server with a Refresh of lifetime zero (RFC
+8656 §8), among an ended call's farewells or, after
+`sipral_stack_nat_unmap`, in `sipral_stack_poll_stun`. A server whose nonce
+went stale since the call's last request answers it with a 438, and §8.3 has
+the client send it again under the new nonce. Until 1.16 nothing heard that
+answer, the socket being closed with the call, and the allocation lapsed at
+the end of its lifetime, holding the account's quota for up to ten minutes.
+From 1.17 the stack follows the deletion until the server answers it:
+`sipral_stack_nat_held(stack, local, local_len, out_held)` sets `*out_held`
+to 1 while it waits, and the application keeps the socket open meanwhile,
+hands what arrives on it to `sipral_stack_receive_stun` — an ended call's
+`sipral_media_receive` answers `SIPRAL_STATUS_WRONG_STATE` for it — sends what
+`sipral_stack_poll_stun` names from it, and closes it once `*out_held` is 0.
+That is usually one round trip, two after a 438, and never more than the
+39.5 seconds a request waits (RFC 8489 §6.2.1). Over TCP or TLS,
+`SIPRAL_TURN_STREAM_CLOSE` waits for the same answer. A socket asked for a
+new relay with `sipral_stack_nat_map` meanwhile is allocated once the old
+one is gone, the server knowing an allocation by its 5-tuple.
+
+An application that closes the socket at once, as before, is where it was:
+the deletion still leaves, and only a 438 to it goes unanswered. A binding
+printed at 1.16 loads against a 1.17 library and works as it did. One printed
+at 1.17 is refused by a 1.16 library, with both versions named.
+
+**In the layers.** The Python, .NET, Kotlin and Node.js layers keep a call's
+media socket open after the call while the stack waits, hand what arrives to
+the stack and close it once the server has answered; so does the networking
+component (`sipral_network_media_close`, and an ended call's socket). Swift
+and Dart run no STUN or TURN of their own. In Rust it is
+`MediaEngine::poll_releasing_relay`, `Relays::see_off` and `Relays::holds`
+(`06-nat.md`).

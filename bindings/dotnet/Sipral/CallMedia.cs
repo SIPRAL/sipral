@@ -596,7 +596,15 @@ public sealed class CallMedia : IDisposable
             var fromBytes = ToSBytes(RemoteAddress);
             var data = new byte[count];
             Array.Copy(buffer, data, count);
-            NativeMethods.sipral_media_receive(Handle, data, (nuint)count, fromBytes, (nuint)fromBytes.Length, _stack.NowMs, out var arrival);
+            var status = NativeMethods.sipral_media_receive(Handle, data, (nuint)count, fromBytes, (nuint)fromBytes.Length, _stack.NowMs, out var arrival);
+            if (status == SipralStatus.WrongState)
+            {
+                // the call has ended: what still arrives is the TURN server's
+                // answer to the Refresh that gave its relay back, which the
+                // stack follows while sipral_stack_nat_held says so
+                var toBytes = ToSBytes(_localAddress);
+                NativeMethods.sipral_stack_receive_stun(_stack.Handle, data, (nuint)count, fromBytes, (nuint)fromBytes.Length, toBytes, (nuint)toBytes.Length, _stack.NowMs);
+            }
         }
     }
 
@@ -674,7 +682,9 @@ public sealed class CallMedia : IDisposable
         }
         _frames.Writer.TryComplete();
         _handle.Dispose();
-        _socket.Dispose();
+        // kept open while the stack waits for the TURN server's answer to its
+        // relay's deletion
+        _stack.CloseMediaSocket(_socket, _localAddress);
         if (_textSocket is not null)
         {
             _stack.CloseSocket(_textSocket);

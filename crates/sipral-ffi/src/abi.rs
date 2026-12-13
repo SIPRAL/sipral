@@ -898,6 +898,7 @@ pub const SURFACE: Surface = Surface {
         crate::nat::sipral_stack_stun_servers::ABI,
         crate::nat::sipral_stack_nat_map::ABI,
         crate::nat::sipral_stack_nat_unmap::ABI,
+        crate::nat::sipral_stack_nat_held::ABI,
         crate::nat::sipral_stack_poll_stun::ABI,
         crate::nat::sipral_stack_receive_stun::ABI,
         crate::nat::sipral_stack_turn_connected::ABI,

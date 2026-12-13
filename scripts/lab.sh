@@ -3530,8 +3530,13 @@ nat_pair_blocked() {
 # require the far end's tone in the hold's last minute (SIPRAL_ICE_LATE_MS),
 # three minutes past the expiry, and coturn's own log, read past the expiry,
 # has to show a CreatePermission and a 438 answered, the relay given back,
-# and nothing refused but the new relay below. The allocation's own renewal
-# falls at nine minutes (compose.expiry.yaml), outside the call.
+# and nothing refused but the new relay below. coturn's nonce lasts thirty
+# seconds here, so the Refresh that gives the relay back at the end of the
+# call is challenged with 438 as well: the log has to show that 438 to a
+# Refresh, and the relay given back all the same, by the Refresh sent again
+# from the socket the stack kept open for the answer (RFC 8656 §8.3). The
+# allocation's own renewal falls at nine minutes (compose.expiry.yaml),
+# outside the call.
 #
 # After the call, a relay asked for on a new socket of the same stack with
 # the same credential is refused with 401 -- a new allocation is where the
@@ -3541,7 +3546,7 @@ nat_pair_blocked() {
 TURN_EXPIRY_TTL=120
 TURN_EXPIRY_HOLD_S=300
 turn_expiry_flow() {
-    local status=0 expires said after permitted stale released refused
+    local status=0 expires said after permitted stale stale_release released refused
     if [ -z "$HARNESS_C" ]; then
         printf '  there is no C harness to place the call through the C ABI\n'
         return 1
@@ -3578,14 +3583,29 @@ turn_expiry_flow() {
         | tail -30 | sed 's/^/    coturn  /'
     permitted=$(printf '%s\n' "$after" | grep -c 'CREATE_PERMISSION processed, success')
     stale=$(printf '%s\n' "$after" | grep -c 'error 438')
+    # coturn names no method on a 438 ("message processed"), so a 438 to the
+    # Refresh that gives the relay back is the one its session follows at once
+    # with the allocation given back
+    stale_release=$(printf '%s\n' "$after" | awk '
+        /error 438/ { match($0, /session [0-9]+/); stale[substr($0, RSTART, RLENGTH)] = 1; next }
+        /allocation refreshed,.*lifetime=0[ ,]/ {
+            match($0, /session [0-9]+/); if (stale[substr($0, RSTART, RLENGTH)]) count++
+        }
+        { match($0, /session [0-9]+/); if (RLENGTH > 0) delete stale[substr($0, RSTART, RLENGTH)] }
+        END { print count + 0 }')
     released=$(printf '%s\n' "$after" | grep -c 'allocation refreshed,.*lifetime=0[ ,]')
     # coturn names the expiry once for each request it refuses for it, and
     # 441 is a user name other than the allocation's
     refused=$(printf '%s\n' "$after" | grep -c 'have expired\|error 441')
-    printf '  coturn, after the expiry: %s permission(s) installed, %s stale nonce(s) answered, %s allocation(s) given back, %s request(s) refused for the credential\n' \
-        "$permitted" "$stale" "$released" "$refused"
+    printf '  coturn, after the expiry: %s permission(s) installed, %s stale nonce(s) answered (%s to a Refresh), %s allocation(s) given back, %s request(s) refused for the credential\n' \
+        "$permitted" "$stale" "$stale_release" "$released" "$refused"
     if [ "$status" -eq 0 ] && { [ "$permitted" -lt 1 ] || [ "$stale" -lt 1 ] || [ "$released" -lt 1 ]; }; then
         printf '  the allocation was not asked anything signed past the expiry -- a permission installed again, a new nonce taken, the relay given back: the step proved nothing\n'
+        status=1
+    fi
+    # the call's farewell met a stale nonce, and the relay went back anyway
+    if [ "$status" -eq 0 ] && [ "$stale_release" -lt 1 ]; then
+        printf '  no Refresh met a stale nonce: the relay given back at the end of the call was never challenged with 438, and the step proved nothing about answering it\n'
         status=1
     fi
     # the one refusal expected is the new relay's Allocate, after the call

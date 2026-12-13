@@ -7344,10 +7344,35 @@ fn a_relay_is_offered_beside_the_host_candidate_and_given_back_when_the_call_end
     pair.settle();
     pair.caller.drain(pair.now, false);
     let server: SocketAddr = SERVER.parse().expect("an address");
+    let deletions: Vec<(CallHandle, SocketAddr, Vec<u8>)> =
+        std::iter::from_fn(|| pair.caller.engine.poll_farewell())
+            .filter(|(_, _, payload)| crate::relay::tests::refresh_lifetime(payload) == Some(0))
+            .collect();
     assert_eq!(
-        relays_given_back(&mut pair.caller),
+        deletions
+            .iter()
+            .map(|(handle, destination, _)| (*handle, *destination))
+            .collect::<Vec<_>>(),
         vec![(call, server)],
         "the allocation goes back with the call rather than lapsing"
+    );
+
+    // the call is gone, so its deletion is followed outside it: a 438 to it sends it again under
+    // the new nonce (RFC 8656 §8.3)
+    let releasing = pair
+        .caller
+        .engine
+        .poll_releasing_relay()
+        .expect("the relay given back");
+    assert_eq!(releasing.local(), caller_media());
+    assert!(pair.caller.engine.poll_releasing_relay().is_none());
+    let mut relays = pair.caller.engine.relays(server, "alice", "correct horse");
+    relays.see_off(releasing);
+    crate::relay::tests::answer_stale_then_deleted(
+        &mut relays,
+        caller_media(),
+        &deletions[0].2,
+        pair.now,
     );
 }
 

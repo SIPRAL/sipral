@@ -749,10 +749,44 @@ impl Nat {
             ));
         }
         #[cfg(feature = "ice")]
+        Self::see_off(state);
+        #[cfg(feature = "ice")]
         Self::drain_relays(state, stack, &mut raised);
         #[cfg(feature = "ice")]
         Self::trickle(state, now);
         raised
+    }
+
+    /// The relays ended calls gave back go to the stack's relays, which hear the server's answer
+    /// to each deletion and send it again after a 438 (`sipral::Relays::see_off`).
+    #[cfg(feature = "ice")]
+    fn see_off(state: &mut StackState) {
+        while let Some(relay) = state.engine.poll_releasing_relay() {
+            if let Some(active) = state.nat.active.as_mut()
+                && let Some(relays) = active.relays.as_mut()
+            {
+                relays.see_off(relay);
+                active.sort();
+            }
+        }
+    }
+
+    /// Whether `local` is still needed for a relay ([`sipral_stack_nat_held`]).
+    pub(crate) fn held(state: &StackState, local: SocketAddr) -> bool {
+        #[cfg(feature = "ice")]
+        {
+            state
+                .nat
+                .active
+                .as_ref()
+                .and_then(|active| active.relays.as_ref())
+                .is_some_and(|relays| relays.holds(local))
+        }
+        #[cfg(not(feature = "ice"))]
+        {
+            let _ = (state, local);
+            false
+        }
     }
 
     /// What a call that trickles in full on `local` is described by: the mapping and the relay
@@ -909,11 +943,12 @@ impl Nat {
             }
             raised.push(relay_event(stack, said));
         }
-        // once no call is described on the socket, its farewells are queued and the stream ends
+        // once no call is described on the socket, its farewells are queued, and once the server
+        // has answered the relay's deletion the stream ends
         let done: Vec<SocketAddr> = streams
             .carried
             .iter()
-            .filter(|local| !engine.describes(**local))
+            .filter(|local| !engine.describes(**local) && !relays.holds(**local))
             .copied()
             .collect();
         for local in done {
@@ -1034,12 +1069,14 @@ impl Nat {
             if let Some(relays) = active.relays.as_mut() {
                 let kept = relays.holds(local);
                 relays.release(local, now);
-                // the connection lives on for a relay a call took; otherwise it ends
+                // the connection lives on for a relay a call took, and for the answer to a
+                // deletion; otherwise it ends
+                let answered = !relays.holds(local);
                 let streams = &mut active.streams;
                 if streams.connecting.remove(&local) {
                     streams.said.push_back((SipralTurnStream::Close, local));
                 } else if streams.open.contains(&local) {
-                    if kept {
+                    if kept && answered {
                         streams.open.remove(&local);
                         streams.said.push_back((SipralTurnStream::Close, local));
                     } else {
@@ -1566,6 +1603,11 @@ impl Nat {
 
     pub(crate) const fn take_back(_state: &mut StackState, _now: Instant) {}
 
+    /// A stack that asks nobody holds no relay.
+    pub(crate) const fn held(_state: &StackState, _local: SocketAddr) -> bool {
+        false
+    }
+
     pub(crate) fn unmap(
         _state: &mut StackState,
         _local: SocketAddr,
@@ -1877,10 +1919,11 @@ entry! {
     /// Allocate is still unanswered, a late answer is accepted through
     /// [`sipral_stack_receive_stun`] for up to forty seconds and released the same way. Without
     /// this call the server holds the allocation until its lifetime expires, up to ten minutes
-    /// after `sipral_stack_destroy`.
+    /// after `sipral_stack_destroy`. Keep the socket open while [`sipral_stack_nat_held`] says
+    /// so, for the server's answer.
     ///
-    /// Use it for a closed socket, a call not placed, and every named socket before destroy. A
-    /// socket already used by a call, or never named, is a no-op.
+    /// Use it before closing a named socket that carried no call: a call not placed, and every
+    /// named socket before destroy. A socket already used by a call, or never named, is a no-op.
     ///
     /// `SIPRAL_STATUS_WRONG_STATE` without `SIPRAL_NAT_STUN`; `SIPRAL_STATUS_INVALID_ARGUMENT`
     /// for one of the stack's own signalling sockets.
@@ -1896,6 +1939,46 @@ entry! {
     ) {
         let local = unsafe { crate::media::address(local, local_len, "local") }?;
         with_stack_at(stack, now_ms, |state, now| Nat::unmap(state, local, now))
+    }
+}
+
+entry! {
+    /// Whether the stack still needs a media socket after its call ended or
+    /// [`sipral_stack_nat_unmap`]: `*out_held` is 1 while the TURN relay made on it is being
+    /// given back and the server has not answered yet, and 0 once the socket can close.
+    ///
+    /// The relay goes back with a Refresh of lifetime zero (RFC 8656 §8) among the call's
+    /// farewells or in [`sipral_stack_poll_stun`]. A server whose nonce went stale since the
+    /// call's last request answers it with a 438, and the Refresh has to go again under the new
+    /// nonce (§8.3); closed before that answer, the socket leaves the allocation to lapse at the
+    /// end of its lifetime, up to ten minutes, holding the account's quota meanwhile. So while
+    /// this says 1, keep the socket open, hand what arrives on it to
+    /// [`sipral_stack_receive_stun`] (an ended call's `sipral_media_receive` answers
+    /// `SIPRAL_STATUS_WRONG_STATE`), send what [`sipral_stack_poll_stun`] names from it, and ask
+    /// again after each `sipral_stack_poll`. Usually one round trip; at most 39.5 seconds, the
+    /// time a request waits for its answer (RFC 8489 §6.2.1).
+    ///
+    /// Also 1 for a socket whose relay waits for its call. 0 for a socket that never had a relay,
+    /// for one a live call holds, and on a stack without a TURN server or without
+    /// `SIPRAL_NAT_STUN`.
+    ///
+    /// # Safety
+    ///
+    /// `local` must be readable for `local_len` bytes, and `out_held` must point at one
+    /// `uint32_t`.
+    fn sipral_stack_nat_held(
+        stack: SipralHandle,
+        local: *const c_char,
+        local_len: usize,
+        out_held: *mut u32,
+    ) {
+        if out_held.is_null() {
+            return Err(fail(SipralStatus::InvalidArgument, "out_held is null"));
+        }
+        let local = unsafe { crate::media::address(local, local_len, "local") }?;
+        let held = with_stack(stack, |state| Ok(Nat::held(state, local)))?;
+        unsafe { out_held.write(u32::from(held)) };
+        Ok(())
     }
 }
 
@@ -4108,6 +4191,20 @@ mod tests {
             .collect();
         assert_eq!(given_back.len(), 1, "{given_back:?}");
         assert_eq!((given_back[0].1.as_str(), given_back[0].2), (SERVER, TCP));
+        assert!(
+            streams().is_empty(),
+            "the connection carries the server's answer to the deletion"
+        );
+        assert_eq!(held(stack, MEDIA), 1);
+        let deleted = turn_answer(&given_back[0].0, RELAYED_AT, MEDIA_PUBLIC);
+        assert_eq!(
+            turn_receive(stack, &deleted, 510),
+            SipralStatus::Ok,
+            "{}",
+            last_error_text()
+        );
+        let _ = poll(stack, 510);
+        assert_eq!(held(stack, MEDIA), 0);
         assert_eq!(
             streams(),
             vec![StreamSaid {
@@ -4116,7 +4213,7 @@ mod tests {
                 local: MEDIA.to_owned(),
                 server: SERVER.to_owned(),
             }],
-            "nothing more for the connection once the call is gone"
+            "nothing more for the connection once the call is gone and its relay given back"
         );
     }
 
@@ -4190,16 +4287,22 @@ mod tests {
         assert_eq!(relayed().len(), 1);
         assert_eq!(unmap(stack, MEDIA, 30), SipralStatus::Ok);
         let out = stun_out_marked(stack);
-        assert!(
-            out.iter().any(|(request, destination, source, marked)| {
+        let deletion = out
+            .iter()
+            .find(|(request, destination, source, marked)| {
                 refresh_lifetime(request) == Some(0)
                     && destination == SERVER
                     && source == MEDIA
                     && *marked == TLS
-            }),
-            "{out:?}"
-        );
+            })
+            .unwrap_or_else(|| panic!("{out:?}"));
         let _ = poll(stack, 30);
+        assert!(streams().is_empty(), "open until the deletion is answered");
+        assert_eq!(held(stack, MEDIA), 1);
+        let deleted = turn_answer(&deletion.0, RELAYED_AT, MEDIA_PUBLIC);
+        assert_eq!(turn_receive(stack, &deleted, 40), SipralStatus::Ok);
+        let _ = poll(stack, 40);
+        assert_eq!(held(stack, MEDIA), 0);
         assert_eq!(
             streams(),
             vec![StreamSaid {
@@ -4418,6 +4521,107 @@ mod tests {
         }
     }
 
+    /// Whether the stack still needs `local`, by `sipral_stack_nat_held`.
+    fn held(stack: SipralHandle, local: &str) -> u32 {
+        let mut held = u32::MAX;
+        let status = unsafe {
+            super::sipral_stack_nat_held(
+                stack,
+                local.as_ptr().cast::<c_char>(),
+                local.len(),
+                &raw mut held,
+            )
+        };
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        held
+    }
+
+    /// RFC 8489 §9.2.2's long-term key for `alice` and `correct horse` in the realm
+    /// `sipral.test`: MD5("alice:sipral.test:correct horse").
+    #[cfg(feature = "ice")]
+    const LONG_TERM_KEY: [u8; 16] = [
+        0xb8, 0x4d, 0x80, 0xd8, 0x79, 0x94, 0xeb, 0xd5, 0xb1, 0x09, 0xb4, 0x10, 0xa0, 0x99, 0x9d,
+        0xd1,
+    ];
+
+    /// A call's relay goes back among its farewells. A 438 to that Refresh, the nonce gone stale
+    /// since the call's last request, sends it again under the new nonce (RFC 8656 §8.3), and the
+    /// stack holds the socket until the server has answered.
+    #[cfg(feature = "ice")]
+    #[test]
+    fn a_relay_given_back_at_call_end_goes_again_after_a_438_and_holds_its_socket_until_answered() {
+        use sipral_nat::stun::{AttributeType, Class, Message, MessageBuilder};
+
+        let mut observed = Observed::default();
+        let _ = mapped();
+        let _ = relayed();
+        let (status, stack) = create(&relaying(&mut observed));
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let account = account_on(stack);
+        let _ = signalling_out(stack);
+        let _ = poll(stack, 5);
+        relay_on_the_socket(stack, 10);
+        let (call, invite, _, _) = place_ice(stack, account, 30);
+        crate::call::tests::deliver(
+            stack,
+            &crate::call::tests::accepted(&invite, &ice_answer(), true),
+            50,
+        );
+        let _ = poll(stack, 50);
+        let _media = media_of(stack, call);
+        assert_eq!(held(stack, MEDIA), 0, "the call holds its relay itself");
+
+        assert_eq!(
+            unsafe { crate::call::sipral_call_hangup(stack, call, 500) },
+            SipralStatus::Ok,
+            "{}",
+            last_error_text()
+        );
+        let _ = poll(stack, 500);
+        let deletion = farewells_marked(stack)
+            .into_iter()
+            .find(|(message, ..)| refresh_lifetime(message) == Some(0))
+            .expect("the relay goes back among the farewells");
+        assert_eq!((deletion.1.as_str(), deletion.2), (SERVER, UDP));
+        assert_eq!(held(stack, MEDIA), 1, "open for the server's answer");
+
+        let request = Message::parse(&deletion.0).expect("a request");
+        let mut stale =
+            MessageBuilder::new(Class::Error, request.method(), request.transaction_id());
+        stale.add_error_code(438, b"Stale Nonce").expect("room");
+        stale
+            .add(AttributeType::REALM, b"sipral.test")
+            .expect("room");
+        stale.add(AttributeType::NONCE, b"nonce-two").expect("room");
+        assert_eq!(
+            on_media_socket(stack, &stale.finish(), SERVER, 510),
+            SipralStatus::Ok,
+            "the call is gone and its relay's answer is still the stack's: {}",
+            last_error_text()
+        );
+        let out = stun_out(stack);
+        assert_eq!(out.len(), 1, "the Refresh goes again: {out:?}");
+        assert_eq!(refresh_lifetime(&out[0].0), Some(0));
+        assert_eq!((out[0].1.as_str(), out[0].2.as_str()), (SERVER, MEDIA));
+        let again = Message::parse(&out[0].0).expect("a request");
+        assert_eq!(again.nonce(), Some(&b"nonce-two"[..]));
+        assert_eq!(held(stack, MEDIA), 1, "still waiting");
+
+        let mut deleted =
+            MessageBuilder::new(Class::Success, again.method(), again.transaction_id());
+        deleted.add_u32(AttributeType::LIFETIME, 0).expect("room");
+        deleted.add_message_integrity(&LONG_TERM_KEY).expect("room");
+        assert_eq!(
+            on_media_socket(stack, &deleted.finish(), SERVER, 520),
+            SipralStatus::Ok,
+            "{}",
+            last_error_text()
+        );
+        assert_eq!(held(stack, MEDIA), 0, "the socket can close");
+        let _ = poll(stack, 60_000);
+        assert!(stun_out(stack).is_empty(), "nothing more for the server");
+    }
+
     /// An unused named socket releases its relay on unmap, and nothing more is sent.
     #[cfg(feature = "ice")]
     #[test]
@@ -4444,6 +4648,19 @@ mod tests {
             "a Refresh of lifetime 0"
         );
         assert_eq!((out[0].1.as_str(), out[0].2.as_str()), (SERVER, MEDIA));
+        assert_eq!(held(stack, MEDIA), 1, "open for the server's answer");
+        assert_eq!(
+            on_media_socket(
+                stack,
+                &turn_answer(&out[0].0, RELAYED_AT, MEDIA_PUBLIC),
+                SERVER,
+                25
+            ),
+            SipralStatus::Ok,
+            "{}",
+            last_error_text()
+        );
+        assert_eq!(held(stack, MEDIA), 0);
 
         for at in [30_000, 60_000, 600_000] {
             let _ = poll(stack, at);
@@ -4497,12 +4714,21 @@ mod tests {
             last_error_text()
         );
         let out = stun_out(stack);
-        assert!(
-            out.iter().any(|(request, destination, source)| {
+        let deletion = out
+            .iter()
+            .find(|(request, destination, source)| {
                 refresh_lifetime(request) == Some(0) && destination == SERVER && source == MEDIA
-            }),
-            "the allocation the answer names was left on the server: {out:?}"
+            })
+            .unwrap_or_else(|| {
+                panic!("the allocation the answer names was left on the server: {out:?}")
+            });
+        assert_eq!(held(stack, MEDIA), 1);
+        let deleted = turn_answer(&deletion.0, RELAYED_AT, MEDIA_PUBLIC);
+        assert_eq!(
+            on_media_socket(stack, &deleted, SERVER, 35),
+            SipralStatus::Ok
         );
+        assert_eq!(held(stack, MEDIA), 0);
         let _ = poll(stack, 40);
         assert!(relayed().is_empty(), "a socket unmapped hears nothing more");
         for at in [30_000, 60_000, 600_000] {

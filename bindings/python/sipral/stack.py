@@ -509,6 +509,10 @@ class Stack:
         #: this and the two dicts below.
         self._nat_lock = threading.Lock()
         self._stun_sockets: dict[str, socket.socket] = {}
+        #: Sockets no call uses any more, kept while the stack waits for the
+        #: TURN server to answer the Refresh that gave their relay back; also
+        #: in :attr:`_stun_sockets`, and closed by :meth:`_see_off`.
+        self._seeing_off: dict[str, socket.socket] = {}
         #: The probe socket of every network test under way, by its number.
         self._probes: dict[int, tuple[str, socket.socket]] = {}
         #: Per socket, events for the NAT mapping and (with TURN) the relay:
@@ -1190,7 +1194,7 @@ class Stack:
             )
         except Exception:
             self._forget_media_socket(media_address)
-            media_socket.close()
+            self._close_media_socket(media_socket, media_address)
             if text_socket is not None:
                 self._close_socket(text_socket)
             raise
@@ -1240,7 +1244,7 @@ class Stack:
         except Exception:
             self.forget_call(call.handle)
             self._forget_media_socket(media_address)
-            media_socket.close()
+            self._close_media_socket(media_socket, media_address)
             if text_socket is not None:
                 self._close_socket(text_socket)
             raise
@@ -1286,7 +1290,7 @@ class Stack:
         except Exception:
             self.forget_call(call.handle)
             self._forget_media_socket(call._media_address)
-            call._media_socket.close()
+            self._close_media_socket(call._media_socket, call._media_address)
             raise
         return call
 
@@ -1583,7 +1587,7 @@ class Stack:
             )
         except Exception:
             self._forget_media_socket(media_address)
-            media_socket.close()
+            self._close_media_socket(media_socket, media_address)
             raise
         call = Call(self, int(out_placed[0]), media_socket, media_address)
         self.register_call(call)
@@ -2152,6 +2156,46 @@ class Stack:
             # Send the zero-lifetime Refresh while the socket is still open.
             self._drain_stun()
         self._release_stun_socket(address)
+
+    def _nat_held(self, address: str) -> bool:
+        """`sipral_stack_nat_held`: whether the stack still waits for the TURN
+        server to answer the Refresh that gave ``address``'s relay back."""
+        if self._nat != lib.SIPRAL_NAT_STUN:
+            return False
+        local = address.encode("utf-8")
+        held = ffi.new("uint32_t *")
+        status = lib.sipral_stack_nat_held(self.handle, local, len(local), held)
+        return status == lib.SIPRAL_STATUS_OK and held[0] == 1
+
+    def _close_media_socket(self, sock: socket.socket, address: str) -> None:
+        """Close a media socket no call uses any more, or keep it while the
+        stack still gives its relay back: a server whose nonce went stale
+        answers that Refresh with a 438, and it has to go again under the new
+        nonce (RFC 8656 §8.3), so the poll thread hands what arrives to the
+        stack and closes the socket once the server has answered."""
+        if self._closed.is_set() or not self._nat_held(address):
+            sock.close()
+            return
+        with self._nat_lock:
+            self._stun_sockets[address] = sock
+            self._seeing_off[address] = sock
+        try:
+            self._selector.register(sock, selectors.EVENT_READ, data=("stun", address))
+        except (KeyError, ValueError, OSError):
+            # still registered: the socket was mapped and never carried media
+            pass
+
+    def _see_off(self) -> None:
+        """Close the sockets kept for a relay's deletion once it is answered."""
+        with self._nat_lock:
+            waiting = list(self._seeing_off.items())
+        for address, sock in waiting:
+            if self._nat_held(address):
+                continue
+            with self._nat_lock:
+                self._seeing_off.pop(address, None)
+            self._release_stun_socket(address)
+            sock.close()
 
     def _drain_stun(self) -> None:
         """`sipral_stack_poll_stun`, until nothing is left to send.
@@ -3061,6 +3105,7 @@ class Stack:
             self._drain_transmit()
             self._drain_stun()
             self._drain_farewells()
+            self._see_off()
             self._act_on_turn_streams()
             self._act_on_streams_wanted()
             self._act_on_lookups()
@@ -3113,6 +3158,11 @@ class Stack:
             self._lose_sip_stream(transport, tell=False)
         lib.sipral_stack_destroy(self.handle)
         self._selector.close()
+        with self._nat_lock:
+            seeing_off = list(self._seeing_off.values())
+            self._seeing_off.clear()
+        for sock in seeing_off:
+            sock.close()
         if self._socket is not None:
             self._socket.close()
         with self._link_lock:

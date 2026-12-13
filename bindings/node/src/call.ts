@@ -744,7 +744,9 @@ export class Call extends EventEmitter<CallEvents> {
     } else {
       this.stack.forgetMediaSocket(this.address);
     }
-    this.stack.closeMediaSocket(this.socket);
+    // kept open while the stack waits for the TURN server's answer to its
+    // relay's deletion
+    this.stack.closeCallSocket(this.socket, this.address);
     if (this.textSocket !== null) {
       this.stack.closeMediaSocket(this.textSocket);
     }

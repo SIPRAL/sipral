@@ -598,6 +598,26 @@ What the giving back sends leaves among the call's farewells
 (`MediaEngine::poll_farewell`, `sipral_stack_poll_farewell`), from the call's
 own socket.
 
+The Refresh is a request like any other, and a server may answer it with a
+438: the nonce went stale since the call's last request, a minute or more
+before. RFC 8656 §8.3 has the client send it again under the new nonce, and
+a Refresh nobody is left to read the answer of leaves the allocation to lapse
+instead. So the deletion outlives the call. The agent's client goes, with
+the Refresh in flight, to the stack's relays (`IceAgent::into_releasing`,
+`MediaEngine::poll_releasing_relay`, `Relays::see_off`), which hear the
+answer, send the Refresh again after a 438 and retransmit it as any request
+until the 39.5 s a request waits (RFC 8489 §6.2.1); a deletion given back on
+a socket with no call, by `Relays::release`, is followed the same way. Until
+then the socket stays open: `Relays::holds` says so in Rust,
+`sipral_stack_nat_held` in C, and what arrives on it goes to
+`Relays::receive` or `sipral_stack_receive_stun` — an ended call's
+`sipral_media_receive` answers `SIPRAL_STATUS_WRONG_STATE` for it. Usually
+that is one round trip, two after a 438. The Python, .NET, Kotlin and Node.js
+layers and the networking component keep the socket open themselves and
+close it once the server has answered; a socket asked for a new relay before
+then asks once the old one is gone, since the server knows an allocation by
+its 5-tuple (§2.2).
+
 A description that is refused — the user agent will not place the call or the
 transfer, or a ring or an answer is refused before it is sent — sent nothing
 that named the relay, so there is nothing to undo on the server and no reason
@@ -763,9 +783,10 @@ closed (`SIPRAL_STATUS_STREAM_BROKEN`). A connection that closes takes the
 allocation with it: before the call the socket's relay has failed, and a call
 that had it keeps whatever pair ICE found without it, the one through it
 losing consent in thirty seconds as any silent pair does (RFC 7675 §5.1).
-Nothing is sent after the Refresh of lifetime zero that gives the relay back;
-the C ABI says `SIPRAL_TURN_STREAM_CLOSE` once no call is described on the
-socket any more, a fork's other branches included, and the application
+Nothing is sent after the Refresh of lifetime zero that gives the relay back
+but that Refresh again after a 438; the C ABI says `SIPRAL_TURN_STREAM_CLOSE`
+once no call is described on the socket any more, a fork's other branches
+included, and the server has answered the Refresh, and the application
 closes the connection after writing what is still queued for it.
 
 The bindings open the connection themselves: Swift with
@@ -851,18 +872,18 @@ given back once the kept call ends.
 
 `scripts/lab.sh turn-expiry` puts the same blocked pair behind a coturn that
 takes time-limited credentials (`interop/turn/compose.expiry.yaml`, a nonce
-lasting three minutes) and gives the C caller a credential that expires two
+lasting thirty seconds) and gives the C caller a credential that expires two
 minutes after the step starts, with a relay for it alone. The call is held
 five minutes, and both ends have to hear the other's tone in its last
 minute, three minutes past the expiry. coturn's log past the expiry has to
 show what the client signed on its allocation with the expired credential
 taken — the permission installed again at four minutes, answered with a 438
 and signed again under the new nonce, and the Refresh of lifetime zero that
-gives the relay back — and nothing refused. That Refresh is sent once, as
-the call's farewell, with nothing left to read its answer, so a 438 to it —
-a nonce gone stale since the call's last request — leaves the allocation to
-lapse at the end of its lifetime instead (RFC 8656 §8.3 has the client retry
-with the new nonce); the step's nonce is fresh when the call ends. Then, on the same stack, a new relay asked for with the
+gives the relay back — and nothing refused. That nonce is a minute old when
+the call ends, so the Refresh, the call's farewell, is answered with a 438
+too: the log has to show it, and the relay given back all the same, by the
+Refresh sent again under the new nonce from the socket the C caller keeps
+open until `sipral_stack_nat_held` says the server has answered. Then, on the same stack, a new relay asked for with the
 same credential has to be refused with 401, and one asked for after
 `sipral_stack_turn_credentials` has handed in the next credential has to be
 allocated. The allocation's own renewal falls at nine minutes, coturn

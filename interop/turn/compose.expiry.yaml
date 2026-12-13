@@ -11,17 +11,18 @@
 # on top of ../compose.yaml, like ./compose.override.yaml, and taken off
 # again when the step is over.
 #
-# `--stale-nonce=180` makes coturn's nonce last three minutes, so the first
+# `--stale-nonce=30` makes coturn's nonce last thirty seconds, so the first
 # request the client makes on its allocation after the expiry -- the
 # permission it installs again at four minutes -- is challenged with 438
 # (RFC 8489 §9.2.4) and signed again with the same credential under a nonce
-# issued after it expired, and the Refresh of lifetime zero that gives the
-# relay back at the end of the call goes under that nonce while it is still
-# fresh. That Refresh is the call's farewell, sent once with nothing left to
-# read its answer, so a 438 to it would leave the allocation to lapse rather
-# than be given back. The client asks for no lifetime and coturn grants its
-# default ten minutes, so the allocation's own renewal, a minute before that,
-# falls outside a five-minute call.
+# issued after it expired. That nonce has gone stale again when the call ends
+# a minute later, so the Refresh of lifetime zero that gives the relay back,
+# the call's farewell, is challenged with 438 too, and has to go again under
+# the newest nonce (RFC 8656 §8.3) from the socket the stack keeps open for
+# the answer: without that the allocation lapses rather than being given
+# back. The client asks for no lifetime and coturn grants its default ten
+# minutes, so the allocation's own renewal, a minute before that, falls
+# outside a five-minute call.
 #
 # The secret is the step's own, drawn fresh for every run and handed in
 # through the environment.
@@ -34,7 +35,7 @@ services:
       - --use-auth-secret
       - --static-auth-secret=${SIPRAL_TURN_SECRET:?the expiry step draws the secret}
       - --realm=lab.sipral.test
-      - --stale-nonce=180
+      - --stale-nonce=30
       - --min-port=49152
       - --max-port=49251
       - --verbose

@@ -448,7 +448,10 @@ entry! {
     /// range. For a socket whose call never came to media; one whose call ended has closed
     /// already. A socket the stack's STUN client was told of is released at the next
     /// [`sipral_network_run`] with `sipral_stack_nat_unmap`, its relay given back from it with
-    /// a Refresh of lifetime zero (RFC 8656 §8), and closed then (ABI 1.9).
+    /// a Refresh of lifetime zero (RFC 8656 §8), and closed then (ABI 1.9). While the server has
+    /// not answered that Refresh, the socket stays open so that a 438 to it is answered (§8.3),
+    /// and closes at the first run after the answer; the same for an ended call's socket
+    /// (ABI 1.17).
     /// `SIPRAL_STATUS_INVALID_ARGUMENT` for an address the component has no socket at.
     ///
     /// # Safety
