@@ -209,9 +209,9 @@ beside it.
 | Component | What it is | Licence |
 |---|---|---|
 | `p256` 0.14.0 | the NIST P-256 curve: ECDH and ECDSA | Apache-2.0 OR MIT |
-| `ecdsa` 0.17.0 | ECDSA, with the deterministic nonces of RFC 6979 | Apache-2.0 OR MIT |
+| `ecdsa` 0.17.1 | ECDSA, with the deterministic nonces of RFC 6979 | Apache-2.0 OR MIT |
 | `rfc6979` 0.6.0 | those nonces | Apache-2.0 OR MIT |
-| `elliptic-curve` 0.14.1 | keys, points and ECDH over any curve | Apache-2.0 OR MIT |
+| `elliptic-curve` 0.14.3 | keys, points and ECDH over any curve | Apache-2.0 OR MIT |
 | `primeorder` 0.14.0 | complete point formulas for prime-order curves | Apache-2.0 OR MIT |
 | `primefield` 0.14.0 | arithmetic in the curve's prime fields | Apache-2.0 OR MIT |
 | `wnaf` 0.14.1 | windowed scalar multiplication | Apache-2.0 OR MIT |

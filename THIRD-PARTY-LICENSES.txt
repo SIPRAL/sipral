@@ -4486,7 +4486,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ---------------------------------
-ecdsa 0.17.0 -- Apache-2.0 OR MIT
+ecdsa 0.17.1 -- Apache-2.0 OR MIT
 ---------------------------------
 
 [LICENSE-APACHE]
@@ -4722,7 +4722,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------
-elliptic-curve 0.14.1 -- Apache-2.0 OR MIT
+elliptic-curve 0.14.3 -- Apache-2.0 OR MIT
 ------------------------------------------
 
 [LICENSE-APACHE]
