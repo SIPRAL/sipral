@@ -3300,6 +3300,60 @@ fn a_dialog_whose_next_hop_is_a_name_says_so() {
 }
 
 #[test]
+fn a_2xx_that_moves_an_early_dialogs_next_hop_says_so_again() {
+    // §13.2.2.4: the 2xx recomputes the route set, because a proxy of RFC 2543
+    // did not mirror Record-Route in provisionals. The 180 named the callee's
+    // own address; the 2xx puts a proxy in front of it. An answer given for
+    // the first would keep the ACK and the BYE going around the proxy.
+    let t0 = Instant::now();
+    let mut endpoint = endpoint(t0);
+    endpoint
+        .invite(&invite_request(), t0)
+        .expect("the INVITE goes");
+    let bytes = sent(&mut endpoint);
+    let ringing = String::from_utf8_lossy(&respond_to(&bytes, 180, "Ringing", Some("desk")))
+        .replace("<sip:bob@192.0.2.9>", "<sip:bob@198.51.100.4>")
+        .into_bytes();
+    deliver(&mut endpoint, &ringing, t0);
+    let hops = |events: Vec<Event>| -> Vec<(DialogId, String)> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::ResolveNeeded { dialog, host, .. } => Some((dialog, host.to_string())),
+                _ => None,
+            })
+            .collect()
+    };
+    let early = hops(events(&mut endpoint));
+    let [(dialog, host)] = early.as_slice() else {
+        panic!("one hop to resolve for the early dialog: {early:?}");
+    };
+    assert_eq!(host, "198.51.100.4");
+    let elsewhere: SocketAddr = "198.51.100.4:5060".parse().expect("an address");
+    endpoint.resolved(*dialog, &[elsewhere], None);
+
+    let answered = String::from_utf8_lossy(&respond_with(
+        &bytes,
+        200,
+        "OK",
+        Some("desk"),
+        "Record-Route: <sip:p1.example.net;lr>\r\n",
+    ))
+    .replace("<sip:bob@192.0.2.9>", "<sip:bob@198.51.100.4>")
+    .into_bytes();
+    deliver(&mut endpoint, &answered, t0);
+    assert_eq!(
+        hops(events(&mut endpoint)),
+        [(*dialog, String::from("p1.example.net"))],
+        "the proxy the 2xx put on the path is the next hop now"
+    );
+
+    // a 2xx that leaves the next hop where it was does not ask twice
+    deliver(&mut endpoint, &answered, t0);
+    assert!(hops(events(&mut endpoint)).is_empty());
+}
+
+#[test]
 fn a_target_the_call_is_already_pointed_at_is_not_worth_reporting() {
     let t0 = Instant::now();
     let mut endpoint = endpoint(t0);

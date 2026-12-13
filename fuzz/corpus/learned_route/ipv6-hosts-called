@@ -1,0 +1,4 @@
+1
+Csip:bob@[2001:db8::9]:5070;transport=tcp
+Rsip:[2001:db8::1];lr
+rsip:[2001:db8::2]:5070;lr;transport=tcp

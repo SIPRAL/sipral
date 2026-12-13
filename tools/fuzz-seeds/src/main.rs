@@ -46,6 +46,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use sipral_core::dialog::Dialog;
 use sipral_core::isup::{
     BackwardCall, CallEvent, CalledStatus, Cause, EventKind, ForwardCall, GenericNumber,
     IsupBuilder, Location, MessageType, Nature, NatureOfConnection, Number as IsupNumber,
@@ -53,7 +54,7 @@ use sipral_core::isup::{
 };
 use sipral_core::msg::{
     BuiltMultipart, HeaderName, MediaTypeRef, Method, Multipart, MultipartBuilder, ParseMode,
-    ParseScratch, Part, RequestBuilder, ResponseBuilder, StatusCode, StreamFramer, parse,
+    ParseScratch, Part, RequestBuilder, ResponseBuilder, StatusCode, StreamFramer, Uri, parse,
 };
 use sipral_core::replay::Recording;
 use sipral_core::sdp::video::{
@@ -4305,6 +4306,406 @@ a=recvonly\r\n";
     Ok(out)
 }
 
+// ---------------------------------------------------------------- learned route
+
+/// What a `learned_route` seed has to leave the dialog holding: the remote
+/// target, and whether the first hop is a loose router (`None` for no route
+/// set at all).
+struct Learns {
+    target: &'static str,
+    loose: Option<bool>,
+}
+
+/// Calls the `learned_route` target drives, written in its own notation: the
+/// byte that says how the call goes, then one line per field the peer
+/// writes. The loose routers of §16.12 and the strict one of §12.2.1.1's
+/// worked example, IPv6 hosts, an escaped user part behind a quoted display
+/// name, `;lr` spelled three ways and once outside the brackets, transport
+/// and `maddr` parameters, URI headers and `method` that §19.1.5 keeps out of
+/// a Request-URI, an early dialog the 2xx moves, a refresh from either end,
+/// and a whole header line written by hand. Two are the shapes of inputs
+/// that found a fault, kept beside their fixes: a 180 with no `Record-Route`
+/// before a 2xx with one, whose new next hop nobody was asked to resolve, and
+/// a 2xx to our UPDATE whose `Contact` the dialog never took. Each
+/// dialog-creating message is put together as the target puts it together,
+/// read, and made into a dialog that has to hold what the seed's name says.
+fn learned_route_seeds() -> Result<Vec<Seed>, Wrong> {
+    let mut out = Vec::new();
+    for (name, script, lines, learns) in &LEARNED_ROUTE_CALLS {
+        let mut seed = vec![*script];
+        for line in *lines {
+            seed.push(b'\n');
+            seed.extend_from_slice(line.as_bytes());
+        }
+        seed.push(b'\n');
+        through_learned_route(name, &seed, learns)?;
+        out.push((*name, seed));
+    }
+    Ok(out)
+}
+
+/// The calls [`learned_route_seeds`] writes out: a name, the byte that says
+/// how the call goes, the peer's lines, and what the dialog has to hold.
+const LEARNED_ROUTE_CALLS: [(&str, u8, &[&str], Learns); 13] = [
+    (
+        "provisional-without-record-route",
+        b'2',
+        &["Csip:bob@192.0.2.4", "Rsip:p1.example.net;lr"],
+        Learns {
+            target: "sip:bob@192.0.2.4",
+            loose: Some(true),
+        },
+    ),
+    (
+        "update-refreshed-by-its-2xx",
+        b'<',
+        &["Csip:bob@192.0.2.4", "Dsip:bob@192.0.2.44"],
+        Learns {
+            target: "sip:bob@192.0.2.4",
+            loose: None,
+        },
+    ),
+    (
+        "loose-routers-reversed",
+        b'0',
+        &[
+            "CBob|sip:bob@192.0.2.4:5060|expires=3600",
+            "Rsip:p2.example.net;lr",
+            "Rsip:p1.example.net;lr",
+        ],
+        Learns {
+            target: "sip:bob@192.0.2.4:5060",
+            loose: Some(true),
+        },
+    ),
+    (
+        "strict-router-first",
+        b'0',
+        &[
+            "Csip:user@ua.example.org",
+            "Rsip:proxy4.example.net",
+            "rsip:proxy3.example.net;lr",
+            "Rsip:proxy2.example.net",
+            "rsip:proxy1.example.net",
+        ],
+        Learns {
+            target: "sip:user@ua.example.org",
+            loose: Some(false),
+        },
+    ),
+    (
+        "ipv6-hosts-called",
+        b'1',
+        &[
+            "Csip:bob@[2001:db8::9]:5070;transport=tcp",
+            "Rsip:[2001:db8::1];lr",
+            "rsip:[2001:db8::2]:5070;lr;transport=tcp",
+        ],
+        Learns {
+            target: "sip:bob@[2001:db8::9]:5070;transport=tcp",
+            loose: Some(true),
+        },
+    ),
+    (
+        "escaped-user-quoted-name",
+        b'0',
+        &[
+            "CBob \"the, builder\"|sip:%62ob%2Cx@192.0.2.4|q=0.7;\
+                 +sip.instance=<urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6>",
+            "R\"Proxy, one\"|sip:p1.example.net;lr",
+        ],
+        Learns {
+            target: "sip:%62ob%2Cx@192.0.2.4",
+            loose: Some(true),
+        },
+    ),
+    (
+        "lr-spelled-three-ways",
+        b'1',
+        &[
+            "Csip:bob@192.0.2.4",
+            "Rsip:p1.example.net;lr=on",
+            "Rsip:p2.example.net;LR",
+            "R|sip:p3.example.net|lr",
+        ],
+        Learns {
+            target: "sip:bob@192.0.2.4",
+            loose: Some(true),
+        },
+    ),
+    (
+        "lr-outside-the-brackets",
+        b'0',
+        &["Csip:bob@192.0.2.4", "R|sip:p1.example.net|lr"],
+        Learns {
+            target: "sip:bob@192.0.2.4",
+            loose: Some(false),
+        },
+    ),
+    (
+        "transport-and-maddr",
+        b'0',
+        &[
+            "Csip:bob@192.0.2.4:5070;transport=tcp",
+            "Rsip:p1.example.net;transport=tcp;lr;maddr=192.0.2.7",
+        ],
+        Learns {
+            target: "sip:bob@192.0.2.4:5070;transport=tcp",
+            loose: Some(true),
+        },
+    ),
+    (
+        "uri-headers-and-method-refreshed",
+        b'4',
+        &[
+            "Csip:bob@192.0.2.4;method=INVITE?Subject=hello",
+            "Rsip:p1.example.net;lr",
+            "Dsip:bob@192.0.2.44;transport=tcp",
+            "Esip:other.example.net;lr",
+        ],
+        Learns {
+            target: "sip:bob@192.0.2.4;method=INVITE?Subject=hello",
+            loose: Some(true),
+        },
+    ),
+    (
+        "early-dialog-moved-compact",
+        b'B',
+        &[
+            "Csip:bob@192.0.2.4",
+            "Esip:early.example.net;lr",
+            "Rsip:p1.example.net;lr",
+        ],
+        Learns {
+            target: "sip:bob@192.0.2.4",
+            loose: Some(true),
+        },
+    ),
+    (
+        "called-and-refreshed-by-update",
+        b'O',
+        &[
+            "A|sip:bob@192.0.2.4|expires=60",
+            "Rsip:p1.example.net;lr",
+            "FCarol|sip:carol@example.com",
+            "Dsip:%62ob@192.0.2.45",
+        ],
+        Learns {
+            target: "sip:bob@192.0.2.4",
+            loose: Some(true),
+        },
+    ),
+    (
+        "to-tag-and-a-line-by-hand",
+        b'0',
+        &[
+            "Csip:bob@192.0.2.4",
+            "T4a8c",
+            "HRecord-Route: <sip:p9.example.net;lr>, <sip:p8.example.net>",
+        ],
+        Learns {
+            target: "sip:bob@192.0.2.4",
+            loose: Some(false),
+        },
+    ),
+];
+
+/// One `learned_route` seed's dialog-creating message, written as the target
+/// writes it, and the dialog it opens.
+fn through_learned_route(name: &str, seed: &[u8], learns: &Learns) -> Result<(), Wrong> {
+    let wrong = |what: &str| Wrong(format!("the {name} seed {what}"));
+    let (&script, rest) = seed.split_first().ok_or_else(|| wrong("is empty"))?;
+    let mut contact = Vec::new();
+    let mut record_route = Vec::new();
+    let mut lines = Vec::new();
+    let mut from = None;
+    let mut tag: &[u8] = b"peer1";
+    for line in rest.split(|&b| b == b'\n') {
+        let Some((&kind, value)) = line.split_first() else {
+            continue;
+        };
+        let joined = kind.is_ascii_lowercase();
+        match kind {
+            b'C' | b'c' => contact.push(LearnedEntry::read(value, joined, false)),
+            b'A' | b'a' => contact.push(LearnedEntry::read(value, joined, true)),
+            b'R' | b'r' => record_route.push(LearnedEntry::read(value, joined, false)),
+            b'F' => from = Some(LearnedEntry::read(value, false, false)),
+            b'T' => tag = value,
+            b'H' => lines.push(value),
+            _ => (),
+        }
+    }
+    let they_call = script & 1 != 0;
+    let mut message = if they_call {
+        b"INVITE sip:alice@192.0.2.1 SIP/2.0\r\n\
+          Via: SIP/2.0/UDP 192.0.2.9:5060;branch=z9hG4bKin1;rport\r\n\
+          Max-Forwards: 70\r\nFrom: "
+            .to_vec()
+    } else {
+        b"SIP/2.0 200 Whatever\r\n\
+          Via: SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK776asdhds;rport\r\nFrom: "
+            .to_vec()
+    };
+    if they_call {
+        match from {
+            Some(from) => from.write(&mut message, &[&b"tag"[..]]),
+            None => message.extend_from_slice(b"Bob <sip:bob@example.com>"),
+        }
+        message.extend_from_slice(b";tag=bobtag\r\nTo: <sip:alice@192.0.2.1>\r\n");
+    } else {
+        message.extend_from_slice(
+            b"Alice <sip:alice@example.com>;tag=1928301774\r\nTo: <sip:bob@example.com>;tag=",
+        );
+        message.extend_from_slice(tag);
+        message.extend_from_slice(b"\r\n");
+    }
+    message.extend_from_slice(b"Call-ID: a84b4c76e66710@192.0.2.1\r\nCSeq: 1 INVITE\r\n");
+    write_learned_field(&mut message, b"Contact", &contact);
+    write_learned_field(&mut message, b"Record-Route", &record_route);
+    for line in lines {
+        message.extend_from_slice(line);
+        message.extend_from_slice(b"\r\n");
+    }
+    message.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+
+    let mut scratch = ParseScratch::new();
+    let read = parse(&message, &mut scratch, ParseMode::Strict)
+        .map_err(|why| wrong(&format!("writes a message that does not parse: {why:?}")))?;
+    let dialog = if they_call {
+        Dialog::from_request(&read, b"ours", StatusCode::OK, false)
+    } else {
+        let invite = invite()?;
+        let mut scratch = ParseScratch::new();
+        let invite = parse(&invite, &mut scratch, ParseMode::Strict)
+            .map_err(|why| wrong(&format!("has an INVITE that does not parse: {why:?}")))?;
+        Dialog::from_response(&invite, &read, false)
+    }
+    .map_err(|why| wrong(&format!("opens no dialog: {why}")))?;
+    let loose = dialog.route_set().first().map(Uri::is_loose_route);
+    if dialog.remote_target().as_str() != learns.target || loose != learns.loose {
+        return Err(wrong(&format!(
+            "leaves the dialog at {} behind {:?}, and it is meant to be {} behind {:?}",
+            dialog.remote_target(),
+            loose,
+            learns.target,
+            learns.loose
+        )));
+    }
+    Ok(())
+}
+
+/// One address of a `learned_route` seed: `display|uri|params`.
+#[derive(Clone, Copy)]
+struct LearnedEntry<'a> {
+    display: &'a [u8],
+    uri: &'a [u8],
+    params: &'a [u8],
+    joined: bool,
+    bare: bool,
+}
+
+impl<'a> LearnedEntry<'a> {
+    fn read(line: &'a [u8], joined: bool, bare: bool) -> Self {
+        let mut fields = line.splitn(3, |&b| b == b'|');
+        let first = fields.next().unwrap_or_default();
+        let (display, uri, params) = match (fields.next(), fields.next()) {
+            (None, _) => (&b""[..], first, &b""[..]),
+            (Some(uri), None) => (first, uri, &b""[..]),
+            (Some(uri), Some(params)) => (first, uri, params),
+        };
+        Self {
+            display: if bare { b"" } else { display },
+            uri,
+            params,
+            joined,
+            bare,
+        }
+    }
+
+    /// As the target writes it: brackets wherever §20 asks for them, the
+    /// display name and parameter values a token or a quoted string.
+    fn write(&self, out: &mut Vec<u8>, leave_out: &[&[u8]]) {
+        if !self.bare || self.uri.iter().any(|b| matches!(b, b';' | b'?' | b',')) {
+            if !self.display.is_empty() {
+                write_learned_word(out, self.display);
+                out.push(b' ');
+            }
+            out.push(b'<');
+            out.extend_from_slice(self.uri);
+            out.push(b'>');
+        } else {
+            out.extend_from_slice(self.uri);
+        }
+        if self.params.is_empty() {
+            return;
+        }
+        for param in self.params.split(|&b| b == b';') {
+            let (name, value) = match param.iter().position(|&b| b == b'=') {
+                Some(at) => (param.get(..at).unwrap_or_default(), param.get(at + 1..)),
+                None => (param, None),
+            };
+            let name: Vec<u8> = name
+                .iter()
+                .copied()
+                .filter(|&b| is_learned_token_byte(b))
+                .collect();
+            if name.is_empty() || leave_out.iter().any(|left| name.eq_ignore_ascii_case(left)) {
+                continue;
+            }
+            out.push(b';');
+            out.extend_from_slice(&name);
+            if let Some(value) = value {
+                out.push(b'=');
+                write_learned_word(out, value);
+            }
+        }
+    }
+}
+
+fn write_learned_field(out: &mut Vec<u8>, name: &[u8], entries: &[LearnedEntry<'_>]) {
+    let mut open = false;
+    for entry in entries {
+        if open && entry.joined {
+            out.extend_from_slice(b", ");
+        } else {
+            if open {
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(name);
+            out.extend_from_slice(b": ");
+            open = true;
+        }
+        entry.write(out, &[]);
+    }
+    if open {
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+fn write_learned_word(out: &mut Vec<u8>, word: &[u8]) {
+    if !word.is_empty() && word.iter().copied().all(is_learned_token_byte) {
+        out.extend_from_slice(word);
+        return;
+    }
+    out.push(b'"');
+    for &b in String::from_utf8_lossy(word).as_bytes() {
+        match b {
+            b'"' | b'\\' => {
+                out.push(b'\\');
+                out.push(b);
+            }
+            0x00..=0x1f | 0x7f => (),
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+}
+
+/// §25.1 `token`.
+fn is_learned_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-.!%*_+`'~".contains(&b)
+}
+
 // ---------------------------------------------------------------- writing
 
 /// Every target, and the seeds it starts from.
@@ -4332,6 +4733,7 @@ fn corpus() -> Result<Vec<(&'static str, Vec<Seed>)>, Wrong> {
         ("media_resample", media_resample_seeds()?),
         ("media_vad", media_vad_seeds()?),
         ("isup", isup_seeds()?),
+        ("learned_route", learned_route_seeds()?),
         ("multipart", multipart_seeds()?),
         ("mwi", mwi_seeds()?),
         ("parse", sip_seeds()?),

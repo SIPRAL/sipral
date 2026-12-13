@@ -1,0 +1,4 @@
+0
+CBob|sip:bob@192.0.2.4:5060|expires=3600
+Rsip:p2.example.net;lr
+Rsip:p1.example.net;lr
