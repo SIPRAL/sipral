@@ -9,6 +9,7 @@ import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Iterable
+from typing import Any
 
 from sipral import Account, Call, Event, SipralError
 from sipral.enums import EventKind
@@ -51,11 +52,12 @@ async def serve(
     tools: Iterable[Tool] = (),
     limits: Limits | None = None,
     fallback: str | None = None,
+    **options: Any,
 ) -> None:
     """Answer every call that comes to ``account`` and join each to the
     provider ``factory(call)`` builds, until cancelled; ``tools``,
-    ``limits`` and ``fallback`` are each call's, as :class:`AgentCall` takes
-    them.
+    ``limits``, ``fallback`` and any other ``options`` (``barge_in_guard``,
+    ``dtmf_gap``, ...) are each call's, as :class:`AgentCall` takes them.
 
     Calls run side by side, so one process serves as many as the stack
     takes. This reads ``account.stack.events``: every event is handed to
@@ -80,7 +82,15 @@ async def serve(
                 continue
             task = asyncio.create_task(
                 _run_call(
-                    call, factory, backoff, media_timeout, on_agent_call, tools, limits, fallback
+                    call,
+                    factory,
+                    backoff,
+                    media_timeout,
+                    on_agent_call,
+                    tools=tools,
+                    limits=limits,
+                    fallback=fallback,
+                    **options,
                 )
             )
             calls.add(task)
@@ -98,19 +108,16 @@ async def _run_call(
     backoff: Backoff | None,
     media_timeout: float,
     on_agent_call: Callable[[AgentCall], object] | None,
-    tools: Iterable[Tool] = (),
-    limits: Limits | None = None,
-    fallback: str | None = None,
+    **options: Any,
 ) -> None:
+    """One call's agent session; ``options`` are :class:`AgentCall`'s own."""
     agent: AgentCall | None = None
     try:
         if not await wait_for_media(call, media_timeout):
             _log.warning("call %x ended before its media started", call.handle)
             return
         provider = await _maybe_await(factory(call))
-        agent = AgentCall(
-            call, provider, backoff=backoff, tools=tools, limits=limits, fallback=fallback
-        )
+        agent = AgentCall(call, provider, backoff=backoff, **options)
         if on_agent_call is not None:
             await _maybe_await(on_agent_call(agent))
         await agent.run()

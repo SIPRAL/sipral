@@ -44,6 +44,7 @@ from .local import (
 from .metrics import Metrics
 from .openai_realtime import OpenAIRealtime
 from .outbound import MachinePolicy, dial
+from .quality import BargeInGuard, diagnose
 from .records import CallRecord, RecordFile, Webhook
 from .serve import ProviderFactory, serve, wait_for_media
 from .supervise import listen_in
@@ -56,6 +57,7 @@ __all__ = [
     "AgentEventKind",
     "Audio",
     "Backoff",
+    "BargeInGuard",
     "CallRecord",
     "CommandVoice",
     "DeepgramAgent",
@@ -93,6 +95,7 @@ __all__ = [
     "Webhook",
     "WhisperServer",
     "call_tools",
+    "diagnose",
     "dial",
     "listen_in",
     "local_voice",

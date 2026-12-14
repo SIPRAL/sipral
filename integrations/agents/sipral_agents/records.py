@@ -54,7 +54,10 @@ class CallRecord:
     no arguments and no answers, which can hold anything), ``interruptions``,
     ``reconnects``, ``errors`` (the first twenty messages) and
     ``error_count``, ``transfer`` (``target``, ``status``), ``limits``
-    reached, and ``recording`` (the file, when the call was recorded).
+    reached, ``recording`` (the file, when the call was recorded),
+    ``dtmf_presses`` (how many keys, never which), ``barge_ins_ignored``,
+    and the ``turns`` latency and ``verdicts`` of
+    :func:`sipral_agents.quality.diagnose`.
     """
 
     def __init__(
@@ -94,6 +97,10 @@ class CallRecord:
             "transfer": None,
             "limits": [],
             "recording": None,
+            "dtmf_presses": 0,
+            "barge_ins_ignored": 0,
+            "turns": None,
+            "verdicts": [],
         }
         if transcript:
             self.data["transcript"] = []
@@ -132,6 +139,14 @@ class CallRecord:
             data["error_count"] += 1
             if len(data["errors"]) < _MOST_ERRORS:
                 data["errors"].append(fields["message"])
+        elif kind == AgentEventKind.DTMF:
+            # how many, never which: the keys can be a PIN
+            data["dtmf_presses"] += len(fields["digits"])
+        elif kind == AgentEventKind.BARGE_IN_IGNORED:
+            data["barge_ins_ignored"] += 1
+        elif kind == AgentEventKind.DIAGNOSIS:
+            data["turns"] = fields["turns"]
+            data["verdicts"] = fields["verdicts"]
         elif kind == AgentEventKind.ENDED:
             self.finish(fields["reason"])
 

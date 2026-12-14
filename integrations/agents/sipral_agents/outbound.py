@@ -27,16 +27,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from sipral import Account, Call, SipralError, Stack
 from sipral.enums import AmdVerdict, EventKind, ProgressKind
 
-from .core import AgentCall, Backoff, Limits
+from .core import AgentCall, Backoff
 from .serve import ProviderFactory, _maybe_await, wait_for_media
-from .tools import Tool
 
 __all__ = ["MachinePolicy", "dial"]
 
@@ -102,14 +101,12 @@ async def dial(
     backoff: Backoff | None = None,
     ring_timeout: float = 60.0,
     on_agent_call: Callable[[AgentCall], object] | None = None,
-    tools: Iterable[Tool] = (),
-    limits: Limits | None = None,
-    fallback: str | None = None,
+    **options: Any,
 ) -> str:
     """Place a call from ``account`` to ``target`` and join it to the
     provider ``factory(call)`` builds once the policy says so, with
-    ``tools``, ``limits`` and ``fallback`` as :class:`AgentCall` takes
-    them.
+    ``options`` (``tools``, ``limits``, ``fallback``, ...) as
+    :class:`AgentCall` takes them.
 
     Returns what became of it: ``"human"``, ``"machine"`` (hung up),
     ``"message"`` (the agent left one after the beep), ``"machine_agent"``
@@ -150,9 +147,7 @@ async def dial(
             return "no_answer"
         _log.info("call %x to %s: %s", call.handle, target, outcome)
         provider = await _maybe_await(factory(call))
-        agent = AgentCall(
-            call, provider, backoff=backoff, tools=tools, limits=limits, fallback=fallback
-        )
+        agent = AgentCall(call, provider, backoff=backoff, **options)
         if on_agent_call is not None:
             await _maybe_await(on_agent_call(agent))
         await agent.run()

@@ -25,6 +25,7 @@ from sipral.enums import AudioMode, EventKind
 from sipral_agents import (
     AgentEvent,
     AgentEventKind,
+    BargeInGuard,
     CallRecord,
     DeepgramAgent,
     Limits,
@@ -453,6 +454,8 @@ class TheOperationsConfiguration(unittest.TestCase):
                     "max_tool_calls": 20,
                     "fallback": "sip:100@pbx",
                     "recording": {"directory": directory, "format": "opus", "layout": "stereo"},
+                    "barge_in_guard_ms": 250,
+                    "dtmf_gap": 0,
                 },
                 http={"port": 9090},
                 records={"file": "/tmp/r.jsonl", "transcript": False},
@@ -468,6 +471,9 @@ class TheOperationsConfiguration(unittest.TestCase):
         self.assertFalse(settings.records_transcript)
         self.assertEqual(settings.supervisors, {"boss": "sip:300@pbx"})
         self.assertEqual(settings.supervisors_from, "sip:a@x")
+        options = agent.call_options()
+        self.assertEqual(options["barge_in_guard"], BargeInGuard(250, 750))
+        self.assertIsNone(options["dtmf_gap"])
         agent.provider()
 
 

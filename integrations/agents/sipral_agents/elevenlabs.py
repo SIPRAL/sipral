@@ -153,6 +153,9 @@ class ElevenLabsAgent(Provider):
             return [ProviderError(_error_text(event))]
         return []
 
+    def user_text(self, text: str) -> list[str]:
+        return [json.dumps({"type": "user_message", "text": text})]
+
     def tool_result(self, call: ToolCall, output: str, error: bool) -> list[str]:
         return [
             json.dumps(

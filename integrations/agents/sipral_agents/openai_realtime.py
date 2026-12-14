@@ -172,13 +172,24 @@ class OpenAIRealtime(Provider):
                 }
             )
         ]
+        return messages + self._respond()
+
+    def user_text(self, text: str) -> list[str]:
+        item = {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+        }
+        return [json.dumps({"type": "conversation.item.create", "item": item}), *self._respond()]
+
+    def _respond(self) -> list[str]:
+        """A ``response.create`` now, or once the response running is done."""
         if self._responding:
             self._owed = True
-        else:
-            # counted as running from now, so a second answer waits for it
-            self._responding = True
-            messages.append(json.dumps({"type": "response.create"}))
-        return messages
+            return []
+        # counted as running from now, so a second ask waits for it
+        self._responding = True
+        return [json.dumps({"type": "response.create"})]
 
     def barge_in(self, item: str | None, heard_ms: int) -> list[str]:
         # the service cancels the response itself (interrupt_response); the

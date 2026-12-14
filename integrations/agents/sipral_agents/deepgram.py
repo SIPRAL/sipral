@@ -143,6 +143,9 @@ class DeepgramAgent(Provider):
             return [ProviderError(_error_text(event))]
         return []
 
+    def user_text(self, text: str) -> list[str]:
+        return [json.dumps({"type": "InjectUserMessage", "content": text})]
+
     def tool_result(self, call: ToolCall, output: str, error: bool) -> list[str]:
         content = json.dumps({"error": output}) if error else output
         return [

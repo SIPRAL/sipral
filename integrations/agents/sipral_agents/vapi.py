@@ -168,6 +168,17 @@ class VapiAgent(Provider):
             return [ProviderError(str(event.get("error") or event.get("message") or event))]
         return []
 
+    def user_text(self, text: str) -> list[str]:
+        return [
+            json.dumps(
+                {
+                    "type": "add-message",
+                    "message": {"role": "user", "content": text},
+                    "triggerResponseEnabled": True,
+                }
+            )
+        ]
+
     def tool_result(self, call: ToolCall, output: str, error: bool) -> list[str]:
         said = "failed" if error else "returned"
         return [

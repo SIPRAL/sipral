@@ -63,6 +63,27 @@ does the listening, the thinking and the speaking.
   functions the agent may call (below); each runs as its own task while the
   conversation goes on, and its answer goes back the way the service takes
   it.
+- **Keys.** The keys the caller presses (RFC 4733 events, SIP INFO or
+  tones) are gathered until `#` or a pause of `dtmf_gap` seconds (1.5;
+  `None` turns it off) and told to the agent as the caller's words --
+  "The caller pressed these keys on the phone's keypad: 123#" -- so it can
+  take a menu choice or an account number (`DTMF` event; the record counts
+  the keys and never keeps them, since they can be a PIN).
+- **Turns.** Each of the agent's turns is timed where the caller is, from
+  the caller's last frame of speech to the agent's first frame of answer
+  going to the call (`TURN_LATENCY`, whichever service answers), and
+  `PLAYBACK_DONE` says when the caller has heard a turn to its end.
+- **A barge-in guard.** A service takes a cough or the line's noise for
+  the caller speaking and cuts the agent off. `barge_in_guard=BargeInGuard(
+  min_speech_ms=200, window_ms=600)` stops the agent only once the caller
+  has spoken that long within the window; a barge-in with no speech behind
+  it is `BARGE_IN_IGNORED`, and the agent goes on. Off by default: the
+  service's own detection decides.
+- **Verdicts.** Just before `ENDED`, `DIAGNOSIS` carries the turns' latency
+  (count, median, 95th percentile, longest) and what went wrong in words:
+  `caller_not_heard` (one-way audio), `agent_silent`, `slow_turns`,
+  `unstable_service`, `service_failed`, `false_barge_ins`,
+  `failing_functions`, `poor_network` (from the call's own RTP figures).
 - **Reconnection.** A connection that drops while the call is up is opened
   again with exponential backoff (`Backoff`: 0.5 s doubling to 8 s, six
   tries, then the call is hung up). Gemini's `goAway` moves the session to
@@ -426,7 +447,7 @@ warnings. [`examples/bridge.toml`](examples/bridge.toml) is a complete file.
 | `[sip]` | `bind_host`, `bind_port`, `media_host` (the address RTP is advertised on), `user_agent`, `codecs`, `invite_limit` (`"voice-agent"` for a trunk's rush of calls), `tls_ca` (authorities for SIP agents over TLS), and `[sip.backoff]` with `first`, `longest`, `jitter`, `attempts` |
 | `[[accounts]]` | `aor`, `registrar_address` and `agent` (required); `registrar` (unset, the account does not register), `auth_user`, `auth_password_env`, `display_name`, and `[accounts.machine]` for the calls it places (below) |
 | `[agents.NAME]`, `service = "sip"` | `uri` (required), `address` (`host:port`, when the URI's host is not the server), `auth_user` and `auth_password_env` (a digest challenge from the agent), `transfer` (`"refer"` or `"bridge"`), `outcomes` (`"header"` or `"refer"`), `outcome_uris` (a table: outcome = URI), `max_seconds`, `copy_headers` |
-| `[agents.NAME]`, any other `service` | `"openai-realtime"`, `"gemini-live"`, `"elevenlabs"`, `"vapi"` or `"deepgram"`, and that class's own arguments, `api_key_env` in place of `api_key`; tables (`session`, `setup`, `overrides`, `agent`, `call`, `settings`) are TOML tables; `tools` (any of `"end_call"`, `"send_dtmf"`) and `[agents.NAME.transfer_to]` (name = SIP address, which offers `transfer_call`); `max_seconds`, `max_tool_calls`, `fallback` and `[agents.NAME.recording]` (below) |
+| `[agents.NAME]`, any other `service` | `"openai-realtime"`, `"gemini-live"`, `"elevenlabs"`, `"vapi"` or `"deepgram"`, and that class's own arguments, `api_key_env` in place of `api_key`; tables (`session`, `setup`, `overrides`, `agent`, `call`, `settings`) are TOML tables; `tools` (any of `"end_call"`, `"send_dtmf"`) and `[agents.NAME.transfer_to]` (name = SIP address, which offers `transfer_call`); `max_seconds`, `max_tool_calls`, `fallback` and `[agents.NAME.recording]` (below); `barge_in_guard_ms` (the caller's speech that confirms a barge-in, 0 for none) and `dtmf_gap` (0: keys are not told to the agent) |
 | `[sip]`, for running it | `max_calls` (calls at once; past it, 503), `drain_seconds` (how long a stop lets calls end, 30) |
 | `[records]` | `file` (each call's record appended as a line of JSON), `transcript` (`false` leaves the words out) |
 | `[webhook]` | `url`, `secret_env` (signs each request), `timeout` (10 s), `attempts` (3) |
@@ -460,7 +481,8 @@ on demand, the agent silenced at once.
 called whom on which account and agent, when it started, connected and
 ended and why, the transcript, the functions called (names, errors and
 times, never their arguments or answers), interruptions, reconnections,
-errors, a transfer, the limits reached and the recording's file. `[records]
+errors, a transfer, the limits reached, the recording's file, how many keys
+were pressed, the turns' latency and the verdicts. `[records]
 file` appends each as a line of JSON; `[webhook]` POSTs each to a URL,
 signed: `X-Sipral-Timestamp` is the Unix time it was sent and
 `X-Sipral-Signature` is `sha256=` and the hex HMAC-SHA256, under the
@@ -479,7 +501,7 @@ needs `token_env`, and every request but `/healthz` then carries
 | Request | Answer |
 |---|---|
 | `GET /healthz` | 200 `{"status": "ok", "calls": N, "accounts": {...}}`; 503 with `starting`, `draining` or `unregistered` (an account that registers is not) |
-| `GET /metrics` | Prometheus text: calls started, up, ended by reason and refused by why; functions by tool and result, and their time; reconnections, interruptions, limits, hand-overs, errors, webhook deliveries; each account's registration |
+| `GET /metrics` | Prometheus text: calls started, up, ended by reason and refused by why; functions by tool and result, and their time; each turn's latency; reconnections, interruptions, barge-ins ignored, limits, hand-overs, verdicts by code, errors, webhook deliveries; each account's registration |
 | `GET /calls` | the calls up, each with the identifier the others take |
 | `POST /calls/ID/listen` | `{"supervisor": "NAME"}`: the supervisor is called and hears both sides, mixed; the caller hears nothing of it |
 | `POST /calls/ID/hand-over` | `{"supervisor": "NAME"}`: the supervisor takes the call |
@@ -579,7 +601,10 @@ on a fourth stack, the record, its signed and retried webhook and the
 metrics format, and a bridge run from a file with its HTTP port: health,
 the call listing, a second call turned away by `max_calls`, a supervisor
 called to listen who hears both sides, a hand-over refused, the record in
-the file and at the webhook, the recording on disk, and the clean stop.
+the file and at the webhook, the recording on disk, and the clean stop. `test_quality.py` checks the
+caller's keys reaching the agent with and without `#`, a turn's wait and
+its end heard, a noise that does not cut the agent while speech does, each
+service's text message, and the verdicts.
 `test_runner.py` reads the
 example configuration and malformed ones, and starts a bridge from a file
 with two accounts -- one to the OpenAI stand-in, one to a SIP agent on a

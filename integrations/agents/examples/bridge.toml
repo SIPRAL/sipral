@@ -41,6 +41,7 @@ tools = ["end_call", "send_dtmf"]  # the agent may hang up, and press keys
 max_seconds = 900
 max_tool_calls = 30
 fallback = "sip:100@pbx.example.com"  # the agent down: a person, not a dead line
+barge_in_guard_ms = 200            # a cough does not cut the agent off
 
 # transfer_call: the model picks a name, and only these can be reached
 [agents.sales.transfer_to]

@@ -40,6 +40,7 @@ from sipral.errors import SipralError
 from .control import ControlServer
 from .core import AgentCall, AgentEvent, AgentEventKind, Backoff, Limits, Provider
 from .metrics import Metrics
+from .quality import BargeInGuard
 from .records import CallRecord, RecordFile, Webhook
 from .supervise import listen_in
 from .deepgram import DeepgramAgent
@@ -140,9 +141,26 @@ class AgentSettings:
     fallback: str | None = None
     #: ``[agents.NAME.recording]``.
     recording: Recording | None = None
+    #: ``barge_in_guard_ms``: how long the caller must speak to cut the
+    #: agent off (0: as soon as the service says so).
+    barge_in_guard_ms: int = 0
+    #: ``dtmf_gap``: the pause, in seconds, that sends the keys pressed to
+    #: the agent (0: keys are not sent).
+    dtmf_gap: float = 1.5
 
     def provider(self) -> Provider:
         return SERVICES[self.service](**self.options)
+
+    def call_options(self) -> dict[str, Any]:
+        """What each call's :class:`AgentCall` takes from this table."""
+        guard = self.barge_in_guard_ms
+        return {
+            "tools": self.call_tools(),
+            "limits": self.limits,
+            "fallback": self.fallback,
+            "barge_in_guard": BargeInGuard(guard, max(600, 3 * guard)) if guard else None,
+            "dtmf_gap": self.dtmf_gap or None,
+        }
 
     def call_tools(self) -> list[Tool]:
         return call_tools(
@@ -396,7 +414,11 @@ def _agent(name: str, table: Any, environ: dict[str, str]) -> AgentSettings:
             Limits(options.pop("max_seconds", None), options.pop("max_tool_calls", None)),
             options.pop("fallback", None),
             Recording(**recording) if recording is not None else None,
+            int(options.pop("barge_in_guard_ms", 0)),
+            float(options.pop("dtmf_gap", 1.5)),
         )
+        if agent.barge_in_guard_ms < 0 or agent.dtmf_gap < 0:
+            raise ValueError("barge_in_guard_ms and dtmf_gap are 0 or more")
         if agent.fallback is not None and not str(agent.fallback).startswith(("sip:", "sips:", "tel:")):
             raise ValueError("fallback is a sip:, sips: or tel: address")
         agent.provider()
@@ -564,9 +586,7 @@ class Bridge:
                     backoff,
                     10.0,
                     lambda joined: self._joined(joined, record, account, agent),
-                    agent.call_tools(),
-                    agent.limits,
-                    agent.fallback,
+                    **agent.call_options(),
                 )
             finally:
                 await self._over(record, agent)
@@ -643,6 +663,13 @@ class Bridge:
             m.add("sipral_agents_hand_overs_total", agent=agent, why=data["why"])
         elif kind == AgentEventKind.ERROR:
             m.add("sipral_agents_errors_total", agent=agent)
+        elif kind == AgentEventKind.TURN_LATENCY:
+            m.observe("sipral_agents_turn_seconds", data["ms"] / 1000, agent=agent)
+        elif kind == AgentEventKind.BARGE_IN_IGNORED:
+            m.add("sipral_agents_barge_ins_ignored_total", agent=agent)
+        elif kind == AgentEventKind.DIAGNOSIS:
+            for verdict in data["verdicts"]:
+                m.add("sipral_agents_verdicts_total", agent=agent, code=verdict["code"])
 
     def health(self) -> tuple[bool, dict[str, Any]]:
         """Whether the bridge takes calls, and why not."""
@@ -782,9 +809,7 @@ class Bridge:
                 media_host=self.settings.media_host,
                 backoff=self.settings.backoff,
                 on_agent_call=joined,
-                tools=agent.call_tools(),
-                limits=agent.limits,
-                fallback=agent.fallback,
+                **agent.call_options(),
             )
         finally:
             # a call nobody answered, or a machine hung up on, has no record
@@ -916,6 +941,9 @@ def _metrics() -> Metrics:
     m.describe("sipral_agents_limits_total", "counter", "Calls that reached a limit, by limit.")
     m.describe("sipral_agents_hand_overs_total", "counter", "Calls handed to a person, by why.")
     m.describe("sipral_agents_errors_total", "counter", "Errors from a service or a call, by agent.")
+    m.describe("sipral_agents_turn_seconds", "histogram", "From the caller's last word to the agent's answer reaching the call.")
+    m.describe("sipral_agents_barge_ins_ignored_total", "counter", "Barge-ins the guard found no speech behind.")
+    m.describe("sipral_agents_verdicts_total", "counter", "Calls diagnosed with a problem, by its code.")
     m.describe("sipral_agents_webhook_deliveries_total", "counter", "Call records sent to the webhook, by result.")
     m.describe("sipral_agents_account_registered", "gauge", "Whether each account that registers is registered.")
     return m

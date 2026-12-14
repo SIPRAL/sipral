@@ -48,6 +48,7 @@ from websockets.exceptions import ConnectionClosed, ConnectionClosedOK, InvalidH
 from sipral import Call, SipralError
 from sipral.enums import EventKind
 
+from .quality import SPEECH_LEVEL, BargeInGuard, Conversation, diagnose, level
 from .tools import Tool, ToolContext, ToolError, output_text
 
 __all__ = [
@@ -210,6 +211,12 @@ class Provider(abc.ABC):
         when ``error``; none by default, for a service that never asks."""
         return []
 
+    def user_text(self, text: str) -> list[str | bytes]:
+        """Messages that tell the agent ``text`` as if the caller had said
+        it, and ask it to answer -- the keys the caller pressed; none by
+        default, for a service that takes no text."""
+        return []
+
     async def prepare(self, resuming: bool) -> None:
         """Called before every connection, before :meth:`url`: where a
         service hands out its WebSocket address through another request
@@ -264,6 +271,11 @@ class AgentEventKind(enum.Enum):
     TRANSFER = "transfer"
     HANDING_OVER = "handing_over"
     LIMIT = "limit"
+    DTMF = "dtmf"
+    TURN_LATENCY = "turn_latency"
+    PLAYBACK_DONE = "playback_done"
+    BARGE_IN_IGNORED = "barge_in_ignored"
+    DIAGNOSIS = "diagnosis"
     ERROR = "error"
     ENDED = "ended"
 
@@ -281,7 +293,15 @@ class AgentEvent:
     ``target`` and the REFER's final ``status`` (0: never sent);
     ``HANDING_OVER`` the ``target`` a person takes the call at and ``why``
     (``"asked"``, or the reason the agent failed); ``LIMIT`` the ``limit``
-    of :class:`Limits` reached and its ``value``; ``ERROR`` ``message``;
+    of :class:`Limits` reached and its ``value``; ``DTMF`` the ``digits``
+    the caller pressed, as told to the agent; ``TURN_LATENCY`` the ``ms``
+    from the caller's last word to the agent's answer reaching the call;
+    ``PLAYBACK_DONE`` the ``item`` and the ``ms`` of a turn the caller heard
+    to its end; ``BARGE_IN_IGNORED`` a barge-in the guard did not confirm
+    within ``window_ms``; ``DIAGNOSIS``, just before ``ENDED``, the
+    ``turns`` (count, median, 95th percentile, longest) and the
+    ``verdicts`` of :func:`sipral_agents.quality.diagnose`; ``ERROR``
+    ``message``;
     ``ENDED`` ``reason``, one of ``"call_ended"``, ``"agent_closed"``,
     ``"agent_hung_up"``, ``"transferred"``, ``"handed_over"``,
     ``"time_limit"``, ``"gave_up"``, ``"refused"``, ``"agent_failed"``,
@@ -325,6 +345,9 @@ class Limits:
             raise ValueError("max_tool_calls must not be negative")
 
 
+#: A pause in the agent's audio longer than this, in seconds, ends its turn.
+_TURN_GAP = 0.25
+
 #: How a session ends when the agent, not the call, failed: with a
 #: ``fallback``, the caller is handed to a person instead of hung up on.
 _FAILED = ("gave_up", "refused", "agent_failed")
@@ -361,6 +384,8 @@ class AgentCall:
         tools: Iterable[Tool] = (),
         limits: Limits | None = None,
         fallback: str | None = None,
+        barge_in_guard: BargeInGuard | None = None,
+        dtmf_gap: float | None = 1.5,
     ) -> None:
         media = call.media
         if media is None:
@@ -383,6 +408,12 @@ class AgentCall:
         if fallback is not None and not fallback.startswith(("sip:", "sips:", "tel:")):
             raise ValueError("fallback is a sip:, sips: or tel: address")
         self.fallback = fallback
+        self.barge_in_guard = barge_in_guard
+        if dtmf_gap is not None and dtmf_gap <= 0:
+            raise ValueError("dtmf_gap is a positive number of seconds, or None")
+        self.dtmf_gap = dtmf_gap
+        #: What this call measured (:mod:`sipral_agents.quality`).
+        self.conversation = Conversation()
         self.events: asyncio.Queue[AgentEvent] = asyncio.Queue()
         #: Called with every event as it is put on :attr:`events`, for
         #: whoever watches the call without reading the queue (a call record,
@@ -417,7 +448,16 @@ class AgentCall:
         self._item_sent = 0
         self._silenced: set[str] = set()
         self._audio_at = 0.0
-
+        # a turn of the agent's is playing; when the last one ended
+        self._playing = False
+        self._turn_ended_at = 0.0
+        # the caller: the last frame of speech, and how long it has spoken
+        self._caller_spoke_at = 0.0
+        self._speaking_for = 0.0
+        self._guarding: asyncio.Task | None = None
+        # digits the caller pressed, until a pause sends them to the agent
+        self._digits = ""
+        self._digits_sent: asyncio.TimerHandle | None = None
     # -- public ------------------------------------------------------------
 
     async def run(self) -> str:
@@ -431,6 +471,7 @@ class AgentCall:
         self._frame_bytes = media.frame_samples * 2
         self._frame_seconds = media.frame_samples / media.sample_rate
         self._ahead = max(self._send_ahead, self._frame_seconds)
+        started = time.monotonic()
         watcher = asyncio.create_task(self._watch_call())
         playout = asyncio.create_task(self._playout())
         if self.limits.max_seconds:
@@ -451,6 +492,19 @@ class AgentCall:
             self._stopped.set()
         if reason != "call_ended":
             self._hang_up()
+        if self._digits_sent is not None:
+            self._digits_sent.cancel()
+        talk = self.conversation
+        talk.end_reason = reason
+        try:
+            talk.media = media.statistics()
+        except (RuntimeError, SipralError):
+            talk.media = None
+        self._emit(
+            AgentEventKind.DIAGNOSIS,
+            turns=talk.turns(),
+            verdicts=diagnose(talk, time.monotonic() - started),
+        )
         self._emit(AgentEventKind.ENDED, reason=reason)
         return reason
 
@@ -639,6 +693,8 @@ class AgentCall:
         finally:
             # an answer has nowhere to go once its connection is gone
             tasks = [uplink, downlink, ended, *self._running.values()]
+            if self._guarding is not None:
+                tasks.append(self._guarding)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -650,6 +706,12 @@ class AgentCall:
             pcm = await frames.get()
             if self.taps:
                 self._tap("caller", pcm)
+            if level(pcm) > SPEECH_LEVEL:
+                self.conversation.caller_speech_frames += 1
+                self._caller_spoke_at = time.monotonic()
+                self._speaking_for += self._frame_seconds
+            else:
+                self._speaking_for = 0.0
             try:
                 await ws.send(self.provider.audio_message(pcm))
             except ConnectionClosed:
@@ -682,11 +744,11 @@ class AgentCall:
             self._more.set()
         elif isinstance(signal, SpeechStarted):
             self._emit(AgentEventKind.USER_SPEECH_STARTED)
-            item, heard = self._silence()
-            if heard is not None:
-                for message in self.provider.barge_in(item, heard):
-                    await ws.send(message)
-                self._emit(AgentEventKind.INTERRUPTED, heard_ms=heard)
+            if self.barge_in_guard is not None and self._playing:
+                if self._guarding is None or self._guarding.done():
+                    self._guarding = asyncio.create_task(self._confirm_barge_in(ws))
+                return
+            await self._barge_in(ws)
         elif isinstance(signal, Interrupted):
             _, heard = self._silence()
             self._emit(AgentEventKind.INTERRUPTED, heard_ms=heard or 0)
@@ -719,6 +781,25 @@ class AgentCall:
                 task = self._running.pop(key, None)
                 if task is not None:
                     task.cancel()
+
+    async def _barge_in(self, ws: ClientConnection) -> None:
+        item, heard = self._silence()
+        if heard is not None:
+            for message in self.provider.barge_in(item, heard):
+                await ws.send(message)
+            self._emit(AgentEventKind.INTERRUPTED, heard_ms=heard)
+
+    async def _confirm_barge_in(self, ws: ClientConnection) -> None:
+        """Cut the agent off only once the caller has really spoken."""
+        guard = self.barge_in_guard
+        deadline = time.monotonic() + guard.window_ms / 1000
+        while time.monotonic() < deadline:
+            if self._speaking_for * 1000 >= guard.min_speech_ms:
+                await self._barge_in(ws)
+                return
+            await asyncio.sleep(self._frame_seconds)
+        self.conversation.barge_ins_ignored += 1
+        self._emit(AgentEventKind.BARGE_IN_IGNORED, window_ms=guard.window_ms)
 
     # -- tools -------------------------------------------------------------
 
@@ -786,6 +867,11 @@ class AgentCall:
         the caller heard, or ``None`` when nothing was playing."""
         playing = bool(self._queued) or self._due > time.monotonic()
         self._queued.clear()
+        if self._playing:
+            # cut short: no PLAYBACK_DONE, and the caller's next words start
+            # a new wait for the agent
+            self._playing = False
+            self._turn_ended_at = time.monotonic()
         item = self._item if self._item is not None else self._queued_item
         if item is not None:
             self._silenced.add(item)
@@ -800,12 +886,24 @@ class AgentCall:
         while True:
             if len(self._queued) < self._frame_bytes:
                 self._more.clear()
-                await self._more.wait()
+                if not self._playing:
+                    await self._more.wait()
+                    continue
+                # the turn is over once the caller has heard all of it and
+                # nothing more came: a pause shorter than _TURN_GAP is the
+                # service streaming slower than real time, not an end
+                left = self._due + _TURN_GAP - time.monotonic()
+                try:
+                    await asyncio.wait_for(self._more.wait(), max(left, 0))
+                except TimeoutError:
+                    self._turn_over()
                 continue
             delay = self._due + self._frame_seconds - self._ahead - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
                 continue
+            if not self._playing:
+                self._turn_begins()
             if self._queued_item != self._item:
                 self._item = self._queued_item
                 self._item_sent = 0
@@ -817,8 +915,30 @@ class AgentCall:
                 return
             if self.taps:
                 self._tap("agent", frame)
+            self.conversation.agent_frames += 1
             self._item_sent += len(frame)
             self._due = max(self._due, time.monotonic()) + self._frame_seconds
+
+    def _turn_begins(self) -> None:
+        """The agent's first frame of a turn goes to the call: the caller has
+        waited since their last word, when they spoke after the agent's
+        last turn."""
+        now = time.monotonic()
+        self._playing = True
+        self._item_sent = 0
+        if self._caller_spoke_at > self._turn_ended_at:
+            waited = int((now - self._caller_spoke_at) * 1000)
+            self.conversation.turn_ms.append(waited)
+            self._emit(AgentEventKind.TURN_LATENCY, ms=waited)
+
+    def _turn_over(self) -> None:
+        """The caller has heard the whole turn."""
+        played = int(self._item_sent / 2 / self.provider.sample_rate * 1000)
+        self._playing = False
+        self._turn_ended_at = self._due
+        # less than a frame left of a turn: its last few milliseconds
+        self._queued.clear()
+        self._emit(AgentEventKind.PLAYBACK_DONE, item=self._item, ms=played)
 
     async def _drain(self) -> None:
         """Play the agent's last words before hanging up."""
@@ -840,6 +960,8 @@ class AgentCall:
             return
         while True:
             event = await call.events.get()
+            if event.kind in (EventKind.DIGIT_RECEIVED, EventKind.IN_BAND_DIGIT):
+                self._digit(event.fields.get("digit"))
             if event.kind == EventKind.TRANSFER_DONE and self._transferring is not None:
                 target, self._transferring = self._transferring, None
                 status = int(event.fields.get("status_code", 0))
@@ -855,6 +977,41 @@ class AgentCall:
                 self._call_ended.set()
                 return
 
+    def _digit(self, digit: str | None) -> None:
+        """A key the caller pressed: gathered until ``dtmf_gap`` seconds
+        pass with no other, or ``#``, then told to the agent at once."""
+        if self.dtmf_gap is None or not digit:
+            return
+        self._digits += digit
+        if self._digits_sent is not None:
+            self._digits_sent.cancel()
+        if digit == "#":
+            self._send_digits()
+        else:
+            self._digits_sent = asyncio.get_running_loop().call_later(
+                self.dtmf_gap, self._send_digits
+            )
+
+    def _send_digits(self) -> None:
+        digits, self._digits, self._digits_sent = self._digits, "", None
+        if not digits:
+            return
+        self._emit(AgentEventKind.DTMF, digits=digits)
+        ws = self._ws
+        if ws is None:
+            self._emit(AgentEventKind.ERROR, message=f"the caller pressed {digits} with no session up")
+            return
+        text = f"The caller pressed these keys on the phone's keypad: {digits}"
+
+        async def send() -> None:
+            try:
+                for message in self.provider.user_text(text):
+                    await ws.send(message)
+            except ConnectionClosed:
+                self._emit(AgentEventKind.ERROR, message=f"the caller pressed {digits} as the session dropped")
+
+        self._chore(send)
+
     def _hang_up(self) -> None:
         if self.call.ended:
             return
@@ -865,6 +1022,16 @@ class AgentCall:
 
     def _emit(self, kind: AgentEventKind, **data: Any) -> None:
         event = AgentEvent(kind, data)
+        talk = self.conversation
+        if kind == AgentEventKind.RECONNECTING:
+            talk.reconnects += 1
+        elif kind == AgentEventKind.INTERRUPTED:
+            talk.interruptions += 1
+        elif kind == AgentEventKind.TOOL_RESULT:
+            talk.tool_calls += 1
+            talk.tool_errors += bool(data["error"])
+        elif kind == AgentEventKind.ERROR:
+            talk.errors += 1
         self.events.put_nowait(event)
         for observer in self.observers:
             try:

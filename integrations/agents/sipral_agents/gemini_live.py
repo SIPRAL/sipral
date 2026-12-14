@@ -163,6 +163,10 @@ class GeminiLive(Provider):
             signals.append(ProviderError(str(body["error"])))
         return signals
 
+    def user_text(self, text: str) -> list[str]:
+        turn = {"role": "user", "parts": [{"text": text}]}
+        return [json.dumps({"clientContent": {"turns": [turn], "turnComplete": True}})]
+
     def tool_result(self, call: ToolCall, output: str, error: bool) -> list[str]:
         # the response is an object; JSON output is passed as itself
         if error:

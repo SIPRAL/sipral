@@ -207,6 +207,7 @@ class AgentCallTest(unittest.IsolatedAsyncioTestCase):
                 tools=self.tools(),
                 limits=self.limits(),
                 fallback=self.fallback(),
+                **self.options(),
             )
         )
         self.calls = []
@@ -223,6 +224,10 @@ class AgentCallTest(unittest.IsolatedAsyncioTestCase):
     def fallback(self) -> str | None:
         """Where a caller goes when the agent fails; nowhere by default."""
         return None
+
+    def options(self) -> dict:
+        """Any other of ``AgentCall``'s settings."""
+        return {}
 
     async def _close(self) -> None:
         self.serving.cancel()
