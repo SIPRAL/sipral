@@ -426,7 +426,12 @@ warnings. [`examples/bridge.toml`](examples/bridge.toml) is a complete file.
 | `[sip]` | `bind_host`, `bind_port`, `media_host` (the address RTP is advertised on), `user_agent`, `codecs`, `invite_limit` (`"voice-agent"` for a trunk's rush of calls), `tls_ca` (authorities for SIP agents over TLS), and `[sip.backoff]` with `first`, `longest`, `jitter`, `attempts` |
 | `[[accounts]]` | `aor`, `registrar_address` and `agent` (required); `registrar` (unset, the account does not register), `auth_user`, `auth_password_env`, `display_name`, and `[accounts.machine]` for the calls it places (below) |
 | `[agents.NAME]`, `service = "sip"` | `uri` (required), `address` (`host:port`, when the URI's host is not the server), `auth_user` and `auth_password_env` (a digest challenge from the agent), `transfer` (`"refer"` or `"bridge"`), `outcomes` (`"header"` or `"refer"`), `outcome_uris` (a table: outcome = URI), `max_seconds`, `copy_headers` |
-| `[agents.NAME]`, any other `service` | `"openai-realtime"`, `"gemini-live"`, `"elevenlabs"`, `"vapi"` or `"deepgram"`, and that class's own arguments, `api_key_env` in place of `api_key`; tables (`session`, `setup`, `overrides`, `agent`, `call`, `settings`) are TOML tables; `tools` (any of `"end_call"`, `"send_dtmf"`) and `[agents.NAME.transfer_to]` (name = SIP address, which offers `transfer_call`) |
+| `[agents.NAME]`, any other `service` | `"openai-realtime"`, `"gemini-live"`, `"elevenlabs"`, `"vapi"` or `"deepgram"`, and that class's own arguments, `api_key_env` in place of `api_key`; tables (`session`, `setup`, `overrides`, `agent`, `call`, `settings`) are TOML tables; `tools` (any of `"end_call"`, `"send_dtmf"`) and `[agents.NAME.transfer_to]` (name = SIP address, which offers `transfer_call`); `max_seconds`, `max_tool_calls`, `fallback` and `[agents.NAME.recording]` (below) |
+| `[sip]`, for running it | `max_calls` (calls at once; past it, 503), `drain_seconds` (how long a stop lets calls end, 30) |
+| `[records]` | `file` (each call's record appended as a line of JSON), `transcript` (`false` leaves the words out) |
+| `[webhook]` | `url`, `secret_env` (signs each request), `timeout` (10 s), `attempts` (3) |
+| `[http]` | `port`, `host` (`127.0.0.1`), `token_env` (required off loopback) |
+| `[supervisors]` | name = SIP address, and `from`: the account their calls are placed from (the call's own by default) |
 
 No secret goes in the file: every key ending in `_env` names an environment
 variable whose value takes the key's place (`api_key_env = "OPENAI_API_KEY"`
@@ -435,6 +440,58 @@ an `api_key`, `password` or `auth_password` written in the file is refused.
 A call to a SIP account with no agent is answered 404. One stack checks TLS
 certificates against one name, so SIP agents over TLS on different hosts
 need a bridge each.
+
+### Running it
+
+**Limits.** `max_seconds` hangs a call up once it has lasted that long
+(`ENDED` with `time_limit`); `max_tool_calls` answers the functions past it
+unrun, so a model in a loop cannot run up a bill. `[sip] max_calls` answers
+503 to a call past that many at once, which a PBX or a trunk reads as "try
+another".
+
+**A person when the agent fails.** `fallback = "sip:100@pbx.example.com"`
+sends the caller there when the agent fails -- the service unreachable
+after every retry, the session refused, a fatal error -- instead of hanging
+up on them: a `HANDING_OVER` event, a REFER, and `ENDED` with
+`handed_over` once it is taken. `AgentCall.hand_over(target)` does the same
+on demand, the agent silenced at once.
+
+**Call records.** Each call to a WebSocket agent leaves a record: who
+called whom on which account and agent, when it started, connected and
+ended and why, the transcript, the functions called (names, errors and
+times, never their arguments or answers), interruptions, reconnections,
+errors, a transfer, the limits reached and the recording's file. `[records]
+file` appends each as a line of JSON; `[webhook]` POSTs each to a URL,
+signed: `X-Sipral-Timestamp` is the Unix time it was sent and
+`X-Sipral-Signature` is `sha256=` and the hex HMAC-SHA256, under the
+secret, of the timestamp, a full stop and the body. A failure, a 429 or a
+5xx is tried again.
+
+**Recording.** `[agents.NAME.recording]` with `directory` records each call
+to its own file, named by when it started and the call's identifier;
+`format` is `"wav"` or `"opus"` (Ogg), `layout` `"mixed"` or `"stereo"`
+(this end left, the caller right).
+
+**The HTTP port.** `[http] port` opens it on `127.0.0.1` (`host` elsewhere
+needs `token_env`, and every request but `/healthz` then carries
+`Authorization: Bearer TOKEN`):
+
+| Request | Answer |
+|---|---|
+| `GET /healthz` | 200 `{"status": "ok", "calls": N, "accounts": {...}}`; 503 with `starting`, `draining` or `unregistered` (an account that registers is not) |
+| `GET /metrics` | Prometheus text: calls started, up, ended by reason and refused by why; functions by tool and result, and their time; reconnections, interruptions, limits, hand-overs, errors, webhook deliveries; each account's registration |
+| `GET /calls` | the calls up, each with the identifier the others take |
+| `POST /calls/ID/listen` | `{"supervisor": "NAME"}`: the supervisor is called and hears both sides, mixed; the caller hears nothing of it |
+| `POST /calls/ID/hand-over` | `{"supervisor": "NAME"}`: the supervisor takes the call |
+| `POST /calls/ID/hangup` | the call ends |
+
+A supervisor is a name from `[supervisors]`, never an address, so the port
+cannot be made to call anyone else.
+
+**A clean stop.** SIGTERM or Ctrl-C answers new calls 503 and turns
+`/healthz` to `draining`, gives the calls up `drain_seconds` to end, hangs
+up the rest, unregisters every account and exits; a second signal stops at
+once.
 
 ### Calls the agent places, and answering machines
 
@@ -516,7 +573,14 @@ that an OpenAI answer waits for the response that asked, that a failing,
 refusing or silent handler is answered with its error, that `end_call`
 hangs up after the goodbye is heard, that `send_dtmf` reaches the far end
 as digits, and that `transfer_call` reaches only its named destinations,
-refused or taken by a fourth stack. `test_runner.py` reads the
+refused or taken by a fourth stack. `test_operations.py` checks a call
+past its time and function limits, a refused session handed to a person
+on a fourth stack, the record, its signed and retried webhook and the
+metrics format, and a bridge run from a file with its HTTP port: health,
+the call listing, a second call turned away by `max_calls`, a supervisor
+called to listen who hears both sides, a hand-over refused, the record in
+the file and at the webhook, the recording on disk, and the clean stop.
+`test_runner.py` reads the
 example configuration and malformed ones, and starts a bridge from a file
 with two accounts -- one to the OpenAI stand-in, one to a SIP agent on a
 third stack that echoes -- and checks each caller hears its own agent.

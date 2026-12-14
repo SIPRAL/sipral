@@ -17,18 +17,31 @@ environment variable that holds it (``api_key_env``,
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
+import time
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 from sipral import Account, Call, InviteLimit, Stack, TlsTrust
-from sipral.enums import AudioMode, EventKind, Transport
+from sipral.enums import (
+    AudioMode,
+    EventKind,
+    RecordingFormat,
+    RecordingLayout,
+    RegistrationState,
+    Transport,
+)
 from sipral.errors import SipralError
 
-from .core import Backoff, Provider
+from .control import ControlServer
+from .core import AgentCall, AgentEvent, AgentEventKind, Backoff, Limits, Provider
+from .metrics import Metrics
+from .records import CallRecord, RecordFile, Webhook
+from .supervise import listen_in
 from .deepgram import DeepgramAgent
 from .elevenlabs import ElevenLabsAgent
 from .gemini_live import GeminiLive
@@ -77,6 +90,39 @@ class ConfigError(ValueError):
 
 
 @dataclass
+class Recording:
+    """An agent's ``[agents.NAME.recording]`` table: each call recorded to a
+    file of its own in ``directory``, named by when it started and its
+    identifier; ``format`` ``"wav"`` or ``"opus"`` (Ogg), ``layout``
+    ``"mixed"`` (both sides in one channel) or ``"stereo"`` (this end left,
+    the caller right)."""
+
+    directory: str
+    format: str = "wav"
+    layout: str = "mixed"
+
+    def __post_init__(self) -> None:
+        if self.format not in ("wav", "opus"):
+            raise ValueError('recording format is "wav" or "opus"')
+        if self.layout not in ("mixed", "stereo"):
+            raise ValueError('recording layout is "mixed" or "stereo"')
+        if not os.path.isdir(self.directory):
+            raise ValueError(f"recording directory {self.directory} is not a directory")
+
+    def start(self, call: Call, name: str) -> str:
+        """Record ``call`` to a new file; returns its path."""
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        suffix = "wav" if self.format == "wav" else "ogg"
+        path = os.path.join(self.directory, f"{stamp}-{name}.{suffix}")
+        call.media.record(
+            path,
+            format=RecordingFormat.WAV if self.format == "wav" else RecordingFormat.OGG_OPUS,
+            layout=RecordingLayout.MIXED if self.layout == "mixed" else RecordingLayout.STEREO,
+        )
+        return path
+
+
+@dataclass
 class AgentSettings:
     """One ``[agents.NAME]`` table: ``service`` and its settings, with every
     ``*_env`` key already read from the environment."""
@@ -88,6 +134,12 @@ class AgentSettings:
     tools: list[str] = field(default_factory=list)
     #: ``transfer_to``: the destinations ``transfer_call`` may reach.
     transfer_to: dict[str, str] = field(default_factory=dict)
+    #: ``max_seconds`` and ``max_tool_calls``.
+    limits: Limits = field(default_factory=Limits)
+    #: ``fallback``: the person a caller goes to when the agent fails.
+    fallback: str | None = None
+    #: ``[agents.NAME.recording]``.
+    recording: Recording | None = None
 
     def provider(self) -> Provider:
         return SERVICES[self.service](**self.options)
@@ -129,6 +181,24 @@ class Settings:
     invite_limit: str | None = None
     tls_ca: str | None = None
     backoff: Backoff = field(default_factory=Backoff)
+    #: ``[sip] max_calls``: calls at once, those past it answered 503.
+    max_calls: int | None = None
+    #: ``[sip] drain_seconds``: how long a stop lets calls finish.
+    drain_seconds: float = 30.0
+    #: ``[records]``: the file each call's record is appended to, and
+    #: whether records carry the transcript.
+    records_file: str | None = None
+    records_transcript: bool = True
+    #: ``[webhook]``: where each call's record is POSTed.
+    webhook: Webhook | None = None
+    #: ``[http]``: the port of :mod:`sipral_agents.control`.
+    http_host: str = "127.0.0.1"
+    http_port: int | None = None
+    http_token: str | None = None
+    #: ``[supervisors]``: name = SIP address, and the account their calls
+    #: are placed from (``[supervisors] from``, else the call's own).
+    supervisors: dict[str, str] = field(default_factory=dict)
+    supervisors_from: str | None = None
 
 
 def load_config(path: str, environ: dict[str, str] | None = None) -> Settings:
@@ -164,7 +234,8 @@ def parse_config(raw: dict, environ: dict[str, str]) -> Settings:
     if limit not in (None, "default", "voice-agent"):
         raise ConfigError('[sip] invite_limit is "default" or "voice-agent"')
     unknown = set(sip) - {
-        "bind_host", "bind_port", "media_host", "user_agent", "codecs", "invite_limit", "tls_ca", "backoff"
+        "bind_host", "bind_port", "media_host", "user_agent", "codecs", "invite_limit", "tls_ca",
+        "backoff", "max_calls", "drain_seconds",
     }
     if unknown:
         raise ConfigError(f"[sip] has unknown keys: {', '.join(sorted(unknown))}")
@@ -173,6 +244,34 @@ def parse_config(raw: dict, environ: dict[str, str]) -> Settings:
         if key not in ("first", "longest", "jitter", "attempts"):
             raise ConfigError(f"[sip.backoff] has an unknown key: {key}")
         setattr(backoff, key, value)
+    max_calls = sip.get("max_calls")
+    if max_calls is not None and (not isinstance(max_calls, int) or max_calls < 1):
+        raise ConfigError("[sip] max_calls is a whole number, 1 or more")
+    drain = sip.get("drain_seconds", 30)
+    if not isinstance(drain, (int, float)) or drain < 0:
+        raise ConfigError("[sip] drain_seconds is a number of seconds, 0 or more")
+    unknown = set(raw) - {"sip", "accounts", "agents", "records", "webhook", "http", "supervisors"}
+    if unknown:
+        raise ConfigError(f"unknown tables: {', '.join(sorted(unknown))}")
+    records = _keys(raw, "records", {"file", "transcript"})
+    # a secret written in the file is let through here to be refused by name
+    webhook_keys = {"url", "secret", "secret_env", "timeout", "attempts"}
+    webhook = _webhook(_secrets_from("[webhook]", _keys(raw, "webhook", webhook_keys), environ))
+    http_keys = {"host", "port", "token", "token_env"}
+    http = _secrets_from("[http]", _keys(raw, "http", http_keys), environ)
+    http_host = http.get("host", "127.0.0.1")
+    if "port" in http and not http.get("token") and not _loopback(http_host):
+        raise ConfigError(
+            f"[http] host {http_host} is reached from other machines: set token_env, "
+            "or keep it on 127.0.0.1"
+        )
+    supervisors = dict(_table(raw, "supervisors", "the [supervisors] table"))
+    supervisors_from = supervisors.pop("from", None)
+    for name, uri in supervisors.items():
+        if not isinstance(uri, str) or not uri.startswith(("sip:", "sips:", "tel:")):
+            raise ConfigError(f"[supervisors] {name}: a sip:, sips: or tel: address")
+    if supervisors_from is not None and supervisors_from not in seen:
+        raise ConfigError(f"[supervisors] from: no account {supervisors_from}")
     settings = Settings(
         accounts=accounts,
         agents=agents,
@@ -184,6 +283,16 @@ def parse_config(raw: dict, environ: dict[str, str]) -> Settings:
         invite_limit=limit,
         tls_ca=sip.get("tls_ca"),
         backoff=backoff,
+        max_calls=max_calls,
+        drain_seconds=float(drain),
+        records_file=records.get("file"),
+        records_transcript=bool(records.get("transcript", True)),
+        webhook=webhook,
+        http_host=http_host,
+        http_port=int(http["port"]) if "port" in http else None,
+        http_token=http.get("token"),
+        supervisors=supervisors,
+        supervisors_from=supervisors_from,
     )
     _tls_server_name(settings)
     return settings
@@ -194,6 +303,37 @@ def _table(raw: dict, key: str, what: str) -> dict:
     if not isinstance(value, dict):
         raise ConfigError(f"{what} must be a table")
     return value
+
+
+def _keys(raw: dict, key: str, known: set[str]) -> dict:
+    table = _table(raw, key, f"[{key}]")
+    unknown = set(table) - known
+    if unknown:
+        raise ConfigError(f"[{key}] has unknown keys: {', '.join(sorted(unknown))}")
+    return table
+
+
+def _webhook(table: dict) -> Webhook | None:
+    if not table:
+        return None
+    if "url" not in table:
+        raise ConfigError("[webhook] url is required")
+    try:
+        return Webhook(
+            table["url"],
+            secret=table.get("secret"),
+            timeout=float(table.get("timeout", 10)),
+            attempts=int(table.get("attempts", 3)),
+        )
+    except ValueError as error:
+        raise ConfigError(f"[webhook]: {error}") from None
+
+
+def _loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
 
 
 def _secrets_from(where: str, table: dict, environ: dict[str, str]) -> dict[str, Any]:
@@ -243,8 +383,22 @@ def _agent(name: str, table: Any, environ: dict[str, str]) -> AgentSettings:
         raise ConfigError(f"{where}: tools is a list of {', '.join(CALL_TOOLS)}")
     if not isinstance(transfer_to, dict):
         raise ConfigError(f"{where}: transfer_to is a table of names and SIP addresses")
-    agent = AgentSettings(name, service, options, list(tools), dict(transfer_to))
+    recording = options.pop("recording", None)
+    if recording is not None and not isinstance(recording, dict):
+        raise ConfigError(f"{where}: recording is a table")
     try:
+        agent = AgentSettings(
+            name,
+            service,
+            options,
+            list(tools),
+            dict(transfer_to),
+            Limits(options.pop("max_seconds", None), options.pop("max_tool_calls", None)),
+            options.pop("fallback", None),
+            Recording(**recording) if recording is not None else None,
+        )
+        if agent.fallback is not None and not str(agent.fallback).startswith(("sip:", "sips:", "tel:")):
+            raise ValueError("fallback is a sip:, sips: or tel: address")
         agent.provider()
         agent.call_tools()
     except (TypeError, ValueError) as error:
@@ -322,8 +476,13 @@ class Bridge:
     account handed to that account's agent.
 
     ``await start()`` creates the stack and the accounts and registers those
-    with a registrar; ``await serve()`` answers calls until cancelled and
+    with a registrar, and opens the HTTP port when ``[http]`` names one;
+    ``await serve()`` answers calls until cancelled or :meth:`stop`, and
     closes the stack after. ``on_event`` sees every stack event first.
+
+    Each call to a WebSocket agent gets a :class:`CallRecord`, written to
+    ``[records] file`` and sent to ``[webhook]`` once it is over, and is
+    counted in :attr:`metrics`; ``[sip] max_calls`` caps the calls at once.
     """
 
     def __init__(
@@ -336,7 +495,17 @@ class Bridge:
         self.routes: dict[int, tuple[AccountSettings, Callable[[Call, Any], Any]]] = {}
         #: account handle -> the account itself, to place calls from
         self.lines: dict[int, Account] = {}
+        #: the calls up now, by the identifier the HTTP port names them by
+        self.active: dict[str, _Active] = {}
+        self.metrics = _metrics()
+        self.control: ControlServer | None = None
         self._calls: set[asyncio.Task] = set()
+        self._chores: set[asyncio.Task] = set()
+        self._registered: dict[int, bool] = {}
+        self._serving = False
+        self._draining = False
+        self._stopped = asyncio.Event()
+        self._records = RecordFile(settings.records_file) if settings.records_file else None
 
     async def start(self) -> Stack:
         s = self.settings
@@ -365,24 +534,190 @@ class Bridge:
             if agent.service == "sip":
                 handler = self._sip_handler(account, line, agent)
             else:
-                handler = self._service_handler(agent)
+                handler = self._service_handler(account, agent)
             self.routes[line.handle] = (account, handler)
             self.lines[line.handle] = line
             if account.registrar:
+                self._registered[line.handle] = False
+                self.metrics.set("sipral_agents_account_registered", 0, account=account.aor)
                 line.register()
             _log.info("%s answers with %s (%s)", account.aor, agent.name, agent.service)
         _log.info("listening on %s", stack.bind_address)
+        if s.http_port is not None:
+            self.control = ControlServer(self, s.http_host, s.http_port, token=s.http_token)
+            await self.control.start()
         return stack
 
-    def _service_handler(self, agent: AgentSettings):
+    def _service_handler(self, account: AccountSettings, agent: AgentSettings):
         backoff = self.settings.backoff
 
-        def handle(call: Call, _event) -> Any:
-            return _run_call(
-                call, lambda _call: agent.provider(), backoff, 10.0, None, agent.call_tools()
+        async def handle(call: Call, event) -> None:
+            fields = event.fields
+            record = self._record(
+                call, account, agent, "inbound", fields.get("from_uri"), fields.get("to_uri"),
+                fields.get("call_id"),
             )
+            try:
+                await _run_call(
+                    call,
+                    lambda _call: agent.provider(),
+                    backoff,
+                    10.0,
+                    lambda joined: self._joined(joined, record, account, agent),
+                    agent.call_tools(),
+                    agent.limits,
+                    agent.fallback,
+                )
+            finally:
+                await self._over(record, agent)
 
         return handle
+
+    # -- each call's record, metrics and controls ---------------------------
+
+    def _record(
+        self,
+        call: Call,
+        account: AccountSettings,
+        agent: AgentSettings,
+        direction: str,
+        caller: str | None,
+        callee: str | None,
+        sip_call_id: str | None,
+    ) -> CallRecord:
+        self.metrics.add("sipral_agents_calls_started_total", agent=agent.name, direction=direction)
+        self.metrics.add("sipral_agents_calls_active", agent=agent.name)
+        return CallRecord(
+            call=f"{call.handle:x}",
+            agent=agent.name,
+            service=agent.service,
+            direction=direction,
+            account=account.aor,
+            caller=caller,
+            callee=callee,
+            sip_call_id=sip_call_id,
+            transcript=self.settings.records_transcript,
+        )
+
+    def _joined(
+        self, joined: AgentCall, record: CallRecord, account: AccountSettings, agent: AgentSettings
+    ) -> None:
+        """The call's media started and its agent session is about to run."""
+        joined.observers.append(record.observe)
+        joined.observers.append(lambda event: self._count(agent.name, event))
+        self.active[record.data["call"]] = _Active(joined, account, agent, record)
+        if agent.recording is not None:
+            try:
+                record.data["recording"] = agent.recording.start(joined.call, record.data["call"])
+            except (SipralError, OSError) as failed:
+                _log.error("could not record call %s: %s", record.data["call"], failed)
+
+    async def _over(self, record: CallRecord, agent: AgentSettings) -> None:
+        self.active.pop(record.data["call"], None)
+        self.metrics.add("sipral_agents_calls_active", -1, agent=agent.name)
+        # a call whose media never started has no ENDED event
+        record.finish("no_media")
+        if self._records is not None:
+            await self._records.write(record)
+        if self.settings.webhook is not None:
+            taken = await self.settings.webhook.send(record)
+            self.metrics.add(
+                "sipral_agents_webhook_deliveries_total", result="taken" if taken else "failed"
+            )
+
+    def _count(self, agent: str, event: AgentEvent) -> None:
+        kind, data, m = event.kind, event.data, self.metrics
+        if kind == AgentEventKind.ENDED:
+            m.add("sipral_agents_calls_ended_total", agent=agent, reason=data["reason"])
+        elif kind == AgentEventKind.TOOL_RESULT:
+            result = "error" if data["error"] else "ok"
+            m.add("sipral_agents_tool_calls_total", agent=agent, tool=data["name"], result=result)
+            m.observe("sipral_agents_tool_seconds", data["ms"] / 1000, agent=agent)
+        elif kind == AgentEventKind.RECONNECTING:
+            m.add("sipral_agents_reconnects_total", agent=agent)
+        elif kind == AgentEventKind.INTERRUPTED:
+            m.add("sipral_agents_interruptions_total", agent=agent)
+        elif kind == AgentEventKind.LIMIT:
+            m.add("sipral_agents_limits_total", agent=agent, limit=data["limit"])
+        elif kind == AgentEventKind.HANDING_OVER:
+            m.add("sipral_agents_hand_overs_total", agent=agent, why=data["why"])
+        elif kind == AgentEventKind.ERROR:
+            m.add("sipral_agents_errors_total", agent=agent)
+
+    def health(self) -> tuple[bool, dict[str, Any]]:
+        """Whether the bridge takes calls, and why not."""
+        accounts = {
+            self.routes[handle][0].aor: registered
+            for handle, registered in self._registered.items()
+        }
+        if self._draining:
+            status = "draining"
+        elif not self._serving:
+            status = "starting"
+        elif not all(accounts.values()):
+            status = "unregistered"
+        else:
+            status = "ok"
+        detail = {"status": status, "calls": len(self.active), "accounts": accounts}
+        return status == "ok", detail
+
+    def metrics_text(self) -> str:
+        return self.metrics.render()
+
+    def call_list(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "call": key,
+                "account": active.account.aor,
+                "agent": active.agent.name,
+                "from": active.record.data["from"],
+                "to": active.record.data["to"],
+                "started_at": active.record.data["started_at"],
+            }
+            for key, active in self.active.items()
+        ]
+
+    def act(self, call: str, action: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """What the HTTP port asks of call ``call``: ``listen``,
+        ``hand-over`` (both with a ``supervisor`` named in
+        ``[supervisors]``) or ``hangup``."""
+        active = self.active.get(call)
+        if active is None:
+            return 404, {"error": f"no call {call}"}
+        if action == "hangup":
+            self._chore(active.agent_call.close())
+            return 202, {"call": call, "action": action}
+        if action not in ("listen", "hand-over"):
+            return 404, {"error": f"no action {action}"}
+        name = body.get("supervisor")
+        uri = self.settings.supervisors.get(name) if isinstance(name, str) else None
+        if uri is None:
+            known = ", ".join(sorted(self.settings.supervisors)) or "none"
+            return 400, {"error": f"supervisor is one of the configuration's: {known}"}
+        if action == "hand-over":
+            self._chore(active.agent_call.hand_over(uri))
+        else:
+            line = self._line_for(self.settings.supervisors_from) or self._line_for(active.account.aor)
+            self._chore(
+                listen_in(self.stack, line, active.agent_call, uri, media_host=self.settings.media_host)
+            )
+        return 202, {"call": call, "action": action, "supervisor": name}
+
+    def _line_for(self, aor: str | None) -> Account | None:
+        for handle, (account, _handler) in self.routes.items():
+            if account.aor == aor:
+                return self.lines[handle]
+        return None
+
+    def _chore(self, work) -> None:
+        task = asyncio.create_task(work)
+        self._chores.add(task)
+        task.add_done_callback(self._chore_done)
+
+    def _chore_done(self, task: asyncio.Task) -> None:
+        self._chores.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            _log.error("asked over HTTP, and failed", exc_info=task.exception())
 
     def _sip_handler(self, account: AccountSettings, line: Account, agent: AgentSettings):
         o = agent.options
@@ -430,34 +765,78 @@ class Bridge:
         agent = self.settings.agents[account.agent]
         if agent.service == "sip":
             raise ConfigError(f"{aor} hands its calls to a SIP agent, which places its own")
-        return await dial(
-            self.stack,
-            self.lines[handle],
-            target,
-            lambda _call: agent.provider(),
-            policy=account.machine,
-            media_host=self.settings.media_host,
-            backoff=self.settings.backoff,
-            tools=agent.call_tools(),
-        )
+        records: list[CallRecord] = []
+
+        def joined(agent_call: AgentCall) -> None:
+            record = self._record(agent_call.call, account, agent, "outbound", aor, target, None)
+            records.append(record)
+            self._joined(agent_call, record, account, agent)
+
+        try:
+            return await dial(
+                self.stack,
+                self.lines[handle],
+                target,
+                lambda _call: agent.provider(),
+                policy=account.machine,
+                media_host=self.settings.media_host,
+                backoff=self.settings.backoff,
+                on_agent_call=joined,
+                tools=agent.call_tools(),
+                limits=agent.limits,
+                fallback=agent.fallback,
+            )
+        finally:
+            # a call nobody answered, or a machine hung up on, has no record
+            for record in records:
+                await self._over(record, agent)
+
+    async def stop(self) -> None:
+        """Stop cleanly: new calls are answered 503 and ``/healthz`` says
+        ``draining``, the calls up are given ``[sip] drain_seconds`` to end,
+        those left are hung up, every registered account is unregistered,
+        and :meth:`serve` returns."""
+        if self._draining:
+            return
+        self._draining = True
+        _log.info("stopping: %d call(s) up, %g s to end", len(self._calls), self.settings.drain_seconds)
+        if self._calls:
+            await asyncio.wait(list(self._calls), timeout=self.settings.drain_seconds)
+        self._stopped.set()
 
     async def serve(self) -> None:
         try:
             if self.stack is None:
                 await self.start()
             stack = self.stack
+            self._serving = True
+            stopped = asyncio.create_task(self._stopped.wait())
             while True:
-                event = await stack.events.get()
+                got = asyncio.create_task(stack.events.get())
+                done, _ = await asyncio.wait({got, stopped}, return_when=asyncio.FIRST_COMPLETED)
+                if got not in done:
+                    got.cancel()
+                    break
+                event = got.result()
                 if self.on_event is not None:
                     self.on_event(event)
                 if event.kind == EventKind.REGISTRATION_CHANGED:
-                    _log.info("registration %s", event.fields.get("state"))
+                    self._registration(event)
                 if event.kind != EventKind.INCOMING_CALL:
                     continue
                 route = self.routes.get(event.account)
                 if route is None:
                     _log.warning("a call to an account with no agent: refused")
+                    self.metrics.add("sipral_agents_calls_refused_total", why="no_agent")
                     stack.reject_call(event, 404)
+                    continue
+                if self._draining or (
+                    self.settings.max_calls is not None and len(self._calls) >= self.settings.max_calls
+                ):
+                    why = "draining" if self._draining else "max_calls"
+                    _log.warning("a call to %s refused: %s", route[0].aor, why)
+                    self.metrics.add("sipral_agents_calls_refused_total", why=why)
+                    stack.reject_call(event, 503)
                     continue
                 account, handler = route
                 try:
@@ -470,9 +849,73 @@ class Bridge:
                 self._calls.add(task)
                 task.add_done_callback(self._calls.discard)
         finally:
-            running = list(self._calls)
+            self._serving = False
+            running = [*self._calls, *self._chores]
             for task in running:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
             if self.stack is not None:
+                await self._unregister()
                 self.stack.close()
+            if self.control is not None:
+                await self.control.close()
+
+    def _registration(self, event) -> None:
+        state = event.fields.get("state")
+        _log.info("registration %s", state)
+        if event.account not in self._registered:
+            return
+        registered = state in (RegistrationState.REGISTERED, RegistrationState.REFRESHING)
+        self._registered[event.account] = registered
+        aor = self.routes[event.account][0].aor
+        self.metrics.set("sipral_agents_account_registered", int(registered), account=aor)
+
+    async def _unregister(self, patience: float = 3.0) -> None:
+        """Unregister every account that registers, and wait a little for
+        the registrar's answers -- a challenge to an un-REGISTER is answered
+        only while the stack is open."""
+        stack = self.stack
+        pending = set()
+        for handle, registered in self._registered.items():
+            if registered:
+                try:
+                    self.lines[handle].unregister()
+                    pending.add(handle)
+                except SipralError:
+                    pass
+        deadline = asyncio.get_running_loop().time() + patience
+        while pending and (left := deadline - asyncio.get_running_loop().time()) > 0:
+            try:
+                event = await asyncio.wait_for(stack.events.get(), left)
+            except TimeoutError:
+                break
+            if event.kind == EventKind.REGISTRATION_CHANGED and event.fields.get("state") in (
+                RegistrationState.UNREGISTERED, RegistrationState.FAILED, RegistrationState.IDLE
+            ):
+                pending.discard(event.account)
+
+
+@dataclass
+class _Active:
+    agent_call: AgentCall
+    account: AccountSettings
+    agent: AgentSettings
+    record: CallRecord
+
+
+def _metrics() -> Metrics:
+    m = Metrics()
+    m.describe("sipral_agents_calls_started_total", "counter", "Calls joined to an agent, by agent and direction.")
+    m.describe("sipral_agents_calls_active", "gauge", "Calls up now, by agent.")
+    m.describe("sipral_agents_calls_ended_total", "counter", "Agent sessions ended, by agent and reason.")
+    m.describe("sipral_agents_calls_refused_total", "counter", "Calls answered with an error, by why.")
+    m.describe("sipral_agents_tool_calls_total", "counter", "Functions the agents called, by agent, tool and result.")
+    m.describe("sipral_agents_tool_seconds", "histogram", "How long a function took to answer.")
+    m.describe("sipral_agents_reconnects_total", "counter", "Connections to a service opened again.")
+    m.describe("sipral_agents_interruptions_total", "counter", "Agent turns the caller cut short.")
+    m.describe("sipral_agents_limits_total", "counter", "Calls that reached a limit, by limit.")
+    m.describe("sipral_agents_hand_overs_total", "counter", "Calls handed to a person, by why.")
+    m.describe("sipral_agents_errors_total", "counter", "Errors from a service or a call, by agent.")
+    m.describe("sipral_agents_webhook_deliveries_total", "counter", "Call records sent to the webhook, by result.")
+    m.describe("sipral_agents_account_registered", "gauge", "Whether each account that registers is registered.")
+    return m

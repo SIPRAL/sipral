@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from sipral import Account, Call, Event, SipralError
 from sipral.enums import EventKind
 
-from .core import AgentCall, Backoff, Provider
+from .core import AgentCall, Backoff, Limits, Provider
 from .tools import Tool
 
 __all__ = ["ProviderFactory", "serve", "wait_for_media"]
@@ -49,10 +49,13 @@ async def serve(
     on_event: Callable[[Event], object] | None = None,
     on_agent_call: Callable[[AgentCall], object] | None = None,
     tools: Iterable[Tool] = (),
+    limits: Limits | None = None,
+    fallback: str | None = None,
 ) -> None:
     """Answer every call that comes to ``account`` and join each to the
-    provider ``factory(call)`` builds, until cancelled; ``tools`` are the
-    functions each call's agent may call.
+    provider ``factory(call)`` builds, until cancelled; ``tools``,
+    ``limits`` and ``fallback`` are each call's, as :class:`AgentCall` takes
+    them.
 
     Calls run side by side, so one process serves as many as the stack
     takes. This reads ``account.stack.events``: every event is handed to
@@ -76,7 +79,9 @@ async def serve(
                 _log.warning("could not answer call %x: %s", event.call, refused)
                 continue
             task = asyncio.create_task(
-                _run_call(call, factory, backoff, media_timeout, on_agent_call, tools)
+                _run_call(
+                    call, factory, backoff, media_timeout, on_agent_call, tools, limits, fallback
+                )
             )
             calls.add(task)
             task.add_done_callback(calls.discard)
@@ -94,6 +99,8 @@ async def _run_call(
     media_timeout: float,
     on_agent_call: Callable[[AgentCall], object] | None,
     tools: Iterable[Tool] = (),
+    limits: Limits | None = None,
+    fallback: str | None = None,
 ) -> None:
     agent: AgentCall | None = None
     try:
@@ -101,7 +108,9 @@ async def _run_call(
             _log.warning("call %x ended before its media started", call.handle)
             return
         provider = await _maybe_await(factory(call))
-        agent = AgentCall(call, provider, backoff=backoff, tools=tools)
+        agent = AgentCall(
+            call, provider, backoff=backoff, tools=tools, limits=limits, fallback=fallback
+        )
         if on_agent_call is not None:
             await _maybe_await(on_agent_call(agent))
         await agent.run()

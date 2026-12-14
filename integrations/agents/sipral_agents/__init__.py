@@ -14,6 +14,7 @@ from .core import (
     Backoff,
     GoAway,
     Interrupted,
+    Limits,
     Provider,
     ProviderError,
     Reply,
@@ -40,9 +41,12 @@ from .local import (
     WhisperServer,
     local_voice,
 )
+from .metrics import Metrics
 from .openai_realtime import OpenAIRealtime
 from .outbound import MachinePolicy, dial
+from .records import CallRecord, RecordFile, Webhook
 from .serve import ProviderFactory, serve, wait_for_media
+from .supervise import listen_in
 from .tools import Tool, ToolContext, ToolError, call_tools
 from .vapi import VapiAgent
 
@@ -52,6 +56,7 @@ __all__ = [
     "AgentEventKind",
     "Audio",
     "Backoff",
+    "CallRecord",
     "CommandVoice",
     "DeepgramAgent",
     "EnergyVad",
@@ -59,15 +64,18 @@ __all__ = [
     "GeminiLive",
     "GoAway",
     "Interrupted",
+    "Limits",
     "LocalAgent",
     "LocalAgentServer",
     "MachinePolicy",
+    "Metrics",
     "Ollama",
     "OpenAIRealtime",
     "PocketVoice",
     "Provider",
     "ProviderError",
     "ProviderFactory",
+    "RecordFile",
     "Reply",
     "Resampler",
     "SessionRefused",
@@ -82,9 +90,11 @@ __all__ = [
     "Transcript",
     "TurnComplete",
     "VapiAgent",
+    "Webhook",
     "WhisperServer",
     "call_tools",
     "dial",
+    "listen_in",
     "local_voice",
     "serve",
     "wait_for_media",

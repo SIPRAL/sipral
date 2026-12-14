@@ -101,7 +101,11 @@ five, each in the service's own exchange, and `call_tools` adds the ones
 that act on the call: hanging up once the agent has said goodbye, pressing
 keys on the far end, and transferring the caller to one of a fixed set of
 named destinations (the package's README, "Functions the agent calls").
-It is tested against local stand-ins written from
+For running it, the bridge caps each call and the calls at once, hands the
+caller to a person when the agent fails, records calls, keeps a record of
+each in a file and at a signed webhook, and serves `/healthz`, Prometheus
+`/metrics` and a supervisor listening in or taking over on a local port
+(the README, "Running it"). It is tested against local stand-ins written from
 each vendor's public protocol documentation, not against the vendors'
 services. ElevenLabs runs at the agent's own PCM rate (16 kHz by default),
 Vapi at 16 kHz in binary frames, Deepgram `linear16` at 24 kHz in binary

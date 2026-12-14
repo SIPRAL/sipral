@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import signal
 import sys
 
 from .runner import Bridge, ConfigError, load_config
@@ -66,11 +67,35 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         with contextlib.suppress(KeyboardInterrupt):
-            asyncio.run(Bridge(settings).serve())
+            asyncio.run(_serve(settings))
     except ConfigError as error:
         print(f"sipral-agents: {error}", file=sys.stderr)
         return 2
     return 0
+
+
+async def _serve(settings) -> None:
+    """Serve until SIGTERM or SIGINT, then stop cleanly: the calls up get
+    ``drain_seconds`` to end, and a second signal stops at once."""
+    bridge = Bridge(settings)
+    serving = asyncio.create_task(bridge.serve())
+    loop = asyncio.get_running_loop()
+    signals = 0
+
+    def stop() -> None:
+        nonlocal signals
+        signals += 1
+        if signals == 1:
+            asyncio.ensure_future(bridge.stop())
+        else:
+            serving.cancel()
+
+    for number in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(NotImplementedError):
+            # Windows' loop takes no signal handlers; Ctrl-C still ends it
+            loop.add_signal_handler(number, stop)
+    with contextlib.suppress(asyncio.CancelledError):
+        await serving
 
 
 async def _dial_once(settings, caller: str, target: str) -> str:

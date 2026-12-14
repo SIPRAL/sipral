@@ -205,6 +205,8 @@ class AgentCallTest(unittest.IsolatedAsyncioTestCase):
                 backoff=Backoff(first=0.1, longest=0.4, attempts=5),
                 on_agent_call=self.agent_calls.put_nowait,
                 tools=self.tools(),
+                limits=self.limits(),
+                fallback=self.fallback(),
             )
         )
         self.calls = []
@@ -213,6 +215,14 @@ class AgentCallTest(unittest.IsolatedAsyncioTestCase):
         """The functions each call's agent may call; none unless a test
         class offers some."""
         return []
+
+    def limits(self):
+        """Each call's limits; none unless a test class sets some."""
+        return None
+
+    def fallback(self) -> str | None:
+        """Where a caller goes when the agent fails; nowhere by default."""
+        return None
 
     async def _close(self) -> None:
         self.serving.cancel()

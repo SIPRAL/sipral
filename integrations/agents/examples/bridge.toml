@@ -9,6 +9,8 @@
 
 [sip]
 bind_port = 5060
+max_calls = 50                    # past it, 503: the PBX tries elsewhere
+drain_seconds = 30                # a stop lets calls end for this long
 # media_host = "203.0.113.5"      # the address RTP is advertised on
 # invite_limit = "voice-agent"    # a trunk's rush of calls, not ten at once
 # tls_ca = "/etc/sipral/ca.pem"   # authorities for SIP agents over TLS
@@ -36,11 +38,18 @@ api_key_env = "OPENAI_API_KEY"
 voice = "marin"
 instructions = "You answer the sales line. Be brief and friendly."
 tools = ["end_call", "send_dtmf"]  # the agent may hang up, and press keys
+max_seconds = 900
+max_tool_calls = 30
+fallback = "sip:100@pbx.example.com"  # the agent down: a person, not a dead line
 
 # transfer_call: the model picks a name, and only these can be reached
 [agents.sales.transfer_to]
 operator = "sip:100@pbx.example.com"
 billing = "sip:200@pbx.example.com"
+
+# [agents.sales.recording]
+# directory = "/var/lib/sipral/recordings"
+# format = "opus"
 
 [agents.support]
 service = "sip"
@@ -79,3 +88,19 @@ copy_headers = ["X-*"]
 # [agents.orders.agent.speak.provider]
 # type = "deepgram"
 # model = "<a voice>"
+
+# Running it: health, metrics and supervision on a local port, and what
+# became of each call.
+#
+# [http]
+# port = 9090                      # /healthz, /metrics, /calls
+#
+# [records]
+# file = "/var/lib/sipral/calls.jsonl"
+#
+# [webhook]
+# url = "https://crm.example.com/sipral/calls"
+# secret_env = "SIPRAL_WEBHOOK_SECRET"
+#
+# [supervisors]
+# team_lead = "sip:300@pbx.example.com"  # POST /calls/ID/listen {"supervisor": "team_lead"}

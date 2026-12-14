@@ -35,9 +35,10 @@ import abc
 import asyncio
 import enum
 import json
+import logging
 import random
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -57,6 +58,7 @@ __all__ = [
     "Backoff",
     "GoAway",
     "Interrupted",
+    "Limits",
     "Provider",
     "ProviderError",
     "Reply",
@@ -69,6 +71,8 @@ __all__ = [
     "TurnComplete",
     "tool_call",
 ]
+
+_log = logging.getLogger("sipral_agents")
 
 
 # -- what a provider reads off the wire -------------------------------------
@@ -258,6 +262,8 @@ class AgentEventKind(enum.Enum):
     TOOL_CALL = "tool_call"
     TOOL_RESULT = "tool_result"
     TRANSFER = "transfer"
+    HANDING_OVER = "handing_over"
+    LIMIT = "limit"
     ERROR = "error"
     ENDED = "ended"
 
@@ -272,10 +278,14 @@ class AgentEvent:
     ``role`` and ``text``; ``TOOL_CALL`` ``id``, ``name`` and
     ``arguments``; ``TOOL_RESULT`` ``id``, ``name``, ``output``, ``error``
     (true when ``output`` is an error message) and ``ms``; ``TRANSFER`` the
-    ``target`` and the REFER's final ``status`` (0: never sent); ``ERROR``
-    ``message``; ``ENDED`` ``reason``, one of ``"call_ended"``,
-    ``"agent_closed"``, ``"agent_hung_up"``, ``"transferred"``,
-    ``"gave_up"``, ``"refused"``, ``"closed"``.
+    ``target`` and the REFER's final ``status`` (0: never sent);
+    ``HANDING_OVER`` the ``target`` a person takes the call at and ``why``
+    (``"asked"``, or the reason the agent failed); ``LIMIT`` the ``limit``
+    of :class:`Limits` reached and its ``value``; ``ERROR`` ``message``;
+    ``ENDED`` ``reason``, one of ``"call_ended"``, ``"agent_closed"``,
+    ``"agent_hung_up"``, ``"transferred"``, ``"handed_over"``,
+    ``"time_limit"``, ``"gave_up"``, ``"refused"``, ``"agent_failed"``,
+    ``"closed"``.
     """
 
     kind: AgentEventKind
@@ -298,6 +308,28 @@ class Backoff:
         return base * (1 + random.uniform(0, self.jitter))
 
 
+@dataclass
+class Limits:
+    """What one call may use: ``max_seconds`` before it is hung up (a
+    ``LIMIT`` event, then ``ENDED`` with ``"time_limit"``), and
+    ``max_tool_calls`` functions run, those after it answered unrun.
+    ``None`` is no limit."""
+
+    max_seconds: float | None = None
+    max_tool_calls: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_seconds is not None and self.max_seconds <= 0:
+            raise ValueError("max_seconds must be positive")
+        if self.max_tool_calls is not None and self.max_tool_calls < 0:
+            raise ValueError("max_tool_calls must not be negative")
+
+
+#: How a session ends when the agent, not the call, failed: with a
+#: ``fallback``, the caller is handed to a person instead of hung up on.
+_FAILED = ("gave_up", "refused", "agent_failed")
+
+
 class _Ended(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -312,7 +344,10 @@ class AgentCall:
     runs, this reads ``call.events`` and ``media.frames``; nothing else
     should. Closing the call object stays with whoever answered or placed
     it. ``tools`` are the functions the agent may call
-    (:mod:`sipral_agents.tools`).
+    (:mod:`sipral_agents.tools`), ``limits`` what the call may use, and
+    ``fallback`` the SIP address of a person the caller is REFERred to
+    when the agent fails -- the service unreachable after every retry, the
+    session refused, a fatal error -- rather than hung up on.
     """
 
     def __init__(
@@ -324,6 +359,8 @@ class AgentCall:
         send_ahead_ms: int = 40,
         connect_timeout: float = 10.0,
         tools: Iterable[Tool] = (),
+        limits: Limits | None = None,
+        fallback: str | None = None,
     ) -> None:
         media = call.media
         if media is None:
@@ -342,12 +379,30 @@ class AgentCall:
             if tool.name in self.tools:
                 raise ValueError(f"two tools named {tool.name}")
             self.tools[tool.name] = tool
+        self.limits = limits or Limits()
+        if fallback is not None and not fallback.startswith(("sip:", "sips:", "tel:")):
+            raise ValueError("fallback is a sip:, sips: or tel: address")
+        self.fallback = fallback
         self.events: asyncio.Queue[AgentEvent] = asyncio.Queue()
+        #: Called with every event as it is put on :attr:`events`, for
+        #: whoever watches the call without reading the queue (a call record,
+        #: metrics); an observer must not block.
+        self.observers: list[Callable[[AgentEvent], None]] = []
+        #: Called with ``("caller", pcm)`` for each frame of the caller's
+        #: audio and ``("agent", pcm)`` for each frame of the agent's that
+        #: goes to the call, both at the provider's rate -- what a
+        #: supervisor listening in hears; a tap must not block.
+        self.taps: list[Callable[[str, bytes], None]] = []
+        self._tool_count = 0
         self._send_ahead = send_ahead_ms / 1000.0
         self._ws: ClientConnection | None = None
         self._closing = False
         self._end_reason: str | None = None
         self._transferring: str | None = None
+        self._transfer_reason = "transferred"
+        self._referred: asyncio.Future[int] | None = None
+        # while a person takes the call over, the agent's audio goes nowhere
+        self._muted = False
         # tool calls of the current connection, by id; work that outlives one
         self._running: dict[str, asyncio.Task] = {}
         self._chores: set[asyncio.Task] = set()
@@ -378,8 +433,16 @@ class AgentCall:
         self._ahead = max(self._send_ahead, self._frame_seconds)
         watcher = asyncio.create_task(self._watch_call())
         playout = asyncio.create_task(self._playout())
+        if self.limits.max_seconds:
+            self._chore(self._time_limit)
         try:
             reason = await self._sessions()
+            if reason in _FAILED and self.fallback and not self._call_ended.is_set():
+                # the caller goes to a person rather than to a dead line
+                self._emit(AgentEventKind.HANDING_OVER, target=self.fallback, why=reason)
+                status = await self._refer(self.fallback, "handed_over")
+                if 200 <= status < 300:
+                    reason = "handed_over"
         finally:
             tasks = [watcher, playout, *self._chores]
             for task in tasks:
@@ -428,15 +491,51 @@ class AgentCall:
         went is a ``TRANSFER`` event: a transfer taken ends the call, a
         refused one leaves the caller with the agent."""
         await self.finish_speaking()
+        if not self._call_ended.is_set():
+            await self._refer(target, "transferred")
+
+    async def hand_over(self, target: str) -> int:
+        """A person takes the call now: the agent is silenced at once, and
+        the caller REFERred to ``target`` (a supervisor, a queue). Returns
+        the REFER's final status: a 2xx ends this call as
+        ``"handed_over"``; anything else gives the caller back to the
+        agent, and 0 means the REFER could not be sent."""
         if self._call_ended.is_set():
-            return
-        self._transferring = target
+            return 0
+        self._emit(AgentEventKind.HANDING_OVER, target=target, why="asked")
+        self._muted = True
+        self._silence()
+        status = await self._refer(target, "handed_over")
+        if not 200 <= status < 300:
+            self._muted = False
+        return status
+
+    async def _refer(self, target: str, reason: str, timeout: float = 30.0) -> int:
+        """REFER the caller to ``target`` and wait for how it went; a 2xx
+        ends the call for ``reason``."""
+        if self._referred is not None and not self._referred.done():
+            self._emit(AgentEventKind.ERROR, message=f"transfer to {target}: one is under way")
+            return 0
+        self._referred = asyncio.get_running_loop().create_future()
+        self._transferring, self._transfer_reason = target, reason
         try:
             self.call.transfer(target)
         except SipralError as refused:
             self._transferring = None
             self._emit(AgentEventKind.TRANSFER, target=target, status=0)
             self._emit(AgentEventKind.ERROR, message=f"transfer to {target}: {refused}")
+            return 0
+        try:
+            return await asyncio.wait_for(asyncio.shield(self._referred), timeout)
+        except TimeoutError:
+            return 408
+
+    async def _time_limit(self) -> None:
+        await asyncio.sleep(self.limits.max_seconds)
+        if not self._call_ended.is_set():
+            self._emit(AgentEventKind.LIMIT, limit="max_seconds", value=self.limits.max_seconds)
+            self._end_reason = "time_limit"
+            self._hang_up()
 
     def _why_ended(self) -> str:
         if self._closing:
@@ -549,6 +648,8 @@ class AgentCall:
         frames = self.call.media.frames
         while True:
             pcm = await frames.get()
+            if self.taps:
+                self._tap("caller", pcm)
             try:
                 await ws.send(self.provider.audio_message(pcm))
             except ConnectionClosed:
@@ -572,7 +673,7 @@ class AgentCall:
 
     async def _handle(self, ws: ClientConnection, signal: Signal) -> None:
         if isinstance(signal, Audio):
-            if signal.item is not None and signal.item in self._silenced:
+            if self._muted or (signal.item is not None and signal.item in self._silenced):
                 return
             self._audio_at = time.monotonic()
             if signal.item != self._queued_item and signal.item is not None:
@@ -597,7 +698,7 @@ class AgentCall:
             self._emit(AgentEventKind.ERROR, message=signal.message)
             if signal.fatal:
                 await ws.close()
-                raise _Ended("agent_closed")
+                raise _Ended("agent_failed")
         elif isinstance(signal, Reply):
             await ws.send(signal.message)
         elif isinstance(signal, GoAway):
@@ -626,10 +727,16 @@ class AgentCall:
         context = ToolContext(self, call.id, call.name)
         tool = self.tools.get(call.name)
         error = True
+        self._tool_count += 1
+        most = self.limits.max_tool_calls
         if call.problem is not None:
             output = f"{call.name} was not run: {call.problem}"
         elif tool is None:
             output = f"there is no function named {call.name}"
+        elif most is not None and self._tool_count > most:
+            output = f"{call.name} was not run: this call may make {most} function calls, and made them"
+            if self._tool_count == most + 1:
+                self._emit(AgentEventKind.LIMIT, limit="max_tool_calls", value=most)
         else:
             try:
                 result = await asyncio.wait_for(tool.invoke(call.arguments, context), tool.timeout)
@@ -708,6 +815,8 @@ class AgentCall:
                 media.send_audio(frame)
             except (RuntimeError, SipralError):
                 return
+            if self.taps:
+                self._tap("agent", frame)
             self._item_sent += len(frame)
             self._due = max(self._due, time.monotonic()) + self._frame_seconds
 
@@ -738,8 +847,10 @@ class AgentCall:
                 if 200 <= status < 300:
                     # the caller is with the target now, and the library
                     # hangs this leg up: read before the call counts as ended
-                    self._end_reason = "transferred"
+                    self._end_reason = self._transfer_reason
                     self._hang_up()
+                if self._referred is not None and not self._referred.done():
+                    self._referred.set_result(status)
             if event.kind == EventKind.CALL_ENDED or call.ended:
                 self._call_ended.set()
                 return
@@ -753,7 +864,21 @@ class AgentCall:
             pass
 
     def _emit(self, kind: AgentEventKind, **data: Any) -> None:
-        self.events.put_nowait(AgentEvent(kind, data))
+        event = AgentEvent(kind, data)
+        self.events.put_nowait(event)
+        for observer in self.observers:
+            try:
+                observer(event)
+            except Exception:
+                # someone watching the call is no reason to end it
+                _log.exception("an observer of call %x failed", self.call.handle)
+
+    def _tap(self, side: str, pcm: bytes) -> None:
+        for tap in self.taps:
+            try:
+                tap(side, pcm)
+            except Exception:
+                _log.exception("a tap of call %x failed", self.call.handle)
 
 
 class _Replace(Exception):
