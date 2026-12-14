@@ -18,7 +18,7 @@ from websockets.asyncio.server import ServerConnection
 
 from sipral_agents import AgentEventKind, VapiAgent
 
-from .harness import AgentCallTest, FakeService
+from .harness import AgentCallTest, FakeService, balance_tool
 
 CHUNK = 16000 * 2 // 10  # 100 ms at 16 kHz
 
@@ -151,6 +151,42 @@ class VapiOnACall(AgentCallTest):
         self.assertTrue(connected.data["resumed"])
         self.assertEqual(len(self.service.created), 1)
         await self.assert_echo(call)
+
+
+class VapiCallingFunctions(AgentCallTest):
+    setUp = VapiOnACall.setUp
+    provider = VapiOnACall.provider
+
+    def tools(self) -> list:
+        return [balance_tool()]
+
+    async def test_a_tool_call_sent_to_the_client_is_answered_as_a_message(self) -> None:
+        _call, agent = await self.dial()
+        await self.service.current.send(
+            json.dumps(
+                {
+                    "message": {
+                        "type": "tool-calls",
+                        "toolCallList": [
+                            {
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {"name": "get_balance", "arguments": {"account": "7"}},
+                            }
+                        ],
+                    }
+                }
+            )
+        )
+        called = await self.event(agent, AgentEventKind.TOOL_CALL)
+        self.assertEqual((called.data["id"], called.data["arguments"]), ("call-1", {"account": "7"}))
+        answer = await self.service.next(lambda b: b.get("type") == "add-message")
+        self.assertTrue(answer["triggerResponseEnabled"])
+        self.assertEqual(answer["message"]["role"], "system")
+        self.assertEqual(
+            answer["message"]["content"],
+            'The function get_balance (call call-1) returned: {"account": "7", "balance": 42}',
+        )
 
 
 class VapiRefusing(AgentCallTest):

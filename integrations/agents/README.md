@@ -56,7 +56,13 @@ does the listening, the thinking and the speaking.
   and not what was generated.
 - **Events.** Each `AgentCall` puts `AgentEvent`s on `events`: `CONNECTED`,
   `RECONNECTING`, `USER_SPEECH_STARTED`, `INTERRUPTED`, `TURN_COMPLETE`,
-  `TRANSCRIPT` (role and text), `ERROR` and `ENDED` with its reason.
+  `TRANSCRIPT` (role and text), `TOOL_CALL`, `TOOL_RESULT` (with its
+  `output`, whether it is an `error`, and the `ms` it took), `TRANSFER`,
+  `ERROR` and `ENDED` with its reason.
+- **Functions.** `tools=` on `AgentCall`, `serve` and `dial` takes the
+  functions the agent may call (below); each runs as its own task while the
+  conversation goes on, and its answer goes back the way the service takes
+  it.
 - **Reconnection.** A connection that drops while the call is up is opened
   again with exponential backoff (`Backoff`: 0.5 s doubling to 8 s, six
   tries, then the call is hung up). Gemini's `goAway` moves the session to
@@ -71,16 +77,73 @@ does the listening, the thinking and the speaking.
   closure; the service closing its side plays the last of its audio and
   hangs up the call.
 
+## Functions the agent calls
+
+```python
+from sipral_agents import Tool, ToolError, call_tools, serve
+
+async def balance(arguments: dict, context) -> dict:
+    account = arguments["account"]
+    if account not in BALANCES:
+        raise ToolError(f"there is no account {account}")
+    return {"account": account, "balance": BALANCES[account]}
+
+tools = [
+    Tool("get_balance", "The balance of an account.", balance,
+         {"type": "object", "properties": {"account": {"type": "string"}},
+          "required": ["account"]}),
+    *call_tools(end_call=True, send_dtmf=True,
+                transfer_to={"billing": "sip:200@pbx.example.com"}),
+]
+await serve(line, factory, tools=tools)
+```
+
+A `Tool` is a name, a description the model reads, the JSON Schema of its
+arguments and a handler, plain or `async`, given the arguments and a
+`ToolContext` (`agent`, `call`, `id`). What it returns is the answer, a
+string as it is and anything else as JSON. A handler that raises, or takes
+longer than its `timeout` (20 s), is answered with the error as text, so the
+model can say so rather than wait: a `ToolError`'s message as it is,
+anything else with its exception's name. A function the model asks for that
+is not offered, or asks for with arguments that are not a JSON object, is
+answered the same way, unrun.
+
+`call_tools` builds the ones that act on the call:
+
+- `end_call` -- the model says goodbye and calls it; the call ends once the
+  agent has gone quiet for two seconds, `ENDED` with `agent_hung_up`.
+- `send_dtmf` -- presses keys on the far end (`0`-`9`, `*`, `#`, `A`-`D`),
+  as RFC 4733 events, or tones where none were negotiated: an agent that
+  calls out can work a menu.
+- `transfer_call` -- `transfer_to` maps names to SIP addresses, and the
+  model sees only the names: nothing else can be reached, whatever a caller
+  talks the agent into. Once the agent has said so, the caller is REFERred
+  there; a transfer taken ends the call (`ENDED` with `transferred`), and a
+  refused one leaves the caller with the agent, a `TRANSFER` event with the
+  status saying which.
+
+How each service takes them:
+
+| Service | Declared | Asked | Answered |
+|---|---|---|---|
+| OpenAI Realtime | `session.tools` | a `function_call` item | `function_call_output`, then `response.create` once the response that asked is done |
+| Gemini Live | `setup.tools[].functionDeclarations` | `toolCall` (`toolCallCancellation` cancels) | `toolResponse` |
+| Deepgram | added to `agent.think.functions` | `FunctionCallRequest`, the `client_side` ones | `FunctionCallResponse` |
+| ElevenLabs | in the agent's configuration, as client tools of the same names | `client_tool_call` | `client_tool_result`, with `is_error` |
+| Vapi | in the assistant, as function tools with no server URL | `tool-calls` | an `add-message` system message that asks for a response: Vapi takes a result proper only from a server URL |
+
 ## Another service
 
 A service is a `Provider` subclass: `sample_rate`, `url()`, `headers()`,
 `open(ws, resuming)` to set the session up, `audio_message(pcm)` for a frame
 of the caller's audio, `parse(message)` returning `Audio`, `SpeechStarted`,
-`Interrupted`, `TurnComplete`, `Transcript`, `ProviderError`, `GoAway` or
-`Reply` (a message to send back at once) values, and optionally
-`prepare(resuming)` (a request before each connection, such as creating the
-call that hands out the WebSocket address), `barge_in(item, heard_ms)` and
-`farewell()` (messages before a closure because the call ended). Raising
+`Interrupted`, `TurnComplete`, `Transcript`, `ProviderError`, `GoAway`,
+`Reply` (a message to send back at once), `ToolCall` or `ToolCancelled`
+values, and optionally `prepare(resuming)` (a request before each
+connection, such as creating the call that hands out the WebSocket
+address), `barge_in(item, heard_ms)`, `farewell()` (messages before a
+closure because the call ended) and `tool_result(call, output, error)` (the
+messages that answer a function call; the declared tools are on `tools`). Raising
 `SessionRefused` from `prepare` or `open` ends the call with no retry.
 Rate, pacing, barge-in, events, reconnection and the end of the call stay
 in the core.
@@ -363,7 +426,7 @@ warnings. [`examples/bridge.toml`](examples/bridge.toml) is a complete file.
 | `[sip]` | `bind_host`, `bind_port`, `media_host` (the address RTP is advertised on), `user_agent`, `codecs`, `invite_limit` (`"voice-agent"` for a trunk's rush of calls), `tls_ca` (authorities for SIP agents over TLS), and `[sip.backoff]` with `first`, `longest`, `jitter`, `attempts` |
 | `[[accounts]]` | `aor`, `registrar_address` and `agent` (required); `registrar` (unset, the account does not register), `auth_user`, `auth_password_env`, `display_name`, and `[accounts.machine]` for the calls it places (below) |
 | `[agents.NAME]`, `service = "sip"` | `uri` (required), `address` (`host:port`, when the URI's host is not the server), `auth_user` and `auth_password_env` (a digest challenge from the agent), `transfer` (`"refer"` or `"bridge"`), `outcomes` (`"header"` or `"refer"`), `outcome_uris` (a table: outcome = URI), `max_seconds`, `copy_headers` |
-| `[agents.NAME]`, any other `service` | `"openai-realtime"`, `"gemini-live"`, `"elevenlabs"`, `"vapi"` or `"deepgram"`, and that class's own arguments, `api_key_env` in place of `api_key`; tables (`session`, `setup`, `overrides`, `agent`, `call`, `settings`) are TOML tables |
+| `[agents.NAME]`, any other `service` | `"openai-realtime"`, `"gemini-live"`, `"elevenlabs"`, `"vapi"` or `"deepgram"`, and that class's own arguments, `api_key_env` in place of `api_key`; tables (`session`, `setup`, `overrides`, `agent`, `call`, `settings`) are TOML tables; `tools` (any of `"end_call"`, `"send_dtmf"`) and `[agents.NAME.transfer_to]` (name = SIP address, which offers `transfer_call`) |
 
 No secret goes in the file: every key ending in `_env` names an environment
 variable whose value takes the key's place (`api_key_env = "OPENAI_API_KEY"`
@@ -447,7 +510,13 @@ agent, that OpenAI's turn is truncated to what was heard, that ElevenLabs'
 pings are answered and its stale audio dropped, that a dropped connection
 and a `goAway` are recovered (Gemini's resumed, Vapi's back on the same
 call), that a session the service refuses ends the call without retries,
-and that either side ending ends the other. `test_runner.py` reads the
+and that either side ending ends the other. Each service's functions are
+declared, asked and answered in its own messages; `test_tools.py` checks
+that an OpenAI answer waits for the response that asked, that a failing,
+refusing or silent handler is answered with its error, that `end_call`
+hangs up after the goodbye is heard, that `send_dtmf` reaches the far end
+as digits, and that `transfer_call` reaches only its named destinations,
+refused or taken by a fourth stack. `test_runner.py` reads the
 example configuration and malformed ones, and starts a bridge from a file
 with two accounts -- one to the OpenAI stand-in, one to a SIP agent on a
 third stack that echoes -- and checks each caller hears its own agent.

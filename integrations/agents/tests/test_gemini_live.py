@@ -13,9 +13,9 @@ import unittest
 
 from websockets.asyncio.server import ServerConnection
 
-from sipral_agents import AgentEventKind, GeminiLive
+from sipral_agents import AgentEventKind, GeminiLive, Tool
 
-from .harness import AgentCallTest, FakeService
+from .harness import AgentCallTest, FakeService, balance_tool
 
 CHUNK = 24000 * 2 // 10  # 100 ms at 24 kHz
 
@@ -111,6 +111,66 @@ class GeminiLiveOnACall(AgentCallTest):
         await self.wait_ended(call)
         ended = await self.event(agent, AgentEventKind.ENDED)
         self.assertEqual(ended.data["reason"], "agent_closed")
+
+
+class GeminiLiveCallingFunctions(AgentCallTest):
+    setUp = GeminiLiveOnACall.setUp
+    provider = GeminiLiveOnACall.provider
+
+    def tools(self) -> list:
+        return [balance_tool()]
+
+    async def test_a_function_is_declared_called_and_answered(self) -> None:
+        _call, agent = await self.dial()
+        setup = self.service.log[0]["setup"]
+        self.assertEqual(
+            setup["tools"],
+            [{"functionDeclarations": [balance_tool().declaration()]}],
+        )
+        await self.service.current.send(
+            json.dumps(
+                {
+                    "toolCall": {
+                        "functionCalls": [
+                            {"id": "fc-1", "name": "get_balance", "args": {"account": "7"}}
+                        ]
+                    }
+                }
+            ).encode()
+        )
+        called = await self.event(agent, AgentEventKind.TOOL_CALL)
+        self.assertEqual(called.data["arguments"], {"account": "7"})
+        answer = await self.service.next(lambda b: "toolResponse" in b)
+        self.assertEqual(
+            answer["toolResponse"]["functionResponses"],
+            [
+                {
+                    "id": "fc-1",
+                    "name": "get_balance",
+                    "response": {"output": {"account": "7", "balance": 42}},
+                }
+            ],
+        )
+
+    async def test_a_cancelled_call_is_never_answered(self) -> None:
+        _call, agent = await self.dial()
+
+        async def slow(_arguments: dict, _context) -> str:
+            await asyncio.sleep(30)
+            return "late"
+
+        agent.tools["get_balance"] = Tool("get_balance", "slow", slow)
+        ws = self.service.current
+        await ws.send(
+            json.dumps(
+                {"toolCall": {"functionCalls": [{"id": "fc-2", "name": "get_balance", "args": {}}]}}
+            ).encode()
+        )
+        await self.event(agent, AgentEventKind.TOOL_CALL)
+        await ws.send(json.dumps({"toolCallCancellation": {"ids": ["fc-2"]}}).encode())
+        await asyncio.sleep(0.5)
+        self.assertEqual(agent._running, {})
+        self.assertFalse(any("toolResponse" in body for body in self.service.log))
 
 
 if __name__ == "__main__":

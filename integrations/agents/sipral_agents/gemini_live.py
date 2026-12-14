@@ -27,8 +27,11 @@ from .core import (
     Provider,
     ProviderError,
     Signal,
+    ToolCall,
+    ToolCancelled,
     Transcript,
     TurnComplete,
+    tool_call,
 )
 
 __all__ = ["GeminiLive"]
@@ -49,7 +52,10 @@ class GeminiLive(Provider):
     ``setup`` is merged into the setup message for any field this class
     does not set. Resumption is on: after a ``goAway`` or a dropped
     connection the next one resumes the conversation with the last handle
-    the service gave.
+    the service gave. The declared tools go in the setup's
+    ``functionDeclarations``; each of a ``toolCall``'s ``functionCalls`` is
+    a :class:`ToolCall`, answered in a ``toolResponse``, and a
+    ``toolCallCancellation`` cancels the ones it names.
     """
 
     name = "gemini-live"
@@ -92,6 +98,10 @@ class GeminiLive(Provider):
         }
         if self.instructions:
             setup["systemInstruction"] = {"parts": [{"text": self.instructions}]}
+        if self.tools:
+            setup["tools"] = [
+                {"functionDeclarations": [tool.declaration() for tool in self.tools]}
+            ]
         setup.update(self.extra)
         return {"setup": setup}
 
@@ -142,8 +152,34 @@ class GeminiLive(Provider):
                 signals.append(Transcript("agent", said))
             if content.get("turnComplete"):
                 signals.append(TurnComplete())
+        for call in (body.get("toolCall") or {}).get("functionCalls", []):
+            signals.append(tool_call(call.get("id", ""), call.get("name", ""), call.get("args")))
+        cancelled = (body.get("toolCallCancellation") or {}).get("ids")
+        if cancelled:
+            signals.append(ToolCancelled(tuple(cancelled)))
         if "goAway" in body:
             signals.append(GoAway())
         if "error" in body:
             signals.append(ProviderError(str(body["error"])))
         return signals
+
+    def tool_result(self, call: ToolCall, output: str, error: bool) -> list[str]:
+        # the response is an object; JSON output is passed as itself
+        if error:
+            response: dict = {"error": output}
+        else:
+            try:
+                response = {"output": json.loads(output)}
+            except ValueError:
+                response = {"output": output}
+        return [
+            json.dumps(
+                {
+                    "toolResponse": {
+                        "functionResponses": [
+                            {"id": call.id, "name": call.name, "response": response}
+                        ]
+                    }
+                }
+            )
+        ]

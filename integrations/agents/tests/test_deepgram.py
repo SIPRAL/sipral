@@ -14,7 +14,7 @@ from websockets.asyncio.server import ServerConnection
 
 from sipral_agents import AgentEventKind, DeepgramAgent
 
-from .harness import AgentCallTest, FakeService
+from .harness import AgentCallTest, FakeService, balance_tool
 
 CHUNK = 24000 * 2 // 10  # 100 ms at 24 kHz
 
@@ -105,6 +105,53 @@ class DeepgramOnACall(AgentCallTest):
         self.assertEqual(await asyncio.wait_for(self.service.closed.get(), 5), 1000)
         ended = await self.event(agent, AgentEventKind.ENDED)
         self.assertEqual(ended.data["reason"], "call_ended")
+
+
+class DeepgramCallingFunctions(AgentCallTest):
+    setUp = DeepgramOnACall.setUp
+    provider = DeepgramOnACall.provider
+
+    def tools(self) -> list:
+        return [balance_tool()]
+
+    async def test_a_client_side_function_is_declared_called_and_answered(self) -> None:
+        _call, agent = await self.dial()
+        think = self.service.log[0]["agent"]["think"]
+        self.assertEqual(think["provider"], AGENT["think"]["provider"])
+        self.assertEqual(think["functions"], [balance_tool().declaration()])
+        # the application's own agent is left as it gave it
+        self.assertNotIn("functions", AGENT["think"])
+        await self.service.current.send(
+            json.dumps(
+                {
+                    "type": "FunctionCallRequest",
+                    "functions": [
+                        {
+                            "id": "fn-1",
+                            "name": "get_balance",
+                            "arguments": json.dumps({"account": "7"}),
+                            "client_side": True,
+                        },
+                        {"id": "fn-2", "name": "server_side", "arguments": "{}", "client_side": False},
+                    ],
+                }
+            )
+        )
+        result = await self.event(agent, AgentEventKind.TOOL_RESULT)
+        self.assertEqual(result.data["id"], "fn-1")
+        answer = await self.service.next(lambda b: b.get("type") == "FunctionCallResponse")
+        self.assertEqual(
+            answer,
+            {
+                "type": "FunctionCallResponse",
+                "id": "fn-1",
+                "name": "get_balance",
+                "content": json.dumps({"account": "7", "balance": 42}),
+            },
+        )
+        await asyncio.sleep(0.3)
+        responses = [b for b in self.service.log if b.get("type") == "FunctionCallResponse"]
+        self.assertEqual(len(responses), 1, "a function Deepgram runs itself was answered here")
 
 
 class DeepgramRefusing(AgentCallTest):

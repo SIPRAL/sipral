@@ -28,7 +28,9 @@ from .core import (
     Reply,
     SessionRefused,
     Signal,
+    ToolCall,
     Transcript,
+    tool_call,
 )
 
 __all__ = ["ElevenLabsAgent"]
@@ -47,6 +49,12 @@ class ElevenLabsAgent(Provider):
     ``conversation_config_override`` and ``dynamic_variables`` the
     conversation's variables; ``url`` replaces ElevenLabs' (a regional
     endpoint, a test server). A reconnection starts a new conversation.
+
+    Tools are the agent's own, set in its configuration: a client tool
+    there whose name matches one this session runs is answered here. A
+    ``client_tool_call`` is a :class:`ToolCall`, answered with a
+    ``client_tool_result``; a client tool set to wait for no response is
+    run all the same, and its answer ignored by the service.
     """
 
     name = "elevenlabs"
@@ -136,9 +144,26 @@ class ElevenLabsAgent(Provider):
         if kind == "user_transcript":
             text = (event.get("user_transcription_event") or {}).get("user_transcript", "")
             return [Transcript("user", text)]
+        if kind == "client_tool_call":
+            call = event.get("client_tool_call") or {}
+            return [
+                tool_call(call.get("tool_call_id", ""), call.get("tool_name", ""), call.get("parameters"))
+            ]
         if kind in ("client_error", "error"):
             return [ProviderError(_error_text(event))]
         return []
+
+    def tool_result(self, call: ToolCall, output: str, error: bool) -> list[str]:
+        return [
+            json.dumps(
+                {
+                    "type": "client_tool_result",
+                    "tool_call_id": call.id,
+                    "result": output,
+                    "is_error": error,
+                }
+            )
+        ]
 
     @staticmethod
     def _pong(event: dict) -> str:

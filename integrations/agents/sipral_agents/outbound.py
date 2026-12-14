@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,6 +36,7 @@ from sipral.enums import AmdVerdict, EventKind, ProgressKind
 
 from .core import AgentCall, Backoff
 from .serve import ProviderFactory, _maybe_await, wait_for_media
+from .tools import Tool
 
 __all__ = ["MachinePolicy", "dial"]
 
@@ -101,9 +102,11 @@ async def dial(
     backoff: Backoff | None = None,
     ring_timeout: float = 60.0,
     on_agent_call: Callable[[AgentCall], object] | None = None,
+    tools: Iterable[Tool] = (),
 ) -> str:
     """Place a call from ``account`` to ``target`` and join it to the
-    provider ``factory(call)`` builds once the policy says so.
+    provider ``factory(call)`` builds once the policy says so, with
+    ``tools`` the functions its agent may call.
 
     Returns what became of it: ``"human"``, ``"machine"`` (hung up),
     ``"message"`` (the agent left one after the beep), ``"machine_agent"``
@@ -144,7 +147,7 @@ async def dial(
             return "no_answer"
         _log.info("call %x to %s: %s", call.handle, target, outcome)
         provider = await _maybe_await(factory(call))
-        agent = AgentCall(call, provider, backoff=backoff)
+        agent = AgentCall(call, provider, backoff=backoff, tools=tools)
         if on_agent_call is not None:
             await _maybe_await(on_agent_call(agent))
         await agent.run()

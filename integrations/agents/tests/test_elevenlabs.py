@@ -15,7 +15,7 @@ from websockets.asyncio.server import ServerConnection
 
 from sipral_agents import AgentEventKind, ElevenLabsAgent
 
-from .harness import AgentCallTest, FakeService
+from .harness import AgentCallTest, FakeService, balance_tool
 
 CHUNK = 16000 * 2 // 10  # 100 ms at 16 kHz
 
@@ -104,7 +104,11 @@ class ElevenLabsOnACall(AgentCallTest):
         self.assertEqual(start["type"], "conversation_initiation_client_data")
         self.assertEqual(start["conversation_config_override"], {"agent": {"first_message": "Hello."}})
         self.assertEqual(start["dynamic_variables"], {"caller": "100"})
-        self.assertEqual(self.service.log[1], {"type": "pong", "event_id": 7})
+        # sent before the conversation started, and read by the stand-in
+        # whenever its loop gets to it
+        pong = await self.service.next(lambda b: b.get("type") == "pong")
+        self.assertEqual(pong, {"type": "pong", "event_id": 7})
+        self.assertEqual(self.service.log[1], pong)
 
         await self.assert_echo(call)
         chunk = await self.service.next(lambda b: "user_audio_chunk" in b)
@@ -147,6 +151,51 @@ class ElevenLabsOnACall(AgentCallTest):
         self.assertEqual(await asyncio.wait_for(self.service.closed.get(), 5), 1000)
         ended = await self.event(agent, AgentEventKind.ENDED)
         self.assertEqual(ended.data["reason"], "call_ended")
+
+
+class ElevenLabsCallingFunctions(AgentCallTest):
+    setUp = ElevenLabsOnACall.setUp
+    provider = ElevenLabsOnACall.provider
+
+    def tools(self) -> list:
+        return [balance_tool()]
+
+    async def ask(self, call_id: str, name: str, parameters: dict) -> None:
+        await self.service.current.send(
+            json.dumps(
+                {
+                    "type": "client_tool_call",
+                    "client_tool_call": {
+                        "tool_name": name,
+                        "tool_call_id": call_id,
+                        "parameters": parameters,
+                    },
+                }
+            )
+        )
+
+    async def test_a_client_tool_is_called_and_answered(self) -> None:
+        _call, _agent = await self.dial()
+        await self.ask("tc-1", "get_balance", {"account": "7"})
+        answer = await self.service.next(lambda b: b.get("type") == "client_tool_result")
+        self.assertEqual(
+            answer,
+            {
+                "type": "client_tool_result",
+                "tool_call_id": "tc-1",
+                "result": json.dumps({"account": "7", "balance": 42}),
+                "is_error": False,
+            },
+        )
+
+    async def test_a_tool_this_end_does_not_have_is_answered_as_an_error(self) -> None:
+        _call, agent = await self.dial()
+        await self.ask("tc-2", "book_table", {})
+        answer = await self.service.next(lambda b: b.get("type") == "client_tool_result")
+        self.assertTrue(answer["is_error"])
+        self.assertEqual(answer["result"], "there is no function named book_table")
+        result = await self.event(agent, AgentEventKind.TOOL_RESULT)
+        self.assertTrue(result.data["error"])
 
 
 class ElevenLabsWithOtherFormats(AgentCallTest):

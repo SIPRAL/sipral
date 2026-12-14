@@ -20,6 +20,8 @@ from .core import (
     SessionRefused,
     Signal,
     SpeechStarted,
+    ToolCall,
+    ToolCancelled,
     Transcript,
     TurnComplete,
 )
@@ -41,6 +43,7 @@ from .local import (
 from .openai_realtime import OpenAIRealtime
 from .outbound import MachinePolicy, dial
 from .serve import ProviderFactory, serve, wait_for_media
+from .tools import Tool, ToolContext, ToolError, call_tools
 from .vapi import VapiAgent
 
 __all__ = [
@@ -71,10 +74,16 @@ __all__ = [
     "Signal",
     "SpeechStarted",
     "SystemVoice",
+    "Tool",
+    "ToolCall",
+    "ToolCancelled",
+    "ToolContext",
+    "ToolError",
     "Transcript",
     "TurnComplete",
     "VapiAgent",
     "WhisperServer",
+    "call_tools",
     "dial",
     "local_voice",
     "serve",

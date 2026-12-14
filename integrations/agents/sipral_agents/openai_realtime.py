@@ -22,9 +22,12 @@ from .core import (
     Provider,
     ProviderError,
     Signal,
+    Reply,
     SpeechStarted,
+    ToolCall,
     Transcript,
     TurnComplete,
+    tool_call,
 )
 
 __all__ = ["OpenAIRealtime"]
@@ -42,9 +45,13 @@ class OpenAIRealtime(Provider):
     ``voice`` and a ``url`` other than OpenAI's (a proxy, a test server).
 
     ``session`` is merged into the ``session.update`` sent on connecting,
-    for any field this class does not set (tools, transcription, ...).
-    A reconnection opens a new session: the service keeps no conversation
-    across connections.
+    for any field this class does not set (transcription, ...). The
+    declared tools go in ``session.tools``; a ``function_call`` item the
+    model ends is a :class:`ToolCall`, answered with a
+    ``function_call_output`` item and a ``response.create`` -- held until
+    the response that asked is done, since the service runs one response
+    at a time. A reconnection opens a new session: the service keeps no
+    conversation across connections.
     """
 
     name = "openai-realtime"
@@ -66,6 +73,8 @@ class OpenAIRealtime(Provider):
         self.voice = voice
         self.base_url = url
         self.extra = session or {}
+        self._responding = False
+        self._owed = False
 
     def url(self) -> str:
         return f"{self.base_url}?model={quote(self.model)}"
@@ -95,10 +104,16 @@ class OpenAIRealtime(Provider):
         }
         if self.instructions:
             session["instructions"] = self.instructions
+        if self.tools:
+            session["tools"] = [
+                {"type": "function", **tool.declaration()} for tool in self.tools
+            ]
+            session["tool_choice"] = "auto"
         session.update(self.extra)
         return {"type": "session.update", "session": session}
 
     async def open(self, ws: ClientConnection, resuming: bool) -> bool:
+        self._responding = self._owed = False
         await ws.send(json.dumps(self.session_update()))
         async for message in ws:
             event = json.loads(message)
@@ -121,8 +136,21 @@ class OpenAIRealtime(Provider):
             return [Audio(base64.b64decode(event["delta"]), event.get("item_id"))]
         if kind == "input_audio_buffer.speech_started":
             return [SpeechStarted()]
+        if kind == "response.created":
+            self._responding = True
+            return []
         if kind == "response.done":
+            self._responding = False
+            if self._owed:
+                # answers came while the response that asked was running
+                self._owed = False
+                return [TurnComplete(), Reply(json.dumps({"type": "response.create"}))]
             return [TurnComplete()]
+        if kind == "response.output_item.done":
+            item = event.get("item") or {}
+            if item.get("type") == "function_call":
+                return [tool_call(item.get("call_id", ""), item.get("name", ""), item.get("arguments"))]
+            return []
         if kind in _AGENT_TRANSCRIPTS:
             return [Transcript("agent", event.get("transcript", ""))]
         if kind == "conversation.item.input_audio_transcription.completed":
@@ -130,6 +158,27 @@ class OpenAIRealtime(Provider):
         if kind == "error":
             return [ProviderError(_error_text(event))]
         return []
+
+    def tool_result(self, call: ToolCall, output: str, error: bool) -> list[str]:
+        messages = [
+            json.dumps(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call.id,
+                        "output": json.dumps({"error": output}) if error else output,
+                    },
+                }
+            )
+        ]
+        if self._responding:
+            self._owed = True
+        else:
+            # counted as running from now, so a second answer waits for it
+            self._responding = True
+            messages.append(json.dumps({"type": "response.create"}))
+        return messages
 
     def barge_in(self, item: str | None, heard_ms: int) -> list[str]:
         # the service cancels the response itself (interrupt_response); the

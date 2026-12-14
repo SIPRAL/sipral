@@ -36,6 +36,7 @@ from .openai_realtime import OpenAIRealtime
 from .outbound import DETECTOR_KEYS, MachinePolicy, dial
 from .serve import _run_call
 from .sip_bridge import BridgeConfig, BridgedCall, agent_server, agent_target, domain_of
+from .tools import Tool, call_tools
 from .vapi import VapiAgent
 
 __all__ = ["AccountSettings", "AgentSettings", "Bridge", "ConfigError", "Settings", "load_config"]
@@ -50,6 +51,10 @@ SERVICES: dict[str, type[Provider]] = {
     "vapi": VapiAgent,
     "deepgram": DeepgramAgent,
 }
+
+#: The call's own tools an agent's ``tools`` list may name; ``transfer_call``
+#: comes with a ``transfer_to`` table instead.
+CALL_TOOLS = ("end_call", "send_dtmf")
 
 # what may never be written in the file itself
 _SECRETS = ("api_key", "password", "auth_password", "secret", "token")
@@ -79,9 +84,20 @@ class AgentSettings:
     name: str
     service: str
     options: dict[str, Any]
+    #: ``tools``: which of the call's own tools the agent gets.
+    tools: list[str] = field(default_factory=list)
+    #: ``transfer_to``: the destinations ``transfer_call`` may reach.
+    transfer_to: dict[str, str] = field(default_factory=dict)
 
     def provider(self) -> Provider:
         return SERVICES[self.service](**self.options)
+
+    def call_tools(self) -> list[Tool]:
+        return call_tools(
+            end_call="end_call" in self.tools,
+            send_dtmf="send_dtmf" in self.tools,
+            transfer_to=self.transfer_to or None,
+        )
 
 
 @dataclass
@@ -221,9 +237,16 @@ def _agent(name: str, table: Any, environ: dict[str, str]) -> AgentSettings:
     if service not in SERVICES:
         known = ", ".join(['"sip"', *(f'"{s}"' for s in SERVICES)])
         raise ConfigError(f"{where}: service is one of {known}")
-    agent = AgentSettings(name, service, options)
+    tools = options.pop("tools", [])
+    transfer_to = options.pop("transfer_to", {})
+    if not isinstance(tools, list) or not set(tools) <= set(CALL_TOOLS):
+        raise ConfigError(f"{where}: tools is a list of {', '.join(CALL_TOOLS)}")
+    if not isinstance(transfer_to, dict):
+        raise ConfigError(f"{where}: transfer_to is a table of names and SIP addresses")
+    agent = AgentSettings(name, service, options, list(tools), dict(transfer_to))
     try:
         agent.provider()
+        agent.call_tools()
     except (TypeError, ValueError) as error:
         raise ConfigError(f"{where} ({service}): {error}") from None
     return agent
@@ -355,7 +378,9 @@ class Bridge:
         backoff = self.settings.backoff
 
         def handle(call: Call, _event) -> Any:
-            return _run_call(call, lambda _call: agent.provider(), backoff, 10.0, None)
+            return _run_call(
+                call, lambda _call: agent.provider(), backoff, 10.0, None, agent.call_tools()
+            )
 
         return handle
 
@@ -413,6 +438,7 @@ class Bridge:
             policy=account.machine,
             media_host=self.settings.media_host,
             backoff=self.settings.backoff,
+            tools=agent.call_tools(),
         )
 
     async def serve(self) -> None:

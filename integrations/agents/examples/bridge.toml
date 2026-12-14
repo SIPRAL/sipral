@@ -35,6 +35,12 @@ model = "gpt-realtime"
 api_key_env = "OPENAI_API_KEY"
 voice = "marin"
 instructions = "You answer the sales line. Be brief and friendly."
+tools = ["end_call", "send_dtmf"]  # the agent may hang up, and press keys
+
+# transfer_call: the model picks a name, and only these can be reached
+[agents.sales.transfer_to]
+operator = "sip:100@pbx.example.com"
+billing = "sip:200@pbx.example.com"
 
 [agents.support]
 service = "sip"

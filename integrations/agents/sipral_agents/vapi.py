@@ -28,8 +28,10 @@ from .core import (
     ProviderError,
     SessionRefused,
     Signal,
+    ToolCall,
     Transcript,
     TurnComplete,
+    tool_call,
 )
 
 __all__ = ["VapiAgent"]
@@ -46,6 +48,14 @@ class VapiAgent(Provider):
     (``assistantOverrides``, ``customer``, ...); ``api_url`` replaces
     Vapi's (a test server). A reconnection goes back to the same call's
     WebSocket.
+
+    Tools are the assistant's own. Vapi sends a function tool that has no
+    server URL to the client as a ``tool-calls`` message, whose
+    ``toolCallList`` entries are :class:`ToolCall` values here. Vapi takes
+    a tool's result only from a server URL, so the answer is given to the
+    model as a system message (``add-message``) that asks for a response;
+    a tool whose result must reach the model as a result proper belongs on
+    a server URL instead.
     """
 
     name = "vapi"
@@ -146,9 +156,32 @@ class VapiAgent(Provider):
         if kind == "transcript" and event.get("transcriptType") == "final":
             role = "user" if event.get("role") == "user" else "agent"
             return [Transcript(role, event.get("transcript", ""))]
+        if kind == "tool-calls":
+            calls = []
+            for entry in event.get("toolCallList") or []:
+                function = entry.get("function") or {}
+                calls.append(
+                    tool_call(entry.get("id", ""), function.get("name", ""), function.get("arguments"))
+                )
+            return calls
         if kind == "error":
             return [ProviderError(str(event.get("error") or event.get("message") or event))]
         return []
+
+    def tool_result(self, call: ToolCall, output: str, error: bool) -> list[str]:
+        said = "failed" if error else "returned"
+        return [
+            json.dumps(
+                {
+                    "type": "add-message",
+                    "message": {
+                        "role": "system",
+                        "content": f"The function {call.name} (call {call.id}) {said}: {output}",
+                    },
+                    "triggerResponseEnabled": True,
+                }
+            )
+        ]
 
     def farewell(self) -> list[str]:
         return [json.dumps({"type": "hangup"})]

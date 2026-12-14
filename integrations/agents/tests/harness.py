@@ -20,7 +20,15 @@ from websockets.asyncio.server import serve as ws_serve
 
 from sipral import Stack
 from sipral.enums import AudioMode
-from sipral_agents import AgentCall, AgentEvent, AgentEventKind, Backoff, serve, wait_for_media
+from sipral_agents import (
+    AgentCall,
+    AgentEvent,
+    AgentEventKind,
+    Backoff,
+    Tool,
+    serve,
+    wait_for_media,
+)
 
 TONE_HZ = 1000
 LOUD = 1000
@@ -76,6 +84,26 @@ async def echoed(call, again: bool = False) -> bool:
                     await asyncio.sleep(0)
     except TimeoutError:
         return False
+
+
+def balance_tool() -> Tool:
+    """A function every service's test asks for: the balance of the
+    account it names."""
+
+    async def balance(arguments: dict, _context) -> dict:
+        await asyncio.sleep(0.05)
+        return {"account": arguments["account"], "balance": 42}
+
+    return Tool(
+        "get_balance",
+        "The balance of an account.",
+        balance,
+        {
+            "type": "object",
+            "properties": {"account": {"type": "string"}},
+            "required": ["account"],
+        },
+    )
 
 
 class FakeService(abc.ABC):
@@ -176,9 +204,15 @@ class AgentCallTest(unittest.IsolatedAsyncioTestCase):
                 lambda _call: self.provider(self.url),
                 backoff=Backoff(first=0.1, longest=0.4, attempts=5),
                 on_agent_call=self.agent_calls.put_nowait,
+                tools=self.tools(),
             )
         )
         self.calls = []
+
+    def tools(self) -> list:
+        """The functions each call's agent may call; none unless a test
+        class offers some."""
+        return []
 
     async def _close(self) -> None:
         self.serving.cancel()

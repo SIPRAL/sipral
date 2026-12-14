@@ -23,8 +23,10 @@ from .core import (
     SessionRefused,
     Signal,
     SpeechStarted,
+    ToolCall,
     Transcript,
     TurnComplete,
+    tool_call,
 )
 
 __all__ = ["DeepgramAgent"]
@@ -43,6 +45,12 @@ class DeepgramAgent(Provider):
     merged into the ``Settings`` message for anything else (``tags``,
     ``experimental``, ...); ``url`` replaces Deepgram's (the EU endpoint, a
     test server). A reconnection starts a new session.
+
+    The declared tools are added to ``agent.think.functions``, after any
+    the application put there; each function of a ``FunctionCallRequest``
+    that is ``client_side`` is a :class:`ToolCall`, answered with a
+    ``FunctionCallResponse``. The ones Deepgram runs itself, at an
+    ``endpoint``, are left to it.
     """
 
     name = "deepgram"
@@ -85,6 +93,13 @@ class DeepgramAgent(Provider):
             },
             "agent": self.agent,
         }
+        if self.tools:
+            think = dict(self.agent.get("think") or {})
+            think["functions"] = [
+                *think.get("functions", []),
+                *(tool.declaration() for tool in self.tools),
+            ]
+            message["agent"] = {**self.agent, "think": think}
         message.update(self.extra)
         return message
 
@@ -118,9 +133,23 @@ class DeepgramAgent(Provider):
         if kind == "ConversationText":
             role = "user" if event.get("role") == "user" else "agent"
             return [Transcript(role, event.get("content", ""))]
+        if kind == "FunctionCallRequest":
+            return [
+                tool_call(function.get("id", ""), function.get("name", ""), function.get("arguments"))
+                for function in event.get("functions", [])
+                if function.get("client_side", True)
+            ]
         if kind in ("Error", "Warning"):
             return [ProviderError(_error_text(event))]
         return []
+
+    def tool_result(self, call: ToolCall, output: str, error: bool) -> list[str]:
+        content = json.dumps({"error": output}) if error else output
+        return [
+            json.dumps(
+                {"type": "FunctionCallResponse", "id": call.id, "name": call.name, "content": content}
+            )
+        ]
 
 
 def _error_text(event: dict) -> str:

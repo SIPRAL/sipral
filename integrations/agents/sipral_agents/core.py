@@ -23,6 +23,10 @@ a message becomes :class:`Signal` values. Everything else lives here, once:
   the provider can.
 - **Ending.** The call ending closes the WebSocket with a normal closure;
   the service closing its side normally hangs up the call.
+- **Functions.** The application's :class:`~sipral_agents.tools.Tool`
+  values are declared to the provider; each call the service asks for runs
+  as its own task while the conversation goes on, and its answer -- or its
+  error, as text -- goes back through the provider.
 """
 
 from __future__ import annotations
@@ -30,8 +34,10 @@ from __future__ import annotations
 import abc
 import asyncio
 import enum
+import json
 import random
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,6 +46,8 @@ from websockets.exceptions import ConnectionClosed, ConnectionClosedOK, InvalidH
 
 from sipral import Call, SipralError
 from sipral.enums import EventKind
+
+from .tools import Tool, ToolContext, ToolError, output_text
 
 __all__ = [
     "AgentCall",
@@ -56,7 +64,10 @@ __all__ = [
     "Signal",
     "SpeechStarted",
     "Transcript",
+    "ToolCall",
+    "ToolCancelled",
     "TurnComplete",
+    "tool_call",
 ]
 
 
@@ -116,9 +127,51 @@ class Reply:
     message: str | bytes
 
 
+@dataclass(frozen=True)
+class ToolCall:
+    """The service asks for a function: ``id`` is what the answer names,
+    ``arguments`` what the model passed. ``problem`` says why the arguments
+    could not be read, and the call is then answered with it, unrun."""
+
+    id: str
+    name: str
+    arguments: dict = field(default_factory=dict)
+    problem: str | None = None
+
+
+@dataclass(frozen=True)
+class ToolCancelled:
+    """The service no longer wants the answers to these calls."""
+
+    ids: tuple[str, ...]
+
+
 Signal = (
-    Audio | SpeechStarted | Interrupted | TurnComplete | Transcript | ProviderError | GoAway | Reply
+    Audio
+    | SpeechStarted
+    | Interrupted
+    | TurnComplete
+    | Transcript
+    | ProviderError
+    | GoAway
+    | Reply
+    | ToolCall
+    | ToolCancelled
 )
+
+
+def tool_call(call_id: str, name: str, arguments: Any) -> ToolCall:
+    """A :class:`ToolCall` from arguments given as an object or as JSON text."""
+    if arguments is None or arguments == "":
+        return ToolCall(call_id, name)
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return ToolCall(call_id, name, {}, "the arguments are not JSON")
+    if not isinstance(arguments, dict):
+        return ToolCall(call_id, name, {}, "the arguments are not a JSON object")
+    return ToolCall(call_id, name, arguments)
 
 
 class SessionRefused(Exception):
@@ -139,6 +192,19 @@ class Provider(abc.ABC):
 
     name = "provider"
     sample_rate = 24000
+    #: The functions the application offers, set by :meth:`declare`.
+    tools: tuple[Tool, ...] = ()
+
+    def declare(self, tools: Iterable[Tool]) -> None:
+        """Called once, before the first connection, with the tools the
+        :class:`AgentCall` runs; a provider whose service takes them on the
+        session reads :attr:`tools` when it opens one."""
+        self.tools = tuple(tools)
+
+    def tool_result(self, call: ToolCall, output: str, error: bool) -> list[str | bytes]:
+        """Messages that answer ``call`` with ``output``, an error message
+        when ``error``; none by default, for a service that never asks."""
+        return []
 
     async def prepare(self, resuming: bool) -> None:
         """Called before every connection, before :meth:`url`: where a
@@ -189,6 +255,9 @@ class AgentEventKind(enum.Enum):
     INTERRUPTED = "interrupted"
     TURN_COMPLETE = "turn_complete"
     TRANSCRIPT = "transcript"
+    TOOL_CALL = "tool_call"
+    TOOL_RESULT = "tool_result"
+    TRANSFER = "transfer"
     ERROR = "error"
     ENDED = "ended"
 
@@ -200,9 +269,13 @@ class AgentEvent:
     ``CONNECTED`` carries ``resumed`` (whether the service kept the
     session); ``RECONNECTING`` the ``attempt`` and ``delay`` in seconds;
     ``INTERRUPTED`` the ``heard_ms`` of the turn that was cut; ``TRANSCRIPT``
-    ``role`` and ``text``; ``ERROR`` ``message``; ``ENDED`` ``reason``, one
-    of ``"call_ended"``, ``"agent_closed"``, ``"gave_up"``, ``"refused"``,
-    ``"closed"``.
+    ``role`` and ``text``; ``TOOL_CALL`` ``id``, ``name`` and
+    ``arguments``; ``TOOL_RESULT`` ``id``, ``name``, ``output``, ``error``
+    (true when ``output`` is an error message) and ``ms``; ``TRANSFER`` the
+    ``target`` and the REFER's final ``status`` (0: never sent); ``ERROR``
+    ``message``; ``ENDED`` ``reason``, one of ``"call_ended"``,
+    ``"agent_closed"``, ``"agent_hung_up"``, ``"transferred"``,
+    ``"gave_up"``, ``"refused"``, ``"closed"``.
     """
 
     kind: AgentEventKind
@@ -238,7 +311,8 @@ class AgentCall:
     both from outside. The call must be in application audio mode. While it
     runs, this reads ``call.events`` and ``media.frames``; nothing else
     should. Closing the call object stays with whoever answered or placed
-    it.
+    it. ``tools`` are the functions the agent may call
+    (:mod:`sipral_agents.tools`).
     """
 
     def __init__(
@@ -249,6 +323,7 @@ class AgentCall:
         backoff: Backoff | None = None,
         send_ahead_ms: int = 40,
         connect_timeout: float = 10.0,
+        tools: Iterable[Tool] = (),
     ) -> None:
         media = call.media
         if media is None:
@@ -262,10 +337,20 @@ class AgentCall:
         self.provider = provider
         self.backoff = backoff or Backoff()
         self.connect_timeout = connect_timeout
+        self.tools: dict[str, Tool] = {}
+        for tool in tools:
+            if tool.name in self.tools:
+                raise ValueError(f"two tools named {tool.name}")
+            self.tools[tool.name] = tool
         self.events: asyncio.Queue[AgentEvent] = asyncio.Queue()
         self._send_ahead = send_ahead_ms / 1000.0
         self._ws: ClientConnection | None = None
         self._closing = False
+        self._end_reason: str | None = None
+        self._transferring: str | None = None
+        # tool calls of the current connection, by id; work that outlives one
+        self._running: dict[str, asyncio.Task] = {}
+        self._chores: set[asyncio.Task] = set()
         self._stopped = asyncio.Event()
         self._call_ended = asyncio.Event()
         # playout
@@ -276,6 +361,7 @@ class AgentCall:
         self._item: str | None = None
         self._item_sent = 0
         self._silenced: set[str] = set()
+        self._audio_at = 0.0
 
     # -- public ------------------------------------------------------------
 
@@ -283,6 +369,7 @@ class AgentCall:
         """Join the call to the service until either ends; returns the
         reason also carried by the ``ENDED`` event."""
         media = self.call.media
+        self.provider.declare(self.tools.values())
         media.set_app_rate(self.provider.sample_rate)
         while not media.frames.empty():
             media.frames.get_nowait()
@@ -294,9 +381,10 @@ class AgentCall:
         try:
             reason = await self._sessions()
         finally:
-            for task in (watcher, playout):
+            tasks = [watcher, playout, *self._chores]
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(watcher, playout, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
             self._stopped.set()
         if reason != "call_ended":
             self._hang_up()
@@ -311,6 +399,50 @@ class AgentCall:
         self._call_ended.set()
         await self._stopped.wait()
 
+    async def finish_speaking(self, quiet: float = 2.0, longest: float = 15.0) -> None:
+        """Wait until the agent has finished what it is saying: nothing
+        queued or playing, and no new audio from the service for ``quiet``
+        seconds, counted from now at the earliest -- the time a model takes
+        to start its next words -- or ``longest`` seconds in all."""
+        started = time.monotonic()
+        deadline = started + longest
+        while not self._call_ended.is_set():
+            now = time.monotonic()
+            if now >= deadline:
+                return
+            last = max(started, self._audio_at, self._due)
+            # less than a frame stays queued until more audio comes
+            if len(self._queued) < self._frame_bytes and now - last >= quiet:
+                return
+            await asyncio.sleep(0.05)
+
+    async def hang_up_after_speaking(self) -> None:
+        """End the call once the agent has said its last words."""
+        await self.finish_speaking()
+        if not self._call_ended.is_set():
+            self._end_reason = "agent_hung_up"
+            self._hang_up()
+
+    async def transfer_after_speaking(self, target: str) -> None:
+        """REFER the caller to ``target`` once the agent has said so. How it
+        went is a ``TRANSFER`` event: a transfer taken ends the call, a
+        refused one leaves the caller with the agent."""
+        await self.finish_speaking()
+        if self._call_ended.is_set():
+            return
+        self._transferring = target
+        try:
+            self.call.transfer(target)
+        except SipralError as refused:
+            self._transferring = None
+            self._emit(AgentEventKind.TRANSFER, target=target, status=0)
+            self._emit(AgentEventKind.ERROR, message=f"transfer to {target}: {refused}")
+
+    def _why_ended(self) -> str:
+        if self._closing:
+            return "closed"
+        return self._end_reason or "call_ended"
+
     # -- sessions ----------------------------------------------------------
 
     async def _sessions(self) -> str:
@@ -318,7 +450,7 @@ class AgentCall:
         resuming = False
         while True:
             if self._call_ended.is_set():
-                return "closed" if self._closing else "call_ended"
+                return self._why_ended()
             try:
                 ws = await asyncio.wait_for(self._connect(resuming), self.connect_timeout)
             except (OSError, InvalidHandshake, ConnectionClosed, TimeoutError) as failed:
@@ -371,7 +503,7 @@ class AgentCall:
                 opened.cancel()
                 await asyncio.gather(opened, return_exceptions=True)
                 await ws.close()
-                raise _Ended("closed" if self._closing else "call_ended")
+                raise _Ended(self._why_ended())
             ended.cancel()
             resumed = opened.result()
         except BaseException:
@@ -402,13 +534,16 @@ class AgentCall:
                     except ConnectionClosed:
                         break
                 await ws.close()
-                raise _Ended("closed" if self._closing else "call_ended")
+                raise _Ended(self._why_ended())
             for task in done:
                 task.result()
         finally:
-            for task in (uplink, downlink, ended):
+            # an answer has nowhere to go once its connection is gone
+            tasks = [uplink, downlink, ended, *self._running.values()]
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(uplink, downlink, ended, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._running.clear()
 
     async def _uplink(self, ws: ClientConnection) -> None:
         frames = self.call.media.frames
@@ -431,7 +566,7 @@ class AgentCall:
             if ws.close_code not in (None, 1000, 1001):
                 raise ConnectionClosed(ws.close_rcvd, ws.close_sent)
         if self._call_ended.is_set():
-            raise _Ended("closed" if self._closing else "call_ended")
+            raise _Ended(self._why_ended())
         await self._drain()
         raise _Ended("agent_closed")
 
@@ -439,6 +574,7 @@ class AgentCall:
         if isinstance(signal, Audio):
             if signal.item is not None and signal.item in self._silenced:
                 return
+            self._audio_at = time.monotonic()
             if signal.item != self._queued_item and signal.item is not None:
                 self._queued_item = signal.item
             self._queued += signal.pcm
@@ -467,6 +603,74 @@ class AgentCall:
         elif isinstance(signal, GoAway):
             await ws.close()
             raise _Replace()
+        elif isinstance(signal, ToolCall):
+            self._emit(
+                AgentEventKind.TOOL_CALL,
+                id=signal.id,
+                name=signal.name,
+                arguments=signal.arguments,
+            )
+            task = asyncio.create_task(self._run_tool(ws, signal))
+            self._running[signal.id] = task
+            task.add_done_callback(lambda _t, key=signal.id: self._running.pop(key, None))
+        elif isinstance(signal, ToolCancelled):
+            for key in signal.ids:
+                task = self._running.pop(key, None)
+                if task is not None:
+                    task.cancel()
+
+    # -- tools -------------------------------------------------------------
+
+    async def _run_tool(self, ws: ClientConnection, call: ToolCall) -> None:
+        started = time.monotonic()
+        context = ToolContext(self, call.id, call.name)
+        tool = self.tools.get(call.name)
+        error = True
+        if call.problem is not None:
+            output = f"{call.name} was not run: {call.problem}"
+        elif tool is None:
+            output = f"there is no function named {call.name}"
+        else:
+            try:
+                result = await asyncio.wait_for(tool.invoke(call.arguments, context), tool.timeout)
+            except TimeoutError:
+                output = f"{call.name} gave no answer within {tool.timeout:g} s"
+            except ToolError as refused:
+                output = str(refused)
+            except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+                raise
+            except Exception as failed:
+                output = f"{call.name} failed: {type(failed).__name__}: {failed}"
+            else:
+                output, error = output_text(result), False
+        self._emit(
+            AgentEventKind.TOOL_RESULT,
+            id=call.id,
+            name=call.name,
+            output=output,
+            error=error,
+            ms=int((time.monotonic() - started) * 1000),
+        )
+        try:
+            for message in self.provider.tool_result(call, output, error):
+                await ws.send(message)
+        except ConnectionClosed:
+            return
+        for action in context.followups:
+            self._chore(action)
+
+    def _chore(self, action) -> None:
+        """Run ``action`` until done or until the call is over, whatever
+        happens to the connection meanwhile."""
+
+        async def run() -> None:
+            result = action()
+            if asyncio.iscoroutine(result):
+                await result
+
+        task = asyncio.create_task(run())
+        self._chores.add(task)
+        task.add_done_callback(self._chores.discard)
 
     # -- playout -----------------------------------------------------------
 
@@ -527,6 +731,15 @@ class AgentCall:
             return
         while True:
             event = await call.events.get()
+            if event.kind == EventKind.TRANSFER_DONE and self._transferring is not None:
+                target, self._transferring = self._transferring, None
+                status = int(event.fields.get("status_code", 0))
+                self._emit(AgentEventKind.TRANSFER, target=target, status=status)
+                if 200 <= status < 300:
+                    # the caller is with the target now, and the library
+                    # hangs this leg up: read before the call counts as ended
+                    self._end_reason = "transferred"
+                    self._hang_up()
             if event.kind == EventKind.CALL_ENDED or call.ended:
                 self._call_ended.set()
                 return

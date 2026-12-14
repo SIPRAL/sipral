@@ -50,6 +50,11 @@ class TheConfigurationFile(unittest.TestCase):
         sales = settings.agents["sales"]
         self.assertEqual(sales.service, "openai-realtime")
         self.assertEqual(sales.provider().api_key, "k")
+        self.assertEqual(
+            [tool.name for tool in sales.call_tools()],
+            ["end_call", "send_dtmf", "transfer_call"],
+        )
+        self.assertEqual(sales.transfer_to["operator"], "sip:100@pbx.example.com")
         support = settings.agents["support"]
         self.assertEqual(support.service, "sip")
         self.assertEqual(support.options["max_seconds"], 900)
@@ -82,6 +87,27 @@ class TheConfigurationFile(unittest.TestCase):
             ({"accounts": [account], "agents": {"a": {"service": "deepgram", "api_key_env": "K"}}}, "agent"),
             ({"accounts": [account], "agents": {"a": {"service": "vapi", "api_key_env": "K"}}}, "assistant"),
             ({"accounts": [account, account], "agents": {"a": {"service": "sip", "uri": "sip:b@x"}}}, "twice"),
+            (
+                {
+                    "accounts": [account],
+                    "agents": {"a": {"service": "openai-realtime", "model": "m", "api_key_env": "K", "tools": ["dial_anyone"]}},
+                },
+                "tools is a list of end_call, send_dtmf",
+            ),
+            (
+                {
+                    "accounts": [account],
+                    "agents": {
+                        "a": {
+                            "service": "openai-realtime",
+                            "model": "m",
+                            "api_key_env": "K",
+                            "transfer_to": {"desk": "http://evil.example"},
+                        }
+                    },
+                },
+                "a sip:, sips: or tel: address",
+            ),
             (
                 {
                     "accounts": [account],
