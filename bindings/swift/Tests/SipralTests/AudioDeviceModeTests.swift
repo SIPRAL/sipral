@@ -94,11 +94,15 @@ final class AudioDeviceModeTests: XCTestCase {
         XCTAssertEqual(second, [])
         #else
         XCTAssertFalse(first.isEmpty, "no device listed")
-        XCTAssertEqual(first.map(\.id), second.map(\.id))
+        // a device can come or go between two refreshes on a real machine (a
+        // phone's microphone over Continuity): those listed keep their ids,
+        // and one new is listed after them
+        XCTAssertEqual(Array(second.prefix(first.count)).map(\.id), first.map(\.id))
         XCTAssertTrue(first.allSatisfy { $0.id != 0 && !$0.name.isEmpty })
         // the library counts the name's trailing NUL, which is not the name's
         XCTAssertTrue(first.allSatisfy { !$0.name.contains("\0") }, "\(first.map(\.name))")
-        XCTAssertEqual(try audio.devices(), second)
+        let listed = try audio.devices()
+        XCTAssertEqual(Array(listed.prefix(second.count)).map(\.id), second.map(\.id))
         XCTAssertTrue(first.contains { $0.outputChannels > 0 }, "no device can play")
         #endif
         XCTAssertFalse(try audio.status().isActive, "listing opened the devices")
