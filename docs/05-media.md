@@ -430,15 +430,20 @@ packet is in `Quality::lost` as well. `Quality::loss_rate` takes under-runs
 as it takes a concealed one, and `StreamStatistics::score` and
 `StreamStatistics::is_suffering`, and the C ABI's `loss_rate`, `score` and
 `suffering`, are read from it. `emodel::codec_quality_model` tabulates G.113
-Appendix I for the one codec family it covers, G.711, without concealment
-(`Bpl` 4.3) and with it (`Bpl` 25.1); the facade
-(`Codec::quality_model` in `sipral`) maps this crate's own codec catalogue
-onto it, PCMU and PCMA to the concealed entry, since the stack conceals
-every lost G.711 frame and G.107 Table 3, Note 5, asks for the `Bpl` of the
-concealment in use, `None` for G.722 and Opus, which G.113 does not tabulate — RFC
-3611 §4.7.5's own answer for a metric this stack cannot honestly compute
-is the sentinel, not a guess, and `emodel::evaluate` returns exactly that
-when handed `None`.
+Appendix I for G.711, without concealment (`Bpl` 4.3) and with it (`Bpl`
+25.1), and Appendix IV, Table IV.4, for G.722 at 64 kbit/s (`Ie,wb` 5,
+`Bpl,wb` 5.1, the simpler of the two concealments it lists). G.722 is rated
+by the wideband E-model of G.107.1: `R` on its extended scale, up to 129,
+with `Idd` scaled by 1.29 and no weight for bursty loss, which Table IV.4
+does not cover; the R field and both scores carry Annex A's `R / 1.29`, so
+a clean G.722 call reports R 96 and MOS 4.5 where a clean G.711 call reports
+R 93 and MOS 4.4. The facade (`Codec::quality_model` in `sipral`) maps this
+crate's own codec catalogue onto it, PCMU and PCMA to the concealed entry,
+since the stack conceals every lost frame and G.107 Table 3, Note 5, asks
+for the `Bpl` of the concealment in use, and `None` for Opus and G.729,
+which G.113 does not rate as this stack plays them — RFC 3611 §4.7.5's own
+answer for a metric this stack cannot honestly compute is the sentinel, not
+a guess, and `emodel::evaluate` returns exactly that when handed `None`.
 
 **Where it surfaces.** `RtpSession::voip_metrics` assembles the whole
 block — independent of whether XR reporting was negotiated, since the

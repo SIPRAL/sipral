@@ -31,6 +31,13 @@
 //! this stack's provisional examples (cellular mobility, satellite) apply
 //! to a wired or Wi-Fi softphone call, and inventing a value here would be
 //! exactly the guess G.107 warns against.
+//!
+//! A wideband codec is rated by the wideband E-model of ITU-T G.107.1 (06/2019) instead, on its
+//! extended scale: `Ro,WB = 129` (equation 7-2), `Is,WB = 0` and `A = 0` (7-3, 7-16), echo again
+//! left out, `Idd` scaled by 1.29 (7-13), and `Ie,eff,WB` from equation 7-15, which has no
+//! `BurstR`: G.113 Appendix IV gives `Bpl,wb` for uniform loss only, so burstiness is not weighed.
+//! The R field and both scores are then reported through Annex A's `Rx = R / 1.29`, which maps the
+//! extended scale back onto the 0 to 100 one RFC 3611 §4.7.5 carries and gives `MOS-CQEW`.
 
 use crate::rtcp_xr::UNAVAILABLE;
 
@@ -52,10 +59,10 @@ const MIN_PERCEIVABLE_DELAY_MS: f64 = 100.0;
 /// that this stack could claim without inventing one.
 const ADVANTAGE_FACTOR: f64 = 0.0;
 
-/// The two codec-specific numbers G.113 Appendix I tabulates: the
-/// equipment impairment factor at zero packet loss, and the packet-loss
-/// robustness factor equation 7-29 uses to turn a loss rate into
-/// `Ie,eff`.
+/// The two codec-specific numbers G.113 tabulates: the equipment
+/// impairment factor at zero packet loss, and the packet-loss robustness
+/// factor equation 7-29 (G.107) or 7-15 (G.107.1) uses to turn a loss rate
+/// into `Ie,eff`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct CodecQualityModel {
@@ -63,9 +70,13 @@ pub struct CodecQualityModel {
     pub ie: f64,
     /// `Bpl`: robustness to packet loss; larger is more robust.
     pub bpl: f64,
+    /// Whether `ie` and `bpl` are G.113 Appendix IV's wideband `Ie,wb` and
+    /// `Bpl,wb`, rated by the G.107.1 wideband E-model.
+    pub wideband: bool,
 }
 
-/// A codec family with a G.113 Appendix I (Table I.4) `Ie`/`Bpl` entry.
+/// A codec family with a G.113 `Ie`/`Bpl` entry: Appendix I (Table I.4)
+/// for narrowband, Appendix IV (Table IV.4) for wideband.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodecFamily {
     /// G.711, mu-law or A-law: one quantiser design, and G.113 Table I.4
@@ -76,6 +87,9 @@ pub enum CodecFamily {
     /// Bpl must match the codec, packet size and packet loss concealment
     /// (PLC) assumed".
     G711Concealed,
+    /// G.722 at 64 kbit/s with a waveform-extension concealment of the
+    /// decoded audio, heard diotically (headset or speaker).
+    G722Concealed,
 }
 
 /// G.113 Table I.4's entry for one codec family, without packet loss: `Ie`
@@ -88,13 +102,39 @@ pub const fn codec_quality_model(family: CodecFamily) -> CodecQualityModel {
         // Ie = 0, Bpl = 4.3 -- the same Bpl G.107 Table 3 lists as its own
         // default, since an unconcealed G.711 stream is the model's own
         // reference case.
-        CodecFamily::G711 => CodecQualityModel { ie: 0.0, bpl: 4.3 },
+        CodecFamily::G711 => CodecQualityModel {
+            ie: 0.0,
+            bpl: 4.3,
+            wideband: false,
+        },
         // G.113 Appendix I, G.711 with the packet loss concealment of G.711
         // Appendix I: no impairment of its own, and Bpl = 25.1 under random
         // loss
-        CodecFamily::G711Concealed => CodecQualityModel { ie: 0.0, bpl: 25.1 },
+        CodecFamily::G711Concealed => CodecQualityModel {
+            ie: 0.0,
+            bpl: 25.1,
+            wideband: false,
+        },
+        // G.113 (09/2024) Table IV.4, the only wideband table with a Bpl,wb,
+        // so the diotic one: G.722 at 64 kbit/s, Ie,wb = 5, and Bpl,wb = 5.1
+        // for the low-complexity concealment of G.722 Appendix IV rather than
+        // 7.1 for Appendix III's. Ours extends the decoded waveform without
+        // updating the sub-band state, nearer the simpler of the two.
+        CodecFamily::G722Concealed => CodecQualityModel {
+            ie: 5.0,
+            bpl: 5.1,
+            wideband: true,
+        },
     }
 }
+
+/// `Ro,WB`, G.107.1 equation 7-2: the top of the extended scale.
+const R_WIDEBAND: f64 = 129.0;
+
+/// G.107.1's factor between the extended and the narrowband scales: `Idd`
+/// is scaled up by it (equation 7-13) and `R` down by it for a score
+/// (Annex A, equation A-1).
+const WIDEBAND_SCALE: f64 = 1.29;
 
 /// How bursty measured packet loss is, relative to independent loss at the
 /// same rate (G.107 equation 7-29's `BurstR`, §7.5).
@@ -246,14 +286,27 @@ pub fn evaluate(inputs: EModelInputs) -> EModelReport {
     let Some(codec) = inputs.codec else {
         return EModelReport::unavailable();
     };
-    let id = delay_impairment(f64::from(inputs.one_way_delay_ms));
     let ppl = inputs.packet_loss_percent.clamp(0.0, 100.0);
-    let ie_eff = effective_equipment_impairment(codec, ppl, inputs.burst_ratio.0);
-
-    let r_conversational = (R_BASELINE - id - ie_eff + ADVANTAGE_FACTOR).clamp(0.0, 100.0);
-    // MOS-LQ "is defined as not including the effects of delay" (§4.7.5),
-    // so it is rated from the same connection with `Id` left out.
-    let r_listening = (R_BASELINE - ie_eff + ADVANTAGE_FACTOR).clamp(0.0, 100.0);
+    let (r_conversational, r_listening) = if codec.wideband {
+        // G.107.1 equations 7-1, 7-13 and 7-15 (uniform loss, so BurstR 1),
+        // then Annex A's Rx = R / 1.29 onto the 0 to 100 scale
+        let id = WIDEBAND_SCALE * delay_impairment(f64::from(inputs.one_way_delay_ms));
+        let ie_eff = effective_equipment_impairment(codec, ppl, 1.0);
+        let rx = |r: f64| r.clamp(0.0, R_WIDEBAND) / WIDEBAND_SCALE;
+        (
+            rx(R_WIDEBAND - id - ie_eff + ADVANTAGE_FACTOR),
+            rx(R_WIDEBAND - ie_eff + ADVANTAGE_FACTOR),
+        )
+    } else {
+        let id = delay_impairment(f64::from(inputs.one_way_delay_ms));
+        let ie_eff = effective_equipment_impairment(codec, ppl, inputs.burst_ratio.0);
+        // MOS-LQ "is defined as not including the effects of delay" (§4.7.5),
+        // so it is rated from the same connection with `Id` left out.
+        (
+            (R_BASELINE - id - ie_eff + ADVANTAGE_FACTOR).clamp(0.0, 100.0),
+            (R_BASELINE - ie_eff + ADVANTAGE_FACTOR).clamp(0.0, 100.0),
+        )
+    };
 
     EModelReport {
         r_factor: quantize_r(r_conversational),
@@ -426,6 +479,68 @@ mod tests {
             codec: Some(model),
         });
         assert_eq!(two.r_factor, 23);
+    }
+
+    fn g722(
+        one_way_delay_ms: u32,
+        packet_loss_percent: f64,
+        burst: BurstRatio,
+    ) -> super::EModelReport {
+        evaluate(EModelInputs {
+            one_way_delay_ms,
+            packet_loss_percent,
+            burst_ratio: burst,
+            codec: Some(codec_quality_model(CodecFamily::G722Concealed)),
+        })
+    }
+
+    #[test]
+    fn g722_is_rated_on_the_wideband_scale_and_reported_through_annex_a() {
+        // G.107.1: R = 129 - 5 = 124, Rx = 124 / 1.29 = 96.12, and A-2 at
+        // that Rx gives 4.458
+        let clean = g722(0, 0.0, BurstRatio::RANDOM);
+        assert_eq!(clean.r_factor, 96);
+        assert_eq!(clean.mos_cq, 45);
+        assert_eq!(clean.mos_lq, 45);
+        assert_eq!(clean.ext_r_factor, UNAVAILABLE);
+        let g711 = evaluate(EModelInputs {
+            one_way_delay_ms: 0,
+            packet_loss_percent: 0.0,
+            burst_ratio: BurstRatio::RANDOM,
+            codec: Some(codec_quality_model(CodecFamily::G711Concealed)),
+        });
+        assert!(clean.r_factor > g711.r_factor, "wideband rates above G.711");
+    }
+
+    #[test]
+    fn g722_loss_follows_equation_7_15_and_ignores_burstiness() {
+        // Ie,eff = 5 + 90 * 2 / (2 + 5.1) = 30.35, R = 98.65, Rx = 76.47
+        let lossy = g722(0, 2.0, BurstRatio::RANDOM);
+        assert_eq!(lossy.r_factor, 76);
+        assert_eq!(
+            g722(0, 2.0, BurstRatio::new(3.0)),
+            lossy,
+            "7-15 has no BurstR, and G.113 has Bpl,wb for uniform loss only"
+        );
+    }
+
+    #[test]
+    fn g722_delay_is_the_narrowband_idd_scaled_by_1_29() {
+        // Idd(400 ms) = 24.07, times 1.29 = 31.05: R = 92.95, Rx = 72.05
+        let late = g722(400, 0.0, BurstRatio::RANDOM);
+        let idd = 1.29 * delay_impairment(400.0);
+        assert!((idd - 31.05).abs() < 0.01, "{idd}");
+        assert_eq!(late.r_factor, 72);
+        assert_eq!(late.mos_lq, 45, "listening quality leaves delay out");
+        assert!(late.mos_cq < late.mos_lq);
+    }
+
+    #[test]
+    fn codec_quality_model_matches_g113_table_iv_4_for_g722() {
+        let model = codec_quality_model(CodecFamily::G722Concealed);
+        assert!((model.ie - 5.0).abs() < f64::EPSILON);
+        assert!((model.bpl - 5.1).abs() < f64::EPSILON);
+        assert!(model.wideband);
     }
 
     #[test]

@@ -195,21 +195,24 @@ impl Codec {
     /// The ITU-T G.113 Appendix I `Ie`/`Bpl` pair for the RFC 3611 §4.7.5 R factor and MOS, or
     /// `None` if Table I.4 does not rate this codec.
     ///
-    /// G.722 and Opus get `None`: G.722 has its own entry (not in our copy of the text), and Opus
-    /// postdates the list. RFC 3611 §4.7.5 wants the sentinel rather than a guess; see
+    /// G.722 is rated by the wideband E-model (G.107.1) from G.113 Appendix IV, Table IV.4. Opus
+    /// gets `None`, having no entry: RFC 3611 §4.7.5 wants the sentinel rather than a guess; see
     /// `sipral_rtp::RtpSession::voip_metrics`. G.729 gets `None` too: Table I.4 rates it only with
     /// Annex B, which depends on the call, and Table I.1 gives no `Bpl` for Annex A alone.
     ///
-    /// G.711 is rated with concealment, since this stack conceals every lost G.711 frame
-    /// (`sipral_media::plc`); G.107 Table 3, Note 5: "the Bpl must match the codec, packet size and
-    /// packet loss concealment (PLC) assumed".
+    /// G.711 and G.722 are rated with concealment, since this stack conceals every lost frame of
+    /// both (`sipral_media::plc`); G.107 Table 3, Note 5: "the Bpl must match the codec, packet
+    /// size and packet loss concealment (PLC) assumed".
     #[must_use]
     pub const fn quality_model(self) -> Option<sipral_rtp::CodecQualityModel> {
         match self {
             Self::Pcmu | Self::Pcma => Some(sipral_rtp::codec_quality_model(
                 sipral_rtp::CodecFamily::G711Concealed,
             )),
-            Self::G722 | Self::G729 | Self::L16Narrowband | Self::L16Wideband => None,
+            Self::G722 => Some(sipral_rtp::codec_quality_model(
+                sipral_rtp::CodecFamily::G722Concealed,
+            )),
+            Self::G729 | Self::L16Narrowband | Self::L16Wideband => None,
             #[cfg(feature = "opus")]
             Self::Opus => None,
         }
@@ -926,6 +929,15 @@ pub(crate) mod tests {
             });
             assert_eq!(report.r_factor, 81, "{codec:?}");
         }
+    }
+
+    /// G.722 is rated too, on the wideband scale and reported through G.107.1 Annex A; Opus and
+    /// G.729 still send the sentinel.
+    #[test]
+    fn g722_is_rated_by_the_wideband_e_model() {
+        let model = Codec::G722.quality_model().expect("G.113 rates G.722");
+        assert!(model.wideband, "{model:?}");
+        assert!(Codec::G729.quality_model().is_none());
     }
 
     /// A trap the interop harness fell into once.

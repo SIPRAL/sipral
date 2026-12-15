@@ -13,6 +13,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Added
 
+- **MOS and R factor for G.722 calls.** A G.722 call's RTCP-XR VoIP Metrics, RFC 6035 report and `StreamStatistics::voip_metrics` now carry an R factor and both scores instead of "unavailable": rated by the wideband E-model of ITU-T G.107.1 with G.113's wideband values for G.722 (`CodecFamily::G722Concealed`, `CodecQualityModel::wideband`) and reported through its Annex A on the usual 0 to 100 scale.
+
 - **Voice agents call functions, and act on the call.** `sipral-agents` gains `Tool` and `tools=` on `AgentCall`, `serve` and `dial`: the functions are declared to OpenAI Realtime, Gemini Live and Deepgram, matched by name to ElevenLabs' and Vapi's client tools, run while the conversation goes on, and answered in each service's own exchange, an error or a timeout as text the model can read. `call_tools` adds `end_call` (the call ends once the agent has said goodbye), `send_dtmf` and `transfer_call`, which reaches only the named destinations of `transfer_to`; `bridge.toml` takes them as `tools` and `[agents.NAME.transfer_to]`.
 
 - **The voice-agent bridge, run for real.** Per-call `Limits` (`max_seconds`, `max_tool_calls`) and `[sip] max_calls`; a `fallback` person the caller is REFERred to when the agent fails, and `AgentCall.hand_over` on demand; a `CallRecord` of each call appended to `[records] file` and POSTed to a signed, retried `[webhook]`; recording to a file per call from `[agents.NAME.recording]`; an HTTP port with `/healthz`, Prometheus `/metrics`, `/calls`, and a supervisor named in `[supervisors]` listening in or taking a call over; and a clean stop on SIGTERM that drains calls and unregisters.
