@@ -45,7 +45,14 @@ the Node.js and .NET MAUI packages, SIP over a WebSocket the stack opens,
 the Rust API promised between releases and published on crates.io, a week of
 calls with no error, and the fixes `CHANGELOG.md` lists.
 
-**1.3.2 is released** (16 November 2026), at ABI 1.13 unchanged: on iOS, an
+**1.4.0 is released** (December 2026), at ABI 1.17, which only adds to 1.13:
+a push that wakes a phone with several accounts, voice agents that call the
+application's functions and run in production, Sipral Phone, calls that keep
+their audio through a NAT that forgets or moves them, a TURN credential
+replaced in place, a call's own caller and privacy, MOS for G.722, and the
+fixes `CHANGELOG.md` lists.
+
+**1.3.2 was released** (16 November 2026), at ABI 1.13 unchanged: on iOS, an
 application that replaces its stack no longer crashes on its next move to the
 background.
 
@@ -137,14 +144,29 @@ November 2026, released.
 - A C++ API over the C ABI: accounts, calls and events as classes, their lifetimes handled for the caller *(done)*
 - A hook that reads and rewrites any SIP message just before it is sent and just after it arrives, from Rust, C and every binding *(done)*
 
-### 1.4 — Real phones in every situation, and several accounts on one phone
+### 1.4 — Several accounts on one phone, voice agents that act, and a free phone
 
-December 2026, planned.
+December 2026, released.
+
+- A push that wakes a phone with several accounts: one screen, the call shown under the account it came to, on iOS and Android *(done)*
+- Voice agents that call the application’s functions, end the call, press keys and transfer to named destinations, on all five realtime services *(done)*
+- Voice agents run for real: limits per call, a person when the agent fails, a signed record of each call, metrics, supervision and a clean stop *(done)*
+- Each agent turn timed where the caller is, and each call’s verdict in words *(done)*
+- Sipral Phone, a free SIP phone for iPhone and Android built on the library *(done)*
+- A call that keeps its audio when a NAT forgets its mappings or moves it to another port *(done)*
+- A TURN credential that expires, replaced without recreating the stack *(done)*
+- A call that shows another number of its line, or withholds or shows the number, by itself *(done)*
+- MOS and R factor for G.722 calls, by the wideband E-model *(done)*
+- Calls with Firefox and WebKit proven in the lab, beside Chrome *(done)*
+- Test builds accepted through TestFlight and Google Play internal testing *(done)*
+
+### 1.5 — Real phones in every situation
+
+Early 2027, planned.
 
 - iOS and Android proven on real phones: the system call screen, a cellular call interrupting, earpiece, speaker, wired and Bluetooth headsets, the car
 - Wi-Fi to mobile data on a phone, the time until audio returns measured and published
-- A push that wakes a phone with several accounts: every account ready for the call, or only the one the push names, and the call shown under the account it came to, on iOS and Android
-- Test builds accepted through TestFlight and Google Play internal testing *(done)*
+- Several accounts on one phone, woken by one push, proven on real phones
 
 ### 2.0 — Beyond audio
 
@@ -598,8 +620,9 @@ after it. What is left is platform work, and platform work needs the platform.
   without one, on the account plus the caller's user and host, or on the
   account alone for a push that names no caller (ABI 1.7,
   `sipral_account_announce_any`); the reasoning is in `docs/15-mobile.md`.
-  An announcement is made on one account; a push that wakes a phone with
-  several is planned for 1.4.
+  A push to a token several accounts share is announced on the stack
+  (ABI 1.14, `sipral_stack_announce`): one screen, on whichever account the
+  call comes to.
 - **C3** — registration that can be frozen and thawed, time-to-ready measured
   by the stack, and RFC 8599 push parameters. *Built.*
 - **C5** — an idle cost that is explicit, measurable, and reducible to nothing.
@@ -645,8 +668,8 @@ after it. What is left is platform work, and platform work needs the platform.
   mobile data and airplane mode, and carried its registration across a
   killed process woken by a push. Push delivery has since run on a phone
   through the lab's push gateway (`docs/15-mobile.md`, "Device day"); real
-  audio routes and a night in Doze are for 1.4, and `docs/15-mobile.md` lists
-  the steps.
+  audio routes and a night in Doze are planned for 1.5, and
+  `docs/15-mobile.md` lists the steps.
 - **ICE in the full role** (RFC 8445) with TURN, on top of the STUN, TURN and
   ICE-lite in `sipral-nat`: gathering, pairing, checks, nomination, role
   conflicts, restarts, consent freshness (RFC 7675). *The agent is written*,
@@ -667,10 +690,10 @@ after it. What is left is platform work, and platform work needs the platform.
 **Exit:** applications accepted in both stores, incoming calls waking the app
 reliably from the background, and Bluetooth hands-free transitions surviving a
 call. The sample applications are in both stores' test tracks (TestFlight
-and Google Play internal testing, 16 November 2026); the rest is planned for
-1.4, December 2026: the simulator and the emulator have carried everything
-they can (`15-mobile.md`), and what is left needs phones in every
-situation.
+and Google Play internal testing, 16 November 2026), and Sipral Phone, a
+free phone built on the library, came with 1.4. Phones in every situation
+are planned for 1.5, early 2027: the simulator and the emulator have carried
+everything they can (`15-mobile.md`).
 
 ## Phase 5 — headless and SDK
 

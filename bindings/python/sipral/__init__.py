@@ -57,7 +57,7 @@ from .signalling import InviteLimit, TlsClientCertificate, TlsTrust
 from .stack import TRACE, Stack, features
 from .subscription import ConferencePicture, Participant, Subscription
 
-__version__ = "1.3.2"
+__version__ = "1.4.0"
 
 __all__ = [
     "Account",

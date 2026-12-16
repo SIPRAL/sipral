@@ -11,6 +11,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-17
+
 ### Added
 
 - **MOS and R factor for G.722 calls.** A G.722 call's RTCP-XR VoIP Metrics, RFC 6035 report and `StreamStatistics::voip_metrics` now carry an R factor and both scores instead of "unavailable": rated by the wideband E-model of ITU-T G.107.1 with G.113's wideband values for G.722 (`CodecFamily::G722Concealed`, `CodecQualityModel::wideband`) and reported through its Annex A on the usual 0 to 100 scale.

@@ -2257,7 +2257,7 @@ poll loop spinning on a socket iOS had taken back from the suspended
 application, a whole core for half an hour; the loop now replaces such a
 socket, and the figure above is from after that fix. Wired and Bluetooth
 headsets, the car, a cellular call over ours and Wi-Fi to mobile data
-remain for 1.4 (`10-roadmap.md`).
+are planned for 1.5 (`10-roadmap.md`).
 
 ## A client certificate whose key never leaves the phone
 
@@ -2438,10 +2438,10 @@ the repository, is below.
 |---|---|---|
 | Swift package, default (no Opus) | this repository, root `Package.swift`, over `CSipral.xcframework.zip` among the release's assets | 1.2.0 on, by tag |
 | `CSipral-opus.xcframework.zip` | an asset of the releases v1.2.1, v1.2.3, and v1.3.0 on, where the root `Package.swift`'s trait `Opus` names it | - |
-| `org.sipral:sipral`, `org.sipral:sipral-opus` (AAR) | Maven Central | 1.1.0, 1.2.0, 1.3.0, 1.3.1, 1.3.2 |
-| `org.sipral:sipral-jvm`, `org.sipral:sipral-jvm-opus` | Maven Central | 1.1.0, 1.2.0, 1.3.0, 1.3.1, 1.3.2 |
-| `org.sipral:sipral-telecom` (the telecom helper) | Maven Central | 1.3.0, 1.3.1, 1.3.2 |
-| `Sipral.Maui` | NuGet | 1.2.0, 1.3.0, 1.3.1, 1.3.2 |
+| `org.sipral:sipral`, `org.sipral:sipral-opus` (AAR) | Maven Central | 1.1.0, 1.2.0, 1.3.0, 1.3.1, 1.3.2, 1.4.0 |
+| `org.sipral:sipral-jvm`, `org.sipral:sipral-jvm-opus` | Maven Central | 1.1.0, 1.2.0, 1.3.0, 1.3.1, 1.3.2, 1.4.0 |
+| `org.sipral:sipral-telecom` (the telecom helper) | Maven Central | 1.3.0, 1.3.1, 1.3.2, 1.4.0 |
+| `Sipral.Maui` | NuGet | 1.2.0, 1.3.0, 1.3.1, 1.3.2, 1.4.0 |
 
 Opus stays out of the default artefacts on purpose (`docs/05-media.md`,
 THIRD-PARTY-NOTICES.md); an application that wants it names the variant.
@@ -2459,7 +2459,7 @@ THIRD-PARTY-NOTICES.md); an application that wants it names the variant.
 library is linked; it needs Swift 6.1 (Xcode 16.3) or later:
 
 ```swift
-.package(url: "https://github.com/SIPRAL/sipral", exact: "1.3.2", traits: ["Opus"]),
+.package(url: "https://github.com/SIPRAL/sipral", exact: "1.4.0", traits: ["Opus"]),
 // target: .product(name: "Sipral", package: "sipral")
 ```
 
@@ -2489,7 +2489,7 @@ targets: [
 
 ```kotlin
 dependencies {
-    implementation("org.sipral:sipral:1.3.2")        // or org.sipral:sipral-opus:1.3.2
+    implementation("org.sipral:sipral:1.4.0")        // or org.sipral:sipral-opus:1.4.0
 }
 ```
 
@@ -2503,10 +2503,10 @@ whose POM names `org.sipral:sipral`, `kotlinx-coroutines-android` and
 default one out:
 
 ```kotlin
-implementation("org.sipral:sipral-telecom:1.3.2")
+implementation("org.sipral:sipral-telecom:1.4.0")
 // with Opus instead:
-implementation("org.sipral:sipral-opus:1.3.2")
-implementation("org.sipral:sipral-telecom:1.3.2") { exclude(group = "org.sipral", module = "sipral") }
+implementation("org.sipral:sipral-opus:1.4.0")
+implementation("org.sipral:sipral-telecom:1.4.0") { exclude(group = "org.sipral", module = "sipral") }
 ```
 
 Its classes are compiled as Kotlin 2.2, like `sipral.aar`'s, so an
