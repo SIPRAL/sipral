@@ -38,6 +38,9 @@ __all__ = ["ControlServer", "Controlled"]
 _log = logging.getLogger("sipral_agents.control")
 
 _MOST_BODY = 64 * 1024
+# far past what a monitoring agent or curl sends
+_MOST_HEADERS = 100
+_MOST_HEADER_BYTES = 16 * 1024
 _REASONS = {
     200: "OK",
     202: "Accepted",
@@ -47,6 +50,7 @@ _REASONS = {
     405: "Method Not Allowed",
     409: "Conflict",
     413: "Content Too Large",
+    431: "Request Header Fields Too Large",
     503: "Service Unavailable",
 }
 
@@ -108,10 +112,18 @@ class ControlServer:
             raise ValueError("no request line")
         method, target, _version = request
         headers: dict[str, str] = {}
+        # read before the token is checked, so bounded: a client with no
+        # token is not to fill the bridge's memory, and every call with it
+        lines = 0
+        held = 0
         while True:
             line = (await reader.readline()).decode("latin-1")
             if line in ("\r\n", "\n", ""):
                 break
+            lines += 1
+            held += len(line)
+            if lines > _MOST_HEADERS or held > _MOST_HEADER_BYTES:
+                return _json(431, {"error": "the headers are too large"})
             name, _, value = line.partition(":")
             headers[name.strip().lower()] = value.strip()
         length = int(headers.get("content-length", "0"))

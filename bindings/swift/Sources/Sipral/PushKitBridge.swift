@@ -88,6 +88,9 @@ protocol PushAnnouncing: Sendable {
         caller: String?, callId: String?, target: String?
     ) throws -> (announcement: SipralHandle?, call: SipralHandle?)
     func refreshBinding() throws
+    /// The refresh after an announcement: the binding of an account, where
+    /// the announcement left it as it was.
+    func refreshAfterAnnouncing() throws
 }
 
 extension PushAnnouncing {
@@ -95,6 +98,10 @@ extension PushAnnouncing {
         caller: String?, callId: String?, target: String?
     ) throws -> (announcement: SipralHandle?, call: SipralHandle?) {
         try announce(caller: caller, callId: callId)
+    }
+
+    func refreshAfterAnnouncing() throws {
+        try refreshBinding()
     }
 }
 
@@ -108,6 +115,12 @@ extension SipralStack: PushAnnouncing {
     func refreshBinding() throws {
         refreshBindings()
     }
+
+    /// Nothing: `sipral_stack_announce` has refreshed the accounts the call
+    /// is expected on, and only those. Refreshing every account would
+    /// register one the push did not name, even one the application had
+    /// unregistered.
+    func refreshAfterAnnouncing() throws {}
 }
 
 /// What became of one push handed to `PushKitBridge.receive(_:mustReport:account:)`.
@@ -309,7 +322,7 @@ public final class PushKitBridge: @unchecked Sendable {
             callKit.takeDown(uuid: uuid, reason: .failed)
             throw error
         }
-        try? account.refreshBinding()
+        try? account.refreshAfterAnnouncing()
 
         if recorded.shownAlready {
             callKit.takeDown(uuid: uuid, reason: .failed)

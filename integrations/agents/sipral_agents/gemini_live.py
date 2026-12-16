@@ -158,7 +158,7 @@ class GeminiLive(Provider):
         if cancelled:
             signals.append(ToolCancelled(tuple(cancelled)))
         if "goAway" in body:
-            signals.append(GoAway())
+            signals.append(GoAway(_seconds((body.get("goAway") or {}).get("timeLeft"))))
         if "error" in body:
             signals.append(ProviderError(str(body["error"])))
         return signals
@@ -187,3 +187,14 @@ class GeminiLive(Provider):
                 }
             )
         ]
+
+
+def _seconds(duration: object) -> float | None:
+    """A protobuf JSON duration, ``"5s"`` or ``"1.5s"``, in seconds; None
+    for anything else."""
+    if not isinstance(duration, str) or not duration.endswith("s"):
+        return None
+    try:
+        return float(duration[:-1])
+    except ValueError:
+        return None

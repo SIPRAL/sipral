@@ -313,6 +313,15 @@ unsafe fn ring_media_address(config: &SipralCallConfig) -> Result<SocketAddr, Fa
     if config.headers_len != 0 {
         return Err(refused("headers"));
     }
+    if config.caller_len != 0 {
+        return Err(refused("caller"));
+    }
+    if config.privacy != 0 {
+        return Err(refused("privacy"));
+    }
+    if config.follow_redirects != 0 {
+        return Err(refused("follow_redirects"));
+    }
     unsafe {
         address(
             config.media_address,
@@ -1679,8 +1688,9 @@ entry! {
     /// Take a transfer that was asked for, place the call it names as [`sipral_call_place`]
     /// does, and write its handle to `out_placed`.
     ///
-    /// `config.target` set is `SIPRAL_STATUS_INVALID_ARGUMENT`: the REFER names the target.
-    /// Every other member means what it means on `sipral_call_place`. `Replaces` or
+    /// `config.target` set is `SIPRAL_STATUS_INVALID_ARGUMENT`: the REFER names the target. So
+    /// is `focus`. Every other member means what it means on `sipral_call_place`, `caller`,
+    /// `privacy` and `follow_redirects` included. `Replaces` or
     /// `Referred-By` among `headers` is `SIPRAL_STATUS_INVALID_ARGUMENT` with the transfer still
     /// waiting: the INVITE takes both from the REFER. Neither `sdp` nor `media_address` is
     /// `SIPRAL_STATUS_INVALID_ARGUMENT`, as on `sipral_call_place`.
@@ -1728,6 +1738,28 @@ entry! {
                  named, and a focus says so on a call it places itself",
             ));
         }
+        // who the placed call says it is from, its privacy and its redirects, as on
+        // `sipral_call_place`: dropped, an anonymous call would go out identified
+        let caller = match unsafe { crate::text::text(config.caller, config.caller_len, "caller") }? {
+            Some(caller) => Some(Uri::parse_str(caller).map_err(|error| {
+                fail(
+                    SipralStatus::InvalidArgument,
+                    format!("caller is {caller:?}, which is not a URI: {error}"),
+                )
+            })?),
+            None => None,
+        };
+        let privacy = call_privacy(config.privacy)?;
+        let follow_redirects = match config.follow_redirects {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(fail(
+                    SipralStatus::InvalidArgument,
+                    format!("follow_redirects is {other}, and it is 0 or 1"),
+                ));
+            }
+        };
         let handle = with_stack_at(stack, now_ms, |state, now| {
             let id = state.calls.get(call).map_err(handle_failed)?;
             // a referral answered is spent and its handle retired below; one refused before
@@ -1769,6 +1801,9 @@ entry! {
                 outgoing_extras.destination = destination;
                 outgoing_extras.forks = forks;
                 outgoing_extras.headers = &headers;
+                outgoing_extras.caller = caller.as_ref();
+                outgoing_extras.privacy = privacy;
+                outgoing_extras.follow_redirects = follow_redirects;
                 outgoing_extras
             };
             let placed = if let (Some(local), Some((catalog, outside))) = (media, outside) {
@@ -3141,6 +3176,41 @@ Contact: <sip:bob@203.0.113.5:5060>\r\n\
         assert_eq!(placed, SIPRAL_HANDLE_NONE);
         assert!(last_error_text().contains("target"));
         assert!(invite.is_empty(), "an INVITE went out despite the refusal");
+        assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+    }
+
+    /// A transferred call takes its own privacy, as a placed one does: withheld, its INVITE
+    /// goes out anonymous with `Privacy: id`, never identified.
+    #[test]
+    fn a_transfer_accepted_with_privacy_places_an_anonymous_invite() {
+        let mut observed = Observed::default();
+        let (handle, _) = line(&mut observed);
+        let call = ready_for_a_transfer(&mut observed, handle);
+
+        let mut withheld = transfer_config();
+        withheld.privacy = crate::identity::SIPRAL_PRIVACY_ID;
+        let (status, placed, invite) = accept_transfer(handle, call, &withheld);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        assert_ne!(placed, SIPRAL_HANDLE_NONE);
+        assert_eq!(field(&invite, HeaderName::Extension("Privacy")), b"id");
+        let from = String::from_utf8_lossy(&field(&invite, HeaderName::From)).into_owned();
+        assert!(from.contains("anonymous.invalid"), "{from}");
+        assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+    }
+
+    /// And the URI its `From` names, as a placed one does.
+    #[test]
+    fn a_transfer_accepted_with_a_caller_names_it_in_from() {
+        let mut observed = Observed::default();
+        let (handle, _) = line(&mut observed);
+        let call = ready_for_a_transfer(&mut observed, handle);
+
+        let mut shown = transfer_config();
+        (shown.caller, shown.caller_len) = as_text("sip:+40215550100@example.com");
+        let (status, _, invite) = accept_transfer(handle, call, &shown);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let from = String::from_utf8_lossy(&field(&invite, HeaderName::From)).into_owned();
+        assert!(from.contains("sip:+40215550100@example.com"), "{from}");
         assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
     }
 
@@ -6491,6 +6561,19 @@ Alert-Info: <urn:alert:source:external>\r\n";
         let mut with_forks = ring_media_config();
         with_forks.keep_all_forks = 1;
         assert_ring_media_refuses(handle, call, &with_forks, "keep_all_forks");
+
+        // who a placed call says it is from has no meaning on a call that came in
+        let mut with_caller = ring_media_config();
+        (with_caller.caller, with_caller.caller_len) = as_text("sip:+40215550100@example.com");
+        assert_ring_media_refuses(handle, call, &with_caller, "caller");
+
+        let mut with_privacy = ring_media_config();
+        with_privacy.privacy = crate::identity::SIPRAL_PRIVACY_ID;
+        assert_ring_media_refuses(handle, call, &with_privacy, "privacy");
+
+        let mut with_redirects = ring_media_config();
+        with_redirects.follow_redirects = 1;
+        assert_ring_media_refuses(handle, call, &with_redirects, "follow_redirects");
 
         assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
     }

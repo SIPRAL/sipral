@@ -663,7 +663,10 @@ final class PushKitBridgeTests: XCTestCase {
     func testAPushToAStackTakesTheCallOnWhicheverAccountItComesTo() async throws {
         let stack = try SipralStack(audio: .application)
         defer { stack.close() }
-        _ = try stack.addAccount(aor: "sip:101@pbx-a.invalid", registrarAddress: "127.0.0.1:5060")
+        // the account the push does not name, at a registrar of its own that counts what it hears
+        let unnamed = try DatagramRegistrar()
+        defer { unnamed.stop() }
+        _ = try stack.addAccount(aor: "sip:101@pbx-a.invalid", registrarAddress: unnamed.address)
         let second = try stack.addAccount(aor: "sip:205@pbx-b.invalid", registrarAddress: "127.0.0.1:5060")
 
         let provider = RecordingProvider()
@@ -676,6 +679,9 @@ final class PushKitBridgeTests: XCTestCase {
         }
         let announcement = try XCTUnwrap(pending.announcement)
         XCTAssertNil(pending.account, "no call has come yet")
+        // the stack refreshed the account the push named, and only that one
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertTrue(unnamed.registers.isEmpty, "an account the push did not name was registered")
 
         let announced = SipralEvent(
             kindRaw: SipralEventKind.callAnnounced.rawValue, kind: .callAnnounced, kindName: "call announced",

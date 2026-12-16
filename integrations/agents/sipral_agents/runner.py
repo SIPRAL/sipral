@@ -421,7 +421,12 @@ def _agent(name: str, table: Any, environ: dict[str, str]) -> AgentSettings:
             raise ValueError("barge_in_guard_ms and dtmf_gap are 0 or more")
         if agent.fallback is not None and not str(agent.fallback).startswith(("sip:", "sips:", "tel:")):
             raise ValueError("fallback is a sip:, sips: or tel: address")
-        agent.provider()
+        made = agent.provider()
+        if agent.barge_in_guard_ms and not made.announces_speech:
+            raise ValueError(
+                "barge_in_guard_ms needs a service that says when the caller starts to speak: "
+                "openai-realtime, deepgram or local"
+            )
         agent.call_tools()
     except (TypeError, ValueError) as error:
         raise ConfigError(f"{where} ({service}): {error}") from None
@@ -523,6 +528,8 @@ class Bridge:
         self.control: ControlServer | None = None
         self._calls: set[asyncio.Task] = set()
         self._chores: set[asyncio.Task] = set()
+        # call records on their way to the webhook
+        self._deliveries: set[asyncio.Task] = set()
         self._registered: dict[int, bool] = {}
         self._serving = False
         self._draining = False
@@ -640,10 +647,18 @@ class Bridge:
         if self._records is not None:
             await self._records.write(record)
         if self.settings.webhook is not None:
-            taken = await self.settings.webhook.send(record)
-            self.metrics.add(
-                "sipral_agents_webhook_deliveries_total", result="taken" if taken else "failed"
-            )
+            # on its own: a receiver that is down keeps retrying for half a
+            # minute, and the call, over, is not to hold a place under
+            # max_calls or the stop's drain for it
+            task = asyncio.create_task(self._deliver(record))
+            self._deliveries.add(task)
+            task.add_done_callback(self._deliveries.discard)
+
+    async def _deliver(self, record: CallRecord) -> None:
+        taken = await self.settings.webhook.send(record)
+        self.metrics.add(
+            "sipral_agents_webhook_deliveries_total", result="taken" if taken else "failed"
+        )
 
     def _count(self, agent: str, event: AgentEvent) -> None:
         kind, data, m = event.kind, event.data, self.metrics
@@ -879,6 +894,11 @@ class Bridge:
             for task in running:
                 task.cancel()
             await asyncio.gather(*running, return_exceptions=True)
+            # the records still on their way get the drain's time to arrive
+            if self._deliveries:
+                await asyncio.wait(list(self._deliveries), timeout=self.settings.drain_seconds)
+                for task in self._deliveries:
+                    task.cancel()
             if self.stack is not None:
                 await self._unregister()
                 self.stack.close()

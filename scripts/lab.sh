@@ -242,8 +242,9 @@
 #                               record a resolver of the application's own
 #                               gives, then the same domain with two SRV
 #                               targets, the first dead, registered and
-#                               called through the second (part of a run
-#                               that names nothing too)
+#                               called through the second, at Asterisk and
+#                               then at FreeSWITCH (part of a run that
+#                               names nothing too)
 #   scripts/lab.sh identity     only who a call says it is from and where it
 #                               was sent, through the Python layer at
 #                               Asterisk, then at FreeSWITCH
@@ -5832,6 +5833,44 @@ locate_flow() {
     return "$ok"
 }
 
+# The same failover at FreeSWITCH's lab profile (interop/freeswitch/
+# lab_profile.xml, 5090): the domain's SRV records name 5099 of the
+# FreeSWITCH host, where nothing listens, then 5090, so the REGISTER goes
+# unanswered at the first, moves to the second by itself, registers there as
+# labuser-caller (its domain is FreeSWITCH's address, as the identity flows
+# have it) and places a call to the cadenced tone of 9002 through it.
+locate_freeswitch_flow() {
+    local beside log
+    beside=$(cd "$(dirname "$HARNESS_C")" && pwd)
+    log=$(lab_run "the failover caller" $((LAB_START_APT_S + LAB_CALL_S + 40)) \
+        --network "$LAB_NETWORK" \
+        -e SIPRAL_LIBRARY=/lib-sipral -e PYTHONPATH=/python \
+        -e SIPRAL_AUTH_USER=labuser-caller -e SIPRAL_AUTH_PASSWORD=labpass \
+        -e SIPRAL_SRTP=off -e SIPRAL_REGISTER=1 \
+        -e SIPRAL_SERVER_URI=sip:lab.sipral.test \
+        -e "SIPRAL_SRV=60 10 50 5099 freeswitch;60 20 50 5090 freeswitch" \
+        -e SIPRAL_DWELL_MS="$LAB_DWELL_MS" -e SIPRAL_PATIENCE_MS=60000 \
+        -v "$beside:/lib-sipral:ro" \
+        -v "$ROOT/bindings/python:/python:ro" \
+        -v "$ROOT/interop/datagram:/datagram:ro" \
+        debian:trixie-slim sh -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get -qq update >/dev/null 2>&1
+            apt-get -qq install -y python3 python3-cffi >/dev/null 2>&1
+            address=$(getent hosts freeswitch | cut -d" " -f1)
+            SIPRAL_AOR="sip:labuser-caller@$address" SIPRAL_TARGET="sip:9002@$address" \
+                SIPRAL_SERVER="$address:5090" exec python3 -u /datagram/caller.py' 2>&1)
+    printf '%s\n' "$log" | sed 's/^/    /'
+    said() { printf '%s\n' "$log" | found -E "$1"; }
+    if said '^located [0-9.]+:5099,[0-9.]+:5090$' && said '^registration REGISTERED$' \
+        && said '^confirmed$' && said '^ended LOCAL_HANGUP '; then
+        pass "failover between two servers at FreeSWITCH: the first SRV target dead, the REGISTER moved to the second by itself, registered there and the call placed through it"
+    else
+        fail "failover between two servers named by SRV, at FreeSWITCH"
+        return 1
+    fi
+}
+
 if [ "$WANT" = all ] || [ "$WANT" = locate ]; then
     step "a server by name -- RFC 3263 from the Python layer, straight at Asterisk"
     if [ -n "$HARNESS_C" ]; then
@@ -5840,6 +5879,10 @@ if [ "$WANT" = all ] || [ "$WANT" = locate ]; then
         fail "the location flows: there is no libsipral_ffi for the Python layer to load"
     else
         printf '  note  no libsipral_ffi, so the location flows are skipped with the other C flows\n'
+    fi
+    if [ -n "$HARNESS_C" ]; then
+        step "a server by name -- failover between two SRV targets, straight at FreeSWITCH"
+        locate_freeswitch_flow || true
     fi
 fi
 

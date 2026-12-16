@@ -607,8 +607,11 @@ impl UserAgent {
                 waited: window,
             });
         }
+        // by window only, as `settle_announcements` keeps them: an ended
+        // call's IncomingCall may still be unread, and dropping its arrival
+        // here would have the next drain announce it a second time
         self.arrivals
-            .retain(|call, arrival| arrival.at + window >= now && self.calls.contains_key(call));
+            .retain(|_, arrival| arrival.at + window >= now);
     }
 
     pub(crate) fn announce_deadline(&self) -> Option<Instant> {
@@ -1300,6 +1303,8 @@ Content-Length: 0\r\n\r\n"
         deliver(&mut agent, &invite_from("sip:bob@example.com", "b1"), t1);
         deliver(&mut agent, &cancel_of("sip:bob@example.com", "b1"), t1);
         transmits(&mut agent);
+        // the C ABI's poll fires the timers before it hands the events over
+        agent.handle_timeout(t1);
         let seen = events(&mut agent);
         assert_eq!(incoming(&seen).len(), 1);
         assert_eq!(

@@ -22,7 +22,9 @@ public struct Privacy: OptionSet, Sendable, Hashable {
     /// Fail the call rather than go without the privacy asked for.
     public static let critical = Privacy(rawValue: Sipral.privacyCritical)
     /// No privacy, stated. An account asks for none with `[]`; a call placed
-    /// with `[]` or this is shown from an account that withholds its number.
+    /// with `[]` or `Privacy.none` is shown from an account that withholds
+    /// its number. Spelled out in full there: `placeCall(privacy:)` takes a
+    /// `Privacy?`, and Swift reads a bare `.none` on it as `nil`.
     public static let none = Privacy(rawValue: Sipral.privacyNone)
 }
 

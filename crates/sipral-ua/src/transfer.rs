@@ -513,6 +513,15 @@ impl UserAgent {
         if extra.require_trickle_ice {
             placed = placed.require_trickle_ice();
         }
+        if let Some(caller) = extra.caller {
+            placed = placed.caller(caller.clone());
+        }
+        if let Some(privacy) = extra.privacy {
+            placed = placed.privacy(privacy);
+        }
+        if extra.follow_redirects {
+            placed = placed.follow_redirects();
+        }
         for &(name, value) in extra.headers {
             placed = placed.header(name, value);
         }

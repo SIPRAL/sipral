@@ -68,7 +68,13 @@ fun shownNumber(uri: String): String {
 /** The `From` of an INVITE as the person reads it: the display name when
  * there is one, else the number ([shownNumber]); null when the message has
  * no `From`. */
-fun callerOfInvite(message: String): String? {
+fun callerOfInvite(message: String): String? =
+    fromOfInvite(message)?.let { (display, number) -> display ?: number }
+
+/** The `From` of an INVITE in two parts: its display name, null when it has
+ * none, and the number to call back ([shownNumber]); null when the message
+ * has no `From`. */
+fun fromOfInvite(message: String): Pair<String?, String>? {
     val head = message.substringBefore("\r\n\r\n")
     for (line in head.split("\r\n").drop(1)) {
         val colon = line.indexOf(':')
@@ -81,9 +87,9 @@ fun callerOfInvite(message: String): String? {
             val display = value.substring(0, open).trim().removeSurrounding("\"").trim()
             val close = value.indexOf('>', open)
             val uri = if (close > open) value.substring(open + 1, close) else value.substring(open + 1)
-            return display.ifEmpty { shownNumber(uri) }
+            return display.ifEmpty { null } to shownNumber(uri)
         }
-        return shownNumber(value.substringBefore(';'))
+        return null to shownNumber(value.substringBefore(';'))
     }
     return null
 }

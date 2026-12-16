@@ -2006,6 +2006,32 @@ fn a_preparation_slower_than_the_probe_wait_is_still_let_go_of() {
     );
 }
 
+/// A preparation that never ends does not hold the release behind it for ever, and so every
+/// release after it: past ten probe waits it goes ahead.
+#[test]
+fn a_preparation_that_never_ends_holds_the_release_back_only_so_long() {
+    let fake = a_desk();
+    fake.set_preparation(Some(Duration::from_secs(20)));
+    let (mut engine, _) = engine_with(Activation::Automatic, &fake);
+    engine.incoming(1);
+    std::thread::sleep(Duration::from_millis(20));
+    engine.detach(1);
+    // the engine's probe wait is 200 ms here: the release goes after about two seconds
+    let started = Instant::now();
+    while releases(&fake) < 1 {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the release waited for ever: {:?}",
+            fake.history()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the release did not wait for the preparation at all"
+    );
+}
+
 /// An engine let go of, the stack closed, leaves nothing kept behind.
 #[test]
 fn an_engine_dropped_lets_go_of_what_was_kept() {

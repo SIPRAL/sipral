@@ -258,6 +258,18 @@ unit_tested = true
 flows = ["STUN failover, the first server dead, C calling and Rust answering"]
 
 [[feature]]
+name = "A NAT that forgets or moves its mappings, registered and in a call"
+implemented = true
+unit_tested = true
+flows = ["registered behind a NAT that forgets every mapping, then called", "registered behind a NAT that moves the signalling socket, then called", "in a call behind a NAT that forgets, then moves, its mappings"]
+
+[[feature]]
+name = "A TURN credential that expires, replaced without recreating the stack"
+implemented = true
+unit_tested = true
+flows = ["a relay past its credential's expiry, the next relay on the next credential"]
+
+[[feature]]
 name = "SRTP policy per account (SDES required, DTLS-SRTP required, off)"
 implemented = true
 unit_tested = true

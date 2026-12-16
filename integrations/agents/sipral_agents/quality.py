@@ -12,7 +12,9 @@
   a door or the line's noise for the caller speaking, and cuts the agent
   off. With :class:`BargeInGuard`, a barge-in the service announces stops
   the agent only once the caller has spoken for ``min_speech_ms`` within
-  ``window_ms`` of it; otherwise the agent goes on.
+  ``window_ms`` of it; otherwise the agent goes on. Only a service that says
+  when the caller starts to speak can be guarded
+  (:attr:`Provider.announces_speech`).
 - **Verdicts.** At the end of a call, :func:`diagnose` says in words what
   went wrong, if anything: one-way audio, a silent agent, slow turns, a
   service that kept dropping, false barge-ins, failing functions, a poor

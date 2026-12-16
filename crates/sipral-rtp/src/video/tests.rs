@@ -730,6 +730,110 @@ fn a_source_that_numbers_again_from_elsewhere_is_followed() {
     assert!(assembler.missing().is_empty());
 }
 
+/// Keyframes, one packet each, at these numbers, all at `at`.
+fn keyframes_at(assembler: &mut FrameAssembler<Vp8Depacketizer>, numbers: &[u16], at: Instant) {
+    let payload = [0x10, 0x10, 1];
+    for &sequence in numbers {
+        assembler.insert(
+            VideoPacket {
+                sequence,
+                timestamp: u32::from(sequence),
+                marker: true,
+                payload: &payload,
+            },
+            at,
+        );
+    }
+}
+
+#[test]
+fn packets_one_capacity_apart_never_open_more_than_a_capacity_of_holes() {
+    let at = start();
+    let mut assembler = FrameAssembler::new(Vp8Depacketizer::new(), AssemblerConfig::default());
+    let spread: Vec<u16> = (0..600_u16).map(|step| step.wrapping_mul(512)).collect();
+    keyframes_at(&mut assembler, &spread, at);
+    assert!(
+        assembler.missing().len() <= 512,
+        "{} holes held open",
+        assembler.missing().len()
+    );
+    assert!(assembler.held() <= 512);
+}
+
+#[test]
+fn a_capacity_of_zero_written_in_the_field_holds_one() {
+    let at = start();
+    let config = AssemblerConfig {
+        capacity: 0,
+        ..AssemblerConfig::default()
+    };
+    let mut assembler = FrameAssembler::new(Vp8Depacketizer::new(), config);
+    // one keyframe in two packets, in order
+    for (sequence, payload, marker) in [
+        (10_u16, [0x10_u8, 0x10, 1], false),
+        (11, [0x00, 2, 3], true),
+    ] {
+        assembler.insert(
+            VideoPacket {
+                sequence,
+                timestamp: 3000,
+                marker,
+                payload: &payload,
+            },
+            at,
+        );
+    }
+    let frames = assembler_events(&mut assembler)
+        .into_iter()
+        .filter(|event| matches!(event, AssemblerEvent::Frame(_)))
+        .count();
+    assert_eq!(
+        frames, 1,
+        "a frame of two packets in order never came whole"
+    );
+}
+
+#[test]
+fn a_resend_that_comes_after_its_hole_was_given_up_is_dropped_not_started_again_on() {
+    let at = start();
+    let config = AssemblerConfig::default().with_capacity(4);
+    let mut assembler = FrameAssembler::new(Vp8Depacketizer::new(), config);
+    // 1 lost, then the stream runs on until the hole is given up and well past it
+    let live: Vec<u16> = std::iter::once(0).chain(2..=12).collect();
+    keyframes_at(&mut assembler, &live, at);
+    let _ = assembler_events(&mut assembler);
+    // the resend of 1, more than a capacity behind, then the stream as it goes on
+    keyframes_at(&mut assembler, &[1, 13, 14], at);
+    let events = assembler_events(&mut assembler);
+    let frames: Vec<u16> = events
+        .iter()
+        .filter_map(|event| match event {
+            AssemblerEvent::Frame(frame) => Some(frame.first_sequence),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frames, [13, 14], "the stream did not go on as it was");
+    assert!(
+        !events.contains(&AssemblerEvent::KeyframeRequest),
+        "a late resend restarted the stream"
+    );
+}
+
+#[test]
+fn a_source_that_numbers_again_from_far_behind_is_followed_from_its_second_packet() {
+    let at = start();
+    let mut assembler = FrameAssembler::new(Vp8Depacketizer::new(), AssemblerConfig::default());
+    keyframes_at(&mut assembler, &[20_000, 20_001, 5_000, 5_001, 5_002], at);
+    let frames: Vec<u16> = assembler_events(&mut assembler)
+        .into_iter()
+        .filter_map(|event| match event {
+            AssemblerEvent::Frame(frame) => Some(frame.first_sequence),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(frames, [20_000, 20_001, 5_001, 5_002]);
+}
+
 #[test]
 fn a_stream_joined_on_an_interframe_asks_for_a_keyframe_and_paces_the_asking() {
     let at = start();

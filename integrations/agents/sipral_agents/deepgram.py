@@ -54,6 +54,7 @@ class DeepgramAgent(Provider):
     """
 
     name = "deepgram"
+    announces_speech = True
 
     def __init__(
         self,

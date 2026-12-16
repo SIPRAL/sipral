@@ -318,10 +318,29 @@ impl FirSeen {
     /// Whether `entry`, from the requester `sender_ssrc`, is a new command
     /// to act on, remembering it either way. The first from a requester is
     /// new; after that, a number other than the last one is.
+    ///
+    /// At most [`FirSeen::PAIRINGS`] pairings are remembered: the requester
+    /// names itself, and one naming a new SSRC in every packet would
+    /// otherwise grow this for the whole call. Past it everything is
+    /// forgotten, which costs one repeat taken as a new command, as RFC 5104
+    /// §4.3.1.2 has a target do with a requester it does not know.
     pub fn is_new(&mut self, sender_ssrc: u32, entry: FirEntry) -> bool {
+        let pairing = (sender_ssrc, entry.ssrc);
+        if !self.last.contains_key(&pairing) && self.last.len() >= Self::PAIRINGS {
+            self.last.clear();
+        }
         self.last
-            .insert((sender_ssrc, entry.ssrc), entry.sequence)
+            .insert(pairing, entry.sequence)
             .is_none_or(|last| last != entry.sequence)
+    }
+
+    /// The most requester and target pairings remembered at once.
+    pub const PAIRINGS: usize = 64;
+
+    /// Forget a requester, gone by BYE or silent past its timeout.
+    pub fn forget(&mut self, sender_ssrc: u32) {
+        self.last
+            .retain(|&(requester, _), _| requester != sender_ssrc);
     }
 }
 
@@ -528,5 +547,29 @@ mod tests {
                 sequence: 4
             }
         ));
+    }
+
+    /// A requester naming a new SSRC in every packet does not grow the
+    /// memory of what was seen for the whole call; one forgotten is new again.
+    #[test]
+    fn what_a_target_remembers_of_its_requesters_is_bounded() {
+        let mut theirs = FirSeen::new();
+        let entry = FirEntry {
+            ssrc: 7,
+            sequence: 3,
+        };
+        for requester in 0..100_000_u32 {
+            assert!(theirs.is_new(requester, entry));
+        }
+        assert!(theirs.last.len() <= FirSeen::PAIRINGS);
+
+        let mut theirs = FirSeen::new();
+        assert!(theirs.is_new(100, entry));
+        assert!(!theirs.is_new(100, entry));
+        theirs.forget(100);
+        assert!(
+            theirs.is_new(100, entry),
+            "a forgotten requester starts afresh"
+        );
     }
 }

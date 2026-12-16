@@ -172,6 +172,27 @@ class GeminiLiveCallingFunctions(AgentCallTest):
         self.assertEqual(agent._running, {})
         self.assertFalse(any("toolResponse" in body for body in self.service.log))
 
+    async def test_a_function_under_way_answers_before_a_go_away_moves_the_session(self) -> None:
+        _call, agent = await self.dial()
+
+        async def slow(_arguments: dict, _context) -> str:
+            await asyncio.sleep(1.0)
+            return "done"
+
+        agent.tools["get_balance"] = Tool("get_balance", "slow", slow)
+        ws = self.service.current
+        await ws.send(
+            json.dumps(
+                {"toolCall": {"functionCalls": [{"id": "fc-3", "name": "get_balance", "args": {}}]}}
+            ).encode()
+        )
+        await self.event(agent, AgentEventKind.TOOL_CALL)
+        await ws.send(json.dumps({"goAway": {"timeLeft": "5s"}}).encode())
+        answer = await self.service.next(lambda b: "toolResponse" in b)
+        self.assertEqual(answer["toolResponse"]["functionResponses"][0]["id"], "fc-3")
+        connected = await self.event(agent, AgentEventKind.CONNECTED)
+        self.assertTrue(connected.data["resumed"])
+
 
 if __name__ == "__main__":
     unittest.main()

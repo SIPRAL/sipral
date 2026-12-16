@@ -86,7 +86,12 @@ async def listen_in(
         call.media.set_app_rate(rate)
         agent.taps.append(tap)
         _log.info("%s listens in on call %x", supervisor, agent.call.handle)
+        frames = call.media.frames
         while not call.ended and not agent.call.ended:
+            # what the supervisor says is heard by nobody: let it go, rather
+            # than hold every frame of it until the call ends
+            while not frames.empty():
+                frames.get_nowait()
             await asyncio.sleep(0.1)
         return "supervisor_left" if call.ended else "call_ended"
     finally:

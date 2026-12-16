@@ -55,6 +55,7 @@ class OpenAIRealtime(Provider):
     """
 
     name = "openai-realtime"
+    announces_speech = True
     sample_rate = 24000
 
     def __init__(

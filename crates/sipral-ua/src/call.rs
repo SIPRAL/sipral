@@ -370,6 +370,13 @@ pub struct OutgoingExtras<'a> {
     /// As [`OutgoingCall::require_trickle_ice`]: the offer holds candidates
     /// back.
     pub require_trickle_ice: bool,
+    /// As [`OutgoingCall::caller`]: the URI the placed call's `From` names.
+    pub caller: Option<&'a Uri>,
+    /// As [`OutgoingCall::privacy`]: the placed call's privacy in place of
+    /// its account's.
+    pub privacy: Option<Privacy>,
+    /// As [`OutgoingCall::follow_redirects`].
+    pub follow_redirects: bool,
 }
 
 /// Everything one call is doing.

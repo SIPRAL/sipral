@@ -860,6 +860,7 @@ class LocalAgent(Provider):
 
     name = "local"
     sample_rate = RATE
+    announces_speech = True
 
     def __init__(self, url: str) -> None:
         self._url = url

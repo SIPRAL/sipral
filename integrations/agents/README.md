@@ -78,7 +78,13 @@ does the listening, the thinking and the speaking.
   min_speech_ms=200, window_ms=600)` stops the agent only once the caller
   has spoken that long within the window; a barge-in with no speech behind
   it is `BARGE_IN_IGNORED`, and the agent goes on. Off by default: the
-  service's own detection decides.
+  service's own detection decides. It needs a service that says when the
+  caller starts to speak (OpenAI Realtime, Deepgram, the local agent):
+  Gemini Live, ElevenLabs and Vapi say only that the agent was
+  interrupted, once they have stopped it, and a guard is refused there.
+  OpenAI Realtime also stops generating the answer itself
+  (`interrupt_response`), so on it the guard keeps what was already
+  received playing to its end, not the rest of the answer.
 - **Verdicts.** Just before `ENDED`, `DIAGNOSIS` carries the turns' latency
   (count, median, 95th percentile, longest) and what went wrong in words:
   `caller_not_heard` (one-way audio), `agent_silent`, `slow_turns`,

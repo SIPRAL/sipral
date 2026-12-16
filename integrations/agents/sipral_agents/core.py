@@ -121,7 +121,10 @@ class ProviderError:
 
 @dataclass(frozen=True)
 class GoAway:
-    """The service will close this connection soon; open another now."""
+    """The service will close this connection soon; open another now.
+    ``time_left``, in seconds, when the service says how soon."""
+
+    time_left: float | None = None
 
 
 @dataclass(frozen=True)
@@ -197,6 +200,10 @@ class Provider(abc.ABC):
 
     name = "provider"
     sample_rate = 24000
+    #: Whether the service says when the caller starts to speak
+    #: (:class:`SpeechStarted`), which a :class:`BargeInGuard` weighs. One
+    #: that only says the agent was interrupted has already cut it off.
+    announces_speech = False
     #: The functions the application offers, set by :meth:`declare`.
     tools: tuple[Tool, ...] = ()
 
@@ -348,6 +355,10 @@ class Limits:
 #: A pause in the agent's audio longer than this, in seconds, ends its turn.
 _TURN_GAP = 0.25
 
+#: The longest, in seconds, a connection the service is closing is kept for
+#: the functions still running on it.
+_GOAWAY_WAIT = 5.0
+
 #: How a session ends when the agent, not the call, failed: with a
 #: ``fallback``, the caller is handed to a person instead of hung up on.
 _FAILED = ("gave_up", "refused", "agent_failed")
@@ -408,6 +419,11 @@ class AgentCall:
         if fallback is not None and not fallback.startswith(("sip:", "sips:", "tel:")):
             raise ValueError("fallback is a sip:, sips: or tel: address")
         self.fallback = fallback
+        if barge_in_guard is not None and not provider.announces_speech:
+            raise ValueError(
+                f"a barge-in guard needs a service that says when the caller starts to speak, "
+                f"and {provider.name} says only that the agent was interrupted"
+            )
         self.barge_in_guard = barge_in_guard
         if dtmf_gap is not None and dtmf_gap <= 0:
             raise ValueError("dtmf_gap is a positive number of seconds, or None")
@@ -476,6 +492,10 @@ class AgentCall:
         playout = asyncio.create_task(self._playout())
         if self.limits.max_seconds:
             self._chore(self._time_limit)
+        # a run cancelled from outside, as a stop past its drain does, still
+        # ends the call and says how it went before the cancel goes on
+        reason = "closed"
+        cancelled = False
         try:
             reason = await self._sessions()
             if reason in _FAILED and self.fallback and not self._call_ended.is_set():
@@ -484,6 +504,8 @@ class AgentCall:
                 status = await self._refer(self.fallback, "handed_over")
                 if 200 <= status < 300:
                     reason = "handed_over"
+        except asyncio.CancelledError:
+            cancelled = True
         finally:
             tasks = [watcher, playout, *self._chores]
             for task in tasks:
@@ -506,6 +528,8 @@ class AgentCall:
             verdicts=diagnose(talk, time.monotonic() - started),
         )
         self._emit(AgentEventKind.ENDED, reason=reason)
+        if cancelled:
+            raise asyncio.CancelledError
         return reason
 
     async def close(self) -> None:
@@ -582,6 +606,13 @@ class AgentCall:
         try:
             return await asyncio.wait_for(asyncio.shield(self._referred), timeout)
         except TimeoutError:
+            # given up: a transfer whose outcome never comes, as one whose
+            # subscription ends on a provisional status, is not to block the
+            # next one, or the fallback when the agent fails
+            self._transferring = None
+            if not self._referred.done():
+                self._referred.set_result(408)
+            self._emit(AgentEventKind.TRANSFER, target=target, status=408)
             return 408
 
     async def _time_limit(self) -> None:
@@ -764,6 +795,13 @@ class AgentCall:
         elif isinstance(signal, Reply):
             await ws.send(signal.message)
         elif isinstance(signal, GoAway):
+            # a function under way answers on this connection, which the
+            # service keeps for the time it said: cut off, the caller's
+            # request would get no answer at all
+            running = list(self._running.values())
+            if running:
+                left = signal.time_left if signal.time_left is not None else _GOAWAY_WAIT
+                await asyncio.wait(running, timeout=max(0.0, min(left, _GOAWAY_WAIT) - 0.5))
             await ws.close()
             raise _Replace()
         elif isinstance(signal, ToolCall):
@@ -998,8 +1036,13 @@ class AgentCall:
             return
         self._emit(AgentEventKind.DTMF, digits=digits)
         ws = self._ws
+        # how many keys, never which: an error goes into the call record and
+        # its webhook, and the keys can be a PIN
         if ws is None:
-            self._emit(AgentEventKind.ERROR, message=f"the caller pressed {digits} with no session up")
+            self._emit(
+                AgentEventKind.ERROR,
+                message=f"the caller pressed {len(digits)} keys with no session up",
+            )
             return
         text = f"The caller pressed these keys on the phone's keypad: {digits}"
 
@@ -1008,7 +1051,10 @@ class AgentCall:
                 for message in self.provider.user_text(text):
                     await ws.send(message)
             except ConnectionClosed:
-                self._emit(AgentEventKind.ERROR, message=f"the caller pressed {digits} as the session dropped")
+                self._emit(
+                    AgentEventKind.ERROR,
+                    message=f"the caller pressed {len(digits)} keys as the session dropped",
+                )
 
         self._chore(send)
 

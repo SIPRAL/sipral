@@ -58,6 +58,15 @@ class DiallingTest {
     }
 
     @Test
+    fun theFromOfAnInviteKeepsTheNameApartFromTheNumberToCallBack() {
+        val named = "INVITE sip:100@pbx SIP/2.0\r\nFrom: \"Ana Pop\" <sip:201@pbx>;tag=1\r\n\r\n"
+        assertEquals(fromOfInvite(named), "Ana Pop" to "201")
+        val bare = "INVITE sip:100@pbx SIP/2.0\r\nf: <sip:200@pbx>;tag=1\r\n\r\n"
+        assertEquals(fromOfInvite(bare), null to "200")
+        assertNull(fromOfInvite("INVITE sip:100@pbx SIP/2.0\r\nTo: <sip:100@pbx>\r\n\r\n"))
+    }
+
+    @Test
     fun aServerIsLookedUpToAnAddressIPv4First() {
         val v4 = InetAddress.getByAddress("pbx.example.com", byteArrayOf(192.toByte(), 0, 2, 10))
         val v6 = InetAddress.getByAddress("pbx.example.com", ByteArray(16).also { it[0] = 0x20; it[1] = 0x01; it[15] = 1 })

@@ -827,6 +827,60 @@ fn a_write_within_a_limit_gives_up_on_a_server_that_takes_nothing() {
     drop(keep);
 }
 
+/// The same over TLS: rustls keeps what the socket would not take, and a close that tried to
+/// flush it before shutting the socket down waited the whole patience again.
+#[test]
+fn a_tls_write_within_a_limit_gives_up_within_it() {
+    let pki = Pki::new("Sipral test authority");
+    let (chain, key) = pki.leaf(&[NAME], false);
+    let config = server_config(Serving {
+        chain,
+        key,
+        clients: None,
+        tls12_only: false,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = listener.local_addr().unwrap();
+    let (keep, kept) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        let Ok((mut tcp, _)) = listener.accept() else {
+            return;
+        };
+        let mut session = ServerConnection::new(config).unwrap();
+        while session.is_handshaking() {
+            if session.complete_io(&mut tcp).is_err() {
+                return;
+            }
+        }
+        // and nothing read after it
+        let _ = kept.recv();
+        drop(tcp);
+    });
+    let mut config = NetworkConfig::default();
+    config.trust = Trust::Only(vec![pki.der.clone()]);
+    config.connect_timeout = Duration::from_secs(20);
+    let mut network = Network::new(config).unwrap();
+    dial(&mut network, TransportProtocol::Tls, server, named(NAME)).unwrap();
+
+    let started = Instant::now();
+    let refused = network.send_within(
+        TransportId(7),
+        server,
+        &vec![0_u8; 64 << 20],
+        Duration::from_millis(200),
+    );
+    assert!(
+        refused.is_err(),
+        "64 MiB went into a server that reads nothing"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the write waited {:?}, the limit being 200 ms",
+        started.elapsed()
+    );
+    drop(keep);
+}
+
 #[test]
 fn a_connection_closed_while_it_was_being_made_is_never_reported() {
     let pki = Pki::new("Sipral test authority");

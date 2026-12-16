@@ -276,7 +276,15 @@ public sealed class SipralAppLifecycle
                 catch (Exception failed)
                 {
                     refused[storeKey] = record;
-                    StorageFailed?.Invoke(failed);
+                    // the application's own: a handler that throws, as one touching a label off
+                    // the UI thread does, must not leave the writer claimed with nothing running
+                    try
+                    {
+                        StorageFailed?.Invoke(failed);
+                    }
+                    catch (Exception)
+                    {
+                    }
                 }
             }
             lock (_gate)

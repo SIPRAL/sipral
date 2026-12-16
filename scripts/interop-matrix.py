@@ -365,6 +365,29 @@ VERDICT_SECTIONS = {
         "isup_gateway",
         "a carrier gateway's calls, the ISUP beside the SDP both ways (C ABI)",
     ),
+    # lab.sh nat-lose: a NAT that forgets or moves its mappings, registered
+    # and in a call, read by lab.sh's closing line
+    "registered behind a NAT that forgets every mapping, then called, in C": (
+        "nat_stun",
+        "registered behind a NAT that forgets every mapping, then called (C ABI)",
+    ),
+    "registered behind a NAT that moves the signalling socket to another port, then called, in C": (
+        "nat_stun",
+        "registered behind a NAT that moves the signalling socket, then called (C ABI)",
+    ),
+    "in a call behind a NAT that forgets the mapping, then moves both sockets, in C": (
+        "nat_stun",
+        "in a call behind a NAT that forgets, then moves, its mappings (C ABI)",
+    ),
+    # lab.sh turn-expiry: coturn's time-limited credentials outlived by a call
+    "a relay past its credential's expiry -- coturn's time-limited credentials, a 300 s call through the C ABI": (
+        "full_ice",
+        "a relay past its credential's expiry, the next relay on the next credential (C ABI)",
+    ),
+    "a server by name -- failover between two SRV targets, straight at FreeSWITCH": (
+        "freeswitch",
+        "failover between two servers",
+    ),
 }
 # The steps lab.sh prints before any flow runs: builds and container
 # readiness. Their `ok` lines are notes, not results, and are the only ones

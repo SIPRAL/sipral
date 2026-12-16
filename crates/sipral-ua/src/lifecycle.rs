@@ -459,6 +459,8 @@ impl UserAgent {
             ..Machine::default()
         };
         let report = self.distrust();
+        // a recovery's queue would go on letting requests out one per turn
+        self.pacer = Pacer::default();
         self.events.push_back(UaEvent::Lifecycle {
             state: LifecycleState::Suspending,
             rung: Some(Rung::Distrust),
@@ -1854,6 +1856,45 @@ mod tests {
             first_two_seconds <= 5,
             "{first_two_seconds} lamps in the first two seconds after the 2xx"
         );
+    }
+
+    #[test]
+    fn suspending_mid_recovery_lets_none_of_the_queued_lamps_go() {
+        let t0 = Instant::now();
+        let (mut agent, _) = lamps(t0);
+        let tunnel = Network::new(Link::Tunnel)
+            .address(address("192.0.2.1"))
+            .interface("en0");
+        assert_eq!(
+            agent.network_changed(&wifi(), &tunnel, t0),
+            Recovery::Reregister
+        );
+        let register = transmits(&mut agent)
+            .into_iter()
+            .find(|bytes| bytes.starts_with(b"REGISTER "))
+            .expect("the REGISTER");
+        deliver(&mut agent, &granted(&register, 3_600), t0);
+        let mut seen = Vec::new();
+        let mut at = t0;
+        let mut sent = fresh_subscribes(&transmits(&mut agent), &mut seen);
+        while sent == 0 && at < t0 + Duration::from_secs(2) {
+            at += RECOVERY_SPACING;
+            agent.handle_timeout(at);
+            sent += fresh_subscribes(&transmits(&mut agent), &mut seen);
+        }
+        assert_eq!(sent, 1, "the first lamp goes, the rest wait their turn");
+
+        agent.suspending(at);
+        for _ in 0..25 {
+            at += RECOVERY_SPACING;
+            agent.handle_timeout(at);
+            // the one already sent may be retransmitted; a new one may not go
+            assert_eq!(
+                fresh_subscribes(&transmits(&mut agent), &mut seen),
+                0,
+                "a queued request went out while suspended"
+            );
+        }
     }
 
     #[test]

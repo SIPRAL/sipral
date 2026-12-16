@@ -267,7 +267,12 @@ class SipralLifecycle(
                     if (record == null) store.remove(storeKey) else store.write(storeKey, record)
                 } catch (unwritable: Exception) {
                     refused[storeKey] = record
-                    failed(unwritable)
+                    // the application's own: a callback that throws, as a Toast off the main
+                    // thread does, must not leave the writer claimed with nothing scheduled
+                    try {
+                        failed(unwritable)
+                    } catch (ignored: Exception) {
+                    }
                 }
             }
             synchronized(lock) { writing = emptyMap() }

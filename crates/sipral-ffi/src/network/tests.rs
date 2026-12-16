@@ -1223,6 +1223,37 @@ fn bytes_a_busy_stack_could_not_take_are_handed_in_first_next_time() {
     assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
 }
 
+/// A socket with no relay to give back is not held; but a stack another thread keeps busy past
+/// the component's patience cannot say, and the socket waits for the next turn rather than
+/// closing under a deletion the server may still answer.
+#[test]
+fn a_busy_stack_keeps_a_released_socket_for_the_next_turn() {
+    let origin = Instant::now();
+    let mut hooked = Box::new(Hooked::default());
+    let stack = hooked_stack(&mut hooked, origin, None);
+    let local: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+    assert!(
+        !super::driver::held(stack, local),
+        "a socket with no relay was held"
+    );
+
+    let (holding, waiting) = channel();
+    let other = thread::spawn(move || {
+        with_stack(stack, |_| {
+            let _ = holding.send(());
+            thread::sleep(Duration::from_millis(900));
+            Ok(())
+        })
+    });
+    waiting.recv().unwrap();
+    assert!(
+        super::driver::held(stack, local),
+        "a stack that could not answer had its socket closed"
+    );
+    other.join().unwrap().unwrap();
+    assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
+}
+
 #[test]
 fn a_media_socket_is_not_opened_into_no_buffer() {
     let port = free_pair();

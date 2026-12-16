@@ -130,6 +130,9 @@ pub struct FrameAssembler<D> {
     awaiting_keyframe: bool,
     last_request: Option<Instant>,
     events: VecDeque<AssemblerEvent>,
+    /// The number of a packet that came far behind the stream: a source that started its
+    /// numbering again if the next one follows it, a resend that came too late if not.
+    renumbered: Option<u16>,
 }
 
 impl<D: Depacketizer> FrameAssembler<D> {
@@ -148,7 +151,13 @@ impl<D: Depacketizer> FrameAssembler<D> {
             awaiting_keyframe: true,
             last_request: None,
             events: VecDeque::new(),
+            renumbered: None,
         }
+    }
+
+    /// The capacity in use: never fewer than one packet, whatever the public field was set to.
+    fn capacity(&self) -> usize {
+        self.config.capacity.max(1)
     }
 
     /// The configuration.
@@ -182,15 +191,25 @@ impl<D: Depacketizer> FrameAssembler<D> {
             return;
         };
         let extended = self.extend(packet.sequence);
-        let limit = u64::try_from(self.config.capacity).unwrap_or(u64::MAX);
+        let capacity = self.capacity();
+        let limit = u64::try_from(capacity).unwrap_or(u64::MAX);
         if extended < next {
             // late, or a repeat of one already handed on; unless it is so far
-            // behind that the source started its numbering again
+            // behind that the source started its numbering again, which the
+            // packet after it confirms: a resend that arrives after its hole
+            // was given up is alone that far back, and starting again on it
+            // would throw away the stream twice
             if next - extended > limit {
-                self.restart(packet, now);
+                if self.renumbered == Some(packet.sequence.wrapping_sub(1)) {
+                    self.renumbered = None;
+                    self.restart(packet, now);
+                } else {
+                    self.renumbered = Some(packet.sequence);
+                }
             }
             return;
         }
+        self.renumbered = None;
         if extended > self.highest.saturating_add(limit) {
             self.restart(packet, now);
             return;
@@ -226,19 +245,29 @@ impl<D: Depacketizer> FrameAssembler<D> {
                 },
             );
         }
-        while self.held.len() > self.config.capacity {
+        // at most `capacity` packets held, and the span from the next one
+        // to the highest no wider either: packets spread one capacity apart
+        // would otherwise each open a capacity of holes behind them
+        while self.held.len() > capacity
+            || self
+                .next
+                .is_some_and(|next| self.highest.saturating_sub(next) > limit)
+        {
+            if self.held.is_empty() {
+                break;
+            }
             self.give_up(now);
         }
     }
 
     /// When [`FrameAssembler::handle_timeout`] has something to do: the
-    /// oldest hole's deadline.
+    /// oldest hole's deadline. Holes are noticed in the order of their
+    /// numbers, so the first is the oldest.
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Instant> {
         self.holes
-            .values()
-            .min()
-            .map(|noticed| *noticed + self.config.give_up_after)
+            .first_key_value()
+            .map(|(_, noticed)| *noticed + self.config.give_up_after)
     }
 
     /// Give up every hole whose time has run out.

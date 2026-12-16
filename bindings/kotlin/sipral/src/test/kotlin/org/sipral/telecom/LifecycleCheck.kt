@@ -119,6 +119,20 @@ internal suspend fun lifecycleWriterChecks(): String {
                 assertEquals(1, refusing.writes.get(), "written once the store took it")
                 assertNotNull(refusing.records["sipral.registration.$aor"])
 
+                // an application whose callback throws, as a Toast off the main thread does:
+                // the writer goes on and the record is still written
+                val refusingOnce = SlowStore(refusals = 1).apply { open() }
+                val throwing = SipralLifecycle(refusingOnce).apply {
+                    failed = { throw IllegalStateException("no Looper on this thread") }
+                }
+                throwing.keep(account, aor)
+                throwing.writeDown()
+                assertTrue(
+                    throwing.awaitWritten(10_000),
+                    "a callback that threw left the writer stopped",
+                )
+                assertNotNull(refusingOnce.records["sipral.registration.$aor"])
+
                 // a Keystore that stays busy
                 val busy = SlowStore()
                 val lifecycle = SipralLifecycle(busy)

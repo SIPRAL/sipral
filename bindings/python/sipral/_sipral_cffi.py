@@ -9837,8 +9837,9 @@ sipral_status_t sipral_call_transfer_to(sipral_handle_t stack, sipral_handle_t c
  * Take a transfer that was asked for, place the call it names as sipral_call_place
  * does, and write its handle to `out_placed`.
  *
- * `config.target` set is `SIPRAL_STATUS_INVALID_ARGUMENT`: the REFER names the target.
- * Every other member means what it means on `sipral_call_place`. `Replaces` or
+ * `config.target` set is `SIPRAL_STATUS_INVALID_ARGUMENT`: the REFER names the target. So
+ * is `focus`. Every other member means what it means on `sipral_call_place`, `caller`,
+ * `privacy` and `follow_redirects` included. `Replaces` or
  * `Referred-By` among `headers` is `SIPRAL_STATUS_INVALID_ARGUMENT` with the transfer still
  * waiting: the INVITE takes both from the REFER. Neither `sdp` nor `media_address` is
  * `SIPRAL_STATUS_INVALID_ARGUMENT`, as on `sipral_call_place`.

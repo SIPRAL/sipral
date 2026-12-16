@@ -910,14 +910,20 @@ fn see_off(shared: &Shared, driver: &mut Driver) {
     }
 }
 
-/// Whether the stack still needs `local` for a relay's deletion; no on any failure, which closes
-/// the socket as before.
-fn held(stack: SipralHandle, local: SocketAddr) -> bool {
+/// Whether the stack still needs `local` for a relay's deletion; no on any other failure, which
+/// closes the socket as before. A stack the application's thread keeps busy past the patience
+/// counts as still needing it: the socket waits for the next turn ([`see_off`]) rather than
+/// closing under a deletion the server may yet answer with a 438.
+pub(super) fn held(stack: SipralHandle, local: SocketAddr) -> bool {
     let text = local.to_string();
     let mut held = 0_u32;
-    let status =
-        unsafe { sipral_stack_nat_held(stack, text.as_ptr().cast(), text.len(), &raw mut held) };
-    status == SipralStatus::Ok && held == 1
+    let status = patiently(|| unsafe {
+        sipral_stack_nat_held(stack, text.as_ptr().cast(), text.len(), &raw mut held)
+    });
+    match status {
+        SipralStatus::Ok => held == 1,
+        status => status.wait_and_ask_again(),
+    }
 }
 
 /// Send what the stack's STUN and TURN clients queued for the media sockets: their mappings,

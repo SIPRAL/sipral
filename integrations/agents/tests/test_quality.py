@@ -59,6 +59,26 @@ class TheConversation(AgentCallTest):
         pressed = await self.event(agent, AgentEventKind.DTMF)
         self.assertEqual(pressed.data["digits"], "45")
 
+    async def test_a_call_whose_run_is_cancelled_still_says_how_it_ended(self) -> None:
+        _call, agent = await self.dial()
+        # as a stop past its drain does: every call's task is cancelled
+        self.serving.cancel()
+        await asyncio.gather(self.serving, return_exceptions=True)
+        diagnosed = await self.event(agent, AgentEventKind.DIAGNOSIS)
+        self.assertIn("verdicts", diagnosed.data)
+        ended = await self.event(agent, AgentEventKind.ENDED)
+        self.assertEqual(ended.data["reason"], "closed")
+
+    async def test_keys_pressed_with_no_session_up_are_counted_in_the_error_never_written(self) -> None:
+        _call, agent = await self.dial()
+        # as during a reconnect's wait: no session to tell
+        agent._ws = None
+        agent._digits = "4921#"
+        agent._send_digits()
+        failed = await self.event(agent, AgentEventKind.ERROR)
+        self.assertNotIn("4921", failed.data["message"])
+        self.assertIn("5 keys", failed.data["message"])
+
     async def test_a_turn_is_timed_from_the_callers_last_word_and_heard_to_its_end(self) -> None:
         call, agent = await self.dial()
         self.service.echo = False

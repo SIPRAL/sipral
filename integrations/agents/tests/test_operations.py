@@ -15,6 +15,7 @@ import shutil
 import socketserver
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -43,17 +44,76 @@ from .test_runner import write
 from .test_tools import FunctionsService
 
 
+class Quiet:
+    """A bridge with nothing to say, behind a control port."""
+
+    def health(self):
+        return True, {"status": "ok"}
+
+    def metrics_text(self) -> str:
+        return ""
+
+    def call_list(self):
+        return []
+
+    def act(self, call, action, body):
+        return 404, {}
+
+
+class ControlPortTest(unittest.IsolatedAsyncioTestCase):
+    async def test_headers_past_the_bound_are_refused_before_the_token_is_read(self) -> None:
+        from sipral_agents.control import ControlServer
+
+        server = ControlServer(Quiet(), "127.0.0.1", 0, token="secret")
+        await server.start()
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+            writer.write(b"GET /metrics HTTP/1.1\r\n")
+            for n in range(200):
+                writer.write(f"X-{n}: {'a' * 1000}\r\n".encode())
+            writer.write(b"\r\n")
+            await writer.drain()
+            async with asyncio.timeout(PATIENCE):
+                answer = await reader.read()
+            writer.close()
+            self.assertTrue(answer.startswith(b"HTTP/1.1 431 "), answer[:60])
+        finally:
+            await server.close()
+
+
+class SlowWebhook(unittest.IsolatedAsyncioTestCase):
+    async def test_a_record_on_its_way_holds_no_place_of_the_call_it_came_from(self) -> None:
+        receiver = Receiver(delay=3.0)
+        self.addCleanup(receiver.close)
+        raw = {
+            "accounts": [{"aor": "sip:a@x", "registrar_address": "127.0.0.1:5060", "agent": "a"}],
+            "agents": {"a": {"service": "openai-realtime", "model": "m", "api_key_env": "K"}},
+            "webhook": {"url": receiver.url},
+        }
+        bridge = Bridge(parse_config(raw, {"K": "k"}))
+        record = CallRecord(call="1", agent="a", service="openai-realtime")
+        # the call's own end is over at once; the record goes on by itself
+        await asyncio.wait_for(bridge._over(record, bridge.settings.agents["a"]), 1.0)
+        self.assertEqual(len(bridge._deliveries), 1)
+        async with asyncio.timeout(PATIENCE):
+            while bridge._deliveries:
+                await asyncio.sleep(0.05)
+        self.assertEqual(len(receiver.bodies), 1)
+
+
 class Receiver:
     """A local HTTP server that takes POSTs: the first ``failures`` are
-    answered 500."""
+    answered 500, each after ``delay`` seconds."""
 
-    def __init__(self, failures: int = 0) -> None:
+    def __init__(self, failures: int = 0, delay: float = 0.0) -> None:
         self.bodies: list[tuple[dict[str, str], bytes]] = []
         self.failures = failures
         receiver = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
+                if delay:
+                    time.sleep(delay)
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 receiver.bodies.append((dict(self.headers), body))
                 status = 500 if len(receiver.bodies) <= receiver.failures else 204

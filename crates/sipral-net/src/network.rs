@@ -275,7 +275,10 @@ impl Line {
         let sent = writer.send(payload);
         if sent.is_err() {
             // what was cut short leaves part of a message on the wire, which nothing after it
-            // can follow; and a timed-out write is no end the reader would hear by itself
+            // can follow; and a timed-out write is no end the reader would hear by itself.
+            // Shut first: over TLS the close would otherwise flush what the socket did not
+            // take, and wait the patience again on it
+            self.shut();
             writer.close();
         }
         sent
@@ -304,6 +307,8 @@ impl Line {
         };
         let sent = writer.send_within(payload, limit);
         if sent.is_err() {
+            // as in `send`: no flush of what the server would not take
+            self.shut();
             writer.close();
         }
         sent

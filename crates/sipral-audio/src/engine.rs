@@ -23,6 +23,11 @@ use crate::pump::{
     CallChannels, CallControls, Carried, Command, Done, Finished, Pump, Report, Ring, Stream,
 };
 
+/// How many probe waits a release waits for what was being let go of or made ready before it:
+/// thirty seconds at the default, far past any preparation seen to outrun one probe wait, and
+/// short of holding every later release behind a platform call that never returns.
+const RELEASE_PATIENCE: u32 = 10;
+
 /// When the devices are opened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Activation {
@@ -1098,11 +1103,14 @@ impl Engine {
         let spawned = std::thread::Builder::new()
             .name("sipral-audio-release".to_owned())
             .spawn(move || {
-                // with no deadline, this thread being nobody's: a release ahead of a preparation
-                // that outran the probe wait finds the unit held and does nothing, and the
-                // preparation then parks it, lowering other applications' sound until next call
+                // longer than the probe wait, this thread being nobody's: a release ahead of a
+                // preparation that outran it finds the unit held and does nothing, and the
+                // preparation then parks it, lowering other applications' sound until next call.
+                // But not for ever: a platform call that never returns would hold this release,
+                // and every one after it, which waits on this one in turn
+                let deadline = Instant::now() + wait.saturating_mul(RELEASE_PATIENCE);
                 for closed in &before {
-                    while !closed.wait(wait) {}
+                    closed.wait(deadline.saturating_duration_since(Instant::now()));
                 }
                 // taken here rather than tried on the stack's thread: a
                 // release skipped because a probe held the platform would

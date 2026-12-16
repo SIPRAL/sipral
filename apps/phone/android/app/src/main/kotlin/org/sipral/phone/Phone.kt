@@ -277,6 +277,9 @@ class Phone(private val app: Application) {
             if (!onScreen && current == null && client != null) {
                 note("off the screen with no call: unregistering until it comes back")
                 unregisterAndClose()
+                // the screen came back while the un-REGISTER was waited for, and found the stack
+                // still there to close
+                if (onScreen) ensureStarted("the screen came back during the unregister")
             }
         }
     }
@@ -496,13 +499,23 @@ class Phone(private val app: Application) {
     private fun refusedBusy(opened: SipralClient, wired: TelecomBridge, event: SipralEvent): Boolean {
         if (event.kind != SipralEventKind.INCOMING_CALL.value.toLong()) return false
         if (wired.calls.value.none { it.phase != TelecomPhase.ENDED }) return false
-        val caller = event.message?.let { callerOfInvite(String(it, Charsets.UTF_8)) } ?: "Unknown"
+        val from = event.message?.let { fromOfInvite(String(it, Charsets.UTF_8)) }
+        val caller = from?.let { (display, number) -> display ?: number } ?: "Unknown"
         try {
             opened.rejectCall(event.call, 486)
         } catch (failed: SipralException) {
             note("busy refusal failed: ${failed.message}")
         }
-        history.add(CallRecord(startedAt = System.currentTimeMillis(), incoming = true, number = caller, outcome = CallRecord.Outcome.BUSY_HERE))
+        // the number to call back, and the name beside it: never the name dialled
+        history.add(
+            CallRecord(
+                startedAt = System.currentTimeMillis(),
+                incoming = true,
+                number = from?.second ?: "Unknown",
+                name = from?.first,
+                outcome = CallRecord.Outcome.BUSY_HERE,
+            ),
+        )
         note("second call from $caller refused busy")
         return true
     }
@@ -552,6 +565,7 @@ class Phone(private val app: Application) {
             }
             SipralRegistrationState.UNREGISTERED -> {
                 registration = Registration.OFFLINE
+                registeredAt = 0L
             }
             else -> Unit
         }
@@ -600,7 +614,9 @@ class Phone(private val app: Application) {
         val opened = client ?: return
         added?.let { lifecycle.forget(it.aor) }
         val made = added
-        if (made != null && registration == Registration.REGISTERED) {
+        // a binding the server may still hold, not only one the screen shows as registered: a
+        // refresh it refused leaves the earlier binding there, under RETRYING
+        if (made != null && (registration == Registration.REGISTERED || registeredAt != 0L)) {
             withContext(Dispatchers.IO) {
                 try {
                     withTimeoutOrNull(5_000) {
@@ -638,6 +654,7 @@ class Phone(private val app: Application) {
         opened.close()
         client = null
         added = null
+        registeredAt = 0L
         sipCalls = null
         mailboxWatched = false
         boundAddress = ""

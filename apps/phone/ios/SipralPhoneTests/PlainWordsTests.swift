@@ -68,7 +68,11 @@ final class PlainWordsTests: XCTestCase {
         XCTAssertEqual(Dialling.cleaned("*97#"), "*97#")
         XCTAssertEqual(Dialling.cleaned("bob@example.org"), "bob@example.org")
         XCTAssertEqual(Dialling.cleaned("sip:bob@example.org"), "sip:bob@example.org")
+        // a user name from Recents is dialled back as it is
+        XCTAssertEqual(Dialling.cleaned("alice"), "alice")
+        XCTAssertEqual(Dialling.cleaned("john.doe"), "john.doe")
         XCTAssertTrue(Dialling.isEmergency("112"))
+        XCTAssertTrue(Dialling.isEmergency("000"), "the same list as Android's")
         XCTAssertTrue(Dialling.isEmergency(" 9 1 1 "))
         XCTAssertFalse(Dialling.isEmergency("1120"))
         XCTAssertFalse(Dialling.isEmergency("101"), "a common extension is no emergency number")

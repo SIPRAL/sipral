@@ -65,6 +65,10 @@ public final class SipralStack: @unchecked Sendable {
     /// Guarded by `signallingQueue`: `networkChanged(to:)` replaces it.
     private var socket: UDPSocket?
     private let signallingQueue = DispatchQueue(label: "org.sipral.stack.signalling")
+    /// Where a located server's route is picked, in the order located: the
+    /// pick may ask the network's DNS64 for its NAT64 prefix, which can take
+    /// seconds the poll thread must not wait.
+    private let routingQueue = DispatchQueue(label: "org.sipral.stack.routing")
     /// The TCP or TLS connection and its local address, guarded by
     /// `signallingQueue`; `nil` while down.
     private var link: SignallingConnection?
@@ -1535,8 +1539,13 @@ public final class SipralStack: @unchecked Sendable {
             guard let account = movingQueue.sync(execute: { accounts[handle] }) else { continue }
             account.located(at: target)
             let picks = routes && signalling == .udp
-            guard picks, account.derivesContact, let advertised = try? advertise(toward: target) else { continue }
-            try? account.reach(at: advertised, remote: target)
+            guard picks, account.derivesContact else { continue }
+            routingQueue.async { [weak self] in
+                guard let self, !self.isClosed, let advertised = try? self.advertise(toward: target) else {
+                    return
+                }
+                try? account.reach(at: advertised, remote: target)
+            }
         }
     }
 
@@ -1664,7 +1673,8 @@ public final class SipralStack: @unchecked Sendable {
     /// carrier that reads the calling number from `From` alone. `privacy`
     /// replaces the account's for this call: `[.id]` withholds the number,
     /// `[]` shows it from an account that withholds it, `nil` keeps the
-    /// account's.
+    /// account's. Write `[]`, not `.none`: on this optional parameter Swift
+    /// reads a bare `.none` as `nil`, which keeps a withheld number withheld.
     public func placeCall(
         account: Account,
         target: String,

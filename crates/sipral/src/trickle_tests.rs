@@ -231,6 +231,30 @@ fn the_end_of_candidates_goes_once_and_nothing_follows_it() {
     );
 }
 
+/// A restart's offer holds every candidate and says so (`LocalIce::restarted`), so the agent has
+/// to hear its candidates ended too: otherwise it waits the nomination delay for more and takes a
+/// candidate added later that the far end is never told of.
+#[test]
+fn a_restart_leaves_the_agent_knowing_its_candidates_ended() {
+    let (mut pair, call, remote) = trickling(IceTrickle::Half, IceTrickle::Half);
+    pair.check_paths(call, remote);
+    pair.caller
+        .engine
+        .restart_ice(&mut pair.caller.agent, call, pair.now)
+        .expect("a call running ICE restarts");
+    pair.caller.drain(pair.now, false);
+    pair.settle();
+    assert!(
+        !pair
+            .caller
+            .engine
+            .session(call)
+            .expect("media")
+            .ice_may_trickle(),
+        "the agent waits for candidates its restart offer said were all there"
+    );
+}
+
 #[test]
 fn a_far_end_that_does_not_trickle_gets_regular_ice_and_no_info() {
     // what Asterisk does with a trickle offer: answers without trickle

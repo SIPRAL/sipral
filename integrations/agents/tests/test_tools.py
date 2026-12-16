@@ -205,6 +205,32 @@ class FunctionsOnACall(AgentCallTest):
         self.assertFalse(call.ended, "a refused transfer ended the call")
         await self.assert_echo(call)
 
+    async def test_a_transfer_whose_outcome_never_comes_is_given_up_and_the_next_one_goes(self) -> None:
+        call, agent = await self.dial()
+        # the caller takes the REFER's request and never says how it went
+        given_up = await agent._refer("sip:desk@sipral.invalid", "transferred", timeout=0.5)
+        self.assertEqual(given_up, 408)
+        transfer = await self.event(agent, AgentEventKind.TRANSFER)
+        self.assertEqual(transfer.data["status"], 408)
+        async with asyncio.timeout(PATIENCE):
+            while True:
+                asked = await call.events.get()
+                if asked.kind == EventKind.TRANSFER_REQUESTED:
+                    break
+        # its outcome, too late: nobody waits for it any more
+        self.caller.reject_referral(asked, 603)
+        await asyncio.sleep(0.5)
+        self.assertFalse(call.ended)
+        # the next transfer is sent, not refused as one under way
+        task = asyncio.create_task(agent._refer("sip:desk@sipral.invalid", "transferred", timeout=5.0))
+        async with asyncio.timeout(PATIENCE):
+            while True:
+                asked = await call.events.get()
+                if asked.kind == EventKind.TRANSFER_REQUESTED:
+                    break
+        self.caller.reject_referral(asked, 603)
+        self.assertEqual(await task, 603)
+
 
 class ATransferTaken(AgentCallTest):
     setUp = FunctionsOnACall.setUp

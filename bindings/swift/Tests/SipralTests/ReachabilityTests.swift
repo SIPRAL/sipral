@@ -220,6 +220,16 @@ final class ReachabilityTests: XCTestCase {
         let second = try await next(.incomingCall, on: bobEvents)
         XCTAssertEqual(second.callData?.fromUri, "sip:anonymous@anonymous.invalid")
         XCTAssertEqual(FakeRegistrarHeader.header("Privacy", String(decoding: second.message ?? [], as: UTF8.self)), "id")
+
+        // an account that withholds its number shows it for one call placed with `[]`
+        let withheld = try alice.addAccount(
+            aor: "sip:carol@example.com", registrarAddress: bob.bindAddress, privacy: [.id]
+        )
+        let identified = try alice.placeCall(account: withheld, target: "sip:bob@example.com", privacy: [])
+        defer { identified.close() }
+        let third = try await next(.incomingCall, on: bobEvents)
+        XCTAssertEqual(third.callData?.fromUri, "sip:carol@example.com")
+        XCTAssertNil(FakeRegistrarHeader.header("Privacy", String(decoding: third.message ?? [], as: UTF8.self)))
     }
 
     // MARK: - a server named by a URI

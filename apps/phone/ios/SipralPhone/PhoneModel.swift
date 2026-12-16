@@ -89,6 +89,9 @@ final class PhoneModel: ObservableObject {
     /// The stack is being closed for another (new settings): a call placed
     /// now would be hung up with it.
     private var replacing = false
+    /// A call taken or placed and waiting for CallKit, not yet a session:
+    /// one call at a time counts it, so a second one is not attached over it.
+    private var callStarting = false
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -444,14 +447,19 @@ final class PhoneModel: ObservableObject {
     func dial(_ typed: String, name: String? = nil) {
         callError = nil
         let number = Dialling.cleaned(typed)
-        guard !number.isEmpty else { return }
+        guard !number.isEmpty else {
+            if !typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                callError = "That is not a number or a SIP address."
+            }
+            return
+        }
         if Dialling.isEmergency(number), let url = URL(string: "tel://\(number)") {
             note("emergency number \(number) handed to the phone's dialler")
             UIApplication.shared.open(url)
             return
         }
-        guard let stack, let account, session == nil, !replacing else {
-            callError = registration.isRegistered || session != nil
+        guard let stack, let account, session == nil, !callStarting, !replacing else {
+            callError = registration.isRegistered || session != nil || callStarting
                 ? "A call is already in progress."
                 : "Not connected to the server yet. Check Settings > Account test."
             return
@@ -460,6 +468,7 @@ final class PhoneModel: ObservableObject {
         note("dialling \(target)")
         let placedAt = Date()
         if let callKit {
+            callStarting = true
             Task {
                 do {
                     let (uuid, call) = try await callKit.startOutgoingCall(callee: number) {
@@ -467,6 +476,7 @@ final class PhoneModel: ObservableObject {
                     }
                     attach(CallSession(call: call, uuid: uuid, remote: target, name: name, outgoing: true, placedAt: placedAt))
                 } catch {
+                    callStarting = false
                     callNotPlaced(error)
                 }
             }
@@ -506,7 +516,7 @@ final class PhoneModel: ObservableObject {
         let caller = event.callData?.fromUri ?? "unknown"
         let name = event.callData?.callerName
         // One call at a time: a second one hears busy and shows in Recents.
-        guard session == nil, offer == nil else {
+        guard session == nil, offer == nil, !callStarting else {
             note("busy: \(caller) refused with 486")
             try? stack.rejectCall(event, code: 486)
             history.add(CallRecord(startedAt: Date(), incoming: true, number: Dialling.user(of: caller), name: name,
@@ -528,6 +538,7 @@ final class PhoneModel: ObservableObject {
         }
         do {
             let call = try stack.takeIncomingCall(event)
+            callStarting = true
             Task {
                 do {
                     let uuid = try await bridge.reportIncomingCall(callerId: Dialling.user(of: caller), displayName: name)
@@ -535,6 +546,7 @@ final class PhoneModel: ObservableObject {
                     attach(CallSession(call: call, uuid: uuid, remote: caller, name: name, outgoing: false))
                     session?.phase = .ringing
                 } catch {
+                    callStarting = false
                     note("CallKit refused the call: \(error)")
                     try? call.reject(code: 486)
                     call.close()
@@ -571,6 +583,7 @@ final class PhoneModel: ObservableObject {
     }
 
     private func attach(_ session: CallSession) {
+        callStarting = false
         self.session = session
         let call = session.call
         let events = call.events()
@@ -863,6 +876,13 @@ final class PhoneModel: ObservableObject {
             inBackground = false
             note("foreground")
             readMicrophone()
+            // an account that could not open at launch (no network, no name found) is tried
+            // again each time the screen comes back, not only from Check again
+            if stack == nil, !replacing, setupDone, settings.isComplete {
+                note("not open: trying the account again")
+                register()
+                return
+            }
             guard suspended, let stack else { return }
             suspended = false
             do {

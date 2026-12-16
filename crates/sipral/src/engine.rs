@@ -6277,22 +6277,29 @@ mod answer_parameters {
                      a=rtcp-fb:102 nack pli\r\na=rtcp-fb:103 ccm fir\r\na=sendrecv\r\n";
         let catalog = CodecCatalog::new();
         let alone = answered(&catalog, audio);
-        for offer in [format!("{audio}{video}"), format!("{video}{audio}")] {
+        for (offer, kinds) in [
+            (format!("{audio}{video}"), ["audio", "video"]),
+            (format!("{video}{audio}"), ["video", "audio"]),
+        ] {
             let answer = answered(&catalog, &offer);
-            let (taken, refused): (Vec<_>, Vec<_>) = answer
-                .media
-                .iter()
-                .partition(|media| media.media == "audio");
+            // the answer's sections stand where the offer's did: a peer pairs them by position
             assert_eq!(
-                taken.first().map(ToString::to_string),
-                alone.media.first().map(ToString::to_string),
+                answer
+                    .media
+                    .iter()
+                    .map(|media| media.media.as_str())
+                    .collect::<Vec<_>>(),
+                kinds,
                 "{offer}"
             );
-            assert_eq!(
-                refused.first().map(ToString::to_string).as_deref(),
-                Some("m=video 0 RTP/AVP 102\r\n"),
-                "{offer}"
-            );
+            for (media, kind) in answer.media.iter().zip(kinds) {
+                let expected = if kind == "audio" {
+                    alone.media.first().map(ToString::to_string)
+                } else {
+                    Some("m=video 0 RTP/AVP 102\r\n".to_owned())
+                };
+                assert_eq!(Some(media.to_string()), expected, "{offer}");
+            }
         }
     }
 

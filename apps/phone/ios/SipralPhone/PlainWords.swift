@@ -8,17 +8,29 @@ import Sipral
 enum Dialling {
     /// Numbers that go to the phone's own dialler, never over SIP: a SIP
     /// account is no place for an emergency call.
-    static let emergency: Set<String> = ["112", "911", "999"]
+    static let emergency: Set<String> = ["112", "911", "999", "000"]
 
     /// Digits, `+`, `*` and `#` only: what is left of a pasted
-    /// `+40 (21) 123-45.67`. A SIP address keeps its letters.
+    /// `+40 (21) 123-45.67`. A SIP address keeps its letters, and so does a
+    /// user name alone, as Recents keeps `alice` for `sip:alice@pbx`.
     static func cleaned(_ typed: String) -> String {
         let trimmed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         if trimmed.contains("@") || lower.hasPrefix("sip:") || lower.hasPrefix("sips:") {
             return trimmed
         }
+        if isUserName(trimmed) {
+            return trimmed
+        }
         return String(trimmed.filter { $0.isASCII && ($0.isNumber || "+*#".contains($0)) })
+    }
+
+    /// A SIP user written alone: letters among digits and `._~-`, nothing
+    /// else, so a pasted number with brackets and spaces is still a number.
+    private static func isUserName(_ text: String) -> Bool {
+        !text.isEmpty
+            && text.contains { $0.isASCII && $0.isLetter }
+            && text.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._~-".contains($0)) }
     }
 
     static func isEmergency(_ typed: String) -> Bool {

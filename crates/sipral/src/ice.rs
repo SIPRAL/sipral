@@ -1134,6 +1134,11 @@ impl Ice {
                 full.agent
                     .restart(local.credentials().clone())
                     .map_err(MediaError::Ice)?;
+                // the restart forgets the end of candidates (RFC 8838 §13), and a restarted
+                // description holds them all: nothing is trickled after it
+                if local.ended() {
+                    full.agent.end_of_candidates();
+                }
                 self.top_up();
                 let (Running::Full(full), Some(remote)) = (&mut self.running, remote) else {
                     return Ok(());
