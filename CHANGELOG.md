@@ -13,7 +13,9 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
-- **A `BargeInGuard` on OpenAI Realtime keeps the rest of the agent's answer.** The service cancelled its own response at any sound it took for speech, before the guard could weigh it, so a cough the guard ignored still cost the caller everything the agent had not yet said. A guarded call now sets `interrupt_response` off and sends `response.cancel` itself once the guard has heard the caller speak; `Provider.guard()` tells any service that a guard decides.
+- **A `BargeInGuard` on OpenAI Realtime keeps the rest of the agent's answer.** The service cancelled its own response at any sound it took for speech, before the guard could weigh it, so a cough the guard ignored still cost the caller everything the agent had not yet said. A guarded call now sets `interrupt_response` off and sends `response.cancel` itself once the guard has heard the caller speak; `Provider.guard()` tells any service that a guard decides. The service's refused try at answering a sound the guard let pass (`conversation_already_has_active_response`) is no longer reported as an error.
+
+- **A `BargeInGuard` asking half a second or more can be met.** It counted the caller's speech only while it never dipped, and the pauses between words cut real speech into pieces of 420 ms at most: a guard of `min_speech_ms=500` never let the caller cut the agent off. Pauses up to 250 ms now count as between words.
 
 ## [1.4.0] - 2026-12-17
 

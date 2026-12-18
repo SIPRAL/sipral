@@ -12,7 +12,8 @@
   a door or the line's noise for the caller speaking, and cuts the agent
   off. With :class:`BargeInGuard`, a barge-in the service announces stops
   the agent only once the caller has spoken for ``min_speech_ms`` within
-  ``window_ms`` of it; otherwise the agent goes on. Only a service that says
+  ``window_ms`` of it, across the pauses between words; otherwise the agent
+  goes on. Only a service that says
   when the caller starts to speak can be guarded
   (:attr:`Provider.announces_speech`).
 - **Verdicts.** At the end of a call, :func:`diagnose` says in words what
@@ -47,8 +48,9 @@ def level(pcm: bytes) -> float:
 
 @dataclass
 class BargeInGuard:
-    """A barge-in counts once the caller has spoken ``min_speech_ms`` in a
-    row, within ``window_ms`` of the service announcing it."""
+    """A barge-in counts once the caller has spoken ``min_speech_ms``, the
+    pauses between words not breaking it, within ``window_ms`` of the
+    service announcing it."""
 
     min_speech_ms: int = 200
     window_ms: int = 600

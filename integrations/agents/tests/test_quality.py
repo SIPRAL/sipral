@@ -144,6 +144,30 @@ class AGuardedBargeIn(AgentCallTest):
         self.assertEqual(agent.conversation.barge_ins_ignored, 1)
 
 
+class AGuardAskingHalfASecond(AgentCallTest):
+    setUp = TheConversation.setUp
+    provider = TheConversation.provider
+
+    def options(self) -> dict:
+        return {"barge_in_guard": BargeInGuard(min_speech_ms=500, window_ms=1500)}
+
+    async def test_words_with_pauses_between_them_cut_the_agent(self) -> None:
+        call, agent = await self.dial()
+        self.service.echo = False
+        self.drain(call)
+        await self.service.send_agent_audio(tone(24000, 6.0))
+        await self.hear(call, loud=5)
+        # three words of 300 ms, 100 ms apart: never half a second unbroken
+        rate = call.media.sample_rate
+        pause = bytes(int(rate * 0.1) * 2)
+        word = tone(rate, 0.3)
+        call.media.send_audio(word + pause + word + pause + word)
+        await asyncio.sleep(0.1)
+        await self.service.speech_started()
+        await self.event(agent, AgentEventKind.INTERRUPTED)
+        self.assertEqual(agent.conversation.barge_ins_ignored, 0)
+
+
 class EachServiceTakesText(unittest.TestCase):
     def test_the_keys_go_as_each_service_takes_text(self) -> None:
         said = "The caller pressed these keys on the phone's keypad: 7"
@@ -187,6 +211,10 @@ class EachServiceTakesText(unittest.TestCase):
                 provider.parse(json.dumps({"type": "response.done"}))
                 sent = [json.loads(m)["type"] for m in provider.barge_in("item_1", 800)]
                 self.assertEqual(sent, ["conversation.item.truncate"])
+                # the service's own answer to a sound the guard let pass, refused
+                # while the agent's runs, is no error of the call's
+                busy = {"type": "error", "error": {"code": "conversation_already_has_active_response"}}
+                self.assertEqual(len(provider.parse(json.dumps(busy))), 0 if guarded else 1)
 
 
 class TheVerdicts(unittest.TestCase):

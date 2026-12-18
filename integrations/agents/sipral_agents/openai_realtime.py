@@ -162,6 +162,12 @@ class OpenAIRealtime(Provider):
         if kind == "conversation.item.input_audio_transcription.completed":
             return [Transcript("user", event.get("transcript", ""))]
         if kind == "error":
+            code = (event.get("error") or {}).get("code")
+            if self.guarded and code == "conversation_already_has_active_response":
+                # a sound the guard let pass ended a turn of the caller's
+                # while the agent's answer runs: the service's own try at a
+                # new answer is refused, and the agent goes on, as meant
+                return []
             return [ProviderError(_error_text(event))]
         return []
 

@@ -361,6 +361,12 @@ class Limits:
 #: A pause in the agent's audio longer than this, in seconds, ends its turn.
 _TURN_GAP = 0.25
 
+#: A pause in the caller's speech up to this long, in seconds, is between
+#: words, not the end of speaking: the gaps between words run 20-120 ms and
+#: a comma's 220-340 ms, so speech counted only while it never dips stays
+#: under half a second, and a guard asking more would never cut the agent.
+_WORD_GAP = 0.25
+
 #: The longest, in seconds, a connection the service is closing is kept for
 #: the functions still running on it.
 _GOAWAY_WAIT = 5.0
@@ -478,6 +484,7 @@ class AgentCall:
         # the caller: the last frame of speech, and how long it has spoken
         self._caller_spoke_at = 0.0
         self._speaking_for = 0.0
+        self._quiet_for = 0.0
         self._guarding: asyncio.Task | None = None
         # digits the caller pressed, until a pause sends them to the agent
         self._digits = ""
@@ -749,8 +756,12 @@ class AgentCall:
                 self.conversation.caller_speech_frames += 1
                 self._caller_spoke_at = time.monotonic()
                 self._speaking_for += self._frame_seconds
+                self._quiet_for = 0.0
             else:
-                self._speaking_for = 0.0
+                # the speech heard on either side of a word's gap adds up
+                self._quiet_for += self._frame_seconds
+                if self._quiet_for > _WORD_GAP:
+                    self._speaking_for = 0.0
             try:
                 await ws.send(self.provider.audio_message(pcm))
             except ConnectionClosed:
