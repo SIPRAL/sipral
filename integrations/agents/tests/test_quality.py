@@ -115,15 +115,20 @@ class AGuardedBargeIn(AgentCallTest):
 
     async def test_a_noise_does_not_cut_the_agent_and_speech_does(self) -> None:
         call, agent = await self.dial()
+        # guarded, the service is told not to cut its own answer short
+        session = self.service.log[0]["session"]
+        self.assertFalse(session["audio"]["input"]["turn_detection"]["interrupt_response"])
         self.service.echo = False
         self.drain(call)
+        await self.service.current.send(json.dumps({"type": "response.created"}))
         await self.service.send_agent_audio(tone(24000, 4.0))
         await self.hear(call, loud=5)
         # the service hears a noise; the caller says nothing
         await self.service.speech_started()
         ignored = await self.event(agent, AgentEventKind.BARGE_IN_IGNORED)
         self.assertEqual(ignored.data["window_ms"], 600)
-        self.assertFalse(any(b.get("type") == "conversation.item.truncate" for b in self.service.log))
+        cut = ("conversation.item.truncate", "response.cancel")
+        self.assertFalse(any(b.get("type") in cut for b in self.service.log))
         self.drain(call)
         await self.hear(call, loud=10)
 
@@ -132,6 +137,9 @@ class AGuardedBargeIn(AgentCallTest):
         await asyncio.sleep(0.1)
         await self.service.speech_started()
         await self.event(agent, AgentEventKind.INTERRUPTED)
+        # the agent's side cancels the answer, then cuts it to what was heard
+        cancel = await self.service.next(lambda b: b.get("type") in cut, PATIENCE)
+        self.assertEqual(cancel["type"], "response.cancel")
         await self.service.next(lambda b: b.get("type") == "conversation.item.truncate", PATIENCE)
         self.assertEqual(agent.conversation.barge_ins_ignored, 1)
 
@@ -162,6 +170,23 @@ class EachServiceTakesText(unittest.TestCase):
         self.assertEqual(sent, ["conversation.item.create"])
         after = provider.parse(json.dumps({"type": "response.done"}))
         self.assertEqual(json.loads(after[-1].message), {"type": "response.create"})
+
+    def test_openai_is_cancelled_by_the_agent_only_when_guarded(self) -> None:
+        for guarded in (False, True):
+            with self.subTest(guarded=guarded):
+                provider = OpenAIRealtime(model="m", api_key="k")
+                if guarded:
+                    provider.guard()
+                detection = provider.session_update()["session"]["audio"]["input"]["turn_detection"]
+                self.assertEqual(detection["interrupt_response"], not guarded)
+                provider.parse(json.dumps({"type": "response.created"}))
+                sent = [json.loads(m)["type"] for m in provider.barge_in("item_1", 800)]
+                cancel = ["response.cancel"] if guarded else []
+                self.assertEqual(sent, cancel + ["conversation.item.truncate"])
+                # an answer already done is only cut to what was heard
+                provider.parse(json.dumps({"type": "response.done"}))
+                sent = [json.loads(m)["type"] for m in provider.barge_in("item_1", 800)]
+                self.assertEqual(sent, ["conversation.item.truncate"])
 
 
 class TheVerdicts(unittest.TestCase):

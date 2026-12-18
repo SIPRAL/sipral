@@ -6,7 +6,9 @@
 Written from OpenAI's public Realtime documentation (the WebSocket guide and
 the client and server event reference): PCM at 24 kHz both ways, base64 in
 JSON events, the service's own voice activity detection deciding turns and
-cancelling a response when the caller speaks over it.
+cancelling a response when the caller speaks over it -- or, on a call with a
+:class:`~sipral_agents.BargeInGuard`, letting the response go on until the
+guard has heard the caller speak and sends ``response.cancel``.
 """
 
 from __future__ import annotations
@@ -74,6 +76,7 @@ class OpenAIRealtime(Provider):
         self.voice = voice
         self.base_url = url
         self.extra = session or {}
+        self.guarded = False
         self._responding = False
         self._owed = False
 
@@ -97,7 +100,9 @@ class OpenAIRealtime(Provider):
                     "turn_detection": {
                         "type": "server_vad",
                         "create_response": True,
-                        "interrupt_response": True,
+                        # a guarded call cancels the response itself, once
+                        # the guard has heard the caller really speak
+                        "interrupt_response": not self.guarded,
                     },
                 },
                 "output": output,
@@ -192,12 +197,19 @@ class OpenAIRealtime(Provider):
         self._responding = True
         return [json.dumps({"type": "response.create"})]
 
+    def guard(self) -> None:
+        self.guarded = True
+
     def barge_in(self, item: str | None, heard_ms: int) -> list[str]:
-        # the service cancels the response itself (interrupt_response); the
-        # conversation is cut to what the caller actually heard
+        # unguarded, the service cancels the response itself
+        # (interrupt_response); either way the conversation is cut to what
+        # the caller actually heard
+        messages = []
+        if self.guarded and self._responding:
+            messages.append(json.dumps({"type": "response.cancel"}))
         if item is None:
-            return []
-        return [
+            return messages
+        return messages + [
             json.dumps(
                 {
                     "type": "conversation.item.truncate",

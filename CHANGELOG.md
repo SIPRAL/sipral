@@ -11,6 +11,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ## [Unreleased]
 
+### Fixed
+
+- **A `BargeInGuard` on OpenAI Realtime keeps the rest of the agent's answer.** The service cancelled its own response at any sound it took for speech, before the guard could weigh it, so a cough the guard ignored still cost the caller everything the agent had not yet said. A guarded call now sets `interrupt_response` off and sends `response.cancel` itself once the guard has heard the caller speak; `Provider.guard()` tells any service that a guard decides.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

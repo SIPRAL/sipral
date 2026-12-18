@@ -213,6 +213,12 @@ class Provider(abc.ABC):
         session reads :attr:`tools` when it opens one."""
         self.tools = tuple(tools)
 
+    def guard(self) -> None:
+        """Called once, before the first connection, when a
+        :class:`BargeInGuard` decides which barge-ins cut the agent off; a
+        service that would cut it off itself on any sound is told not to,
+        and is stopped by :meth:`barge_in` instead."""
+
     def tool_result(self, call: ToolCall, output: str, error: bool) -> list[str | bytes]:
         """Messages that answer ``call`` with ``output``, an error message
         when ``error``; none by default, for a service that never asks."""
@@ -424,6 +430,8 @@ class AgentCall:
                 f"a barge-in guard needs a service that says when the caller starts to speak, "
                 f"and {provider.name} says only that the agent was interrupted"
             )
+        if barge_in_guard is not None:
+            provider.guard()
         self.barge_in_guard = barge_in_guard
         if dtmf_gap is not None and dtmf_gap <= 0:
             raise ValueError("dtmf_gap is a positive number of seconds, or None")
