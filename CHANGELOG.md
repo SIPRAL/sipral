@@ -11,6 +11,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ## [Unreleased]
 
+### Changed
+
+- **Dependencies and build tools at their newest compatible releases.** The Rust lockfile's semver-compatible updates (tokio 1.54.2, rustls 0.23.49 and the rest, for the tests and the lab); koffi 3.5.1 in the Node.js package; Babel 8.1 and TypeScript 7.1 for the React Native package's build and tests, with `glob` and `minimatch` held to releases past their advisories in its test tools; Gradle 9.9.4 and the Android Gradle Plugin 9.5.3 for the Android builds, Core-Telecom 1.1.0 in the telecom helper, and the newest AndroidX and Firebase releases in the sample and Sipral Phone; xUnit and the .NET test SDK; and the JVM package's Maven plugins.
+
 ### Fixed
 
 - **A `BargeInGuard` on OpenAI Realtime keeps the rest of the agent's answer.** The service cancelled its own response at any sound it took for speech, before the guard could weigh it, so a cough the guard ignored still cost the caller everything the agent had not yet said. A guarded call now sets `interrupt_response` off and sends `response.cancel` itself once the guard has heard the caller speak; `Provider.guard()` tells any service that a guard decides. The service's refused try at answering a sound the guard let pass (`conversation_already_has_active_response`) is no longer reported as an error.

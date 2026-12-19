@@ -120,16 +120,16 @@ if (firebase != null) {
 
 dependencies {
     if (firebase != null) {
-        // the newest Firebase BoM on Google's Maven on 2026-11-01
-        implementation(platform("com.google.firebase:firebase-bom:35.1.0"))
+        // the newest Firebase BoM on Google's Maven on 2026-12-19
+        implementation(platform("com.google.firebase:firebase-bom:35.3.0"))
         implementation("com.google.firebase:firebase-messaging")
     }
     implementation(project(":telecom"))
     implementation(platform("androidx.compose:compose-bom:2026.09.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.activity:activity-compose:1.13.0")
-    implementation("androidx.core:core:1.19.1")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
+    implementation("androidx.activity:activity-compose:1.13.1")
+    implementation("androidx.core:core:1.20.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
     testImplementation("org.testng:testng:7.12.0")
 }

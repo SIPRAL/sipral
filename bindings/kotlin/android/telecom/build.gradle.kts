@@ -59,8 +59,8 @@ dependencies {
     api("org.sipral:sipral:$sipralVersion")
     api("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     // CoreTelecomPlatform's CallsManager: the newest stable release on
-    // Google's Maven, checked 2026-10-22 (1.1.0 was at rc01); Apache-2.0
-    implementation("androidx.core:core-telecom:1.0.1")
+    // Google's Maven, checked 2026-12-19; Apache-2.0
+    implementation("androidx.core:core-telecom:1.1.0")
     // newest stable on Maven Central, checked 2026-09-23; test only
     testImplementation("org.testng:testng:7.12.0")
 }

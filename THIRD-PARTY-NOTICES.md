@@ -480,12 +480,12 @@ them too.
 | Component | What it is | Used by | Licence |
 |---|---|---|---|
 | `kotlinx-coroutines-android` 1.11.0 | coroutines' Android main dispatcher, over `kotlinx-coroutines-core` | helper, at run time | Apache-2.0 |
-| `androidx.core:core-telecom` 1.0.1 | Jetpack Core-Telecom's `CallsManager`, behind `CoreTelecomPlatform` | helper, at run time | Apache-2.0 |
+| `androidx.core:core-telecom` 1.1.0 | Jetpack Core-Telecom's `CallsManager`, behind `CoreTelecomPlatform` | helper, at run time | Apache-2.0 |
 | Kotlin standard library 2.4.21 | what compiled Kotlin calls into | helper and sample, at run time | Apache-2.0 |
 | Jetpack Compose (`compose-bom` 2026.09.00: `ui`, `material3` and what they bring) | the sample's user interface | sample, at run time | Apache-2.0 |
-| `androidx.activity:activity-compose` 1.13.0 | a Compose screen in an activity | sample, at run time | Apache-2.0 |
-| `androidx.lifecycle:lifecycle-runtime-compose` 2.11.0 | lifecycle-aware state for Compose | sample, at run time | Apache-2.0 |
-| `androidx.core:core` 1.19.1 | the `FileProvider` the diagnostics bundle is shared through | sample, at run time | Apache-2.0 |
+| `androidx.activity:activity-compose` 1.13.1 | a Compose screen in an activity | sample, at run time | Apache-2.0 |
+| `androidx.lifecycle:lifecycle-runtime-compose` 2.11.1 | lifecycle-aware state for Compose | sample, at run time | Apache-2.0 |
+| `androidx.core:core` 1.20.0 | the `FileProvider` the diagnostics bundle is shared through | sample, at run time | Apache-2.0 |
 
 Those seven bring in the rest of AndroidX, JetBrains' annotations and JSpecify
 with them -- 96 artefacts on the sample's runtime classpath before
@@ -515,8 +515,8 @@ that is not one `deny.toml` allows.
 
 | Build tool | What it is | Licence |
 |---|---|---|
-| Gradle 9.8.1 | the build, and the wrapper `android.sh` generates from it | Apache-2.0 |
-| Android Gradle Plugin 9.4.1 | Android builds under Gradle | Apache-2.0 |
+| Gradle 9.9.4 | the build, and the wrapper `android.sh` generates from it | Apache-2.0 |
+| Android Gradle Plugin 9.5.3 | Android builds under Gradle | Apache-2.0 |
 | Kotlin Gradle plugin and Compose compiler plugin 2.4.21 | the Kotlin compiler under Gradle, and Compose's compiler step | Apache-2.0 |
 | Kotlin compiler 2.4.21 | `kotlinc`, which `aar.sh` compiles `sipral.aar`'s classes with | Apache-2.0 |
 | `cargo-ndk` 4.1.2 | drives `cargo` for Android's ABIs | Apache-2.0 OR MIT |
@@ -534,7 +534,7 @@ the allow-list.
 `google-services.json`, which is never in this repository
 (`-Psipral.googleServices=FILE`, `bindings/kotlin/android/sample/build.gradle.kts`),
 the sample is built with Firebase Cloud Messaging, so that a real push can
-wake it: `firebase-messaging` 26.0.1 from `firebase-bom` 35.1.0, and what it
+wake it: `firebase-messaging` 26.0.3 from `firebase-bom` 35.3.0, and what it
 brings. Firebase's own libraries (`firebase-messaging`, `firebase-common`,
 `firebase-installations`, the `transport-*` libraries and the rest) are
 Apache-2.0, but `play-services-base`, `-basement`, `-cloud-messaging`,
@@ -579,7 +579,7 @@ is what the Kotlin binding already needs.
 | `kotlinx-coroutines-android` 1.11.0 | the Android half's event collection | the Android half, at run time | Apache-2.0 |
 
 Everything else under `devDependencies` builds and tests the package and is
-in no artefact: TypeScript 7.0.2 (Apache-2.0) for the type check, Jest 30.5.2
+in no artefact: TypeScript 7.1.2 (Apache-2.0) for the type check, Jest 30.5.2
 with `babel-jest`, Babel 8 (`@babel/core`, `@babel/preset-typescript`,
 `@babel/plugin-transform-modules-commonjs`) and `@types/jest` for the tests,
 `@react-native/codegen` 0.87.1 for the spec, all MIT unless named. Every
@@ -598,11 +598,11 @@ later embed, and the Android Gradle Plugin 9.4 needs Gradle 9.6 or later.
 
 ### The Node.js package
 
-`bindings/node` has one runtime dependency, koffi 3.3.3 (MIT, Copyright (C)
+`bindings/node` has one runtime dependency, koffi 3.5.1 (MIT, Copyright (C)
 2026 Niels Martignène), which loads the library and calls it; npm installs
 with it the prebuilt Node-API module for the platform, one of its
 `@koromix/koffi-*` packages, under the same licence. Nothing is compiled at
-install. TypeScript 7.0.2 (Apache-2.0) and `@types/node` 26.6.5 (MIT) build
+install. TypeScript 7.1.2 (Apache-2.0) and `@types/node` 26.6.12 (MIT) build
 the package and are in no artefact.
 
 ### The Pipecat integration
@@ -814,11 +814,11 @@ crate rather than opening the allow-list.
 `bindings/dotnet/Sipral.Tests` carries its own test-only NuGet dependencies,
 declared in that project alone and never referenced from `bindings/dotnet/Sipral`
 itself, so none of them reaches an application that only links the package
-that ships: `xunit.v3.mtp-off` 4.0.2, `xunit.runner.visualstudio` 4.0.1 and
+that ships: `xunit.v3.mtp-off` 4.0.4, `xunit.runner.visualstudio` 4.0.2 and
 the packages either pulls in (`xunit.v3.core.mtp-off`, `xunit.v3.assert`,
 `xunit.v3.common`, `xunit.v3.extensibility.core`, `xunit.v3.runner.common`,
 `xunit.v3.runner.inproc.console`, `xunit.analyzers`), all Apache-2.0, plus
-`Microsoft.NET.Test.Sdk` 18.11.0 and what it pulls in
+`Microsoft.NET.Test.Sdk` 18.13.0 and what it pulls in
 (`Microsoft.CodeCoverage`, `Microsoft.TestPlatform.ObjectModel`,
 `Microsoft.TestPlatform.TestHost`, `Microsoft.Bcl.AsyncInterfaces`,
 `Microsoft.Win32.Registry`, `System.Security.AccessControl`), all MIT. The

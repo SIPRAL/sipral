@@ -179,7 +179,7 @@ own tests, and the loopback tests then fail at the first native call.
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>build-helper-maven-plugin</artifactId>
-                <version>3.6.2</version>
+                <version>3.9.0</version>
                 <executions>
                     <execution>
                         <id>kotlin-sources</id>
@@ -282,7 +282,7 @@ own tests, and the loopback tests then fail at the first native call.
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
-                <version>3.6.0</version>
+                <version>3.7.0</version>
                 <configuration>
                     <redirectTestOutputToFile>true</redirectTestOutputToFile>
                 </configuration>
@@ -294,7 +294,7 @@ own tests, and the loopback tests then fail at the first native call.
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>
-                <version>3.6.0</version>
+                <version>3.7.0</version>
                 <configuration>
                     <argLine>-Xcheck:jni</argLine>
                     <redirectTestOutputToFile>true</redirectTestOutputToFile>
@@ -344,7 +344,7 @@ own tests, and the loopback tests then fail at the first native call.
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>flatten-maven-plugin</artifactId>
-                <version>1.8.0</version>
+                <version>1.10.1</version>
                 <configuration>
                     <flattenMode>ossrh</flattenMode>
                     <outputDirectory>${project.build.directory}</outputDirectory>

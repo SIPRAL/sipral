@@ -960,7 +960,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ----------------------------------------
-block-buffer 0.12.1 -- MIT OR Apache-2.0
+block-buffer 0.12.3 -- MIT OR Apache-2.0
 ----------------------------------------
 
 [LICENSE-APACHE]
@@ -1905,7 +1905,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 -------------------------------------
-const-oid 0.10.2 -- Apache-2.0 OR MIT
+const-oid 0.10.3 -- Apache-2.0 OR MIT
 -------------------------------------
 
 [LICENSE-APACHE]
@@ -2377,7 +2377,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------------
-cpufeatures 0.3.1 -- MIT OR Apache-2.0
+cpufeatures 0.3.2 -- MIT OR Apache-2.0
 --------------------------------------
 
 [LICENSE-APACHE]
@@ -3540,7 +3540,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ----------------------------------
-ctutils 0.4.5 -- Apache-2.0 OR MIT
+ctutils 0.4.9 -- Apache-2.0 OR MIT
 ----------------------------------
 
 [LICENSE-APACHE]
@@ -3777,7 +3777,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ------------------------------
-der 0.8.2 -- Apache-2.0 OR MIT
+der 0.8.3 -- Apache-2.0 OR MIT
 ------------------------------
 
 [LICENSE-APACHE]
@@ -6342,7 +6342,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ----------------------------------------
-hybrid-array 0.4.15 -- MIT OR Apache-2.0
+hybrid-array 0.4.16 -- MIT OR Apache-2.0
 ----------------------------------------
 
 [LICENSE-APACHE]
@@ -6578,7 +6578,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 --------------------------------
-inout 0.2.4 -- MIT OR Apache-2.0
+inout 0.2.6 -- MIT OR Apache-2.0
 --------------------------------
 
 [LICENSE-APACHE]
@@ -7492,7 +7492,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 --------------------------------
-opusic-sys 0.7.5 -- BSD-3-Clause
+opusic-sys 0.7.9 -- BSD-3-Clause
 --------------------------------
 
 [LICENSE]

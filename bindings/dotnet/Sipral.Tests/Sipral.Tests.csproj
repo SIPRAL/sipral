@@ -17,12 +17,12 @@
          line in THIRD-PARTY-NOTICES.md (MIT, test-only). -->
     <!-- mtp-off: run by VSTest alone, without the Microsoft Testing Platform
          and the telemetry client that platform brings in -->
-    <PackageReference Include="xunit.v3.mtp-off" Version="4.0.2" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1">
+    <PackageReference Include="xunit.v3.mtp-off" Version="4.0.4" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.11.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Sipral/Sipral.csproj" />

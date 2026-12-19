@@ -100,8 +100,8 @@ RUN cd /tmp \
     && unzip -q kotlin.zip -d /opt \
     && rm kotlin.zip
 
-ARG GRADLE_VERSION=9.8.1
-ARG GRADLE_SHA256=dce76f55f8e251a3a1f130eb120f30b3d271de2b76c9b0729d316b5a1b6dc01f
+ARG GRADLE_VERSION=9.9.4
+ARG GRADLE_SHA256=b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b
 RUN cd /tmp \
     && curl -fsSL -o gradle.zip "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" \
     && echo "$GRADLE_SHA256  gradle.zip" | sha256sum -c - \
