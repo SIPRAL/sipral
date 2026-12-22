@@ -186,6 +186,19 @@ impl MediaDescription {
         self.port == 0
     }
 
+    /// Take the stream out of an offer: port zero and nothing said about it
+    /// (§8.2), its place kept, since a session's streams are told apart by
+    /// their order (§8). An address of its own stays, for a description that
+    /// has none for all of them.
+    pub fn withdraw(&mut self) {
+        self.port = 0;
+        self.port_count = None;
+        self.formats.truncate(1);
+        self.bandwidth.clear();
+        self.key = None;
+        self.attributes.clear();
+    }
+
     /// The formats that are RTP payload type numbers, in the order written,
     /// which §6.1 makes the order of preference.
     pub fn payload_types(&self) -> impl Iterator<Item = u8> {

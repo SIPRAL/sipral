@@ -471,6 +471,8 @@ pub(crate) struct Call {
     pub(crate) recording: Option<Arc<str>>,
     /// The `trickle-ice` Info Package on this call ([`crate::trickle`]).
     pub(crate) trickle: crate::trickle::Trickle,
+    /// Whole pictures asked for by INFO ([`crate::picture`]).
+    pub(crate) picture: crate::picture::Asking,
 }
 
 /// `Identity` (RFC 8224 §4), or `y` in its compact form (§13.1).
@@ -661,6 +663,7 @@ impl Call {
             remote_focus: None,
             recording: None,
             trickle: crate::trickle::Trickle::default(),
+            picture: crate::picture::Asking::default(),
         }
     }
 
@@ -720,6 +723,7 @@ impl Call {
             remote_focus: None,
             recording: None,
             trickle: crate::trickle::Trickle::default(),
+            picture: crate::picture::Asking::default(),
         }
     }
 
@@ -777,6 +781,7 @@ impl Call {
                 next: other.trickle.next.clone(),
                 ..crate::trickle::Trickle::default()
             },
+            picture: crate::picture::Asking::default(),
         }
     }
 }

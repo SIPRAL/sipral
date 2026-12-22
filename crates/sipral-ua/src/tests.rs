@@ -15106,6 +15106,93 @@ fn a_success_of_the_info_is_also_reported_as_dtmf_sent() {
     );
 }
 
+/// A call that went on to have video, and the far end's ACK of the audio's.
+fn call_with_video(agent: &mut UserAgent, t0: Instant) -> (CallHandle, Vec<u8>) {
+    let id = agent.add_account(account());
+    let (call, ack) = call_up(agent, id, t0);
+    agent
+        .change_stream(call, WITH_VIDEO, 1, SdpDirection::SendRecv, t0)
+        .expect("the re-INVITE goes");
+    let joined = sent(agent);
+    deliver(
+        agent,
+        &answered(&joined, 200, "OK", "desk", Some(THEIR_VIDEO)),
+        t0,
+    );
+    transmits(agent);
+    events(agent);
+    (call, ack)
+}
+
+#[test]
+fn a_whole_picture_is_asked_for_by_info_one_at_a_time_and_not_after_a_refusal() {
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let (call, _) = call_with_video(&mut agent, t0);
+
+    assert_eq!(agent.request_picture(call, t0), Ok(true));
+    let info = sent(&mut agent);
+    assert!(info.starts_with(b"INFO "));
+    assert_eq!(
+        header(&info, HeaderName::ContentType),
+        b"application/media_control+xml"
+    );
+    assert!(body_of(&info).contains("<picture_fast_update/>"));
+    assert_eq!(agent.request_picture(call, t0), Ok(false), "one is out");
+
+    deliver(&mut agent, &reply(&info, 491, "Request Pending", ""), t0);
+    assert_eq!(agent.request_picture(call, t0), Ok(true), "not now");
+    let info = sent(&mut agent);
+    deliver(&mut agent, &reply(&info, 200, "OK", ""), t0);
+    assert_eq!(agent.request_picture(call, t0), Ok(true), "taken");
+    let info = sent(&mut agent);
+    deliver(
+        &mut agent,
+        &reply(&info, 415, "Unsupported Media Type", ""),
+        t0,
+    );
+    assert_eq!(agent.request_picture(call, t0), Ok(false), "never");
+    assert!(transmits(&mut agent).is_empty());
+    assert!(events(&mut agent).is_empty());
+}
+
+#[test]
+fn a_whole_picture_asked_for_by_info_is_told_only_in_a_call_with_video() {
+    let body = b"<?xml version=\"1.0\"?><media_control><vc_primitive><to_encoder>\
+<picture_fast_update></picture_fast_update></to_encoder></vc_primitive></media_control>";
+    let kind = Some("application/media_control+xml");
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let id = agent.add_account(account());
+    let (audio, ack) = call_up(&mut agent, id, t0);
+    deliver(&mut agent, &incoming_info(&ack, "pic1", 51, kind, body), t0);
+    assert!(sent(&mut agent).starts_with(b"SIP/2.0 415 "));
+    assert!(events(&mut agent).is_empty());
+    assert_eq!(
+        agent.request_picture(audio, t0),
+        Err(UaError::WrongState(crate::CallState::Confirmed))
+    );
+
+    let mut agent = crate::tests::agent(t0);
+    let (call, ack) = call_with_video(&mut agent, t0);
+    deliver(&mut agent, &incoming_info(&ack, "pic2", 52, kind, body), t0);
+    assert!(sent(&mut agent).starts_with(b"SIP/2.0 200 "));
+    let told = events(&mut agent);
+    assert!(
+        matches!(told[..], [UaEvent::PictureRequested { call: told }] if told == call),
+        "{told:?}"
+    );
+    // the far end's word on a request of ours asks for nothing
+    let failed = b"<media_control><general_error>no camera</general_error></media_control>";
+    deliver(
+        &mut agent,
+        &incoming_info(&ack, "pic3", 53, kind, failed),
+        t0,
+    );
+    assert!(sent(&mut agent).starts_with(b"SIP/2.0 200 "));
+    assert!(events(&mut agent).is_empty());
+}
+
 #[test]
 fn an_incoming_relay_and_an_incoming_plain_info_are_each_reported_as_a_received_digit() {
     let t0 = Instant::now();

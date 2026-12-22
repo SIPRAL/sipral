@@ -753,6 +753,14 @@ pub enum UaEvent {
         /// `application/dtmf-relay`'s `Duration=`, when the body carried one.
         held_ms: Option<u32>,
     },
+    /// The far end's decoder needs a whole picture: an INFO with RFC 5168's
+    /// `picture_fast_update` arrived on a call with a live `m=video`, and was
+    /// answered 200. The other way is
+    /// [`UserAgent::request_picture`](crate::UserAgent::request_picture).
+    PictureRequested {
+        /// The call the INFO arrived in.
+        call: CallHandle,
+    },
     /// The far end trickled ICE candidates: an INFO of the `trickle-ice`
     /// Info Package (RFC 8840 §4.4) arrived on a call that announced it, and
     /// was answered 200.

@@ -2301,6 +2301,7 @@ impl UserAgent {
             self.by_dtmf_info.insert(retried, digit);
         }
         self.trickle_retried(call, transaction, retried);
+        self.picture_retried(call, transaction, retried);
         self.by_request.insert(retried, (call, method));
         if let Some(account) = account {
             self.account_of.insert(retried, account);
@@ -2382,6 +2383,7 @@ impl UserAgent {
         now: Instant,
     ) {
         self.trickle_info_over(id, call, status, now);
+        self.picture_info_over(id, call, status);
         self.dtmf_info_over(id, call, status, now);
     }
 

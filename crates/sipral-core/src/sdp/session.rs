@@ -393,6 +393,44 @@ impl SessionDescription {
                 .is_some_and(Connection::is_black_hole)
     }
 
+    /// Take out of an offer about to be sent again each stream `theirs`, the
+    /// far end's last description, refuses: repeating it live would ask the
+    /// far end for it once more (RFC 3264 §8). A stream refused comes back
+    /// when one end means it to.
+    ///
+    /// Left as written when no live stream would remain, since a session
+    /// offered with none is one nobody can resume.
+    pub fn leave_refused(&mut self, theirs: &Self) {
+        let refused = |index: usize| {
+            theirs
+                .media
+                .get(index)
+                .is_some_and(MediaDescription::is_rejected)
+        };
+        let live =
+            |(index, stream): (usize, &MediaDescription)| !stream.is_rejected() && !refused(index);
+        if !self.media.iter().enumerate().any(live) {
+            return;
+        }
+        let mut gone = Vec::new();
+        for (index, stream) in self.media.iter_mut().enumerate() {
+            if refused(index) && !stream.is_rejected() {
+                gone.extend(stream.mid().map(str::to_owned));
+                stream.withdraw();
+            }
+        }
+        // a stream at port zero leaves its group (RFC 9143 §7.5.3)
+        for group in self.attributes.iter_mut().filter(|a| a.name == "group") {
+            if let Some(value) = group.value.as_mut() {
+                *value = value
+                    .split(' ')
+                    .filter(|tag| !gone.iter().any(|mid| mid == tag))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+        }
+    }
+
     /// Whether one stream asks for the RFC 3611 `voip-metrics` XR block. A
     /// media-level `a=rtcp-xr` replaces the session one (§5.1), whatever it lists.
     #[must_use]
@@ -523,6 +561,33 @@ a=ice-ufrag:P18v\r\na=ice-pwd:{PWD}\r\na=sendrecv\r\n"
             .as_bytes(),
         )
         .expect("a session description")
+    }
+
+    #[test]
+    fn a_refused_stream_is_left_out_of_the_next_offer_unless_it_was_the_only_one() {
+        let read = |media: &str| {
+            crate::sdp::parse(
+                format!(
+                    "v=0\r\no=- 2 2 IN IP4 192.0.2.9\r\ns=-\r\nc=IN IP4 192.0.2.9\r\nt=0 0\r\n\
+a=group:BUNDLE 0 1\r\n{media}"
+                )
+                .as_bytes(),
+            )
+            .expect("a session description")
+        };
+        let ours = "m=audio 40000 RTP/AVP 0\r\na=mid:0\r\n\
+m=video 40002 RTP/AVP 96 97\r\na=mid:1\r\na=rtpmap:96 VP8/90000\r\n";
+        let mut offer = read(ours);
+        offer.leave_refused(&read("m=audio 50000 RTP/AVP 0\r\nm=video 0 RTP/AVP 96\r\n"));
+        let written = String::from_utf8(offer.to_bytes()).expect("text");
+        assert!(written.contains("a=group:BUNDLE 0\r\n"), "{written}");
+        assert!(written.contains("m=audio 40000 RTP/AVP 0\r\na=mid:0\r\n"));
+        assert!(written.ends_with("m=video 0 RTP/AVP 96\r\n"), "{written}");
+
+        let mut alone = read(ours);
+        let before = alone.clone();
+        alone.leave_refused(&read("m=audio 0 RTP/AVP 0\r\nm=video 0 RTP/AVP 96\r\n"));
+        assert_eq!(alone, before);
     }
 
     /// Only the placeholder of RFC 8840 §4.1.1 is a trickling description; a

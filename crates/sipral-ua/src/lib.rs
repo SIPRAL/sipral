@@ -80,6 +80,7 @@ mod oauth_tests;
 mod options;
 mod oversize;
 mod parked;
+mod picture;
 /// Presence documents (RFC 3863) with RFC 4480 activities. Its own path,
 /// since `Tuple`, `Note` and `Contact` are PIDF's vocabulary.
 pub mod presence;

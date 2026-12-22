@@ -90,6 +90,16 @@ impl Session {
         self.remote.as_ref()
     }
 
+    /// Whether the two descriptions have a video stream neither end refused.
+    pub(crate) fn has_video(&self) -> bool {
+        let (Some(ours), Some(theirs)) = (self.local.as_ref(), self.remote.as_ref()) else {
+            return false;
+        };
+        ours.media.iter().zip(&theirs.media).any(|(ours, theirs)| {
+            ours.media == "video" && !ours.is_rejected() && !theirs.is_rejected()
+        })
+    }
+
     pub(crate) fn set_local(&mut self, description: SessionDescription) {
         let first = self.base.is_empty();
         for (index, media) in description.media.iter().enumerate() {
@@ -179,8 +189,14 @@ impl Session {
     /// DTLS streams are offered `actpass` (RFC 8842 §5.5) even if the last
     /// local description was an answer with a fixed role; the answerer keeps
     /// the roles in force (§5.3).
+    ///
+    /// A stream the far end refused is not asked for again
+    /// ([`SessionDescription::leave_refused`]).
     pub(crate) fn offer(&mut self, held: bool) -> Option<SessionDescription> {
         let mut offer = self.local.clone()?;
+        if let Some(theirs) = self.remote.as_ref() {
+            offer.leave_refused(theirs);
+        }
         self.version = self.version.saturating_add(1);
         offer.origin.version = self.version;
         self.direct(&mut offer, held);
@@ -192,7 +208,9 @@ impl Session {
 
     pub(crate) fn direct(&self, description: &mut SessionDescription, held: bool) {
         for (index, media) in description.media.iter_mut().enumerate() {
-            set_direction(media, self.wanted(index, held));
+            if !media.is_rejected() {
+                set_direction(media, self.wanted(index, held));
+            }
         }
     }
 
@@ -259,8 +277,10 @@ impl Session {
     /// Whether this layer can answer an offer itself instead of handing it
     /// to the application.
     ///
-    /// Yes for hold, resume, or a moved media address. No for a codec or
-    /// stream change, which needs the device. No for a changed transport
+    /// Yes for hold, resume, a moved media address, or a stream taken out.
+    /// No for a codec or stream change, which needs the device, a stream that
+    /// comes back at the place it was refused or taken out of among them. No
+    /// for a changed transport
     /// profile or an `a=crypto` that came or went: that may be a downgrade,
     /// and only `crates/sipral` knows whether encryption was required.
     ///
@@ -294,7 +314,8 @@ impl Session {
                 .zip(&offer.media)
                 .all(|(before, now)| {
                     before.media == now.media
-                        && before.formats == now.formats
+                        && (now.is_rejected()
+                            || (!before.is_rejected() && before.formats == now.formats))
                         // case-insensitive, like `keying::is_secure`
                         && before.proto.eq_ignore_ascii_case(&now.proto)
                         && !now.is_secured()
@@ -857,6 +878,39 @@ mod tests {
         assert_eq!(
             directions(&offer),
             [Direction::SendRecv, Direction::RecvOnly]
+        );
+    }
+
+    /// A hold must not ask the far end once more for a stream it refused, and
+    /// a stream that comes back is the application's to answer.
+    #[test]
+    fn a_refused_stream_is_not_asked_for_again_and_one_that_comes_back_is_not_answered_here() {
+        let with_video = |port: u16| {
+            let mut described = description(40_000, Vec::new());
+            described.media.push(MediaDescription::new(
+                "video",
+                port,
+                "RTP/AVP",
+                vec!["96".to_owned()],
+            ));
+            described
+        };
+        let mut session = Session::default();
+        session.set_local(with_video(40_010));
+        session.set_remote(with_video(0));
+        let held = session.offer(true).expect("an offer");
+        assert!(!held.media[0].is_rejected());
+        assert!(held.media[1].is_rejected(), "{held:?}");
+        assert!(held.media[1].attributes.is_empty(), "{held:?}");
+
+        assert!(!session.is_same_media(&with_video(50_010)), "it comes back");
+        session.set_remote(with_video(50_010));
+        assert!(session.is_same_media(&with_video(50_010)));
+        assert!(session.is_same_media(&with_video(0)), "taken out");
+        assert!(
+            session
+                .offer(false)
+                .is_some_and(|offer| !offer.media[1].is_rejected())
         );
     }
 

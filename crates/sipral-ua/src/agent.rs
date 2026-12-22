@@ -1041,6 +1041,7 @@ impl UserAgent {
         // before DTMF and the 469 every other Info Package gets
         let event = self.on_trickle_event(event, now)?;
         let event = self.on_dtmf_event(event, now)?;
+        let event = self.on_picture_event(event, now)?;
         // Below transfer: transfer takes `refer` NOTIFYs (RFC 3515 §2.4.4),
         // and this one answers 481 to any NOTIFY nobody owns (RFC 6665
         // §4.1.3), which is only safe after every owner had its turn.
