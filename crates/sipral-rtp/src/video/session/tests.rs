@@ -395,6 +395,24 @@ fn the_pacer_says_when_its_next_packet_may_go() {
     assert!(alice_end.poll_transmit(next).is_some());
 }
 
+#[test]
+fn every_deadline_the_pacer_names_finds_its_packet_ready() {
+    let start = Instant::now();
+    let config = config(1, 96, 0, 0, bob(), VideoFormat::Vp8).with_pacing_rate(333_333);
+    let mut alice_end = session(&config, start);
+    alice_end.send_frame(&vp8_keyframe(40_000), start).unwrap();
+    let mut now = start;
+    while alice_end.queued() > 0 {
+        assert!(
+            alice_end.poll_transmit(now).is_some(),
+            "woken at {:?} for nothing",
+            now - start
+        );
+        while alice_end.poll_transmit(now).is_some() {}
+        now = alice_end.poll_timeout().unwrap();
+    }
+}
+
 /// An NTP timestamp on a wall clock that reads the same at both ends, `at`
 /// being some time after `start`.
 fn ntp(start: Instant, at: Instant) -> u64 {

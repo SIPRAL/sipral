@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
+// Copyright (c) 2026 Sipral
+
+//! One video stream driven the way a call's loop drives one: RTP and RTCP
+//! datagrams arriving from the far end, frames the application's encoder
+//! hands in, and time passing, in any order.
+//!
+//! The input's first octet sets the stream up -- VP8 or H.264, the H.264
+//! encoder's framing, and which of NACK, PLI and FIR were agreed -- and the
+//! rest is cut into records: an octet of kind, an octet of milliseconds to
+//! wait, an octet of length, then that many bytes. After every record the
+//! stream's timeouts are handled and everything it has to send is taken, as
+//! a loop would.
+//!
+//! Besides not panicking: every packet it sends is RTP within the packet
+//! limit, every report it sends is RTCP its own reader takes, every frame it
+//! hands out has something in it, and it always says when to call again.
+
+#![no_main]
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use libfuzzer_sys::fuzz_target;
+use sipral_core::sdp::video::PacketizationMode;
+use sipral_rtp::RtpPacket;
+use sipral_rtp::avpf::{PictureFeedbackSupport, ReceivedRtcp, ReducedSize};
+use sipral_rtp::video::{H264Input, VideoEvent, VideoFormat, VideoSession, VideoStreamConfig};
+
+/// Where the far end sends from.
+const PEER: &str = "192.0.2.20:40004";
+
+/// The stream the setup octet describes.
+fn session(setup: u8, start: Instant) -> VideoSession {
+    let peer: SocketAddr = PEER
+        .parse()
+        .unwrap_or_else(|_| SocketAddr::from(([0; 4], 0)));
+    let format = if setup & 0x01 != 0 {
+        VideoFormat::H264(PacketizationMode::NonInterleaved)
+    } else {
+        VideoFormat::Vp8
+    };
+    let input = if setup & 0x10 != 0 {
+        H264Input::LengthPrefixed
+    } else {
+        H264Input::AnnexB
+    };
+    let feedback = PictureFeedbackSupport {
+        nack: setup & 0x02 != 0,
+        pli: setup & 0x04 != 0,
+        fir: setup & 0x08 != 0,
+    };
+    let config = VideoStreamConfig::new(
+        0x1111_1111,
+        96,
+        1000,
+        5000,
+        peer,
+        format,
+        "fuzz@sipral.invalid",
+    )
+    .with_h264_input(input)
+    .with_feedback(feedback);
+    VideoSession::new(&config, start, 0.5)
+}
+
+/// A wall clock in NTP's format that moves with `now`.
+fn ntp(start: Instant, now: Instant) -> u64 {
+    let since = now.saturating_duration_since(start);
+    (3_900_000_000_u64 << 32)
+        + (since.as_secs() << 32)
+        + (u64::from(since.subsec_nanos()) << 32) / 1_000_000_000
+}
+
+/// Everything the stream has to send and say at `now`, checked.
+fn take(stream: &mut VideoSession, start: Instant, now: Instant) {
+    stream.handle_timeout(now);
+    while let Some(transmit) = stream.poll_transmit(now) {
+        assert!(transmit.datagram.len() <= VideoStreamConfig::DEFAULT_MAX_PACKET);
+        assert!(
+            RtpPacket::parse(&transmit.datagram).is_ok(),
+            "an RTP packet"
+        );
+    }
+    while let Some(transmit) = stream.poll_rtcp(now, ntp(start, now), 0.5) {
+        assert!(
+            ReceivedRtcp::parse(&transmit.datagram, &ReducedSize::new(false)).is_ok(),
+            "an RTCP packet its own reader takes"
+        );
+    }
+    while let Some(event) = stream.poll_event() {
+        if let VideoEvent::Frame { frame, .. } = event {
+            assert!(!frame.data.is_empty(), "a frame with nothing in it");
+        }
+    }
+    assert!(
+        stream.poll_timeout().is_some(),
+        "a stream with no next deadline"
+    );
+}
+
+fuzz_target!(|data: &[u8]| {
+    let Some((&setup, mut rest)) = data.split_first() else {
+        return;
+    };
+    let start = Instant::now();
+    let peer: SocketAddr = PEER
+        .parse()
+        .unwrap_or_else(|_| SocketAddr::from(([0; 4], 0)));
+    let mut stream = session(setup, start);
+    let mut now = start;
+    while let [kind, wait, len, tail @ ..] = rest {
+        let take_len = usize::from(*len).min(tail.len());
+        let (bytes, tail) = tail.split_at(take_len);
+        rest = tail;
+        now += Duration::from_millis(u64::from(*wait));
+        match kind & 0x03 {
+            0 => {
+                stream.receive(bytes, peer, now);
+            }
+            1 => {
+                stream.receive_rtcp(bytes, peer, ntp(start, now));
+            }
+            2 => {
+                let _ = stream.send_frame(bytes, now);
+            }
+            _ => {}
+        }
+        take(&mut stream, start, now);
+    }
+    // the pacer lets everything out by the deadlines it names: the queue holds
+    // two seconds at its rate, so a few thousand wake-ups are more than it needs
+    for _ in 0..10_000 {
+        if stream.queued() == 0 {
+            break;
+        }
+        now = stream.poll_timeout().map_or(now, |next| next.max(now));
+        take(&mut stream, start, now);
+    }
+    assert_eq!(stream.queued(), 0, "packets left waiting");
+    // and long enough after that for every hole to be given up
+    take(&mut stream, start, now + Duration::from_secs(30));
+});

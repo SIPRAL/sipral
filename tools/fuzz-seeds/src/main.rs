@@ -77,16 +77,18 @@ use sipral_nat::stun::{
 };
 use sipral_nat::turn::{ChannelData, ChannelNumber, StreamFraming, Transport};
 use sipral_rtp::avpf::{
-    FeedbackPacket, FeedbackPayload, GenericNackBuilder, NackEntry, PictureFeedbackSupport,
-    ReceivedRtcp, ReducedSize, ReducedSizeBuilder, RtcpFb, RtcpForm, write_compound_with_feedback,
+    FeedbackPacket, FeedbackPayload, GenericNackBuilder, NackEntry, PictureFeedback,
+    PictureFeedbackSupport, ReceivedRtcp, ReducedSize, ReducedSizeBuilder, RtcpFb, RtcpForm,
+    write_compound_with_feedback,
 };
 use sipral_rtp::rtt::{ReceiverConfig, SenderConfig, TextEvent, TextReceiver, TextSender};
 use sipral_rtp::srtp::{Master, Policy, Protector, SrtpError, Suite, Unprotector};
 use sipral_rtp::video::vp8::TemporalLayer;
 use sipral_rtp::video::{
     AssemblerConfig, AssemblerEvent, Depacketizer, DepacketizerEvent, FrameAssembler,
-    H264Depacketizer, H264Packetizer, PictureId, VideoPacket, VideoPayload, Vp8Depacketizer,
-    Vp8FrameOptions, Vp8Packetizer,
+    H264Depacketizer, H264Input, H264Packetizer, PictureId, VideoEvent, VideoPacket, VideoPayload,
+    VideoRtcpReceived, VideoSession, VideoStreamConfig, Vp8Depacketizer, Vp8FrameOptions,
+    Vp8Packetizer,
 };
 use sipral_rtp::{
     CNAME, ChunkBuilder, CompoundBuilder, CompoundPacket, Frame, GoodbyeBuilder,
@@ -4168,6 +4170,215 @@ fn video_assembler_seeds() -> Result<Vec<Seed>, Wrong> {
     ])
 }
 
+/// Where the `video_session` target's far end sends from.
+const VIDEO_PEER: &str = "192.0.2.20:40004";
+
+/// The `video_session` target's own stream, as the setup octet describes
+/// it, built exactly as the target builds it.
+fn session_under_test(setup: u8, start: Instant) -> Result<VideoSession, Wrong> {
+    let peer: SocketAddr = VIDEO_PEER
+        .parse()
+        .map_err(|why| Wrong(format!("the video peer's address: {why}")))?;
+    let format = if setup & 0x01 != 0 {
+        sipral_rtp::video::VideoFormat::H264(PacketizationMode::NonInterleaved)
+    } else {
+        sipral_rtp::video::VideoFormat::Vp8
+    };
+    let input = if setup & 0x10 != 0 {
+        H264Input::LengthPrefixed
+    } else {
+        H264Input::AnnexB
+    };
+    let feedback = PictureFeedbackSupport {
+        nack: setup & 0x02 != 0,
+        pli: setup & 0x04 != 0,
+        fir: setup & 0x08 != 0,
+    };
+    let config = VideoStreamConfig::new(
+        0x1111_1111,
+        VIDEO_PAYLOAD_TYPE,
+        1000,
+        5000,
+        peer,
+        format,
+        "fuzz@sipral.invalid",
+    )
+    .with_h264_input(input)
+    .with_feedback(feedback);
+    Ok(VideoSession::new(&config, start, 0.5))
+}
+
+/// The far end of a `video_session` seed: a stream of the same format whose
+/// packets are small enough to be length-prefixed with one octet.
+fn far_video_end(
+    format: sipral_rtp::video::VideoFormat,
+    feedback: PictureFeedbackSupport,
+    start: Instant,
+) -> Result<VideoSession, Wrong> {
+    let us: SocketAddr = "192.0.2.10:40002"
+        .parse()
+        .map_err(|why| Wrong(format!("the video seed's own address: {why}")))?;
+    let config = VideoStreamConfig::new(
+        0x2222_2222,
+        VIDEO_PAYLOAD_TYPE,
+        7000,
+        9000,
+        us,
+        format,
+        "far@sipral.invalid",
+    )
+    .with_max_packet(160)
+    .with_feedback(feedback);
+    Ok(VideoSession::new(&config, start, 0.5))
+}
+
+/// Every packet `from` lets out of a frame sent at `at`, waiting on its
+/// pacer as a loop would.
+fn sent_by(from: &mut VideoSession, frame: &[u8], at: Instant) -> Result<Vec<Vec<u8>>, Wrong> {
+    from.send_frame(frame, at)
+        .map_err(|why| Wrong(format!("a video seed frame is not sent: {why}")))?;
+    let mut out = Vec::new();
+    let mut now = at;
+    while from.queued() > 0 {
+        while let Some(transmit) = from.poll_transmit(now) {
+            out.push(transmit.datagram);
+        }
+        now = from.poll_timeout().map_or(now, |next| next.max(now));
+    }
+    Ok(out)
+}
+
+/// An NTP wall clock that moves with `now`, as the target keeps one.
+fn seed_ntp(start: Instant, now: Instant) -> u64 {
+    let since = now.saturating_duration_since(start);
+    (3_900_000_000_u64 << 32)
+        + (since.as_secs() << 32)
+        + (u64::from(since.subsec_nanos()) << 32) / 1_000_000_000
+}
+
+/// A `video_session` record: kind, wait in milliseconds, the bytes
+/// length-prefixed.
+fn session_record(out: &mut Vec<u8>, kind: u8, wait: u8, bytes: &[u8]) -> Result<(), Wrong> {
+    out.push(kind);
+    out.push(wait);
+    push_datagram(out, bytes)
+}
+
+/// What the target's stream made of a run: frames handed out, RTCP packets
+/// it read, and PLIs it sent.
+fn through_session(run: &[u8]) -> Result<(usize, usize, usize), Wrong> {
+    let Some((&setup, mut rest)) = run.split_first() else {
+        return Err(Wrong("a video session seed with no setup octet".to_owned()));
+    };
+    let start = Instant::now();
+    let peer: SocketAddr = VIDEO_PEER
+        .parse()
+        .map_err(|why| Wrong(format!("the video peer's address: {why}")))?;
+    let mut stream = session_under_test(setup, start)?;
+    let (mut frames, mut read, mut plis) = (0, 0, 0);
+    let mut now = start;
+    while let [kind, wait, len, tail @ ..] = rest {
+        let take = usize::from(*len).min(tail.len());
+        let (bytes, tail) = tail.split_at(take);
+        rest = tail;
+        now += Duration::from_millis(u64::from(*wait));
+        match kind & 0x03 {
+            0 => {
+                stream.receive(bytes, peer, now);
+            }
+            1 => {
+                if stream.receive_rtcp(bytes, peer, seed_ntp(start, now)) == VideoRtcpReceived::Read
+                {
+                    read += 1;
+                }
+            }
+            2 => {
+                stream
+                    .send_frame(bytes, now)
+                    .map_err(|why| Wrong(format!("a video session seed's own frame: {why}")))?;
+            }
+            _ => {}
+        }
+        stream.handle_timeout(now);
+        while stream.poll_transmit(now).is_some() {}
+        while let Some(report) = stream.poll_rtcp(now, seed_ntp(start, now), 0.5) {
+            let parsed = ReceivedRtcp::parse(&report.datagram, &ReducedSize::new(false))
+                .map_err(|why| Wrong(format!("the stream's own RTCP: {why:?}")))?;
+            plis += parsed
+                .picture_feedback()
+                .filter(|picture| matches!(picture, PictureFeedback::Pli(_)))
+                .count();
+        }
+        while let Some(event) = stream.poll_event() {
+            if matches!(event, VideoEvent::Frame { .. }) {
+                frames += 1;
+            }
+        }
+    }
+    Ok((frames, read, plis))
+}
+
+/// Session runs: a VP8 keyframe from the far end with its report and one of
+/// the stream's own frames, an H.264 IDR from the far end, and a VP8 frame
+/// that cannot be decoded, which the stream answers with a PLI.
+fn video_session_seeds() -> Result<Vec<Seed>, Wrong> {
+    let start = Instant::now();
+    let vp8 = sipral_rtp::video::VideoFormat::Vp8;
+    let pli = PictureFeedbackSupport {
+        pli: true,
+        ..PictureFeedbackSupport::default()
+    };
+
+    let mut far = far_video_end(vp8, pli, start)?;
+    let packets = sent_by(&mut far, &vp8_frame(400, true), start)?;
+    let later = start + Duration::from_secs(5);
+    let report = far
+        .poll_rtcp(later, seed_ntp(start, later), 0.5)
+        .ok_or_else(|| Wrong("the far video end sent no report".to_owned()))?;
+    let mut keyframe = vec![0x04];
+    session_record(&mut keyframe, 2, 0, &vp8_frame(120, true))?;
+    for packet in &packets {
+        session_record(&mut keyframe, 0, 5, packet)?;
+    }
+    session_record(&mut keyframe, 1, 100, &report.datagram)?;
+
+    let h264 = sipral_rtp::video::VideoFormat::H264(PacketizationMode::NonInterleaved);
+    let mut far = far_video_end(h264, PictureFeedbackSupport::default(), start)?;
+    let mut access_unit = Vec::new();
+    for unit in idr_units(300) {
+        access_unit.extend_from_slice(&[0, 0, 0, 1]);
+        access_unit.extend_from_slice(&unit);
+    }
+    let mut idr = vec![0x01];
+    for packet in sent_by(&mut far, &access_unit, start)? {
+        session_record(&mut idr, 0, 5, &packet)?;
+    }
+
+    let mut far = far_video_end(vp8, pli, start)?;
+    let mut undecodable = vec![0x06];
+    for packet in sent_by(&mut far, &vp8_frame(200, false), start)? {
+        session_record(&mut undecodable, 0, 5, &packet)?;
+    }
+
+    for (name, run, wanted) in [
+        ("vp8-a-keyframe-and-its-report", &keyframe, (1, 1, 0)),
+        ("h264-an-idr-from-the-far-end", &idr, (1, 0, 0)),
+        ("vp8-a-frame-that-needs-a-keyframe", &undecodable, (0, 0, 1)),
+    ] {
+        let got = through_session(run)?;
+        if got != wanted {
+            return Err(Wrong(format!(
+                "the {name} seed made {got:?} (frames, reports read, PLIs), not {wanted:?}"
+            )));
+        }
+    }
+    Ok(vec![
+        ("vp8-a-keyframe-and-its-report", keyframe),
+        ("h264-an-idr-from-the-far-end", idr),
+        ("vp8-a-frame-that-needs-a-keyframe", undecodable),
+    ])
+}
+
 /// The capabilities the `sdp_video` target answers with.
 fn video_capabilities() -> VideoCapabilities {
     VideoCapabilities::new(vec![
@@ -4750,6 +4961,7 @@ fn corpus() -> Result<Vec<(&'static str, Vec<Seed>)>, Wrong> {
         ("turn", turn_seeds()?),
         ("turn_client", turn_client_seeds()?),
         ("video_assembler", video_assembler_seeds()?),
+        ("video_session", video_session_seeds()?),
         ("video_h264", video_h264_seeds()?),
         ("video_vp8", video_vp8_seeds()?),
         ("sdp_video", sdp_video_seeds()?),

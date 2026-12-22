@@ -530,7 +530,7 @@ cargo fuzz run parse target/corpus/parse corpus/parse -- \
 ```
 
 Seeds are committed, under `fuzz/corpus/<target>/`, so that a clone gets
-targets with something to start from rather than forty-three runs beginning at
+targets with something to start from rather than forty-four runs beginning at
 the empty input. `tools/fuzz-seeds` writes them out of the library's own
 builders and encoders and puts each one through the reader its target puts
 it through — the framer seeds through the framer, the protected runs through
@@ -594,7 +594,7 @@ values RFC 3261 §12.2.1.1 says it carries, the strict-router rewrite
 included, and against the next hop the caller was asked to resolve. Outside that gate, `scripts/fuzz.sh` runs each target for as long as it is
 given, five minutes each by default — before a release and overnight, not
 before every commit, which would add an hour to buy very little. What the gate does
-do on every run is **build** all forty-three, under the nightly that `fuzz/` pins, so
+do on every run is **build** all forty-four, under the nightly that `fuzz/` pins, so
 that a target cannot rot uncompiled between releases; `cargo test --workspace`
 never looks inside `fuzz/`, which is a workspace of its own. The first
 inputs to crash a target came from `learned_route` in its first hour, and
@@ -1671,7 +1671,7 @@ warnings as errors for `aarch64-apple-ios` over every crate that builds for it
 — `sipral-ffi`'s graph, read from `cargo tree` so a crate that joins it is
 covered, and `sipral-io-coreaudio` — for two targets this
 machine cannot execute, `cargo fmt --check`, `clippy` and `cargo fuzz build`
-over all forty-three fuzz targets under their own nightly — which nothing else
+over all forty-four fuzz targets under their own nightly — which nothing else
 here reaches, since `fuzz/` is a workspace of its own and `--workspace` stops
 at its edge — `cargo deny` for dependency licences, `gitleaks` over the
 history, `osv-scanner` for known vulnerabilities in every dependency the tree

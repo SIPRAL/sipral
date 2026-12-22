@@ -512,7 +512,9 @@ impl Pacer {
         if short <= 0.0 {
             return self.filled;
         }
-        self.filled + Duration::from_secs_f64(short / self.rate)
+        // a microsecond late rather than a rounding early: a wake-up at the
+        // instant named must find the room there
+        self.filled + Duration::from_secs_f64(short / self.rate) + Duration::from_micros(1)
     }
 }
 

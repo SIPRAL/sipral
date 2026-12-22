@@ -355,6 +355,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "video_session"
+path = "fuzz_targets/video_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "sdp_video"
 path = "fuzz_targets/sdp_video.rs"
 test = false
