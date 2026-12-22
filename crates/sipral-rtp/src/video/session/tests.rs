@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 use sipral_core::sdp::video::PacketizationMode;
 
 use super::{
-    H264Input, VideoDiscard, VideoEvent, VideoFormat, VideoReceived, VideoSendError, VideoSession,
-    VideoStreamConfig,
+    H264Input, VideoDiscard, VideoEvent, VideoFormat, VideoReceived, VideoRtcpDiscard,
+    VideoRtcpReceived, VideoSendError, VideoSession, VideoStreamConfig,
 };
+use crate::RtcpPacket;
+use crate::avpf::{FirEntry, PictureFeedback, PictureFeedbackSupport, ReceivedRtcp, ReducedSize};
 use crate::video::EncodedFrame;
 use crate::wire::{PacketBuilder, RtpHeader, RtpPacket};
 
@@ -21,16 +23,35 @@ fn bob() -> SocketAddr {
     "192.0.2.20:40004".parse().unwrap()
 }
 
+/// A stream's configuration, with the test's CNAME.
+fn config(
+    ssrc: u32,
+    payload_type: u8,
+    sequence: u16,
+    timestamp: u32,
+    remote: SocketAddr,
+    format: VideoFormat,
+) -> VideoStreamConfig {
+    VideoStreamConfig::new(
+        ssrc,
+        payload_type,
+        sequence,
+        timestamp,
+        remote,
+        format,
+        "test@sipral.invalid",
+    )
+}
+
+/// A stream started at `now`, its first RTCP interval drawn at the middle.
+fn session(config: &VideoStreamConfig, now: Instant) -> VideoSession {
+    VideoSession::new(config, now, 0.5)
+}
+
 /// Two ends of one stream, `format` both ways, starting at `now`.
 fn pair(format: VideoFormat, now: Instant) -> (VideoSession, VideoSession) {
-    let sending = VideoSession::new(
-        &VideoStreamConfig::new(0x1111_1111, 96, 1000, 5000, bob(), format),
-        now,
-    );
-    let receiving = VideoSession::new(
-        &VideoStreamConfig::new(0x2222_2222, 96, 7000, 9000, alice(), format),
-        now,
-    );
+    let sending = session(&config(0x1111_1111, 96, 1000, 5000, bob(), format), now);
+    let receiving = session(&config(0x2222_2222, 96, 7000, 9000, alice(), format), now);
     (sending, receiving)
 }
 
@@ -137,9 +158,8 @@ fn the_rtp_timestamp_counts_the_90_khz_clock_from_the_start() {
 #[test]
 fn the_pacer_spreads_a_large_frame_at_its_rate() {
     let start = Instant::now();
-    let config =
-        VideoStreamConfig::new(1, 96, 0, 0, bob(), VideoFormat::Vp8).with_pacing_rate(800_000);
-    let mut alice_end = VideoSession::new(&config, start);
+    let config = config(1, 96, 0, 0, bob(), VideoFormat::Vp8).with_pacing_rate(800_000);
+    let mut alice_end = session(&config, start);
     // 50 000 octets at 100 000 octets a second: half a second, less the two
     // packets the bucket starts with
     alice_end.send_frame(&vp8_keyframe(50_000), start).unwrap();
@@ -167,9 +187,8 @@ fn the_pacer_spreads_a_large_frame_at_its_rate() {
 #[test]
 fn a_frame_past_what_the_queue_carries_is_refused_whole() {
     let start = Instant::now();
-    let config =
-        VideoStreamConfig::new(1, 96, 0, 0, bob(), VideoFormat::Vp8).with_pacing_rate(80_000);
-    let mut alice_end = VideoSession::new(&config, start);
+    let config = config(1, 96, 0, 0, bob(), VideoFormat::Vp8).with_pacing_rate(80_000);
+    let mut alice_end = session(&config, start);
     // two seconds at 10 000 octets a second is 20 000 octets
     alice_end.send_frame(&vp8_keyframe(15_000), start).unwrap();
     let before = alice_end.queued();
@@ -247,10 +266,9 @@ fn a_length_prefixed_access_unit_is_sent_as_its_annex_b_twin() {
     let format = VideoFormat::H264(PacketizationMode::NonInterleaved);
     let slice = idr(1500);
     let units: [&[u8]; 3] = [SPS, PPS, &slice];
-    let mut annex = VideoSession::new(&VideoStreamConfig::new(1, 96, 0, 0, bob(), format), start);
-    let mut prefixed = VideoSession::new(
-        &VideoStreamConfig::new(1, 96, 0, 0, bob(), format)
-            .with_h264_input(H264Input::LengthPrefixed),
+    let mut annex = session(&config(1, 96, 0, 0, bob(), format), start);
+    let mut prefixed = session(
+        &config(1, 96, 0, 0, bob(), format).with_h264_input(H264Input::LengthPrefixed),
         start,
     );
     annex.send_frame(&annex_b(&units), start).unwrap();
@@ -345,8 +363,8 @@ fn a_packet_from_another_address_source_or_format_is_dropped() {
 #[test]
 fn a_payload_type_the_header_cannot_carry_queues_nothing() {
     let start = Instant::now();
-    let config = VideoStreamConfig::new(1, 200, 40, 0, bob(), VideoFormat::Vp8);
-    let mut alice_end = VideoSession::new(&config, start);
+    let config = config(1, 200, 40, 0, bob(), VideoFormat::Vp8);
+    let mut alice_end = session(&config, start);
     assert_eq!(
         alice_end.send_frame(&vp8_keyframe(3000), start),
         Err(VideoSendError::Build(crate::wire::BuildError::PayloadType(
@@ -360,13 +378,12 @@ fn a_payload_type_the_header_cannot_carry_queues_nothing() {
 #[test]
 fn the_pacer_says_when_its_next_packet_may_go() {
     let start = Instant::now();
-    let config =
-        VideoStreamConfig::new(1, 96, 0, 0, bob(), VideoFormat::Vp8).with_pacing_rate(96_000);
-    let mut alice_end = VideoSession::new(&config, start);
-    assert_eq!(
-        alice_end.poll_timeout(),
-        None,
-        "nothing queued, nothing to wake for"
+    let config = config(1, 96, 0, 0, bob(), VideoFormat::Vp8).with_pacing_rate(96_000);
+    let mut alice_end = session(&config, start);
+    let first_report = alice_end.poll_timeout().expect("the first RTCP report");
+    assert!(
+        first_report >= start + Duration::from_secs(1),
+        "nothing queued: only RTCP to wake for, RFC 3550's first interval away"
     );
     alice_end.send_frame(&vp8_keyframe(6000), start).unwrap();
     while alice_end.poll_transmit(start).is_some() {}
@@ -375,4 +392,212 @@ fn the_pacer_says_when_its_next_packet_may_go() {
     let early = next.checked_sub(Duration::from_millis(1)).unwrap();
     assert!(alice_end.poll_transmit(early).is_none());
     assert!(alice_end.poll_transmit(next).is_some());
+}
+
+/// An NTP timestamp on a wall clock that reads the same at both ends, `at`
+/// being some time after `start`.
+fn ntp(start: Instant, at: Instant) -> u64 {
+    const BASE: u64 = 3_900_000_000 << 32;
+    let since = at.saturating_duration_since(start);
+    BASE + (since.as_secs() << 32) + (u64::from(since.subsec_nanos()) << 32) / 1_000_000_000
+}
+
+/// The first RTCP packet `from` sends at or after `after`, stepping its
+/// clock a millisecond at a time, with when it went.
+fn next_rtcp(from: &mut VideoSession, start: Instant, after: Instant) -> (Vec<u8>, Instant) {
+    let mut at = after;
+    while at < after + Duration::from_secs(20) {
+        if let Some(transmit) = from.poll_rtcp(at, ntp(start, at), 0.5) {
+            return (transmit.datagram, at);
+        }
+        at += Duration::from_millis(1);
+    }
+    panic!("no RTCP in twenty seconds");
+}
+
+/// The keyframe requests in an RTCP datagram: the PLIs and the FIR entries.
+fn picture_requests(datagram: &[u8]) -> (usize, Vec<FirEntry>) {
+    let read = ReceivedRtcp::parse(datagram, &ReducedSize::new(false)).unwrap();
+    let mut plis = 0;
+    let mut firs = Vec::new();
+    for picture in read.picture_feedback() {
+        match picture {
+            PictureFeedback::Pli(_) => plis += 1,
+            PictureFeedback::Fir(fir) => firs.extend(fir.entries()),
+        }
+    }
+    (plis, firs)
+}
+
+/// A VP8 frame that is not a keyframe: the P bit set.
+fn vp8_interframe(len: usize) -> Vec<u8> {
+    let mut frame = vp8_keyframe(len);
+    frame[0] |= 1;
+    frame
+}
+
+/// Alice sends `frame` at `at`, and Bob takes every packet of it as it leaves.
+fn carry(alice_end: &mut VideoSession, bob_end: &mut VideoSession, frame: &[u8], at: Instant) {
+    alice_end.send_frame(frame, at).unwrap();
+    for (datagram, left) in drain(alice_end, at, at + Duration::from_millis(100)) {
+        bob_end.receive(&datagram, alice(), left);
+    }
+}
+
+fn bob_with(feedback: PictureFeedbackSupport, start: Instant) -> VideoSession {
+    session(
+        &config(0x2222_2222, 96, 7000, 9000, alice(), VideoFormat::Vp8).with_feedback(feedback),
+        start,
+    )
+}
+
+#[test]
+fn reports_cross_and_give_the_round_trip_time() {
+    let start = Instant::now();
+    let (mut alice_end, mut bob_end) = pair(VideoFormat::Vp8, start);
+    carry(&mut alice_end, &mut bob_end, &vp8_keyframe(3000), start);
+    // Alice has sent: her report is an SR
+    let (report, sent) = next_rtcp(&mut alice_end, start, start);
+    let read = ReceivedRtcp::parse(&report, &ReducedSize::new(false)).unwrap();
+    let packets: Vec<_> = read.compound().unwrap().packets().collect();
+    let RtcpPacket::SenderReport(sr) = &packets[0] else {
+        panic!("{packets:?}");
+    };
+    assert_eq!(sr.ssrc(), 0x1111_1111);
+    assert_eq!(sr.info().packet_count, 3);
+    assert!(matches!(packets[1], RtcpPacket::SourceDescription(_)));
+    // fifty milliseconds each way
+    let arrived = sent + Duration::from_millis(50);
+    assert_eq!(
+        bob_end.receive_rtcp(&report, alice(), ntp(start, arrived)),
+        VideoRtcpReceived::Read
+    );
+    let (answer, answered) = next_rtcp(&mut bob_end, start, arrived);
+    let read = ReceivedRtcp::parse(&answer, &ReducedSize::new(false)).unwrap();
+    let packets: Vec<_> = read.compound().unwrap().packets().collect();
+    let RtcpPacket::ReceiverReport(rr) = &packets[0] else {
+        panic!("Bob has sent nothing: {packets:?}");
+    };
+    let block = rr.reports().next().expect("a block about Alice");
+    assert_eq!(block.ssrc, 0x1111_1111);
+    assert_eq!(block.fraction_lost, 0);
+    let back = answered + Duration::from_millis(50);
+    alice_end.receive_rtcp(&answer, bob(), ntp(start, back));
+    let round_trip = alice_end.round_trip_time().expect("a round trip");
+    assert!(
+        round_trip.abs_diff(Duration::from_millis(100)) < Duration::from_millis(1),
+        "{round_trip:?}"
+    );
+}
+
+#[test]
+fn a_frame_that_cannot_be_decoded_sends_a_pli_at_once() {
+    let start = Instant::now();
+    let pli = PictureFeedbackSupport {
+        pli: true,
+        ..PictureFeedbackSupport::default()
+    };
+    let mut alice_end = session(
+        &config(0x1111_1111, 96, 1000, 5000, bob(), VideoFormat::Vp8).with_feedback(pli),
+        start,
+    );
+    let mut bob_end = bob_with(pli, start);
+    // the stream joined at a frame that needs one before it
+    carry(&mut alice_end, &mut bob_end, &vp8_interframe(2000), start);
+    let after = start + Duration::from_millis(100);
+    let (request, sent) = next_rtcp(&mut bob_end, start, start);
+    assert!(
+        sent <= after,
+        "an Early packet, not the Regular one: {sent:?}"
+    );
+    assert_eq!(picture_requests(&request), (1, Vec::new()));
+    alice_end.receive_rtcp(&request, bob(), ntp(start, sent));
+    let mut asked = 0;
+    while let Some(event) = alice_end.poll_event() {
+        asked += usize::from(event == VideoEvent::KeyframeRequested);
+    }
+    assert_eq!(asked, 1);
+}
+
+#[test]
+fn a_repeated_fir_keeps_its_number_and_is_answered_once() {
+    let start = Instant::now();
+    let (mut alice_end, _) = pair(VideoFormat::Vp8, start);
+    let fir = PictureFeedbackSupport {
+        fir: true,
+        ..PictureFeedbackSupport::default()
+    };
+    let mut alice_end_fir = session(
+        &config(0x1111_1111, 96, 1000, 5000, bob(), VideoFormat::Vp8).with_feedback(fir),
+        start,
+    );
+    let mut bob_end = session(
+        &config(0x2222_2222, 96, 7000, 9000, alice(), VideoFormat::Vp8)
+            .with_feedback(fir)
+            .with_fir_sequence(41),
+        start,
+    );
+    carry(&mut alice_end, &mut bob_end, &vp8_interframe(2000), start);
+    let (first, sent) = next_rtcp(&mut bob_end, start, start);
+    let (_, entries) = picture_requests(&first);
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.ssrc, e.sequence))
+            .collect::<Vec<_>>(),
+        [(0x1111_1111, 41)]
+    );
+    // another frame that cannot be decoded, past the assembler's half second
+    let later = start + Duration::from_millis(700);
+    carry(&mut alice_end, &mut bob_end, &vp8_interframe(2000), later);
+    let (second, resent) = next_rtcp(&mut bob_end, start, later);
+    let (_, repeated) = picture_requests(&second);
+    assert_eq!(
+        repeated
+            .iter()
+            .map(|e| (e.ssrc, e.sequence))
+            .collect::<Vec<_>>(),
+        [(0x1111_1111, 41)],
+        "a repetition carries the same number"
+    );
+    alice_end_fir.receive_rtcp(&first, bob(), ntp(start, sent));
+    alice_end_fir.receive_rtcp(&second, bob(), ntp(start, resent));
+    let mut asked = 0;
+    while let Some(event) = alice_end_fir.poll_event() {
+        asked += usize::from(event == VideoEvent::KeyframeRequested);
+    }
+    assert_eq!(asked, 1, "the repetition asks for nothing new");
+}
+
+#[test]
+fn with_no_rtcp_way_agreed_the_caller_is_told_to_ask() {
+    let start = Instant::now();
+    let (mut alice_end, mut bob_end) = pair(VideoFormat::Vp8, start);
+    carry(&mut alice_end, &mut bob_end, &vp8_interframe(2000), start);
+    let mut needed = 0;
+    while let Some(event) = bob_end.poll_event() {
+        needed += usize::from(event == VideoEvent::KeyframeNeeded);
+    }
+    assert_eq!(needed, 1);
+    let (report, _) = next_rtcp(&mut bob_end, start, start);
+    assert_eq!(picture_requests(&report), (0, Vec::new()));
+}
+
+#[test]
+fn rtcp_from_another_host_is_not_read() {
+    let start = Instant::now();
+    let (mut alice_end, mut bob_end) = pair(VideoFormat::Vp8, start);
+    carry(&mut alice_end, &mut bob_end, &vp8_keyframe(1000), start);
+    let (report, sent) = next_rtcp(&mut alice_end, start, start);
+    let stranger: SocketAddr = "198.51.100.9:40005".parse().unwrap();
+    assert_eq!(
+        bob_end.receive_rtcp(&report, stranger, ntp(start, sent)),
+        VideoRtcpReceived::Dropped(VideoRtcpDiscard::ForeignAddress)
+    );
+    // the same host on another port is the RTCP of a stream that does not mux
+    let other_port: SocketAddr = "192.0.2.10:40003".parse().unwrap();
+    assert_eq!(
+        bob_end.receive_rtcp(&report, other_port, ntp(start, sent)),
+        VideoRtcpReceived::Read
+    );
 }

@@ -27,6 +27,17 @@
 //! [`FrameAssembler`] puts them back together, and every frame comes out with
 //! the moment its last packet arrived.
 //!
+//! RTCP goes with it: an SR or an RR with the report on the far end's source,
+//! and the CNAME the call's audio carries (RFC 3550 §6). With feedback agreed
+//! the schedule is RFC 4585's, so that a keyframe request leaves in an Early
+//! packet the moment the assembler gives up on a picture: a PLI where it was
+//! agreed, otherwise a FIR whose repetitions keep their number (RFC 5104
+//! §4.3.1.1), and Generic NACKs for the holes when those were agreed. A PLI,
+//! or a FIR not seen before, from the far end becomes
+//! [`VideoEvent::KeyframeRequested`]. With none of the three agreed, a picture
+//! lost becomes [`VideoEvent::KeyframeNeeded`], for the caller to ask by SIP
+//! INFO (RFC 5168). Nothing is sent again in answer to a NACK.
+//!
 //! Sans-I/O like the rest of the crate: the caller sends the bytes, reads the
 //! socket and gives the time with every call that needs it.
 
@@ -44,7 +55,17 @@ use super::{
     H264Packetizer, Incomplete, PacketizeError, PictureId, VideoPacket, VideoPayload,
     Vp8Depacketizer, Vp8FrameOptions, Vp8Packetizer,
 };
-use crate::avpf::NackEntry;
+use crate::avpf::{
+    AvpfConfig, AvpfTimer, FirSeen, FirSequence, FullIntraRequestBuilder, GenericNackBuilder,
+    NackEntry, PictureFeedback, PictureFeedbackSupport, PictureLossIndication, ReceiveError,
+    ReceivedRtcp, ReducedSize, RegularPacket,
+};
+use crate::rtcp::{
+    CNAME, ChunkBuilder, CompoundBuilder, ReceiverReportBuilder, ReportBlock, RtcpPacket, SdesItem,
+    SenderInfo, SenderOrReceiver, SenderReportBuilder, SourceDescriptionBuilder,
+};
+use crate::rtcp_stats::{ReceptionTracker, round_trip_time};
+use crate::rtcp_timer::{Due, IntervalTimer};
 use crate::source::{SeqUpdate, SequenceState};
 use crate::wire::{BuildError, FIXED_HEADER_LEN, PacketBuilder, PacketError, RtpHeader, RtpPacket};
 
@@ -116,9 +137,25 @@ pub struct VideoStreamConfig {
     pub assembler: AssemblerConfig,
     /// The PictureID of the first VP8 frame, or none written.
     pub vp8_picture_id: Option<PictureId>,
+    /// This stream's CNAME, the one the call's audio carries, so that a
+    /// receiver pairs the two (RFC 3550 §6.5.1).
+    pub cname: String,
+    /// This stream's share of the RTCP bandwidth, in octets a second (§6.2).
+    pub rtcp_bandwidth: f64,
+    /// The feedback both descriptions agreed for the payload type (RFC 4585,
+    /// RFC 5104). Any of it puts the stream's RTCP on RFC 4585's schedule.
+    pub feedback: PictureFeedbackSupport,
+    /// Where RTCP goes: `None` when it shares the RTP port (RFC 5761).
+    pub rtcp_remote: Option<SocketAddr>,
+    /// The first FIR sequence number (RFC 5104 §4.3.1.1), drawn by the caller.
+    pub fir_sequence: u8,
 }
 
 impl VideoStreamConfig {
+    /// The RTCP bandwidth when nothing else is said: five percent (RFC 3550
+    /// §6.2) of the 300 kbit/s a call starts its video at.
+    pub const DEFAULT_RTCP_BANDWIDTH: f64 = 1875.0;
+
     /// The largest packet when nothing else is said: room under the 1280
     /// octets IPv6 guarantees for the IP and UDP headers and for SRTP's tag.
     pub const DEFAULT_MAX_PACKET: usize = 1200;
@@ -131,8 +168,9 @@ impl VideoStreamConfig {
     /// A stream with the defaults: packets of at most
     /// [`DEFAULT_MAX_PACKET`](Self::DEFAULT_MAX_PACKET) octets, paced at
     /// [`DEFAULT_PACING_RATE`](Self::DEFAULT_PACING_RATE), two seconds of
-    /// queue, the assembler's defaults, Annex B for H.264 and no VP8
-    /// PictureID.
+    /// queue, the assembler's defaults, Annex B for H.264, no VP8 PictureID,
+    /// [`DEFAULT_RTCP_BANDWIDTH`](Self::DEFAULT_RTCP_BANDWIDTH), no feedback
+    /// agreed and RTCP on the RTP port.
     #[must_use]
     pub fn new(
         ssrc: u32,
@@ -141,6 +179,7 @@ impl VideoStreamConfig {
         timestamp: u32,
         remote: SocketAddr,
         format: VideoFormat,
+        cname: &str,
     ) -> Self {
         Self {
             ssrc,
@@ -156,7 +195,40 @@ impl VideoStreamConfig {
             max_queue_delay: Duration::from_secs(2),
             assembler: AssemblerConfig::default(),
             vp8_picture_id: None,
+            cname: cname.to_owned(),
+            rtcp_bandwidth: Self::DEFAULT_RTCP_BANDWIDTH,
+            feedback: PictureFeedbackSupport::default(),
+            rtcp_remote: None,
+            fir_sequence: 0,
         }
+    }
+
+    /// The same, with the feedback the descriptions agreed.
+    #[must_use]
+    pub const fn with_feedback(mut self, feedback: PictureFeedbackSupport) -> Self {
+        self.feedback = feedback;
+        self
+    }
+
+    /// The same, with RTCP to `remote` rather than on the RTP port.
+    #[must_use]
+    pub const fn with_rtcp_remote(mut self, remote: SocketAddr) -> Self {
+        self.rtcp_remote = Some(remote);
+        self
+    }
+
+    /// The same, with `octets_per_second` of RTCP.
+    #[must_use]
+    pub const fn with_rtcp_bandwidth(mut self, octets_per_second: f64) -> Self {
+        self.rtcp_bandwidth = octets_per_second;
+        self
+    }
+
+    /// The same, numbering FIRs from `first`.
+    #[must_use]
+    pub const fn with_fir_sequence(mut self, first: u8) -> Self {
+        self.fir_sequence = first;
+        self
     }
 
     /// The same, with packets arriving under another payload type.
@@ -287,6 +359,26 @@ pub enum VideoDiscard {
     BadSequence,
 }
 
+/// What became of an RTCP datagram that arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoRtcpReceived {
+    /// Read: its reports, and any keyframe request about this stream.
+    Read,
+    /// Not read, and why.
+    Dropped(VideoRtcpDiscard),
+}
+
+/// Why an RTCP datagram was not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VideoRtcpDiscard {
+    /// Not a compound RTCP packet, or a feedback message in it that does not
+    /// parse.
+    Malformed(ReceiveError),
+    /// From another host than the one the stream's RTP latched onto.
+    ForeignAddress,
+}
+
 /// What a video stream has for its caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -305,10 +397,13 @@ pub enum VideoEvent {
         /// Why.
         reason: Incomplete,
     },
-    /// Packets to report lost, as Generic NACK entries (RFC 4585 §6.2.1).
-    Nack(Vec<NackEntry>),
-    /// The decoder needs a keyframe: a picture loss was given up on.
+    /// The decoder needs a keyframe and the descriptions agreed no RTCP way
+    /// to ask for one: the caller asks by SIP INFO instead (RFC 5168). With a
+    /// PLI or a FIR agreed, the stream sends that itself.
     KeyframeNeeded,
+    /// The far end asked for a keyframe, by PLI or by a new FIR: the
+    /// encoder's next frame should be one.
+    KeyframeRequested,
 }
 
 /// The sending half's format.
@@ -435,20 +530,55 @@ pub struct VideoSession {
     /// The one packet of a source not yet believed, with when it arrived.
     probation: Option<(Vec<u8>, Instant)>,
     events: VecDeque<VideoEvent>,
+    rtcp: Rtcp,
+}
+
+/// The RTCP half of a stream.
+#[derive(Debug)]
+struct Rtcp {
+    cname: String,
+    remote: Option<SocketAddr>,
+    timer: IntervalTimer,
+    /// RFC 4585's schedule, when any feedback was agreed.
+    avpf: Option<AvpfTimer>,
+    feedback: PictureFeedbackSupport,
+    reception: ReceptionTracker,
+    packets_sent: u32,
+    octets_sent: u32,
+    sent_since_report: bool,
+    we_sent: bool,
+    member_known: bool,
+    round_trip: Option<Duration>,
+    pending: Pending,
+    fir: FirSequence,
+    fir_seen: FirSeen,
+}
+
+/// Feedback waiting for the next RTCP packet.
+#[derive(Debug, Default)]
+struct Pending {
+    nacks: Vec<NackEntry>,
+    keyframe: bool,
+    /// A FIR has gone and no keyframe has come since: a repeat keeps its
+    /// sequence number (RFC 5104 §4.3.1.1).
+    fir_outstanding: bool,
 }
 
 impl VideoSession {
     /// A stream starting at `now`: a frame captured at `now` carries
     /// [`VideoStreamConfig::timestamp`].
+    ///
+    /// `unit_interval` is the random draw RFC 3550 §6.2 asks for when
+    /// scheduling the first RTCP report, uniform on `[0, 1)`. The assembler
+    /// reports holes for Generic NACKs only when the descriptions agreed
+    /// them, whatever its own configuration said.
     #[must_use]
-    pub fn new(config: &VideoStreamConfig, now: Instant) -> Self {
+    pub fn new(config: &VideoStreamConfig, now: Instant, unit_interval: f64) -> Self {
+        let assembler = config.assembler.with_nack(config.feedback.nack);
         let (sender, receiver) = match config.format {
             VideoFormat::Vp8 => (
                 Sender::Vp8(Vp8Packetizer::new(config.vp8_picture_id)),
-                Receiver::Vp8(FrameAssembler::new(
-                    Vp8Depacketizer::new(),
-                    config.assembler,
-                )),
+                Receiver::Vp8(FrameAssembler::new(Vp8Depacketizer::new(), assembler)),
             ),
             VideoFormat::H264(mode) => (
                 Sender::H264 {
@@ -457,11 +587,57 @@ impl VideoSession {
                     sps: None,
                     pps: None,
                 },
-                Receiver::H264(FrameAssembler::new(
-                    H264Depacketizer::new(),
-                    config.assembler,
-                )),
+                Receiver::H264(FrameAssembler::new(H264Depacketizer::new(), assembler)),
             ),
+        };
+        let cname_item = [SdesItem {
+            kind: CNAME,
+            text: config.cname.as_bytes(),
+        }];
+        // §6.3.2: the probable size of the first RTCP packet, an empty RR and the CNAME
+        let first_report = CompoundBuilder::new(
+            SenderOrReceiver::Receiver(ReceiverReportBuilder {
+                ssrc: config.ssrc,
+                reports: &[],
+            }),
+            SourceDescriptionBuilder {
+                chunks: &[ChunkBuilder {
+                    ssrc: config.ssrc,
+                    items: &cname_item,
+                }],
+            },
+        )
+        .encoded_len();
+        let mut timer = IntervalTimer::new(config.rtcp_bandwidth, first_report, unit_interval);
+        let feedback = config.feedback;
+        let avpf = (feedback.nack || feedback.pli || feedback.fir).then(|| {
+            let first = timer.use_feedback_minimum(unit_interval);
+            AvpfTimer::new(
+                AvpfConfig {
+                    trr_interval: Duration::ZERO,
+                    // a call is two members
+                    point_to_point: true,
+                },
+                Duration::ZERO,
+                first,
+            )
+        });
+        let rtcp = Rtcp {
+            cname: config.cname.clone(),
+            remote: config.rtcp_remote,
+            timer,
+            avpf,
+            feedback,
+            reception: ReceptionTracker::new(),
+            packets_sent: 0,
+            octets_sent: 0,
+            sent_since_report: false,
+            we_sent: false,
+            member_known: false,
+            round_trip: None,
+            pending: Pending::default(),
+            fir: FirSequence::new(config.fir_sequence),
+            fir_seen: FirSeen::new(),
         };
         Self {
             ssrc: config.ssrc,
@@ -482,7 +658,252 @@ impl VideoSession {
             latched: None,
             probation: None,
             events: VecDeque::new(),
+            rtcp,
         }
+    }
+
+    /// The time on the RTCP schedule's clock, which starts with the session.
+    fn clock(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.epoch)
+    }
+
+    /// The round-trip time the far end's last report about this stream gave
+    /// (RFC 3550 §6.4.1), once it has reported on an SR of ours.
+    #[must_use]
+    pub const fn round_trip_time(&self) -> Option<Duration> {
+        self.rtcp.round_trip
+    }
+
+    /// The application's decoder cannot go on without a keyframe: ask the far
+    /// end for one, by PLI or FIR if the descriptions agreed either, or say
+    /// [`VideoEvent::KeyframeNeeded`] so the caller asks by SIP INFO.
+    pub fn request_keyframe(&mut self, now: Instant) {
+        self.want_keyframe(now);
+    }
+
+    fn want_keyframe(&mut self, now: Instant) {
+        let feedback = self.rtcp.feedback;
+        if !(feedback.pli || feedback.fir) {
+            self.events.push_back(VideoEvent::KeyframeNeeded);
+            return;
+        }
+        self.rtcp.pending.keyframe = true;
+        self.schedule_feedback(now);
+    }
+
+    /// Feedback became worth sending at `now`: an Early packet at once in a
+    /// two-party call, unless one has gone since the last Regular packet
+    /// (RFC 4585 §3.5.2), in which case it rides the next Regular one.
+    fn schedule_feedback(&mut self, now: Instant) {
+        let at = self.clock(now);
+        if let Some(avpf) = self.rtcp.avpf.as_mut() {
+            // keyframe requests and holes stay useful until answered: no
+            // T_max_fb_delay, so nothing is discarded
+            let _ = avpf.feedback(at, None, 0.0);
+        }
+    }
+
+    /// The next RTCP packet, when one is due at `now`: the report on this
+    /// stream and on the far end's, the CNAME, and any keyframe request and
+    /// Generic NACKs waiting. `ntp` is the wall clock at `now` as a 64-bit
+    /// NTP timestamp, and `unit_interval` a fresh draw on `[0, 1)` for the
+    /// interval after it.
+    pub fn poll_rtcp(
+        &mut self,
+        now: Instant,
+        ntp: u64,
+        unit_interval: f64,
+    ) -> Option<VideoTransmit> {
+        let at = self.clock(now);
+        let regular = match self.rtcp.avpf.as_mut() {
+            None => match self.rtcp.timer.due(at, unit_interval) {
+                Due::Send => true,
+                Due::Wait(_) => return None,
+            },
+            Some(avpf) => {
+                if avpf.next_early().is_some_and(|early| early <= at) {
+                    avpf.early_sent();
+                    false
+                } else if avpf.next_regular() <= at {
+                    let pending = self.rtcp.pending.keyframe || !self.rtcp.pending.nacks.is_empty();
+                    let next = self.rtcp.timer.calculated_after_report(unit_interval);
+                    // a video stream sends no extended reports, so a minimal
+                    // compound packet is the full one
+                    match avpf.regular(pending, next, unit_interval) {
+                        RegularPacket::Full | RegularPacket::Minimal => true,
+                        RegularPacket::Suppressed => return None,
+                    }
+                } else {
+                    return None;
+                }
+            }
+        };
+        let datagram = self.build_rtcp(now, ntp)?;
+        if regular {
+            self.rtcp.sent_since_report = false;
+            self.rtcp.timer.sent(at, datagram.len(), unit_interval);
+        } else {
+            self.rtcp.timer.observe(datagram.len());
+        }
+        Some(VideoTransmit {
+            datagram,
+            to: self.rtcp.remote.unwrap_or(self.destination),
+        })
+    }
+
+    /// The compound packet itself, with the feedback that waits for it taken
+    /// out of waiting.
+    fn build_rtcp(&mut self, now: Instant, ntp: u64) -> Option<Vec<u8>> {
+        let remote = self.latched.map(|(_, ssrc)| ssrc);
+        let block = remote.map(|ssrc| self.rtcp.reception.block(ssrc, &self.source, ntp));
+        let reports: &[ReportBlock] = block.as_slice();
+        let items = [SdesItem {
+            kind: CNAME,
+            text: self.rtcp.cname.as_bytes(),
+        }];
+        let chunks = [ChunkBuilder {
+            ssrc: self.ssrc,
+            items: &items,
+        }];
+        let sdes = SourceDescriptionBuilder { chunks: &chunks };
+        let report = if self.rtcp.sent_since_report {
+            SenderOrReceiver::Sender(SenderReportBuilder {
+                ssrc: self.ssrc,
+                info: SenderInfo {
+                    ntp,
+                    rtp_timestamp: self.timestamp_at(now),
+                    packet_count: self.rtcp.packets_sent,
+                    octet_count: self.rtcp.octets_sent,
+                },
+                reports,
+            })
+        } else {
+            SenderOrReceiver::Receiver(ReceiverReportBuilder {
+                ssrc: self.ssrc,
+                reports,
+            })
+        };
+        let compound = CompoundBuilder::new(report, sdes);
+        // feedback is about a source: none can be addressed before one is heard
+        let nacks = match remote {
+            Some(media_ssrc) if !self.rtcp.pending.nacks.is_empty() => Some(GenericNackBuilder {
+                sender_ssrc: self.ssrc,
+                media_ssrc,
+                entries: &self.rtcp.pending.nacks,
+            }),
+            _ => None,
+        };
+        let keyframe = remote.filter(|_| self.rtcp.pending.keyframe);
+        let fir_entry = keyframe
+            .filter(|_| !self.rtcp.feedback.pli)
+            .map(|media_ssrc| {
+                if self.rtcp.pending.fir_outstanding {
+                    self.rtcp
+                        .fir
+                        .repeat(media_ssrc)
+                        .unwrap_or_else(|| self.rtcp.fir.request(media_ssrc))
+                } else {
+                    self.rtcp.fir.request(media_ssrc)
+                }
+            });
+        let fir_entries = fir_entry.as_slice();
+        let fir = (!fir_entries.is_empty()).then_some(FullIntraRequestBuilder {
+            sender_ssrc: self.ssrc,
+            entries: fir_entries,
+        });
+        let pli = keyframe
+            .filter(|_| self.rtcp.feedback.pli)
+            .map(|media_ssrc| PictureLossIndication {
+                sender_ssrc: self.ssrc,
+                media_ssrc,
+            });
+        let len = compound.encoded_len()
+            + nacks.as_ref().map_or(0, GenericNackBuilder::encoded_len)
+            + fir.as_ref().map_or(0, FullIntraRequestBuilder::encoded_len)
+            + pli.as_ref().map_or(0, PictureLossIndication::encoded_len);
+        let mut out = vec![0; len];
+        // every part is written into the room its own length asked for
+        let mut at = compound.write(&mut out).ok()?;
+        if let Some(nacks) = &nacks {
+            at += nacks.write(out.get_mut(at..)?).ok()?;
+        }
+        if let Some(fir) = &fir {
+            at += fir.write(out.get_mut(at..)?).ok()?;
+        }
+        if let Some(pli) = &pli {
+            at += pli.write(out.get_mut(at..)?).ok()?;
+        }
+        out.truncate(at);
+        if nacks.is_some() {
+            self.rtcp.pending.nacks.clear();
+        }
+        if keyframe.is_some() {
+            self.rtcp.pending.keyframe = false;
+            self.rtcp.pending.fir_outstanding = fir.is_some();
+        }
+        Some(out)
+    }
+
+    /// Take an RTCP datagram that arrived from `from`, the wall clock then
+    /// being `arrival_ntp`.
+    pub fn receive_rtcp(
+        &mut self,
+        datagram: &[u8],
+        from: SocketAddr,
+        arrival_ntp: u64,
+    ) -> VideoRtcpReceived {
+        // a call's RTCP comes from the host its RTP does, on whichever port
+        if let Some((address, _)) = self.latched
+            && address.ip() != from.ip()
+        {
+            return VideoRtcpReceived::Dropped(VideoRtcpDiscard::ForeignAddress);
+        }
+        let received = match ReceivedRtcp::parse(datagram, &ReducedSize::new(false)) {
+            Ok(received) => received,
+            Err(error) => return VideoRtcpReceived::Dropped(VideoRtcpDiscard::Malformed(error)),
+        };
+        self.rtcp.timer.observe(datagram.len());
+        let remote = self.latched.map(|(_, ssrc)| ssrc);
+        if let Some(compound) = received.compound() {
+            for packet in compound.packets() {
+                let blocks = match packet {
+                    RtcpPacket::SenderReport(report) => {
+                        if Some(report.ssrc()) == remote {
+                            self.rtcp
+                                .reception
+                                .on_sender_report(report.info().ntp, arrival_ntp);
+                        }
+                        report.reports()
+                    }
+                    RtcpPacket::ReceiverReport(report) => report.reports(),
+                    _ => continue,
+                };
+                for block in blocks.filter(|block| block.ssrc == self.ssrc) {
+                    if let Some(round_trip) = round_trip_time(&block, arrival_ntp) {
+                        self.rtcp.round_trip = Some(round_trip);
+                    }
+                }
+            }
+        }
+        for picture in received.picture_feedback() {
+            if !picture.asks(self.ssrc) {
+                continue;
+            }
+            let asked = match picture {
+                PictureFeedback::Pli(_) => self.rtcp.feedback.pli,
+                // a repeat of a FIR already answered asks for nothing new
+                PictureFeedback::Fir(fir) => {
+                    self.rtcp.feedback.fir
+                        && fir.entry_for(self.ssrc).is_some_and(|entry| {
+                            self.rtcp.fir_seen.is_new(fir.sender_ssrc(), entry)
+                        })
+                }
+            };
+            if asked {
+                self.events.push_back(VideoEvent::KeyframeRequested);
+            }
+        }
+        VideoRtcpReceived::Read
     }
 
     /// Our SSRC.
@@ -601,24 +1022,48 @@ impl VideoSession {
         let datagram = self.queue.pop_front()?;
         self.pacer.tokens -= to_f64(len);
         self.queued -= len;
+        if !self.rtcp.we_sent {
+            self.rtcp.we_sent = true;
+            self.rtcp.timer.note_local_sender();
+        }
+        // §6.4.1: the counts wrap, and the payload is all but the fixed header
+        let payload = u32::try_from(len.saturating_sub(FIXED_HEADER_LEN)).unwrap_or(u32::MAX);
+        self.rtcp.packets_sent = self.rtcp.packets_sent.wrapping_add(1);
+        self.rtcp.octets_sent = self.rtcp.octets_sent.wrapping_add(payload);
+        self.rtcp.sent_since_report = true;
         Some(VideoTransmit {
             datagram,
             to: self.destination,
         })
     }
 
-    /// When to call again: the pacer's next packet, or the assembler's next
-    /// deadline, whichever comes first.
+    /// When the next RTCP packet is due, on the caller's clock.
+    fn rtcp_deadline(&self) -> Instant {
+        let at = match self.rtcp.avpf.as_ref() {
+            Some(avpf) => avpf
+                .next_early()
+                .map_or(avpf.next_regular(), |early| early.min(avpf.next_regular())),
+            None => self.rtcp.timer.next_deadline(),
+        };
+        self.epoch + at
+    }
+
+    /// When to call again: the pacer's next packet, the next RTCP packet, or
+    /// the assembler's next deadline, whichever comes first.
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Instant> {
         let pacer = self
             .queue
             .front()
             .map(|packet| self.pacer.ready_at(packet.len()));
-        match (pacer, self.receiver.poll_timeout()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [
+            pacer,
+            self.receiver.poll_timeout(),
+            Some(self.rtcp_deadline()),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Give up on what has waited too long by `now`.
@@ -650,6 +1095,12 @@ impl VideoSession {
                 self.destination = from;
             }
         }
+        if !self.rtcp.member_known {
+            // §6.3.3: a new member, and a sender
+            self.rtcp.member_known = true;
+            self.rtcp.timer.note_member();
+            self.rtcp.timer.note_sender();
+        }
         let outcome = match self.source.update(header.sequence) {
             SeqUpdate::Probation => {
                 self.probation = Some((datagram.to_vec(), now));
@@ -668,6 +1119,10 @@ impl VideoSession {
                 .insert(VideoPacket::from_rtp(&earlier), arrived);
         }
         self.receiver.insert(VideoPacket::from_rtp(&packet), now);
+        let arrival = self.timestamp_at(now).wrapping_sub(self.timestamp);
+        self.rtcp
+            .reception
+            .on_packet(header.timestamp, arrival, VIDEO_CLOCK_RATE);
         self.drain(now);
         outcome
     }
@@ -679,17 +1134,28 @@ impl VideoSession {
 
     fn drain(&mut self, now: Instant) {
         while let Some(event) = self.receiver.poll_event() {
-            self.events.push_back(match event {
-                AssemblerEvent::Frame(frame) => VideoEvent::Frame {
-                    frame,
-                    arrived: now,
-                },
-                AssemblerEvent::Incomplete { timestamp, reason } => {
-                    VideoEvent::Incomplete { timestamp, reason }
+            match event {
+                AssemblerEvent::Frame(frame) => {
+                    if frame.keyframe {
+                        // the FIR, if one went, is answered
+                        self.rtcp.pending.fir_outstanding = false;
+                    }
+                    self.events.push_back(VideoEvent::Frame {
+                        frame,
+                        arrived: now,
+                    });
                 }
-                AssemblerEvent::Nack(entries) => VideoEvent::Nack(entries),
-                AssemblerEvent::KeyframeRequest => VideoEvent::KeyframeNeeded,
-            });
+                AssemblerEvent::Incomplete { timestamp, reason } => {
+                    self.events
+                        .push_back(VideoEvent::Incomplete { timestamp, reason });
+                }
+                // the assembler names holes only when NACKs were agreed
+                AssemblerEvent::Nack(entries) => {
+                    self.rtcp.pending.nacks.extend(entries);
+                    self.schedule_feedback(now);
+                }
+                AssemblerEvent::KeyframeRequest => self.want_keyframe(now),
+            }
         }
     }
 }

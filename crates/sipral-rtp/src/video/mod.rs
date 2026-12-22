@@ -30,7 +30,8 @@ pub use assembler::{AssemblerConfig, AssemblerEvent, FrameAssembler};
 pub use h264::{H264Depacketizer, H264FrameInfo, H264Packetizer};
 pub use session::{
     H264Input, VIDEO_CLOCK_RATE, VideoDiscard, VideoEvent, VideoFormat, VideoReceived,
-    VideoSendError, VideoSession, VideoStreamConfig, VideoTransmit,
+    VideoRtcpDiscard, VideoRtcpReceived, VideoSendError, VideoSession, VideoStreamConfig,
+    VideoTransmit,
 };
 pub use vp8::{PictureId, Vp8Depacketizer, Vp8Descriptor, Vp8FrameOptions, Vp8Packetizer};
 
