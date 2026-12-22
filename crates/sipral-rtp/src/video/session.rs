@@ -38,6 +38,12 @@
 //! lost becomes [`VideoEvent::KeyframeNeeded`], for the caller to ask by SIP
 //! INFO (RFC 5168). Nothing is sent again in answer to a NACK.
 //!
+//! A stream secured by SDES keys ([`VideoSession::with_security`]) protects
+//! every packet as the pacer lets it out, so that SRTP's index follows the
+//! order sent, and leaves room for the tag in every packet's size. One
+//! secured by DTLS-SRTP ([`VideoSession::awaiting_keys`]) sends nothing, and
+//! takes nothing, until [`VideoSession::keyed`] hands it the keys.
+//!
 //! Sans-I/O like the rest of the crate: the caller sends the bytes, reads the
 //! socket and gives the time with every call that needs it.
 
@@ -67,6 +73,7 @@ use crate::rtcp::{
 use crate::rtcp_stats::{ReceptionTracker, round_trip_time};
 use crate::rtcp_timer::{Due, IntervalTimer};
 use crate::source::{SeqUpdate, SequenceState};
+use crate::srtp::{Policy, Security, SrtpError};
 use crate::wire::{BuildError, FIXED_HEADER_LEN, PacketBuilder, PacketError, RtpHeader, RtpPacket};
 
 /// The RTP clock of both payload formats (RFC 7741 §6.1, RFC 6184 §8.2.1).
@@ -284,6 +291,9 @@ pub enum VideoSendError {
     Malformed,
     /// A packet the RTP header cannot express: a payload type past 127.
     Build(BuildError),
+    /// The stream agreed to be secured and its keys have not arrived:
+    /// nothing is ever sent in the clear.
+    NotKeyed,
     /// The pacer has more waiting than [`VideoStreamConfig::max_queue_delay`]
     /// carries: nothing of the frame was queued.
     QueueFull {
@@ -302,6 +312,7 @@ impl fmt::Display for VideoSendError {
             Self::Packetize(error) => write!(f, "the frame could not be packetized: {error}"),
             Self::Malformed => f.write_str("a length-prefixed access unit runs past its end"),
             Self::Build(error) => write!(f, "a packet could not be written: {error}"),
+            Self::NotKeyed => f.write_str("the stream has no keys yet"),
             Self::QueueFull {
                 queued,
                 frame,
@@ -354,6 +365,11 @@ pub enum VideoDiscard {
     ForeignAddress,
     /// From another synchronization source than the one the stream follows.
     SecondSource(u32),
+    /// SRTP refused it: a bad tag, a replay, or a packet too short to be one.
+    /// A plain packet on a secured stream ends here too.
+    Insecure(SrtpError),
+    /// The stream agreed to be secured and its keys have not arrived.
+    NotKeyed,
     /// A sequence number too far from the stream's to belong to it (RFC 3550
     /// A.1); a second one that follows it reads as the source starting again.
     BadSequence,
@@ -377,6 +393,10 @@ pub enum VideoRtcpDiscard {
     Malformed(ReceiveError),
     /// From another host than the one the stream's RTP latched onto.
     ForeignAddress,
+    /// SRTCP refused it.
+    Insecure(SrtpError),
+    /// The stream agreed to be secured and its keys have not arrived.
+    NotKeyed,
 }
 
 /// What a video stream has for its caller.
@@ -531,6 +551,21 @@ pub struct VideoSession {
     probation: Option<(Vec<u8>, Instant)>,
     events: VecDeque<VideoEvent>,
     rtcp: Rtcp,
+    protection: Protection,
+}
+
+/// Whether a stream is secured, and with what.
+#[derive(Debug)]
+enum Protection {
+    /// It was never meant to be.
+    Clear,
+    /// It agreed to be, and the keys have not arrived; the policy is the
+    /// most expensive the handshake could pick (RFC 5764 §4.1.2), so the
+    /// room left for it is never short.
+    Awaited(Policy),
+    /// Keys: two SRTP contexts and their replay windows, boxed so that a
+    /// clear stream does not carry their size.
+    Open(Box<Security>),
 }
 
 /// The RTCP half of a stream.
@@ -659,6 +694,50 @@ impl VideoSession {
             probation: None,
             events: VecDeque::new(),
             rtcp,
+            protection: Protection::Clear,
+        }
+    }
+
+    /// The same stream, secured by `security` (SDES, RFC 4568): every packet
+    /// it sends is protected and every one it takes must have been.
+    #[must_use]
+    pub fn with_security(mut self, security: Security) -> Self {
+        self.protection = Protection::Open(Box::new(security));
+        self
+    }
+
+    /// The same stream, secured by keys that have not arrived yet (DTLS-SRTP,
+    /// RFC 5764): until [`VideoSession::keyed`] nothing is sent, a frame is
+    /// [`VideoSendError::NotKeyed`] and every arriving packet is dropped.
+    /// `most` is the most expensive policy the handshake could pick.
+    #[must_use]
+    pub fn awaiting_keys(mut self, most: Policy) -> Self {
+        self.protection = Protection::Awaited(most);
+        self
+    }
+
+    /// Hand a stream waiting for its keys the keys it waited for, and say
+    /// whether it took them: `false` for a stream that was not waiting.
+    pub fn keyed(&mut self, security: Security) -> bool {
+        if !matches!(self.protection, Protection::Awaited(_)) {
+            return false;
+        }
+        self.protection = Protection::Open(Box::new(security));
+        true
+    }
+
+    /// Whether what the stream sends is protected and what it takes was.
+    #[must_use]
+    pub const fn is_protected(&self) -> bool {
+        matches!(self.protection, Protection::Open(_))
+    }
+
+    /// Octets SRTP adds to every RTP packet, or will once the keys arrive.
+    fn rtp_overhead(&self) -> usize {
+        match &self.protection {
+            Protection::Open(security) => security.rtp_overhead(),
+            Protection::Awaited(most) => most.rtp_overhead(),
+            Protection::Clear => 0,
         }
     }
 
@@ -738,7 +817,20 @@ impl VideoSession {
                 }
             }
         };
-        let datagram = self.build_rtcp(now, ntp)?;
+        let plain = self.build_rtcp(now, ntp)?;
+        let datagram = match &mut self.protection {
+            Protection::Open(security) => {
+                let len = plain.len();
+                let mut packet = plain;
+                packet.resize(len + security.rtcp_overhead(), 0);
+                let protected = security.protect_rtcp(&mut packet, len).ok()?;
+                packet.truncate(protected);
+                packet
+            }
+            // nothing about the call leaves in the clear before the keys
+            Protection::Awaited(_) => return None,
+            Protection::Clear => plain,
+        };
         if regular {
             self.rtcp.sent_since_report = false;
             self.rtcp.timer.sent(at, datagram.len(), unit_interval);
@@ -858,10 +950,31 @@ impl VideoSession {
         {
             return VideoRtcpReceived::Dropped(VideoRtcpDiscard::ForeignAddress);
         }
-        let received = match ReceivedRtcp::parse(datagram, &ReducedSize::new(false)) {
+        let opened;
+        let plain = match &mut self.protection {
+            Protection::Open(security) => {
+                let mut copy = datagram.to_vec();
+                match security.unprotect_rtcp(&mut copy) {
+                    Ok(len) => {
+                        copy.truncate(len);
+                        opened = copy;
+                        &opened[..]
+                    }
+                    Err(error) => {
+                        return VideoRtcpReceived::Dropped(VideoRtcpDiscard::Insecure(error));
+                    }
+                }
+            }
+            Protection::Awaited(_) => {
+                return VideoRtcpReceived::Dropped(VideoRtcpDiscard::NotKeyed);
+            }
+            Protection::Clear => datagram,
+        };
+        let received = match ReceivedRtcp::parse(plain, &ReducedSize::new(false)) {
             Ok(received) => received,
             Err(error) => return VideoRtcpReceived::Dropped(VideoRtcpDiscard::Malformed(error)),
         };
+        // §6.3.3 counts the packet as it arrived
         self.rtcp.timer.observe(datagram.len());
         let remote = self.latched.map(|(_, ssrc)| ssrc);
         if let Some(compound) = received.compound() {
@@ -959,7 +1072,12 @@ impl VideoSession {
     /// length-prefixed access unit, or a queue with no room for it; nothing of
     /// the frame is queued then.
     pub fn send_frame(&mut self, frame: &[u8], captured: Instant) -> Result<usize, VideoSendError> {
-        let budget = self.max_packet.saturating_sub(FIXED_HEADER_LEN);
+        if matches!(self.protection, Protection::Awaited(_)) {
+            return Err(VideoSendError::NotKeyed);
+        }
+        let budget = self
+            .max_packet
+            .saturating_sub(FIXED_HEADER_LEN + self.rtp_overhead());
         let payloads = match &mut self.sender {
             Sender::Vp8(packetizer) => {
                 packetizer.packetize(frame, Vp8FrameOptions::default(), budget)?
@@ -1019,9 +1137,23 @@ impl VideoSession {
         if to_f64(len) > self.pacer.tokens {
             return None;
         }
-        let datagram = self.queue.pop_front()?;
+        let plain = self.queue.pop_front()?;
         self.pacer.tokens -= to_f64(len);
         self.queued -= len;
+        // protected as it leaves, so that SRTP's index follows the order sent
+        let datagram = match &mut self.protection {
+            Protection::Open(security) => {
+                let mut packet = plain;
+                packet.resize(len + security.rtp_overhead(), 0);
+                // only an index exhausted after 2^48 packets refuses, and that
+                // packet is not sent in the clear
+                let protected = security.protect_rtp(&mut packet, len).ok()?;
+                packet.truncate(protected);
+                packet
+            }
+            Protection::Awaited(_) => return None,
+            Protection::Clear => plain,
+        };
         if !self.rtcp.we_sent {
             self.rtcp.we_sent = true;
             self.rtcp.timer.note_local_sender();
@@ -1074,7 +1206,30 @@ impl VideoSession {
 
     /// Take a datagram that arrived from `from` at `now`.
     pub fn receive(&mut self, datagram: &[u8], from: SocketAddr, now: Instant) -> VideoReceived {
-        let packet = match RtpPacket::parse(datagram) {
+        // once latched, another address is refused before SRTP sees the packet: SRTP
+        // records an index as soon as a tag verifies, so a copy checked first would
+        // turn the genuine packet into a replay
+        if self.latched.is_some_and(|(address, _)| address != from) {
+            return VideoReceived::Dropped(VideoDiscard::ForeignAddress);
+        }
+        // RFC 3711 §3.3: verify, then decrypt, then believe
+        let opened;
+        let plain = match &mut self.protection {
+            Protection::Open(security) => {
+                let mut copy = datagram.to_vec();
+                match security.unprotect_rtp(&mut copy) {
+                    Ok(len) => {
+                        copy.truncate(len);
+                        opened = copy;
+                        &opened[..]
+                    }
+                    Err(error) => return VideoReceived::Dropped(VideoDiscard::Insecure(error)),
+                }
+            }
+            Protection::Awaited(_) => return VideoReceived::Dropped(VideoDiscard::NotKeyed),
+            Protection::Clear => datagram,
+        };
+        let packet = match RtpPacket::parse(plain) {
             Ok(packet) => packet,
             Err(error) => return VideoReceived::Dropped(VideoDiscard::Malformed(error)),
         };
@@ -1083,9 +1238,6 @@ impl VideoSession {
             return VideoReceived::Dropped(VideoDiscard::PayloadType(header.payload_type));
         }
         match self.latched {
-            Some((address, _)) if address != from => {
-                return VideoReceived::Dropped(VideoDiscard::ForeignAddress);
-            }
             Some((_, ssrc)) if ssrc != header.ssrc => {
                 return VideoReceived::Dropped(VideoDiscard::SecondSource(header.ssrc));
             }
@@ -1103,7 +1255,7 @@ impl VideoSession {
         }
         let outcome = match self.source.update(header.sequence) {
             SeqUpdate::Probation => {
-                self.probation = Some((datagram.to_vec(), now));
+                self.probation = Some((plain.to_vec(), now));
                 return VideoReceived::Held;
             }
             SeqUpdate::Rejected => return VideoReceived::Dropped(VideoDiscard::BadSequence),

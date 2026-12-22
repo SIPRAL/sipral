@@ -12,6 +12,7 @@ use super::{
 };
 use crate::RtcpPacket;
 use crate::avpf::{FirEntry, PictureFeedback, PictureFeedbackSupport, ReceivedRtcp, ReducedSize};
+use crate::srtp::{Master, Policy, Security, Suite};
 use crate::video::EncodedFrame;
 use crate::wire::{PacketBuilder, RtpHeader, RtpPacket};
 
@@ -600,4 +601,96 @@ fn rtcp_from_another_host_is_not_read() {
         bob_end.receive_rtcp(&report, other_port, ntp(start, sent)),
         VideoRtcpReceived::Read
     );
+}
+
+/// The keys of a call: Alice's for what she sends, Bob's for what he does.
+fn keys() -> (Security, Security) {
+    let policy = Policy::new(Suite::AesCm80);
+    let alices = || Master::new(&[0x11; 16], &[0x22; 14]);
+    let bobs = || Master::new(&[0x33; 16], &[0x44; 14]);
+    (
+        Security::new(policy, alices(), policy, bobs()),
+        Security::new(policy, bobs(), policy, alices()),
+    )
+}
+
+/// The two ends of a VP8 stream secured by [`keys`].
+fn secured_pair(start: Instant) -> (VideoSession, VideoSession) {
+    let (alice_keys, bob_keys) = keys();
+    let (alice_end, bob_end) = pair(VideoFormat::Vp8, start);
+    (
+        alice_end.with_security(alice_keys),
+        bob_end.with_security(bob_keys),
+    )
+}
+
+#[test]
+fn a_secured_keyframe_crosses_encrypted_within_the_packet_limit() {
+    let start = Instant::now();
+    let (mut alice_end, mut bob_end) = secured_pair(start);
+    assert!(alice_end.is_protected());
+    let frame = vp8_keyframe(9000);
+    alice_end.send_frame(&frame, start).unwrap();
+    let packets = drain(&mut alice_end, start, start + Duration::from_secs(2));
+    for (datagram, _) in &packets {
+        assert!(datagram.len() <= VideoStreamConfig::DEFAULT_MAX_PACKET);
+        // the payload on the wire is not the frame's octets
+        assert!(
+            !datagram
+                .windows(64)
+                .any(|w| frame.windows(64).any(|f| f == w))
+        );
+    }
+    let got = frames(&mut bob_end, &packets);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0.data, frame);
+    // and the reports cross under SRTCP
+    let (report, sent) = next_rtcp(&mut alice_end, start, start);
+    assert_eq!(
+        bob_end.receive_rtcp(&report, alice(), ntp(start, sent)),
+        VideoRtcpReceived::Read
+    );
+}
+
+#[test]
+fn a_plain_packet_on_a_secured_stream_is_refused() {
+    let start = Instant::now();
+    let (_, mut bob_end) = secured_pair(start);
+    let plain = packet(7, 96, 1, false, &[0x10, 0, 1, 2, 3]);
+    assert!(matches!(
+        bob_end.receive(&plain, alice(), start),
+        VideoReceived::Dropped(VideoDiscard::Insecure(_))
+    ));
+}
+
+#[test]
+fn nothing_leaves_before_the_keys_and_everything_after() {
+    let start = Instant::now();
+    let (alice_keys, bob_keys) = keys();
+    let most = Policy::new(Suite::AesCm80);
+    let (alice_end, bob_end) = pair(VideoFormat::Vp8, start);
+    let (mut alice_end, mut bob_end) = (alice_end.awaiting_keys(most), bob_end.awaiting_keys(most));
+    let frame = vp8_keyframe(3000);
+    assert_eq!(
+        alice_end.send_frame(&frame, start),
+        Err(VideoSendError::NotKeyed)
+    );
+    let later = start + Duration::from_secs(10);
+    assert_eq!(alice_end.poll_rtcp(later, ntp(start, later), 0.5), None);
+    assert_eq!(
+        bob_end.receive(&packet(7, 96, 1, false, &[0x10, 0]), alice(), start),
+        VideoReceived::Dropped(VideoDiscard::NotKeyed)
+    );
+    assert!(alice_end.keyed(alice_keys));
+    assert!(bob_end.keyed(bob_keys));
+    let (spare, _) = keys();
+    assert!(
+        !alice_end.keyed(spare),
+        "a keyed stream takes no other keys here"
+    );
+    alice_end.send_frame(&frame, later).unwrap();
+    let packets = drain(&mut alice_end, later, later + Duration::from_secs(2));
+    let got = frames(&mut bob_end, &packets);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0.data, frame);
 }
