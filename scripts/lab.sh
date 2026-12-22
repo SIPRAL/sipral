@@ -2960,6 +2960,9 @@ nat_pair_call() {
     # a call held longer than the usual one (NAT_PAIR_HOLD_S, the
     # `turn-expiry` step's) is waited for that much longer at both ends
     local held="${NAT_PAIR_HOLD_S:-0}"
+    # the callee is up before its caller starts, and waits for that too
+    local caller_start=0
+    [ "${NAT_PAIR_CALLER:-rust}" = dotnet ] && caller_start=$LAB_START_DOTNET_S
     # TURN over TLS is 5349, the port the "turns" scheme implies (RFC 8656
     # §4.1); TCP shares 3478 with UDP
     [ "${NAT_PAIR_TURN_TRANSPORT:-udp}" = tls ] && turn_port=5349
@@ -2982,6 +2985,7 @@ nat_pair_call() {
         -e SIPRAL_FLOWS=iceanswer \
         -e "SIPRAL_STUN_SERVER=$NAT_PAIR_COTURN:3478" \
         -e "SIPRAL_CONTACT=$NAT_PAIR_OUTSIDE2:5060" \
+        -e "SIPRAL_CALLER_START_S=$caller_start" \
         ${1+"$@"} \
         ${SIPRAL_HARNESS_SEED:+-e SIPRAL_HARNESS_SEED} \
         -v "$HARNESS:/harness:ro" \

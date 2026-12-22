@@ -163,7 +163,6 @@ async Task RunCallAsync(Call call, int tag)
 // started.
 async Task<bool> RunCallDirectAsync(Call call, int patienceMs, int dwellMs)
 {
-    Console.WriteLine("answered");
     using var mediaWait = new CancellationTokenSource(patienceMs);
     CallMedia? media;
     try
@@ -172,7 +171,7 @@ async Task<bool> RunCallDirectAsync(Call call, int patienceMs, int dwellMs)
     }
     catch (OperationCanceledException)
     {
-        Console.WriteLine($"ended: no media within {patienceMs}ms -- no path was ever chosen");
+        Console.WriteLine($"ended: no media within {patienceMs}ms -- not answered, or no path was ever chosen");
         try
         {
             call.Hangup();
@@ -189,6 +188,7 @@ async Task<bool> RunCallDirectAsync(Call call, int patienceMs, int dwellMs)
         call.Close();
         return false;
     }
+    Console.WriteLine("answered");
 
     using var stop = new CancellationTokenSource();
     SipralStreamStatistics? stats = null;

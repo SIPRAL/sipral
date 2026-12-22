@@ -56,8 +56,16 @@ use crate::{Endpoint, catalog, route_to, run_folded, uri};
 /// half seconds, so that it is the one that gives up and says why.
 const MAPPING_PATIENCE: Duration = Duration::from_secs(8);
 
-/// How long the callee waits for the call to arrive.
+/// How long the callee waits for the call to arrive, beyond what its caller
+/// takes to start ([`caller_start`]).
 const CALLEE_PATIENCE: Duration = Duration::from_secs(60);
+
+/// What the caller may take before it dials, `SIPRAL_CALLER_START_S`: the
+/// .NET agent is built in its container first, minutes on a busy machine.
+fn caller_start() -> Duration {
+    let seconds = env::var("SIPRAL_CALLER_START_S").ok();
+    Duration::from_secs(seconds.and_then(|value| value.parse().ok()).unwrap_or(0))
+}
 
 /// This flow's own endpoint identity constants, each folded with the run's
 /// own entropy before anything binds with it (`run_folded`, `main.rs`).
@@ -405,9 +413,10 @@ pub(crate) fn answer(stun_hint: SocketAddr) -> Result<String, String> {
     let _ = std::io::stdout().flush();
 
     let started = Instant::now();
+    let patience = CALLEE_PATIENCE + caller_start();
     let (call, answered) = loop {
         let now = Instant::now();
-        if now > started + CALLEE_PATIENCE {
+        if now > started + patience {
             return Err("no call arrived".to_owned());
         }
         let incoming = endpoint
