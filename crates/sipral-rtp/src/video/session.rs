@@ -261,6 +261,13 @@ impl VideoSession {
         self.destination
     }
 
+    /// Whether the far end has been heard from and believed, so that
+    /// [`VideoSession::destination`] is where it sends from.
+    #[must_use]
+    pub const fn has_latched(&self) -> bool {
+        self.inbound.latch.is_some()
+    }
+
     /// The RTP timestamp of a frame captured at `captured`.
     #[must_use]
     pub fn timestamp_at(&self, captured: Instant) -> u32 {

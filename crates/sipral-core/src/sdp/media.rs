@@ -189,14 +189,17 @@ impl MediaDescription {
     /// Take the stream out of an offer: port zero and nothing said about it
     /// (§8.2), its place kept, since a session's streams are told apart by
     /// their order (§8). An address of its own stays, for a description that
-    /// has none for all of them.
+    /// has none for all of them, and so does an `a=label` (RFC 4574): the
+    /// metadata of a recording names streams by it, and has to find each one
+    /// in the offer it comes with (RFC 7866).
     pub fn withdraw(&mut self) {
         self.port = 0;
         self.port_count = None;
         self.formats.truncate(1);
         self.bandwidth.clear();
         self.key = None;
-        self.attributes.clear();
+        self.attributes
+            .retain(|attribute| attribute.name == "label");
     }
 
     /// The formats that are RTP payload type numbers, in the order written,

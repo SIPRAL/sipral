@@ -15,7 +15,7 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **Post-quantum key exchange in the networking component.** `sipral-net`'s new `aws-lc-rs` feature (`network-aws-lc-rs` in `sipral-ffi`) sets its TLS up with AWS-LC, which offers the hybrid X25519MLKEM768 first, so that a connection recorded today, with the SRTP keys an SDES offer carries, stays unreadable to a quantum computer later; `ring` stays the default, the provider that builds without CMake (`docs/26-network.md`, "Post-quantum key exchange"). rustls 0.23.49.
 
-- **One stream of a call changed by itself.** `UserAgent::change_stream` in `sipral-ua` offers a session again with one stream turned to another direction, or added, and every other direction written from the hold state as `change_formats` does; a stream changed on a held call takes its new direction when the call is resumed (`docs/04-ua.md`).
+- **One stream of a call changed by itself.** `UserAgent::change_stream` in `sipral-ua` offers a session again with one stream turned to another direction, or added, and every other direction written from the hold state as `change_formats` does; a stream changed on a held call takes its new direction when the call is resumed. `UserAgent::direct_stream` says what a stream is when nothing is held without offering anything (`docs/04-ua.md`).
 
 ### Changed
 
@@ -30,6 +30,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 - **A call that requires SRTP counts only its audio's keys.** An offer with a keyed stream of another kind beside a plain audio line was answered, and its call then ended for want of keys. It is refused with 488 at once, and of several audio lines the keyed one is taken.
 
 - **A hold is reported when the far end also has a stream this end refused.** The refused stream, repeated in every offer without a direction, made the call look not held.
+
+- **A call that arrives on hold is two-way once it is resumed.** Its answer was `recvonly`, all a held offer allows, and the user agent kept to that at the far end's resume, so the far end never heard this one. An answer that takes all it was offered now counts as wanting both ways.
+
+- **A stream taken out by the far end is answered at port zero, and one with an address of its own keeps it.** The answers the user agent writes by itself gave a stream offered at port zero its port back, against RFC 3264 §6, and left out a stream's own `c=` line, which sent its media to the session's address.
 
 - **A stream the far end refused is not asked for again at every hold.** The offers the user agent writes by itself, for a hold, a resume or a session refresh, and the engine's own repeated the refused stream with its port, so a call placed with real-time text to a phone without it asked for the text again each time. A refused stream is now offered at port zero, as RFC 3264 §8.2 has it, until the application asks for it again (`SessionDescription::leave_refused` and `MediaDescription::withdraw` in `sipral-core`).
 

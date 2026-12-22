@@ -61,8 +61,12 @@ pub(crate) struct Session {
     /// The one the far end last sent.
     remote: Option<SessionDescription>,
     /// Each stream's direction when nothing is held, from this end's first
-    /// description that carried it, or as [`Session::redirect`] left it.
+    /// description that carried it ([`Session::unheld_in`]), or as
+    /// [`Session::give`] left it.
     base: Vec<Direction>,
+    /// What the application said each stream is when nothing is held, where
+    /// it said: read ahead of `base` when a stream joins.
+    given: Vec<Option<Direction>>,
     /// The next `o=` version. It climbs across a refused offer too (§8).
     version: u64,
     pub(crate) hold: Hold,
@@ -90,14 +94,21 @@ impl Session {
         self.remote.as_ref()
     }
 
-    /// Whether the two descriptions have a video stream neither end refused.
-    pub(crate) fn has_video(&self) -> bool {
-        let (Some(ours), Some(theirs)) = (self.local.as_ref(), self.remote.as_ref()) else {
-            return false;
-        };
-        ours.media.iter().zip(&theirs.media).any(|(ours, theirs)| {
-            ours.media == "video" && !ours.is_rejected() && !theirs.is_rejected()
-        })
+    /// Where the far end has its video, for a call whose two descriptions have
+    /// a video stream neither end refused.
+    pub(crate) fn video_there(&self) -> Option<(String, u16)> {
+        let (ours, theirs) = (self.local.as_ref()?, self.remote.as_ref()?);
+        let (_, stream) = ours
+            .media
+            .iter()
+            .zip(&theirs.media)
+            .find(|(ours, theirs)| {
+                ours.media == "video" && !ours.is_rejected() && !theirs.is_rejected()
+            })?;
+        let address = theirs
+            .connection_of(stream)
+            .map(|connection| connection.address.clone());
+        Some((address.unwrap_or_default(), stream.port))
     }
 
     pub(crate) fn set_local(&mut self, description: SessionDescription) {
@@ -108,16 +119,17 @@ impl Session {
                 .as_ref()
                 .and_then(|local| local.media.get(index))
                 .is_some_and(|before| !before.is_rejected());
+            // one taken out says nothing of the next in its place
+            if media.is_rejected()
+                && let Some(given) = self.given.get_mut(index)
+            {
+                *given = None;
+            }
             if !first && (carried || media.is_rejected()) {
                 continue;
             }
-            // a stream that joins a held call is written narrowed: what it
-            // is unheld is not in the description
-            let unheld = if first || !self.hold.local {
-                description.direction_of(media)
-            } else {
-                Direction::SendRecv
-            };
+            let given = self.given.get(index).copied().flatten();
+            let unheld = given.unwrap_or_else(|| self.unheld_in(&description, index, first));
             self.redirect(index, unheld);
         }
         self.version = self.version.max(description.origin.version);
@@ -125,8 +137,51 @@ impl Session {
         self.judge_remote_hold();
     }
 
+    /// What a stream that joins in `description` is when nothing is held, as
+    /// far as the description tells.
+    ///
+    /// One that joins a held call is written narrowed by the hold. An answer
+    /// is narrowed by its offer too (RFC 3264 §6.1), and one that takes all
+    /// its offer allowed asked for nothing less: a call that arrives held,
+    /// `sendonly`, is answered `recvonly` and goes both ways once the far end
+    /// resumes it. Video is taken at its word instead, since the way it would
+    /// widen is a camera turned on.
+    fn unheld_in(&self, description: &SessionDescription, index: usize, first: bool) -> Direction {
+        let Some(media) = description.media.get(index) else {
+            return Direction::SendRecv;
+        };
+        if !first && self.hold.local {
+            return Direction::SendRecv;
+        }
+        let written = description.direction_of(media);
+        let offered = self.remote.as_ref().and_then(|remote| {
+            let stream = remote.media.get(index)?;
+            (!stream.is_rejected()).then(|| remote.direction_of(stream))
+        });
+        let all = |offered| Direction::answer_to(offered, Direction::SendRecv);
+        if media.media != "video" && offered.is_some_and(|offered| all(offered) == written) {
+            Direction::SendRecv
+        } else {
+            written
+        }
+    }
+
+    /// The application's own word on what the stream at `index` is when
+    /// nothing is held, for one described already or about to be.
+    pub(crate) fn give(&mut self, index: usize, direction: Direction) {
+        if self.given.len() <= index {
+            self.given.resize(index + 1, None);
+        }
+        if let Some(given) = self.given.get_mut(index) {
+            *given = Some(direction);
+        }
+        if index < self.base.len() {
+            self.redirect(index, direction);
+        }
+    }
+
     /// Make `direction` what the stream at `index` is when nothing is held.
-    pub(crate) fn redirect(&mut self, index: usize, direction: Direction) {
+    fn redirect(&mut self, index: usize, direction: Direction) {
         if self.base.len() <= index {
             self.base.resize(index + 1, Direction::SendRecv);
         }
@@ -193,9 +248,28 @@ impl Session {
     /// A stream the far end refused is not asked for again
     /// ([`SessionDescription::leave_refused`]).
     pub(crate) fn offer(&mut self, held: bool) -> Option<SessionDescription> {
+        self.offer_without(held, |_| true)
+    }
+
+    /// The same for a far end that asks what this end has, with a re-INVITE
+    /// that offers nothing: the answer is what a new call would offer (RFC
+    /// 3261 §14.2), since a PBX that connects the call to somebody else asks
+    /// this way, and what the last party refused the next may take. Video
+    /// stays out: a camera taken out of the call does not come back unasked.
+    pub(crate) fn offer_afresh(&mut self, held: bool) -> Option<SessionDescription> {
+        self.offer_without(held, |media| media.media == "video")
+    }
+
+    /// `left_out` picks, of the streams the far end refused, those not to be
+    /// asked for again.
+    fn offer_without(
+        &mut self,
+        held: bool,
+        left_out: impl Fn(&MediaDescription) -> bool,
+    ) -> Option<SessionDescription> {
         let mut offer = self.local.clone()?;
         if let Some(theirs) = self.remote.as_ref() {
-            offer.leave_refused(theirs);
+            offer.leave_refused(theirs, left_out);
         }
         self.version = self.version.saturating_add(1);
         offer.origin.version = self.version;
@@ -271,7 +345,16 @@ impl Session {
         self.version = self.version.saturating_add(1);
         let mut origin = self.local.as_ref()?.origin.clone();
         origin.version = self.version;
-        offer.answer(origin, connection, &streams).ok()
+        let mut answer = offer.answer(origin, connection, &streams).ok()?;
+        for (index, stream) in answer.media.iter_mut().enumerate() {
+            if let Some(ours) = self.local.as_ref()?.media.get(index)
+                && ours.media == "video"
+                && !stream.is_rejected()
+            {
+                own_formats(stream, ours);
+            }
+        }
+        Some(answer)
     }
 
     /// Whether this layer can answer an offer itself instead of handing it
@@ -280,9 +363,13 @@ impl Session {
     /// Yes for hold, resume, a moved media address, or a stream taken out.
     /// No for a codec or stream change, which needs the device, a stream that
     /// comes back at the place it was refused or taken out of among them. No
-    /// for a changed transport
-    /// profile or an `a=crypto` that came or went: that may be a downgrade,
-    /// and only `crates/sipral` knows whether encryption was required.
+    /// for a changed transport profile or an `a=crypto` that came or went:
+    /// that may be a downgrade, and only `crates/sipral` knows whether
+    /// encryption was required.
+    ///
+    /// No for video this end takes whose formats are described another way
+    /// ([`same_video`]): what it can encode and decode is the codec's to say,
+    /// not this layer's.
     ///
     /// No for any stream on a secure profile, even a hold: the answer needs
     /// this end's own key (RFC 4568 §5.1.2) or fingerprint and role
@@ -302,12 +389,29 @@ impl Session {
                     .and_then(|attribute| attribute.value.clone())
             })
         };
+        let taken = |index: usize| {
+            self.local
+                .as_ref()
+                .and_then(|ours| ours.media.get(index))
+                .is_some_and(|ours| !ours.is_rejected())
+        };
         previous.media.len() == offer.media.len()
             && previous
                 .media
                 .iter()
                 .zip(&offer.media)
                 .all(|(before, now)| credentials(previous, before) == credentials(offer, now))
+            && previous
+                .media
+                .iter()
+                .zip(&offer.media)
+                .enumerate()
+                .all(|(index, (before, now))| {
+                    now.media != "video"
+                        || now.is_rejected()
+                        || !taken(index)
+                        || same_video(before, now)
+                })
             && previous
                 .media
                 .iter()
@@ -371,7 +475,8 @@ impl Session {
         let Some(ours) = self.local.as_ref().and_then(|local| local.media.get(index)) else {
             return StreamAnswer::Reject;
         };
-        if ours.media != offered.media || ours.is_rejected() {
+        // §6: a stream offered at port zero is answered at port zero
+        if ours.media != offered.media || ours.is_rejected() || offered.is_rejected() {
             return StreamAnswer::Reject;
         }
         let supported: Vec<&str> = ours.formats.iter().map(String::as_str).collect();
@@ -379,6 +484,7 @@ impl Session {
         if accepted.formats.is_empty() {
             return StreamAnswer::Reject;
         }
+        accepted.connection.clone_from(&ours.connection);
         accepted.attributes = carried(ours, offered);
         StreamAnswer::Accept(accepted.with_direction(self.wanted(index, held)))
     }
@@ -393,9 +499,10 @@ impl Session {
 /// `ptime`, `maxptime` and ICE (RFC 8839 §4.4: on every description) are
 /// ours regardless; there can be several `candidate` lines.
 ///
-/// `rtcp-fb` (RFC 4585 §4.2) and `rtcp-rsize` (RFC 5506 §5): the lines of
-/// ours the offer still has word for word, since an answer may not add one
-/// or alter it, and one left out is feedback withdrawn.
+/// `rtcp-rsize` (RFC 5506 §5) and `rtcp-fb` (RFC 4585 §4.2): what the offer
+/// still has, since an answer may not add one or alter it, and one left out
+/// is feedback withdrawn. A line for every format (`*`) covers one for a
+/// single format, and the narrower of the two is written.
 ///
 /// `crypto`, `fingerprint` and `setup` are never copied: secure streams are
 /// not answered here ([`Session::is_same_media`]).
@@ -412,13 +519,62 @@ fn carried(ours: &MediaDescription, offered: &MediaDescription) -> Vec<Attribute
         .iter()
         .filter(|attribute| attribute.name == "candidate")
         .cloned();
-    let feedback = ours
+    let mut carried: Vec<Attribute> = single.chain(candidates).collect();
+    for asked in lines(offered, "rtcp-fb") {
+        for line in lines(ours, "rtcp-fb").filter_map(|line| feedback(line, asked)) {
+            if !carried.contains(line) {
+                carried.push(line.clone());
+            }
+        }
+    }
+    if offered.attribute("rtcp-rsize").is_some() {
+        carried.extend(ours.attribute("rtcp-rsize").cloned());
+    }
+    carried
+}
+
+/// The `a=<name>` lines of a stream, in the order written.
+fn lines<'a>(media: &'a MediaDescription, name: &'a str) -> impl Iterator<Item = &'a Attribute> {
+    media
         .attributes
         .iter()
-        .filter(|attribute| matches!(attribute.name.as_str(), "rtcp-fb" | "rtcp-rsize"))
-        .filter(|attribute| offered.attributes.contains(attribute))
-        .cloned();
-    single.chain(candidates).chain(feedback).collect()
+        .filter(move |attribute| attribute.name == name)
+}
+
+/// The narrower of two `a=rtcp-fb` lines that ask for the same feedback.
+fn feedback<'a>(ours: &'a Attribute, theirs: &'a Attribute) -> Option<&'a Attribute> {
+    let (our_format, what) = ours.value.as_deref()?.split_once(' ')?;
+    let (their_format, asked) = theirs.value.as_deref()?.split_once(' ')?;
+    if what != asked {
+        None
+    } else if our_format == their_format || their_format == "*" {
+        Some(ours)
+    } else {
+        (our_format == "*").then_some(theirs)
+    }
+}
+
+/// Whether two descriptions of a video stream say the same of its formats
+/// and its feedback.
+fn same_video(before: &MediaDescription, now: &MediaDescription) -> bool {
+    ["rtpmap", "fmtp", "rtcp-fb", "rtcp-rsize", "rtcp-mux"]
+        .iter()
+        .all(|name| lines(before, name).eq(lines(now, name)))
+}
+
+/// Give an answered video stream this end's own `a=fmtp`: a video codec's
+/// parameters are what one end can decode, its H.264 level or the parameter
+/// sets of its own encoder (RFC 6184 §8.2.2), not the offer's said back.
+fn own_formats(answer: &mut MediaDescription, ours: &MediaDescription) {
+    let kept: Vec<Attribute> = lines(ours, "fmtp")
+        .filter(|line| {
+            let format = line.value.as_deref().and_then(|v| v.split(' ').next());
+            format.is_some_and(|format| answer.formats.iter().any(|kept| kept == format))
+        })
+        .cloned()
+        .collect();
+    answer.attributes.retain(|line| line.name != "fmtp");
+    answer.attributes.extend(kept);
 }
 
 /// §8.4: `sendrecv` holds as `sendonly`, `recvonly` as `inactive`.
@@ -912,6 +1068,183 @@ mod tests {
                 .offer(false)
                 .is_some_and(|offer| !offer.media[1].is_rejected())
         );
+    }
+
+    /// A video stream, plus the attributes the caller adds.
+    fn video(port: u16, format: &str, attributes: Vec<Attribute>) -> MediaDescription {
+        let mut media = MediaDescription::new("video", port, "RTP/AVP", vec![format.to_owned()]);
+        media.attributes = attributes;
+        media
+    }
+
+    fn with_video(port: u16, attributes: Vec<Attribute>) -> SessionDescription {
+        let mut described = description(40_000, Vec::new());
+        described.media.push(video(port, "96", attributes));
+        described
+    }
+
+    /// A PBX that puts somebody else on the call asks for this end's offer
+    /// (RFC 3261 §14.2), and what the last party refused is in it, except a
+    /// camera nobody turned on.
+    #[test]
+    fn an_offer_the_far_end_asks_for_has_what_the_last_party_refused_but_no_camera() {
+        let call = |text: u16, camera: u16| {
+            let mut described = with_video(camera, Vec::new());
+            described.media.push(MediaDescription::new(
+                "text",
+                text,
+                "RTP/AVP",
+                vec!["98".to_owned()],
+            ));
+            described
+        };
+        let mut session = Session::default();
+        session.set_local(call(40_020, 40_010));
+        session.set_remote(call(0, 0));
+        let ports = |offer: SessionDescription| {
+            let ports = offer.media.iter().map(|media| media.port);
+            ports.collect::<Vec<_>>()
+        };
+        let hold = session.offer(true).expect("an offer");
+        assert_eq!(ports(hold), [40_000, 0, 0]);
+        let asked = session.offer_afresh(false).expect("an offer");
+        assert_eq!(ports(asked), [40_000, 0, 40_020]);
+    }
+
+    /// A call that arrives on hold is answered `recvonly`, which is what the
+    /// hold leaves and not what this end is once it is over; a camera is
+    /// never turned on by the same reading.
+    #[test]
+    fn a_call_that_arrives_held_goes_both_ways_once_resumed_and_its_camera_stays_off() {
+        let way = |mut described: SessionDescription, direction: Direction| {
+            for media in &mut described.media {
+                set_direction(media, direction);
+            }
+            described
+        };
+        let held = way(with_video(50_010, Vec::new()), Direction::SendOnly);
+        let resumed = way(with_video(50_010, Vec::new()), Direction::SendRecv);
+        let answer = way(with_video(40_010, Vec::new()), Direction::RecvOnly);
+        let directions = |answer: &SessionDescription| {
+            let media = answer.media.iter();
+            media
+                .map(|media| answer.direction_of(media))
+                .collect::<Vec<_>>()
+        };
+
+        let mut session = Session::default();
+        session.set_remote(held.clone());
+        session.set_local(answer.clone());
+        assert!(session.is_same_media(&resumed));
+        let written = session.answer(&resumed, false).expect("an answer");
+        assert_eq!(
+            directions(&written),
+            [Direction::SendRecv, Direction::RecvOnly]
+        );
+
+        // unless the application says what it allows
+        let mut session = Session::default();
+        session.give(1, Direction::SendRecv);
+        session.set_remote(held);
+        session.set_local(answer);
+        let written = session.answer(&resumed, false).expect("an answer");
+        assert_eq!(
+            directions(&written),
+            [Direction::SendRecv, Direction::SendRecv]
+        );
+        let written = session.offer(true).expect("an offer");
+        assert_eq!(
+            directions(&written),
+            [Direction::SendOnly, Direction::SendOnly]
+        );
+
+        // and one that asked for less than it was offered meant it
+        let mut session = Session::default();
+        session.set_remote(resumed.clone());
+        session.set_local(way(description(40_000, Vec::new()), Direction::RecvOnly));
+        let written = session.answer(&resumed, false).expect("an answer");
+        assert_eq!(directions(&written)[0], Direction::RecvOnly);
+    }
+
+    #[test]
+    fn a_stream_that_joins_a_held_call_resumes_as_the_application_said() {
+        let mut session = Session::default();
+        session.set_local(description(40_000, Vec::new()));
+        session.set_remote(description(50_000, Vec::new()));
+        session.hold.local = true;
+        let mut joined = with_video(40_010, Vec::new());
+        set_direction(&mut joined.media[1], Direction::Inactive);
+        session.give(1, Direction::RecvOnly);
+        session.set_remote(with_video(50_010, Vec::new()));
+        session.set_local(joined);
+        session.hold.local = false;
+        let offer = session.offer(false).expect("an offer");
+        assert_eq!(offer.direction_of(&offer.media[1]), Direction::RecvOnly);
+    }
+
+    /// RFC 3264 §6: a stream offered at port zero is answered at port zero.
+    #[test]
+    fn a_stream_taken_out_is_answered_at_port_zero_and_one_elsewhere_keeps_its_address() {
+        let elsewhere = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        let mut ours = with_video(40_010, Vec::new());
+        ours.media[1].connection = Some(Connection::new(elsewhere));
+        let mut session = Session::default();
+        session.set_local(ours);
+        session.set_remote(with_video(50_010, Vec::new()));
+
+        let answer = session
+            .answer(&with_video(50_010, Vec::new()), false)
+            .expect("an answer");
+        assert_eq!(
+            answer
+                .connection_of(&answer.media[1])
+                .and_then(Connection::ip),
+            Some(elsewhere)
+        );
+        assert!(session.is_same_media(&with_video(0, Vec::new())));
+        let answer = session
+            .answer(&with_video(0, Vec::new()), false)
+            .expect("an answer");
+        assert!(answer.media[1].is_rejected(), "{answer:?}");
+        assert!(!answer.media[0].is_rejected());
+    }
+
+    /// The far end holds the call with its own H.264 level in the offer, as in
+    /// every one before: the answer has this end's, and the feedback both
+    /// lines cover. Another level is for the application, which has the codec.
+    #[test]
+    fn a_held_picture_is_answered_with_this_ends_own_parameters() {
+        let lines = |fmtp: &str, feedback: &str| {
+            vec![
+                Attribute::with_value("rtpmap", "96 H264/90000"),
+                Attribute::with_value("fmtp", fmtp),
+                Attribute::with_value("rtcp-fb", feedback),
+            ]
+        };
+        let ours = lines("96 profile-level-id=42e01f", "* nack pli");
+        let theirs = lines("96 profile-level-id=42e00a", "96 nack pli");
+        let mut session = Session::default();
+        session.set_local(with_video(40_010, ours));
+        session.set_remote(with_video(50_010, theirs.clone()));
+
+        let mut hold = with_video(50_010, theirs);
+        set_direction(&mut hold.media[1], Direction::SendOnly);
+        assert!(session.is_same_media(&hold));
+        let answer = session.answer(&hold, false).expect("an answer");
+        assert_eq!(answer.media[1].fmtp(96), Some("profile-level-id=42e01f"));
+        assert_eq!(super::lines(&answer.media[1], "fmtp").count(), 1);
+        assert_eq!(
+            super::lines(&answer.media[1], "rtcp-fb")
+                .filter_map(|line| line.value.as_deref())
+                .collect::<Vec<_>>(),
+            ["96 nack pli"]
+        );
+
+        let other = lines("96 profile-level-id=640028", "96 nack pli");
+        assert!(!session.is_same_media(&with_video(50_010, other.clone())));
+        // not one this end refused: there is no codec to ask
+        session.set_local(with_video(0, Vec::new()));
+        assert!(session.is_same_media(&with_video(50_010, other)));
     }
 
     /// RFC 5761 §5.1.1: mutual.

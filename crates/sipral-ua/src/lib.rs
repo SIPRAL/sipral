@@ -156,6 +156,7 @@ pub use lifecycle::{
 pub use message::{MAX_UNSAFE_BODY_BYTES, MessageHandle};
 pub use mwi::{MessageClass, MessageSummary, MessageSummaryError};
 pub use oversize::STREAM_WAIT;
+pub use picture::PictureRequest;
 pub use presence::{Presence, PresenceError};
 pub use probe::{ProbeHandle, ProbeOutcome};
 pub use publish::{

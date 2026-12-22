@@ -761,6 +761,16 @@ pub enum UaEvent {
         /// The call the INFO arrived in.
         call: CallHandle,
     },
+    /// The INFO of [`UserAgent::request_picture`](crate::UserAgent::request_picture)
+    /// got no answer, or one that says not now: ask again if the picture is
+    /// still missing. Not told for a far end that does not take the request,
+    /// which three of these in a row make of it.
+    PictureRequestFailed {
+        /// The call the INFO went in.
+        call: CallHandle,
+        /// The answer, or 408 for none.
+        status: StatusCode,
+    },
     /// The far end trickled ICE candidates: an INFO of the `trickle-ice`
     /// Info Package (RFC 8840 §4.4) arrived on a call that announced it, and
     /// was answered 200.

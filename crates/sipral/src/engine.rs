@@ -250,7 +250,7 @@ impl Managed {
     fn offer_again(&self) -> Result<SessionDescription, MediaError> {
         let mut offer = self.local.clone().ok_or(MediaError::NoDescription)?;
         if let Some(theirs) = self.remote.as_ref() {
-            offer.leave_refused(theirs);
+            offer.leave_refused(theirs, |_| true);
         }
         Ok(offer)
     }
@@ -2251,7 +2251,7 @@ impl MediaEngine {
         describe_ice(&mut description, ice.as_ref(), Some(&offer));
         describe_line(&mut description, &catalog, Some(&offer), &config, ssrc);
         #[cfg(feature = "video")]
-        let video = self.answer_video(agent, &catalog, video, &offer, &mut description);
+        let video = self.answer_video(agent, (call, &catalog), video, &offer, &mut description);
         let keys_in_clear =
             sdes_in_clear(&catalog, &description, agent.call_signalling_secure(call))?;
         let bytes = description.to_bytes();
@@ -2410,7 +2410,9 @@ impl MediaEngine {
         describe_line(&mut description, &catalog, offered.as_ref(), &config, ssrc);
         #[cfg(feature = "video")]
         let video = match offered.as_ref() {
-            Some(offer) => self.answer_video(agent, &catalog, video, offer, &mut description),
+            Some(offer) => {
+                self.answer_video(agent, (call, &catalog), video, offer, &mut description)
+            }
             None => self.offer_video(agent, &catalog, video, &mut description),
         };
         let keys_in_clear =
@@ -2981,7 +2983,9 @@ impl MediaEngine {
         // RFC 4568 §7.1.4: a moved stream gets a new master key, so both ends restart with ROC zero
         if moved {
             let _ = self.fresh_key_line(call, &mut offer);
-            #[cfg(feature = "video")]
+        }
+        #[cfg(feature = "video")]
+        if moved || self.video_moved(call) {
             self.fresh_video_key(call, &mut offer);
         }
         let connection = Connection::new(described.ip());
@@ -2992,8 +2996,10 @@ impl MediaEngine {
             if stream.connection.is_some() {
                 stream.connection = Some(connection.clone());
             }
-            // text and video keep sockets of their own
-            if stream.media == AUDIO && !stream.is_rejected() {
+            // text and video keep sockets of their own; a fax the application runs is on the call's
+            if !matches!(stream.media.as_str(), crate::text::TEXT | "video")
+                && !stream.is_rejected()
+            {
                 stream.port = described.port();
             }
             stream.offer_roles_again();
@@ -3520,6 +3526,8 @@ impl MediaEngine {
             UaEvent::TrickleIce { call, body } => self.trickled_in(*call, body, now),
             #[cfg(feature = "video")]
             UaEvent::PictureRequested { call } => self.picture_requested(*call, now),
+            #[cfg(feature = "video")]
+            UaEvent::PictureRequestFailed { call, .. } => self.picture_request_failed(*call),
             _ => {}
         }
     }
@@ -3720,7 +3728,7 @@ impl MediaEngine {
         let parent = parent.clone();
         let (identity, session_id) = draw(agent);
         #[cfg(feature = "video")]
-        let video = parent.video.clone().for_branch(agent);
+        let video = parent.video.for_branch(agent);
         self.calls.insert(
             sibling,
             Managed {
@@ -4001,7 +4009,7 @@ impl MediaEngine {
                 #[cfg(feature = "dtls")]
                 let named = self.named(dtls.is_some());
                 #[cfg(feature = "video")]
-                self.answer_video_again(call, &catalog, &offer, &mut answer);
+                self.answer_video_again(agent, (call, &catalog), &offer, &mut answer);
                 let bytes = answer.to_bytes();
                 if agent.accept_reoffer(call, &bytes, now).is_ok()
                     && let Some(managed) = self.calls.get_mut(&call)

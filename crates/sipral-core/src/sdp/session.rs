@@ -396,25 +396,27 @@ impl SessionDescription {
     /// Take out of an offer about to be sent again each stream `theirs`, the
     /// far end's last description, refuses: repeating it live would ask the
     /// far end for it once more (RFC 3264 §8). A stream refused comes back
-    /// when one end means it to.
+    /// when one end means it to. `which` picks among them, by this end's own
+    /// description. One the far end's description has no line for counts as
+    /// refused: §6 has an answer keep every line, and some gateways do not.
     ///
     /// Left as written when no live stream would remain, since a session
     /// offered with none is one nobody can resume.
-    pub fn leave_refused(&mut self, theirs: &Self) {
-        let refused = |index: usize| {
+    pub fn leave_refused(&mut self, theirs: &Self, which: impl Fn(&MediaDescription) -> bool) {
+        let refused = |(index, stream): (usize, &MediaDescription)| {
             theirs
                 .media
                 .get(index)
-                .is_some_and(MediaDescription::is_rejected)
+                .is_none_or(MediaDescription::is_rejected)
+                && which(stream)
         };
-        let live =
-            |(index, stream): (usize, &MediaDescription)| !stream.is_rejected() && !refused(index);
+        let live = |at: (usize, &MediaDescription)| !at.1.is_rejected() && !refused(at);
         if !self.media.iter().enumerate().any(live) {
             return;
         }
         let mut gone = Vec::new();
         for (index, stream) in self.media.iter_mut().enumerate() {
-            if refused(index) && !stream.is_rejected() {
+            if refused((index, stream)) && !stream.is_rejected() {
                 gone.extend(stream.mid().map(str::to_owned));
                 stream.withdraw();
             }
@@ -576,18 +578,32 @@ a=group:BUNDLE 0 1\r\n{media}"
             .expect("a session description")
         };
         let ours = "m=audio 40000 RTP/AVP 0\r\na=mid:0\r\n\
-m=video 40002 RTP/AVP 96 97\r\na=mid:1\r\na=rtpmap:96 VP8/90000\r\n";
-        let mut offer = read(ours);
-        offer.leave_refused(&read("m=audio 50000 RTP/AVP 0\r\nm=video 0 RTP/AVP 96\r\n"));
-        let written = String::from_utf8(offer.to_bytes()).expect("text");
-        assert!(written.contains("a=group:BUNDLE 0\r\n"), "{written}");
-        assert!(written.contains("m=audio 40000 RTP/AVP 0\r\na=mid:0\r\n"));
-        assert!(written.ends_with("m=video 0 RTP/AVP 96\r\n"), "{written}");
+m=video 40002 RTP/AVP 96 97\r\na=mid:1\r\na=label:2\r\na=rtpmap:96 VP8/90000\r\n";
+        for theirs in [
+            "m=audio 50000 RTP/AVP 0\r\nm=video 0 RTP/AVP 96\r\n",
+            // no line at all, as an answer may not have it
+            "m=audio 50000 RTP/AVP 0\r\n",
+        ] {
+            let mut offer = read(ours);
+            offer.leave_refused(&read(theirs), |_| true);
+            let written = String::from_utf8(offer.to_bytes()).expect("text");
+            assert!(written.contains("a=group:BUNDLE 0\r\n"), "{written}");
+            assert!(written.contains("m=audio 40000 RTP/AVP 0\r\na=mid:0\r\n"));
+            // the label stays: a recording's metadata names the stream by it
+            assert!(
+                written.ends_with("m=video 0 RTP/AVP 96\r\na=label:2\r\n"),
+                "{written}"
+            );
+        }
 
+        let none = read("m=audio 0 RTP/AVP 0\r\nm=video 0 RTP/AVP 96\r\n");
         let mut alone = read(ours);
         let before = alone.clone();
-        alone.leave_refused(&read("m=audio 0 RTP/AVP 0\r\nm=video 0 RTP/AVP 96\r\n"));
+        alone.leave_refused(&none, |_| true);
         assert_eq!(alone, before);
+        let one = read("m=audio 50000 RTP/AVP 0\r\nm=video 0 RTP/AVP 96\r\n");
+        alone.leave_refused(&one, |ours| ours.media != "video");
+        assert_eq!(alone, before, "not among those picked");
     }
 
     /// Only the placeholder of RFC 8840 §4.1.1 is a trickling description; a

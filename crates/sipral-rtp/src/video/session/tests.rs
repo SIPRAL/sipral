@@ -16,7 +16,7 @@ use crate::srtp::{Master, Policy, Security, Suite};
 use crate::video::EncodedFrame;
 use crate::wire::{PacketBuilder, RtpHeader, RtpPacket};
 
-mod follow;
+mod follow_tests;
 
 fn alice() -> SocketAddr {
     "192.0.2.10:40002".parse().unwrap()

@@ -443,6 +443,10 @@ impl VideoStream {
             session = session.with_security(keying::security(local, remote)?);
         }
         session.set_receiving(settled.receives());
+        if settled.sends() {
+            // an encoder that already runs, for another call or before, is mid-stream
+            session.keyframe_requested(now);
+        }
         Ok(Self {
             session,
             settled,
@@ -693,6 +697,11 @@ impl VideoStream {
         due
     }
 
+    /// Ask once more, a second after the last: that one still waits for its answer, or failed.
+    pub(crate) const fn ask_again(&mut self) {
+        self.ask_by_info = true;
+    }
+
     /// The far end asked for a keyframe by SIP INFO.
     pub(crate) fn keyframe_requested(&mut self, now: Instant) {
         self.session.keyframe_requested(now);
@@ -715,10 +724,27 @@ impl VideoStream {
         self.session.handle_timeout(now);
     }
 
-    /// Whether a datagram from `from` belongs here before any other stream on the same socket: it
-    /// comes from the host this stream sends to.
-    pub(crate) fn claims(&self, from: SocketAddr) -> bool {
-        self.session.destination().ip() == from.ip()
+    /// How near a datagram from `from` is to this stream, for the streams that share a socket: the
+    /// nearest takes it. The address this one sends to, then its host, on which a stream that has
+    /// heard its far end stands behind one that has not.
+    pub(crate) fn distance_of(&self, from: SocketAddr) -> u8 {
+        let to = self.session.destination();
+        let control = match self.settled.plan.rtcp {
+            RtcpPlan::SeparatePort { remote, .. } => Some(remote),
+            RtcpPlan::Muxed | RtcpPlan::Off => None,
+        };
+        if to == from || control == Some(from) {
+            0
+        } else if to.ip() != from.ip() {
+            3
+        } else {
+            1 + u8::from(self.session.has_latched())
+        }
+    }
+
+    /// The call's video has another socket.
+    pub(crate) const fn set_local(&mut self, local: SocketAddr) {
+        self.local = local;
     }
 
     /// Whether the stream already runs as `settled`, on the socket at `local`.

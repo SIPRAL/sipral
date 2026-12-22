@@ -28,32 +28,60 @@ const FAST_UPDATE: &[u8] = b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
 <media_control><vc_primitive><to_encoder><picture_fast_update/></to_encoder></vc_primitive>\
 </media_control>\r\n";
 
+/// How many requests in a row may fail for a reason that passes before the
+/// far end counts as one that does not take them.
+const PATIENCE: u8 = 3;
+
+/// What became of [`UserAgent::request_picture`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PictureRequest {
+    /// The INFO went.
+    Sent,
+    /// Nothing went: the last one is still unanswered. Ask again later.
+    Waiting,
+    /// Nothing went: the far end does not take the request. One the call's
+    /// video moves to later is asked anew.
+    Refused,
+}
+
 /// What one call has asked the far end this way.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Asking {
     in_flight: Option<AnyTransactionId>,
-    /// The far end does not take the body: asking again would only cost it an
-    /// answer for every picture lost.
-    refused: bool,
+    /// Where the far end that does not take the body has its video: asking it
+    /// again would only cost it an answer for every picture lost.
+    refused: Option<(String, u16)>,
+    /// How many in a row failed for a reason that passes.
+    failed: u8,
 }
 
 impl UserAgent {
     /// Ask the far end for a whole picture: an INFO with RFC 5168's
-    /// `picture_fast_update`. Whether one was sent: not while the last is
-    /// unanswered, and not to a far end that has refused one.
+    /// `picture_fast_update`. One that fails and may be sent again is told as
+    /// [`UaEvent::PictureRequestFailed`].
     ///
     /// # Errors
     /// [`UaError::NoSuchCall`]; [`UaError::WrongState`] for a call with no
     /// dialog yet, or whose description of this end has no live video;
     /// [`UaError::Send`].
-    pub fn request_picture(&mut self, call: CallHandle, now: Instant) -> Result<bool, UaError> {
-        let held = self.calls.get(&call).ok_or(UaError::NoSuchCall)?;
-        let dialog = held
-            .dialog
-            .filter(|_| held.session.has_video())
-            .ok_or(UaError::WrongState(held.state))?;
-        if held.picture.refused || held.picture.in_flight.is_some() {
-            return Ok(false);
+    pub fn request_picture(
+        &mut self,
+        call: CallHandle,
+        now: Instant,
+    ) -> Result<PictureRequest, UaError> {
+        let held = self.calls.get_mut(&call).ok_or(UaError::NoSuchCall)?;
+        let (Some(dialog), Some(there)) = (held.dialog, held.session.video_there()) else {
+            return Err(UaError::WrongState(held.state));
+        };
+        if held.picture.in_flight.is_some() {
+            return Ok(PictureRequest::Waiting);
+        }
+        if let Some(refused) = held.picture.refused.as_ref() {
+            if *refused == there {
+                return Ok(PictureRequest::Refused);
+            }
+            held.picture = Asking::default();
         }
         let request =
             OutgoingInDialogRequest::new(Method::Info).body(MEDIA_CONTROL, Arc::from(FAST_UPDATE));
@@ -64,7 +92,7 @@ impl UserAgent {
             held.picture.in_flight = Some(id);
         }
         self.drain(now);
-        Ok(true)
+        Ok(PictureRequest::Sent)
     }
 
     /// The INFO was answered, or never will be.
@@ -74,14 +102,25 @@ impl UserAgent {
         call: CallHandle,
         status: StatusCode,
     ) {
-        if let Some(held) = self.calls.get_mut(&call)
-            && held.picture.in_flight == Some(id)
-        {
-            held.picture.in_flight = None;
-            // a 4xx or a 501 is about the request, not the moment, except for
-            // the ones that say to try again (RFC 3261 §21.4.9, §21.4.18)
-            let passing = [408, 480, 491].contains(&status.get());
-            held.picture.refused = !passing && matches!(status.get(), 400..=499 | 501);
+        let Some(held) = self.calls.get_mut(&call) else {
+            return;
+        };
+        if held.picture.in_flight != Some(id) {
+            return;
+        }
+        held.picture.in_flight = None;
+        if status.get() < 300 {
+            held.picture.failed = 0;
+            return;
+        }
+        held.picture.failed = held.picture.failed.saturating_add(1);
+        // about the method or its body, or about who asks, not the moment
+        let settled = matches!(status.get(), 403 | 405 | 415 | 469 | 501);
+        if settled || held.picture.failed >= PATIENCE {
+            held.picture.refused = held.session.video_there();
+        } else {
+            self.events
+                .push_back(UaEvent::PictureRequestFailed { call, status });
         }
     }
 
@@ -119,7 +158,7 @@ impl UserAgent {
         let Some(call) = self.by_dialog.get(&dialog).copied().filter(|call| {
             self.calls
                 .get(call)
-                .is_some_and(|held| held.session.has_video())
+                .is_some_and(|held| held.session.video_there().is_some())
         }) else {
             return Some(event);
         };

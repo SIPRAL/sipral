@@ -27,8 +27,9 @@ use crate::event::{RegistrationFailure, RegistrationState, UaEvent};
 use crate::session::Hold;
 use crate::subscription::{Subscribe, SubscriptionEnd, SubscriptionHandle, SubscriptionState};
 use crate::{
-    Credentials, EndpointConfig, Incoming, Input, Rate, RateError, Refusals, Replacing,
-    STREAM_WAIT, Screen, Screening, StatusCode, TransportId, TransportProtocol, UaError, Uri,
+    Credentials, EndpointConfig, Incoming, Input, PictureRequest, Rate, RateError, Refusals,
+    Replacing, STREAM_WAIT, Screen, Screening, StatusCode, TransportId, TransportProtocol, UaError,
+    Uri,
 };
 
 pub(crate) const UDP: TransportId = TransportId(1);
@@ -15130,7 +15131,7 @@ fn a_whole_picture_is_asked_for_by_info_one_at_a_time_and_not_after_a_refusal() 
     let mut agent = agent(t0);
     let (call, _) = call_with_video(&mut agent, t0);
 
-    assert_eq!(agent.request_picture(call, t0), Ok(true));
+    assert_eq!(agent.request_picture(call, t0), Ok(PictureRequest::Sent));
     let info = sent(&mut agent);
     assert!(info.starts_with(b"INFO "));
     assert_eq!(
@@ -15138,22 +15139,97 @@ fn a_whole_picture_is_asked_for_by_info_one_at_a_time_and_not_after_a_refusal() 
         b"application/media_control+xml"
     );
     assert!(body_of(&info).contains("<picture_fast_update/>"));
-    assert_eq!(agent.request_picture(call, t0), Ok(false), "one is out");
+    assert_eq!(agent.request_picture(call, t0), Ok(PictureRequest::Waiting));
 
     deliver(&mut agent, &reply(&info, 491, "Request Pending", ""), t0);
-    assert_eq!(agent.request_picture(call, t0), Ok(true), "not now");
+    let told = events(&mut agent);
+    assert!(
+        matches!(told[..], [UaEvent::PictureRequestFailed { call: told, status }]
+            if told == call && status.get() == 491),
+        "{told:?}"
+    );
+    assert_eq!(agent.request_picture(call, t0), Ok(PictureRequest::Sent));
     let info = sent(&mut agent);
     deliver(&mut agent, &reply(&info, 200, "OK", ""), t0);
-    assert_eq!(agent.request_picture(call, t0), Ok(true), "taken");
+    assert_eq!(agent.request_picture(call, t0), Ok(PictureRequest::Sent));
     let info = sent(&mut agent);
     deliver(
         &mut agent,
         &reply(&info, 415, "Unsupported Media Type", ""),
         t0,
     );
-    assert_eq!(agent.request_picture(call, t0), Ok(false), "never");
+    assert_eq!(agent.request_picture(call, t0), Ok(PictureRequest::Refused));
     assert!(transmits(&mut agent).is_empty());
     assert!(events(&mut agent).is_empty());
+}
+
+#[test]
+fn three_failures_in_a_row_are_a_refusal_until_the_picture_comes_from_elsewhere() {
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let (call, ack) = call_with_video(&mut agent, t0);
+    for (try_, told) in [(1, 1), (2, 1), (3, 0)] {
+        assert_eq!(agent.request_picture(call, t0), Ok(PictureRequest::Sent));
+        let info = sent(&mut agent);
+        deliver(
+            &mut agent,
+            &reply(&info, 503, "Service Unavailable", ""),
+            t0,
+        );
+        assert_eq!(events(&mut agent).len(), told, "failure {try_}");
+    }
+    assert_eq!(agent.request_picture(call, t0), Ok(PictureRequest::Refused));
+
+    // a transfer behind the far end's own server: the same call, another phone
+    let elsewhere = String::from_utf8_lossy(THEIR_VIDEO)
+        .replace("o=- 2 4", "o=- 2 5")
+        .replace("c=IN IP4 192.0.2.9", "c=IN IP4 203.0.113.9");
+    deliver(
+        &mut agent,
+        &reversed(&ack, "INVITE", "moved", 1, Some(elsewhere.as_bytes())),
+        t0,
+    );
+    assert!(last(&mut agent).starts_with(b"SIP/2.0 200 "));
+    events(&mut agent);
+    assert_eq!(agent.request_picture(call, t0), Ok(PictureRequest::Sent));
+}
+
+/// A call that arrives on hold, a transfer's or a queue's, and is resumed:
+/// this end wrote `recvonly` because the offer left nothing else.
+#[test]
+fn a_call_that_arrives_held_is_two_way_once_the_far_end_resumes_it() {
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    agent.add_account(account());
+    let call = call_arriving(&mut agent, &incoming_invite("held", Some(THEIR_HOLD)), t0);
+    let recvonly = [OFFER, b"a=recvonly\r\n"].concat();
+    agent
+        .answer(call, Some(Arc::from(recvonly)), t0)
+        .expect("200 goes");
+    let ok = sent(&mut agent);
+    let theirs = |method: &str, branch: &str, cseq: u32, body: Option<&[u8]>| {
+        peer_request(
+            &text(&ok, HeaderName::From),
+            &text(&ok, HeaderName::To),
+            &text(&ok, HeaderName::CallId),
+            method,
+            branch,
+            cseq,
+            body,
+        )
+    };
+    deliver(&mut agent, &theirs("ACK", "heldack", 1, None), t0);
+    events(&mut agent);
+    let resumed = String::from_utf8_lossy(THEIR_HOLD)
+        .replace("o=- 2 3", "o=- 2 4")
+        .replace("a=sendonly", "a=sendrecv");
+    deliver(
+        &mut agent,
+        &theirs("INVITE", "resumed", 2, Some(resumed.as_bytes())),
+        t0,
+    );
+    let answer = last(&mut agent);
+    assert_eq!(directions(&body_of(&answer)), ["a=sendrecv"]);
 }
 
 #[test]

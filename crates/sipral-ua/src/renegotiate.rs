@@ -168,7 +168,7 @@ impl UserAgent {
         sdp: &[u8],
         now: Instant,
     ) -> Result<(), UaError> {
-        self.change_described(call, sdp, None, now)
+        self.change_described(call, sdp, None, now).map(|_| ())
     }
 
     /// Offer the session again with one stream changed: `direction` becomes
@@ -180,6 +180,11 @@ impl UserAgent {
     /// stream then takes `direction` when it is resumed. A refused offer
     /// leaves it as it was.
     ///
+    /// Returns the `o=` version the offer went under. The change is agreed
+    /// when [`UaEvent::SessionChanged`] brings this end's description with
+    /// that version, and not by one with another: the far end's own change
+    /// can be agreed while this one waits.
+    ///
     /// # Errors
     /// As [`UserAgent::reoffer`].
     pub fn change_stream(
@@ -189,8 +194,32 @@ impl UserAgent {
         stream: usize,
         direction: sdp::Direction,
         now: Instant,
-    ) -> Result<(), UaError> {
+    ) -> Result<u64, UaError> {
         self.change_described(call, sdp, Some((stream, direction)), now)
+    }
+
+    /// Say what the stream at `stream` is when nothing is held, for one
+    /// described already or in the answer about to be given.
+    ///
+    /// An answer cannot say it: a camera allowed both ways and answered to an
+    /// offer of `recvonly`, or in a call held here, is written `sendonly` or
+    /// `inactive`, and this agent answers the far end's next hold and resume
+    /// itself. Without this, video is taken at the word of the description
+    /// that brought it, and audio at everything its offer allowed.
+    ///
+    /// Nothing is sent.
+    ///
+    /// # Errors
+    /// [`UaError::NoSuchCall`].
+    pub fn direct_stream(
+        &mut self,
+        call: CallHandle,
+        stream: usize,
+        direction: sdp::Direction,
+    ) -> Result<(), UaError> {
+        let held = self.calls.get_mut(&call).ok_or(UaError::NoSuchCall)?;
+        held.session.give(stream, direction);
+        Ok(())
     }
 
     fn change_described(
@@ -199,7 +228,7 @@ impl UserAgent {
         sdp: &[u8],
         redirected: Option<(usize, sdp::Direction)>,
         now: Instant,
-    ) -> Result<(), UaError> {
+    ) -> Result<u64, UaError> {
         let mut description = sdp::parse_with_limits(sdp, self.sdp_limits).map_err(UaError::Sdp)?;
         self.carrier(call)?;
         let held = {
@@ -219,7 +248,9 @@ impl UserAgent {
             author: Author::Application,
             redirected,
         };
-        self.send_offer(call, description, asked, &fields, now)
+        let version = description.origin.version;
+        self.send_offer(call, description, asked, &fields, now)?;
+        Ok(version)
     }
 
     /// Answer a [`UaEvent::Reoffer`] the far end sent.
@@ -864,7 +895,7 @@ impl UserAgent {
             held.session.set_local(description);
         }
         if let Some((stream, direction)) = offer.redirected {
-            held.session.redirect(stream, direction);
+            held.session.give(stream, direction);
         }
         held.session.hold.local = offer.held;
         if let Ok(described) = sdp::parse_with_limits(answer, self.sdp_limits) {
@@ -1242,7 +1273,7 @@ impl UserAgent {
                 return;
             };
             let wanted = held.session.hold.local;
-            held.session.offer(wanted)
+            held.session.offer_afresh(wanted)
         };
         let contact = self.current_contact(call, now);
         let mut response = OutgoingResponse::new(StatusCode::OK)

@@ -14475,6 +14475,55 @@ fn a_call_that_moves_does_not_describe_its_text_on_the_audio_socket() {
     );
 }
 
+/// A fax the application runs itself, on the socket the call's audio had, moves with it.
+#[test]
+fn a_call_that_moves_takes_the_applications_fax_on_the_audio_socket_with_it() {
+    let mut pair = Pair::new(CodecCatalog::with_order(&["PCMU"]).expect("an order"));
+    let call = pair.connect();
+    let port = caller_media().port();
+    let fax = format!(
+        "v=0\r\no=- 1 9 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+m=image {port} udptl t38\r\na=T38FaxVersion:0\r\n"
+    );
+    pair.caller
+        .agent
+        .reoffer(call, fax.as_bytes(), pair.now)
+        .expect("the re-offer goes");
+    let reinvite = pair.caller.outbound().pop().expect("a re-INVITE");
+    let answer = fax.replace("192.0.2.1", "192.0.2.2");
+    let ok = accepted(&reinvite, &answer);
+    pair.caller.deliver(&ok, callee_sip(), pair.now);
+    pair.caller.drain(pair.now, false);
+    pair.caller.outbound();
+    pair.caller
+        .engine
+        .readdress(&mut pair.caller.agent, call, moved_media(), None, pair.now)
+        .expect("the re-offer goes");
+    let invite = pair.caller.outbound().pop().expect("a re-INVITE");
+    let offer = parse(&wire_message_body(&invite)).expect("an offer that reads");
+    assert_eq!(offer.media[0].port, moved_media().port());
+}
+
+/// The far end's 200 to one of this end's INVITEs, with `answer` in it.
+fn accepted(invite: &[u8], answer: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(invite);
+    let headers: String = text
+        .split("\r\n")
+        .filter(|line| {
+            ["Via:", "From:", "To:", "Call-ID:", "CSeq:"]
+                .iter()
+                .any(|name| line.starts_with(name))
+        })
+        .fold(String::new(), |all, line| all + line + "\r\n");
+    format!(
+        "SIP/2.0 200 OK\r\n{headers}Contact: <sip:bob@{}>\r\nContent-Type: application/sdp\r\n\
+Content-Length: {}\r\n\r\n{answer}",
+        callee_sip(),
+        answer.len()
+    )
+    .into_bytes()
+}
+
 /// An offer whose audio is not its first stream, a video line before it, is answered and its
 /// call set up on the audio: the stream the answer took, wherever it stands (RFC 3264 §6 pairs
 /// the streams by position, not by kind). Plain and keyed with SDES alike, since the keys are

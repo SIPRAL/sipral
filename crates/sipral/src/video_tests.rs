@@ -171,13 +171,18 @@ impl Call {
 
     /// The last two descriptions that crossed: an offer and its answer.
     fn last_exchange(&self) -> (SessionDescription, SessionDescription) {
-        let mut described = self.wire.iter().rev().filter_map(|message| {
-            let body = message.windows(4).position(|at| at == b"\r\n\r\n")? + 4;
-            parse(&message[body..]).ok()
-        });
+        let mut described = described(&self.wire);
         let answer = described.next().expect("an answer");
         (described.next().expect("an offer"), answer)
     }
+}
+
+/// The descriptions in these messages, the last first.
+fn described(wire: &[Vec<u8>]) -> impl Iterator<Item = SessionDescription> {
+    wire.iter().rev().filter_map(|message| {
+        let body = message.windows(4).position(|at| at == b"\r\n\r\n")? + 4;
+        parse(&message[body..]).ok()
+    })
 }
 
 /// Everything `from`'s video has to send at `now`, delivered to `to`.
@@ -419,15 +424,22 @@ fn a_plain_video_line_beside_keyed_audio_is_refused_and_the_call_goes_on() {
 
 /// An INVITE with the video line's keys and secure profile taken off.
 fn with_plain_video(invite: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8(invite.to_vec()).expect("text");
+    rewritten(invite, |body| {
+        let (audio, video) = body.split_once("m=video").expect("a video line");
+        let video: String = video
+            .replace("RTP/SAVP", "RTP/AVP")
+            .split_inclusive("\r\n")
+            .filter(|line| !line.starts_with("a=crypto"))
+            .collect();
+        format!("{audio}m=video{video}")
+    })
+}
+
+/// A message with another body.
+fn rewritten(message: &[u8], change: impl FnOnce(&str) -> String) -> Vec<u8> {
+    let text = String::from_utf8(message.to_vec()).expect("text");
     let (head, body) = text.split_once("\r\n\r\n").expect("a body");
-    let (audio, video) = body.split_once("m=video").expect("a video line");
-    let video: String = video
-        .replace("RTP/SAVP", "RTP/AVP")
-        .split_inclusive("\r\n")
-        .filter(|line| !line.starts_with("a=crypto"))
-        .collect();
-    let body = format!("{audio}m=video{video}");
+    let body = change(body);
     let head: Vec<String> = head
         .split("\r\n")
         .map(|line| {
@@ -736,6 +748,418 @@ fn a_call_that_moves_takes_its_video_with_it() {
             .all(|datagram| datagram.local != caller_video())
     );
     assert_pictures_cross(&mut call, ends);
+}
+
+/// The far end refuses the move, and the old socket is gone all the same.
+#[test]
+fn a_video_given_another_socket_leaves_from_it_at_once() {
+    let mut call = Call::new(pcmu(), Some(callers()), Some(callees()));
+    let ends = call.connect();
+    assert_pictures_cross(&mut call, ends);
+    let moved: SocketAddr = "198.51.100.7:43000".parse().expect("an address");
+    call.pair
+        .caller
+        .engine
+        .move_video(ends.0, moved, None)
+        .expect("a call with video");
+    send(
+        &call.pair.caller,
+        ends.0,
+        &picture(500, true),
+        call.pair.now,
+    );
+    let (_, sent) = call
+        .pair
+        .caller
+        .engine
+        .poll_video(call.pair.now)
+        .expect("a packet");
+    assert_eq!(sent.local, moved);
+}
+
+/// RFC 4568 §7.1.4, for a video that moves alone: the audio's key stays.
+#[test]
+fn a_video_that_moves_alone_gets_a_key_of_its_own_and_the_audio_keeps_its() {
+    let mut call = Call::new(
+        pcmu().with_srtp(SrtpPolicy::Required),
+        Some(callers()),
+        Some(callees()),
+    );
+    let ends = call.connect();
+    let keys = |description: &SessionDescription| {
+        let lines = description.media.iter();
+        lines
+            .map(|stream| {
+                stream
+                    .attribute("crypto")
+                    .and_then(|line| line.value.clone())
+            })
+            .collect::<Vec<_>>()
+    };
+    let (offered, _) = call.last_exchange();
+    let moved: SocketAddr = "192.0.2.1:43000".parse().expect("an address");
+    let now = call.pair.now;
+    let (engine, agent) = halves(&mut call.pair.caller);
+    engine.move_video(ends.0, moved, None).expect("video");
+    engine
+        .readdress(agent, ends.0, caller_media(), None, now)
+        .expect("the offer goes");
+    call.settle();
+    let (offer, _) = call.last_exchange();
+    let (before, after) = (keys(&offered), keys(&offer));
+    let secret = |line: &Option<String>| {
+        let line = line.as_deref().expect("a key");
+        line.split("inline:").nth(1).expect("inline").to_owned()
+    };
+    assert_eq!(secret(&before[0]), secret(&after[0]), "the audio stays");
+    assert_ne!(secret(&before[1]), secret(&after[1]));
+    assert_pictures_cross(&mut call, ends);
+}
+
+/// An encoder that runs already, for another call or before the video was added, is in the middle
+/// of its stream when this one starts.
+#[test]
+fn a_stream_that_starts_asks_its_encoder_for_a_keyframe() {
+    let mut call = Call::new(pcmu(), Some(callers()), Some(callees()));
+    let ends = call.connect();
+    for (stack, handle) in [(&call.pair.caller, ends.0), (&call.pair.callee, ends.1)] {
+        assert_eq!(heard(stack, handle).1, [VideoEvent::KeyframeRequested]);
+    }
+}
+
+/// The caller shows the far end's picture with its camera off, and turns it on later: the callee
+/// allowed both ways from the start, though its first answer could not say so.
+#[test]
+fn a_camera_off_when_the_call_starts_can_be_turned_on_later() {
+    let off = callers().with_direction(Direction::RecvOnly);
+    let mut call = Call::new(pcmu(), Some(off), Some(callees()));
+    let ends = call.connect();
+    let now = call.pair.now;
+    let (engine, agent) = halves(&mut call.pair.caller);
+    engine
+        .direct_video(agent, ends.0, Direction::SendRecv, now)
+        .expect("the offer goes");
+    call.settle();
+    for stack in [&call.pair.caller, &call.pair.callee] {
+        assert_eq!(
+            video_events(stack).last(),
+            Some(&changed(Direction::SendRecv))
+        );
+    }
+    assert_pictures_cross(&mut call, ends);
+}
+
+#[test]
+fn video_that_joins_a_held_call_resumes_with_the_camera_as_it_was_given() {
+    let off = callers().with_direction(Direction::RecvOnly);
+    let mut call = Call::new(pcmu(), Some(off), None);
+    let ends = call.connect();
+    let now = call.pair.now;
+    call.pair.caller.agent.hold(ends.0, now).expect("a hold");
+    call.settle();
+    let (engine, agent) = halves(&mut call.pair.callee);
+    engine
+        .add_video(agent, ends.1, callees(), now)
+        .expect("the offer goes");
+    call.settle();
+    call.pair.caller.agent.resume(ends.0, now).expect("resumed");
+    call.settle();
+    assert_eq!(
+        video_events(&call.pair.caller).last(),
+        Some(&changed(Direction::RecvOnly))
+    );
+    let sending = call
+        .pair
+        .caller
+        .engine
+        .video(ends.0)
+        .expect("video")
+        .with(|stream| stream.is_sending());
+    assert_eq!(sending, Ok(false));
+}
+
+/// Both ends change the call at once (RFC 3261 §14.1's 491), the far end's change goes through
+/// first and this end's is reported failed: it does not take effect at some later offer.
+#[test]
+fn a_camera_change_reported_failed_stays_failed() {
+    let off = callers().with_direction(Direction::RecvOnly);
+    let mut call = Call::new(pcmu(), Some(off), Some(callees()));
+    let ends = call.connect();
+    let now = call.pair.now;
+    let (engine, agent) = halves(&mut call.pair.caller);
+    engine
+        .direct_video(agent, ends.0, Direction::SendRecv, now)
+        .expect("the offer goes");
+    call.pair.callee.agent.hold(ends.1, now).expect("a hold");
+    let failed = |call: &Call| {
+        call.pair.caller.heard.iter().any(|event| {
+            matches!(
+                event,
+                Event::Signalling(UaEvent::SessionChangeFailed { retry_in: None, .. })
+            )
+        })
+    };
+    for _ in 0..100 {
+        call.settle();
+        call.pair.now += Duration::from_millis(50);
+        let now = call.pair.now;
+        call.pair.caller.agent.handle_timeout(now);
+        call.pair.callee.agent.handle_timeout(now);
+    }
+    assert!(failed(&call), "overtaken by the hold");
+    let now = call.pair.now;
+    call.pair.callee.agent.resume(ends.1, now).expect("resumed");
+    call.settle();
+    let (engine, agent) = halves(&mut call.pair.callee);
+    let changed_codecs = engine.change_codecs(agent, ends.1, &["PCMU", "PCMA"], now);
+    changed_codecs.expect("the offer goes");
+    call.settle();
+    let share = call.pair.caller.engine.video(ends.0).expect("video");
+    assert_eq!(share.with(|stream| stream.is_sending()), Ok(false));
+}
+
+#[test]
+fn a_video_offered_and_not_answered_yet_is_a_change_in_progress() {
+    let mut call = Call::new(pcmu(), None, None);
+    let ends = call.connect();
+    let now = call.pair.now;
+    let (engine, agent) = halves(&mut call.pair.caller);
+    engine
+        .add_video(agent, ends.0, callers(), now)
+        .expect("the offer goes");
+    let busy = |result: Result<(), MediaError>| {
+        matches!(
+            result,
+            Err(MediaError::Signalling(crate::UaError::ChangeInProgress))
+        )
+    };
+    assert!(busy(engine.remove_video(agent, ends.0, now)));
+    let way = Direction::RecvOnly;
+    assert!(busy(engine.direct_video(agent, ends.0, way, now)));
+}
+
+/// The far end takes seconds to answer an INFO, and another picture is lost meanwhile.
+#[test]
+fn a_picture_lost_while_the_last_info_waits_is_asked_for_when_it_is_answered() {
+    let silent = callees().with_feedback(PictureFeedbackSupport::default());
+    let mut call = Call::new(pcmu(), Some(callers()), Some(silent));
+    let ends = call.connect();
+    let caller = &mut call.pair.caller;
+    let share = caller.engine.video(ends.0).expect("video");
+    let ask = |caller: &mut Stack, now: Instant| {
+        share
+            .with(|stream| {
+                stream.request_keyframe(now);
+                while stream.poll_event().is_some() {}
+            })
+            .expect("a running stream");
+        caller.drain(now, false);
+        caller.outbound()
+    };
+    let t0 = call.pair.now;
+    let first = ask(caller, t0);
+    assert_eq!(first.len(), 1);
+    let later = t0 + Duration::from_millis(1100);
+    assert!(ask(caller, later).is_empty(), "one is out");
+
+    call.pair.now = later;
+    call.pair.callee.deliver(&first[0], caller_sip(), later);
+    call.settle();
+    call.pair.now += Duration::from_secs(1);
+    call.settle();
+    let infos = call
+        .wire
+        .iter()
+        .filter(|message| message.starts_with(b"INFO "));
+    assert_eq!(infos.count(), 1, "asked again once the first is over");
+}
+
+/// The far end writes its video twice, keyed and plain, for whoever takes which (RFC 5939's older
+/// way): the plain call takes the second line and leaves the first refused.
+#[test]
+fn of_two_video_lines_the_one_this_end_can_take_is_taken() {
+    let mut call = Call::new(pcmu(), Some(callers()), Some(callees()));
+    let account = call.pair.caller.account("alice", callee_sip());
+    let _ = call.pair.callee.account("bob", caller_sip());
+    let given = media(&call.pair.caller, call.placing.take());
+    let now = call.pair.now;
+    let (engine, agent) = halves(&mut call.pair.caller);
+    let to = OutgoingCall::new(uri("sip:bob@example.com")).to_address(UDP, callee_sip());
+    engine
+        .place_with(agent, account, to, caller_media(), given, now)
+        .expect("the INVITE goes");
+    call.pair.caller.drain(now, false);
+    let invite = call.pair.caller.outbound().pop().expect("an INVITE");
+    let twice = rewritten(&invite, |body| {
+        body.replace(
+            "m=video",
+            "m=video 42000 RTP/SAVPF 97\r\na=rtpmap:97 VP8/90000\r\nm=video",
+        )
+    });
+    call.pair.callee.deliver(&twice, caller_sip(), now);
+    call.pair.callee.drain(now, false);
+    let incoming = call.pair.callee.call().expect("a call");
+    let given = media(&call.pair.callee, call.answering.take());
+    let (engine, agent) = halves(&mut call.pair.callee);
+    engine
+        .answer_with(agent, incoming, callee_media(), given, now)
+        .expect("the answer goes");
+    // the caller acknowledges, which is all this test needs of it
+    call.settle();
+    assert_eq!(video_events(&call.pair.callee), [started()]);
+    let answer = described(&call.wire).next().expect("an answer");
+    let ports: Vec<u16> = answer.media.iter().map(|stream| stream.port).collect();
+    assert_eq!(ports, [callee_media().port(), 0, callee_video().port()]);
+}
+
+/// A far end that moves the video alone to SRTP: another stream, and the old one's shares say so.
+#[test]
+fn a_stream_replaced_by_a_keyed_one_ends_and_another_starts() {
+    let mut call = Call::new(pcmu(), Some(callers()), Some(callees()));
+    let ends = call.connect();
+    let share = call.pair.caller.engine.video(ends.0).expect("video");
+    let mut offer = described(&call.wire).next().expect("the callee's answer");
+    offer.origin.version += 1;
+    let line = offer.media.last_mut().expect("the video");
+    line.proto = "RTP/SAVP".to_owned();
+    line.attributes
+        .push(sipral_core::sdp::Attribute::with_value(
+            "crypto",
+            "1 AES_CM_128_HMAC_SHA1_80 inline:MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkw",
+        ));
+    let now = call.pair.now;
+    call.pair
+        .callee
+        .agent
+        .reoffer(ends.1, &offer.to_bytes(), now)
+        .expect("the offer goes");
+    call.settle();
+    assert_eq!(
+        video_events(&call.pair.caller),
+        [started(), MediaEvent::VideoEnded, started()]
+    );
+    assert_eq!(
+        share.with(|stream| stream.is_sending()),
+        Err(SessionUnavailable::Ended)
+    );
+}
+
+/// The caller of one INVITE that a proxy sent to two phones, and its branch for each. Each phone
+/// answers with the status and the video it is given.
+struct Forked {
+    caller: Stack,
+    branches: [CallHandle; 2],
+    now: Instant,
+}
+
+fn forked(catalog: &CodecCatalog, phones: [(&str, Option<CallVideo>); 2]) -> Forked {
+    let now = Instant::now();
+    let mut caller = Stack::new(11, caller_sip(), caller_media(), catalog.clone(), now);
+    let account = caller.account("alice", callee_sip());
+    let given = media(&caller, Some(callers()));
+    let to = OutgoingCall::new(uri("sip:bob@example.com"))
+        .to_address(UDP, callee_sip())
+        .forks(crate::ForkPolicy::KeepAll);
+    let (engine, agent) = halves(&mut caller);
+    let root = engine
+        .place_with(agent, account, to, caller_media(), given, now)
+        .expect("the INVITE goes");
+    caller.drain(now, false);
+    let invite = caller.outbound().pop().expect("an INVITE");
+    for (seed, (status, video)) in (22..).zip(phones) {
+        let mut phone = Stack::new(seed, callee_sip(), callee_media(), catalog.clone(), now);
+        let _ = phone.account("bob", caller_sip());
+        phone.deliver(&invite, caller_sip(), now);
+        phone.drain(now, false);
+        let call = phone.call().expect("the INVITE");
+        let given = media(&phone, video);
+        let (engine, agent) = halves(&mut phone);
+        if status == "183" {
+            engine.ring_with(agent, call, callee_media(), given, now)
+        } else {
+            engine.answer_with(agent, call, callee_media(), given, now)
+        }
+        .expect("the answer goes");
+        for answer in phone.outbound() {
+            if answer.starts_with(format!("SIP/2.0 {status}").as_bytes()) {
+                caller.deliver(&answer, callee_sip(), now);
+            }
+        }
+        caller.drain(now, false);
+    }
+    let sibling = caller.heard.iter().find_map(|event| match event {
+        Event::Signalling(UaEvent::CallForked { sibling, .. }) => Some(*sibling),
+        _ => None,
+    });
+    Forked {
+        branches: [root, sibling.expect("a second branch")],
+        caller,
+        now,
+    }
+}
+
+impl Forked {
+    fn heard_on(&self, branch: usize) -> Vec<&MediaEvent> {
+        let call = self.branches[branch];
+        self.caller
+            .heard
+            .iter()
+            .filter_map(|event| match event {
+                Event::Media { call: on, event } if *on == call => Some(event),
+                _ => None,
+            })
+            .filter(|event| {
+                matches!(
+                    event,
+                    MediaEvent::VideoStarted { .. }
+                        | MediaEvent::VideoRefused
+                        | MediaEvent::VideoFailed(_)
+                )
+            })
+            .collect()
+    }
+}
+
+/// What became of the first phone's video is the first phone's: the second answers the INVITE's
+/// offer, and hears so.
+#[test]
+fn each_branch_of_a_forked_call_settles_the_video_the_invite_offered() {
+    let first = forked(&pcmu(), [("183", None), ("200", None)]);
+    assert_eq!(first.heard_on(0), [&MediaEvent::VideoRefused]);
+    assert_eq!(first.heard_on(1), [&MediaEvent::VideoRefused]);
+
+    let first = forked(&pcmu(), [("183", None), ("200", Some(callees()))]);
+    assert_eq!(first.heard_on(1), [&started()]);
+
+    let first = forked(&pcmu(), [("183", Some(callees())), ("200", None)]);
+    assert_eq!(first.heard_on(0), [&started()]);
+    assert_eq!(first.heard_on(1), [&MediaEvent::VideoRefused]);
+}
+
+/// Two phones behind one server send from one address and two ports, to the one socket the INVITE
+/// named: each picture goes to its own branch, whichever is heard first.
+#[test]
+fn two_branches_behind_one_address_each_get_their_own_picture() {
+    for order in [[0, 1], [1, 0]] {
+        let ports = [callee_video(), "192.0.2.2:42012".parse().expect("one")];
+        let phone = |at: usize| Some(CallVideo::new(ports[at], vec![vp8(96)]));
+        let mut fork = forked(&pcmu(), [("200", phone(0)), ("200", phone(1))]);
+        let frames = [picture(3000, true), picture(5000, true)];
+        for at in order {
+            let mut sending = Call::new(pcmu(), Some(callers()), phone(at));
+            let ends = sending.connect();
+            send(&sending.pair.callee, ends.1, &frames[at], sending.pair.now);
+            for packet in sending.carry(Duration::from_millis(200)) {
+                if packet.local == ports[at] {
+                    let engine = &mut fork.caller.engine;
+                    engine.receive_video(caller_video(), ports[at], &packet.payload, fork.now);
+                }
+            }
+        }
+        for (branch, frame) in fork.branches.into_iter().zip(&frames) {
+            assert_eq!(&heard(&fork.caller, branch).0, std::slice::from_ref(frame));
+        }
+    }
 }
 
 #[test]
