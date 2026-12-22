@@ -433,9 +433,9 @@ fn call_media(
     base: &CodecCatalog,
     catalog: Option<CodecCatalog>,
     (public, relay): (Option<SocketAddr>, crate::nat::HeldRelay),
-    text: Option<SocketAddr>,
+    beside: Beside,
 ) -> Option<CallMedia> {
-    if catalog.is_none() && public.is_none() && relay.is_none() && text.is_none() {
+    if catalog.is_none() && public.is_none() && relay.is_none() && beside.is_empty() {
         return None;
     }
     let catalog = catalog.unwrap_or_else(|| base.clone());
@@ -443,10 +443,62 @@ fn call_media(
         CallMedia::new(catalog, state.media_config()),
         (public, relay),
     );
-    Some(match text {
-        Some(address) => media.text(address),
-        None => media,
-    })
+    Some(beside.on(media))
+}
+
+/// A call's video, where this build has any.
+#[cfg(feature = "video")]
+pub(crate) type HeldVideo = Option<sipral::CallVideo>;
+#[cfg(not(feature = "video"))]
+pub(crate) type HeldVideo = Option<std::convert::Infallible>;
+
+/// The streams a call was given beside its audio, each on a socket of its own.
+struct Beside {
+    text: Option<SocketAddr>,
+    video: HeldVideo,
+}
+
+impl Beside {
+    const fn text(text: Option<SocketAddr>) -> Self {
+        Self { text, video: None }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.text.is_none() && self.video.is_none()
+    }
+
+    /// The same, with the video described by the address the stack learned for its socket.
+    /// Refused while that is still being asked, as for the audio's ([`outside`]).
+    #[cfg_attr(not(feature = "video"), allow(clippy::unnecessary_wraps))]
+    fn outside(self, state: &StackState) -> Result<Self, Fail> {
+        #[cfg(feature = "video")]
+        {
+            let video = match self.video {
+                Some(video) => Some(crate::video::outside(state, video)?),
+                None => None,
+            };
+            Ok(Self { video, ..self })
+        }
+        #[cfg(not(feature = "video"))]
+        {
+            let _ = state;
+            Ok(self)
+        }
+    }
+
+    fn on(self, media: CallMedia) -> CallMedia {
+        let media = match self.text {
+            Some(address) => media.text(address),
+            None => media,
+        };
+        match self.video {
+            #[cfg(feature = "video")]
+            Some(video) => media.video(video),
+            #[cfg(not(feature = "video"))]
+            Some(never) => match never {},
+            None => media,
+        }
+    }
 }
 
 /// What a call's configuration says about its media beyond the codecs:
@@ -708,61 +760,86 @@ entry! {
         out_call: *mut SipralHandle,
         now_ms: u64,
     ) {
-        if out_call.is_null() {
-            return Err(fail(SipralStatus::InvalidArgument, "out_call is null"));
-        }
-        let config = unsafe { read_versioned(config) }?;
-        let media = unsafe { managed_media(&config) }?;
-        // checked before the account is looked up, so nothing is built
-        let choices = media_choices(&config)?;
-        let codecs = unsafe { codec_order(&config) }?;
-        let text = unsafe { text_address(&config, media.is_some()) }?;
-        let focus = focus_of(&config)?;
-        let handle = with_stack_at(stack, now_ms, |state, now| {
-            let id = state.accounts.get(account).map_err(handle_failed)?;
-            let mut outgoing = unsafe { outgoing_from(state, &config, media.is_some()) }?;
-            if focus {
-                outgoing = outgoing.focus();
-            }
-            let placed = match media {
-                Some(local) => {
-                    let wanted = (local, choices, codecs.as_deref(), text);
-                    place_managed(state, id, outgoing, wanted, now)?
-                }
-                None => state
-                    .agent
-                    .call(id, &outgoing, now)
-                    .map_err(|error| ua_failed(&error))?,
-            };
-            if let Some(identity) = state.agent.call_identity(placed) {
-                state.record_identity(placed, identity);
-            }
-            state
-                .calls
-                .name_of(placed)
-                .map_err(|status| fail(status, "no room for another call on this stack"))
-        })?;
-        unsafe { out_call.write(handle) };
-        Ok(())
+        unsafe { place(stack, account, config, None, out_call, now_ms) }
     }
 }
 
+/// Place a call from what `config` says, with `video` beside its audio.
+///
+/// # Safety
+///
+/// As [`sipral_call_place`].
+pub(crate) unsafe fn place(
+    stack: SipralHandle,
+    account: SipralHandle,
+    config: *const SipralCallConfig,
+    video: HeldVideo,
+    out_call: *mut SipralHandle,
+    now_ms: u64,
+) -> Result<(), Fail> {
+    if out_call.is_null() {
+        return Err(fail(SipralStatus::InvalidArgument, "out_call is null"));
+    }
+    let config = unsafe { read_versioned(config) }?;
+    let media = unsafe { managed_media(&config) }?;
+    if media.is_none() && video.is_some() {
+        return Err(fail(
+            SipralStatus::InvalidArgument,
+            "a call with video has media_address: this stack writes the description the video \
+             stream goes in",
+        ));
+    }
+    // checked before the account is looked up, so nothing is built
+    let choices = media_choices(&config)?;
+    let codecs = unsafe { codec_order(&config) }?;
+    let text = unsafe { text_address(&config, media.is_some()) }?;
+    let focus = focus_of(&config)?;
+    let handle = with_stack_at(stack, now_ms, |state, now| {
+        let id = state.accounts.get(account).map_err(handle_failed)?;
+        let mut outgoing = unsafe { outgoing_from(state, &config, media.is_some()) }?;
+        if focus {
+            outgoing = outgoing.focus();
+        }
+        let placed = match media {
+            Some(local) => {
+                let beside = Beside { text, video };
+                let wanted = (local, choices, codecs.as_deref(), beside);
+                place_managed(state, id, outgoing, wanted, now)?
+            }
+            None => state
+                .agent
+                .call(id, &outgoing, now)
+                .map_err(|error| ua_failed(&error))?,
+        };
+        if let Some(identity) = state.agent.call_identity(placed) {
+            state.record_identity(placed, identity);
+        }
+        state
+            .calls
+            .name_of(placed)
+            .map_err(|status| fail(status, "no room for another call on this stack"))
+    })?;
+    unsafe { out_call.write(handle) };
+    Ok(())
+}
+
 /// Place a call whose media the stack runs, at `local`, with the call's own media choices, codec
-/// order and text socket: [`sipral_call_place`] with a `media_address`, and
+/// order and streams beside the audio: [`sipral_call_place`] with a `media_address`, and
 /// [`sipral_call_consult`] with one.
 fn place_managed(
     state: &mut StackState,
     account: sipral_ua::AccountId,
     outgoing: OutgoingCall,
-    (local, choices, codecs, text): (SocketAddr, Choices, Option<&[&str]>, Option<SocketAddr>),
+    (local, choices, codecs, beside): (SocketAddr, Choices, Option<&[&str]>, Beside),
     now: Instant,
 ) -> Result<sipral::CallHandle, Fail> {
     let base = state.engine.account_catalog(account);
     let floor = floor_of(state, Some(account));
     let catalog = call_catalog(&base, floor, choices, codecs)?;
     let trickling = full_trickle(state, catalog.as_ref().unwrap_or(&base), None);
+    let beside = beside.outside(state)?;
     let outside = outside(state, local, trickling)?;
-    let placed = match call_media(state, &base, catalog, outside, text) {
+    let placed = match call_media(state, &base, catalog, outside, beside) {
         // the stack's own catalogue, untouched
         None => state
             .engine
@@ -838,27 +915,28 @@ entry! {
         config: *const SipralCallConfig,
         now_ms: u64,
     ) {
-        unsafe { described(stack, call, config, now_ms, Reply::Ring) }
+        unsafe { described(stack, call, config, None, now_ms, Reply::Ring) }
     }
 }
 
 /// Which response [`described`] sends.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Reply {
+pub(crate) enum Reply {
     Ring,
     Answer,
 }
 
 /// Ring or answer a call that came in, with media this stack describes from
-/// what `config` says.
+/// what `config` says, and `video` beside its audio.
 ///
 /// # Safety
 ///
 /// As [`sipral_call_ring_media`].
-unsafe fn described(
+pub(crate) unsafe fn described(
     stack: SipralHandle,
     call: SipralHandle,
     config: *const SipralCallConfig,
+    video: HeldVideo,
     now_ms: u64,
     reply: Reply,
 ) -> Result<(), Fail> {
@@ -885,13 +963,16 @@ unsafe fn described(
         }
         let trickling = full_trickle(state, catalog.as_ref().unwrap_or(&base), Some(id));
         // a call rung with media keeps its 183's description and mapping
-        let (public, relay) = if reply == Reply::Answer && state.agent.has_described(id) {
+        let rung = reply == Reply::Answer && state.agent.has_described(id);
+        let mut beside = Beside { text, video };
+        let (public, relay) = if rung {
             (None, None)
         } else {
+            beside = beside.outside(state)?;
             outside(state, local, trickling)?
         };
         let sent = match (
-            call_media(state, &base, catalog, (public, relay), text),
+            call_media(state, &base, catalog, (public, relay), beside),
             reply,
         ) {
             // the stack's own catalogue, untouched
@@ -1021,7 +1102,7 @@ entry! {
         config: *const SipralCallConfig,
         now_ms: u64,
     ) {
-        unsafe { described(stack, call, config, now_ms, Reply::Answer) }
+        unsafe { described(stack, call, config, None, now_ms, Reply::Answer) }
     }
 }
 
@@ -1634,7 +1715,7 @@ entry! {
                         .agent
                         .consulting_account(id)
                         .map_err(|error| ua_failed(&error))?;
-                    let wanted = (local, choices, codecs.as_deref(), text);
+                    let wanted = (local, choices, codecs.as_deref(), Beside::text(text));
                     let placed = place_managed(state, account, outgoing, wanted, now)?;
                     state
                         .agent
@@ -1807,7 +1888,8 @@ entry! {
                 outgoing_extras
             };
             let placed = if let (Some(local), Some((catalog, outside))) = (media, outside) {
-                let placed = match call_media(state, &base, catalog, outside, text) {
+                let beside = Beside::text(text);
+                let placed = match call_media(state, &base, catalog, outside, beside) {
                     // the stack's own catalogue, untouched
                     None => state
                         .engine

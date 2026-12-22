@@ -107,6 +107,9 @@ pub(crate) enum Kind {
     Message,
     /// `sipral_local_conference_create`'s.
     Conference,
+    /// `sipral_call_video`'s.
+    #[cfg(feature = "video")]
+    Video,
 }
 
 impl Kind {
@@ -121,6 +124,8 @@ impl Kind {
             Self::Dialog => 6,
             Self::Message => 7,
             Self::Conference => 8,
+            #[cfg(feature = "video")]
+            Self::Video => 9,
         }
     }
 
@@ -136,6 +141,8 @@ impl Kind {
             6 => Some(Self::Dialog),
             7 => Some(Self::Message),
             8 => Some(Self::Conference),
+            #[cfg(feature = "video")]
+            9 => Some(Self::Video),
             _ => None,
         }
     }
@@ -152,6 +159,8 @@ impl Kind {
             Self::Dialog => "a dialog waiting to be resolved",
             Self::Message => "a message send",
             Self::Conference => "a local conference",
+            #[cfg(feature = "video")]
+            Self::Video => "a call's video",
         }
     }
 }

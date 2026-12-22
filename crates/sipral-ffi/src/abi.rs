@@ -519,8 +519,8 @@ pub(crate) use {alias, codes, constants, record};
 
 /// One [`MIN_SIZES`] line, read off the [`Record`] and the `Versioned` impl.
 macro_rules! pinned {
-    ($($record:path),* $(,)?) => {
-        &[$((
+    ($($(#[$gate:meta])* $record:path),* $(,)?) => {
+        &[$($(#[$gate])* (
             <$record>::ABI.name,
             <$record as $crate::versioned::Versioned>::PIN.member,
             <$record as $crate::versioned::Versioned>::MIN_SIZE,
@@ -572,6 +572,16 @@ pub const MIN_SIZES: &[(&str, &str, usize)] = pinned![
     crate::network_test::SipralNetworkTestConfig,
     crate::isup::SipralIsup,
     crate::network::SipralNetworkConfig,
+    #[cfg(feature = "video")]
+    crate::video::SipralVideoConfig,
+    #[cfg(feature = "video")]
+    crate::video::SipralVideoInfo,
+    #[cfg(feature = "video")]
+    crate::video::SipralVideoPacket,
+    #[cfg(feature = "video")]
+    crate::video::SipralVideoFrame,
+    #[cfg(feature = "video")]
+    crate::video::SipralVideoEvent,
 ];
 
 /// The versioned-shaped structs with no pinned length, and why.
@@ -701,6 +711,14 @@ pub const SURFACE: Surface = Surface {
         crate::network::SipralNetworkTrust::ABI,
         crate::pin::SipralDomainRules::ABI,
         crate::pin::SipralDomainIdentity::ABI,
+        #[cfg(feature = "video")]
+        crate::video::SipralVideoCodec::ABI,
+        #[cfg(feature = "video")]
+        crate::video::SipralH264Input::ABI,
+        #[cfg(feature = "video")]
+        crate::video::SipralVideoNews::ABI,
+        #[cfg(feature = "video")]
+        crate::video::SipralVideoChange::ABI,
     ],
     records: &[
         crate::version::SipralAbiVersion::ABI,
@@ -777,6 +795,16 @@ pub const SURFACE: Surface = Surface {
         crate::network_test::SipralNetworkTestConfig::ABI,
         crate::isup::SipralIsup::ABI,
         crate::network::SipralNetworkConfig::ABI,
+        #[cfg(feature = "video")]
+        crate::video::SipralVideoConfig::ABI,
+        #[cfg(feature = "video")]
+        crate::video::SipralVideoInfo::ABI,
+        #[cfg(feature = "video")]
+        crate::video::SipralVideoPacket::ABI,
+        #[cfg(feature = "video")]
+        crate::video::SipralVideoFrame::ABI,
+        #[cfg(feature = "video")]
+        crate::video::SipralVideoEvent::ABI,
     ],
     constants: &[
         crate::handle::ABI_CONSTANTS,
@@ -1004,6 +1032,44 @@ pub const SURFACE: Surface = Surface {
         crate::network::sipral_network_media_attach::ABI,
         crate::network::sipral_network_media_capture::ABI,
         crate::network::sipral_network_media_close::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_call_place_with_video::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_call_answer_with_video::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_call_offers_video::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_call_add_video::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_call_remove_video::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_call_direct_video::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_call_move_video::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_stack_poll_video_event::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_stack_poll_video_farewell::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_call_video::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_video_release::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_video_info::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_video_parameter_sets::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_video_send_frame::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_video_set_bit_rate::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_video_receive::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_video_poll_transmit::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_video_next::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_video_request_keyframe::ABI,
     ],
 };
 

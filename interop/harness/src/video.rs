@@ -8,7 +8,7 @@
 //! that holds them in `SIPRAL_VIDEO_DIR`, as `film.h264` (Annex B, an access
 //! unit delimiter before every picture) and `film.ivf` (VP8).
 //!
-//! [`run`] is a call to Asterisk's echo (9008) by an account that allows
+//! [`run_all`] is a call to Asterisk's echo (9008) by an account that allows
 //! video, once per film and once more under SDES. Each plays the whole film at
 //! its own pace, holds and resumes the call, plays it again and hangs up;
 //! every picture has to come back as it was sent, whole and in order, and the

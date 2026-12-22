@@ -77,6 +77,12 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 # answers `SIPRAL_STATUS_NOT_SUPPORTED`, which `SIPRAL_FEATURE_NETWORK` says
 # first. `network-aws-lc-rs` adds `sipral-net`'s `aws-lc-rs` provider, and
 # with it the hybrid post-quantum key exchange; it needs CMake to build.
+#
+# `video` is not published and no shipped library has it: its entry points
+# (`src/video.rs`) are not in the committed header or bindings, and may change
+# without a version.
+# `cargo run -p sipral-abi-gen --features video -- --out DIR` prints the header
+# and bindings of a build that has them.
 default = ["opus", "dtls", "ice", "stun", "stir"]
 network = ["dep:sipral-net"]
 network-aws-lc-rs = ["network", "sipral-net/aws-lc-rs"]
@@ -85,6 +91,7 @@ stir = ["sipral/stir", "sipral-ua/stir"]
 dtls = ["sipral/dtls"]
 ice = ["sipral/ice", "sipral/ice-lite", "sipral-audio/ice"]
 stun = ["sipral/stun"]
+video = ["sipral/video"]
 
 [dependencies]
 # the facade, which is what carries media across this boundary. The two below

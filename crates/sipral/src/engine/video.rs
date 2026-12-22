@@ -455,6 +455,9 @@ impl MediaEngine {
     }
 
     pub(super) fn video_timeout(&mut self, now: Instant) {
+        if self.videos_by_share {
+            return;
+        }
         for held in self.videos.values() {
             video::lock(held).stream.handle_timeout(now);
         }
@@ -466,10 +469,10 @@ impl MediaEngine {
             .filter_map(|held| {
                 let slot = video::lock(held);
                 let stream = &slot.stream;
-                [stream.poll_timeout(), stream.picture_deadline()]
-                    .into_iter()
-                    .flatten()
-                    .min()
+                let own = (!self.videos_by_share)
+                    .then(|| stream.poll_timeout())
+                    .flatten();
+                [own, stream.picture_deadline()].into_iter().flatten().min()
             })
             .min()
     }
@@ -541,6 +544,16 @@ impl MediaEngine {
     #[must_use]
     pub fn video(&self, call: CallHandle) -> Option<VideoShare> {
         self.videos.get(&call).map(VideoShare::of)
+    }
+
+    /// Leave every call's video to the threads that hold its [`VideoShare`]: they call
+    /// [`VideoStream::handle_timeout`](crate::VideoStream::handle_timeout) and
+    /// [`VideoStream::poll_transmit`](crate::VideoStream::poll_transmit) themselves, at the times
+    /// [`VideoStream::poll_timeout`](crate::VideoStream::poll_timeout) gives. The engine's own
+    /// timers no longer wake for a stream's packets, and [`MediaEngine::poll_video`] gives only the
+    /// RTCP BYEs of videos that ended.
+    pub const fn drive_video_by_share(&mut self) {
+        self.videos_by_share = true;
     }
 
     /// Whether the far end's description has video that this end has not refused: for a call that
@@ -759,6 +772,9 @@ impl MediaEngine {
     pub fn poll_video(&mut self, now: Instant) -> Option<(CallHandle, VideoDatagram)> {
         if let Some(farewell) = self.video_farewells.pop_front() {
             return Some(farewell);
+        }
+        if self.videos_by_share {
+            return None;
         }
         self.videos.iter().find_map(|(call, held)| {
             video::lock(held)

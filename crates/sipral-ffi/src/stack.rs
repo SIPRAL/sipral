@@ -716,6 +716,9 @@ pub(crate) struct StackState {
     pub(crate) events_dropped: u64,
     /// Goodbyes dropped at [`FAREWELL_CEILING`].
     pub(crate) farewells_dropped: u64,
+    /// News of the calls' videos, and their goodbyes ([`crate::video`]).
+    #[cfg(feature = "video")]
+    pub(crate) video: crate::video::Told,
     /// What `now_ms` of zero means. Read once.
     origin: Instant,
     /// The last time the caller gave.
@@ -1203,7 +1206,15 @@ unsafe fn engine_for(
         catalog = catalog.with_ice_trickle(trickle);
     }
     let clock = WallClock::from_unix(origin, config.media_clock_unix_seconds, 0);
-    Ok(MediaEngine::new(catalog, media, clock, *media_seed))
+    let engine = MediaEngine::new(catalog, media, clock, *media_seed);
+    #[cfg(feature = "video")]
+    let engine = {
+        let mut engine = engine;
+        // `sipral_video_poll_transmit` paces each video on its own thread
+        engine.drive_video_by_share();
+        engine
+    };
+    Ok(engine)
 }
 
 entry! {
@@ -1356,6 +1367,8 @@ pub(crate) unsafe fn create_on(
         farewells: VecDeque::new(),
         events_dropped: 0,
         farewells_dropped: 0,
+        #[cfg(feature = "video")]
+        video: crate::video::Told::default(),
         origin,
         polled_at_ms: 0,
         started: false,
@@ -1894,6 +1907,8 @@ fn drain(
         let protocol = SipralTransport::Udp as u32;
         farewell(state, call, destination, payload, protocol);
     }
+    #[cfg(feature = "video")]
+    crate::video::farewells(state, now);
     #[cfg(feature = "ice")]
     while let Some((call, bytes)) = state.engine.poll_turn_stream() {
         let protocol = crate::nat::protocol_of(bytes.transport);
@@ -2045,6 +2060,11 @@ fn media(
     raised: &mut Vec<Delivery>,
     unclaimed: &mut usize,
 ) {
+    // video is told by `sipral_stack_poll_video_event`
+    #[cfg(feature = "video")]
+    if crate::video::told(state, call, said) {
+        return;
+    }
     // formatted here, kept with the delivery
     let reason = crate::event::media_reason(said);
     let encryption = state

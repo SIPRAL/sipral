@@ -419,6 +419,33 @@ fn a_caller_that_comes_back_late_sends_one_report() {
     }
 }
 
+/// RFC 4585 §3.5.3: about a report a second, and a request for a keyframe in between all the same.
+#[test]
+fn reports_leave_a_second_apart_and_a_request_does_not_wait_for_one() {
+    let start = Instant::now();
+    for heard in [false, true] {
+        let mut bob_end = session(&vp8_bob(PLI), start);
+        for sequence in 1..=2_u16 {
+            if heard {
+                bob_end.receive(&one(7, sequence, KEY), alice(), start);
+            }
+        }
+        let ms = |after: u64| start + Duration::from_millis(after);
+        let sent: usize = (0..10_000)
+            .map(|at| reports(&mut bob_end, start, ms(at), 5).len())
+            .sum();
+        assert!((8..=12).contains(&sent), "{sent} in ten seconds");
+        if heard {
+            let (_, last) = next_rtcp(&mut bob_end, start, ms(10_000));
+            let asked_at = last + Duration::from_millis(100);
+            bob_end.request_keyframe(asked_at);
+            let (request, sent) = next_rtcp(&mut bob_end, start, asked_at);
+            assert_eq!(picture_requests(&request).0, 1);
+            assert!(sent <= asked_at + Duration::from_millis(200));
+        }
+    }
+}
+
 #[test]
 fn no_rtcp_bandwidth_is_a_slow_schedule_and_not_a_flood() {
     let start = Instant::now();

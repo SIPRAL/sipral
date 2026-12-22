@@ -38,6 +38,12 @@ const FIR_REPEATED: Duration = Duration::from_millis(1500);
 /// before it arrived, unless the round trip is longer.
 const KEYFRAME_IN_FLIGHT: Duration = Duration::from_millis(500);
 
+/// `T_rr_interval` (RFC 4585 §3.4): the time between two reports that carry no
+/// feedback. Without one, a video's share of the bandwidth has them leave every
+/// few tens of milliseconds, all through the call. Feedback is not held back by
+/// it.
+const REPORTS_APART: Duration = Duration::from_secs(1);
+
 /// The least time between two keyframes the far end has the encoder write.
 const KEYFRAME_SPACING: Duration = Duration::from_millis(300);
 
@@ -191,7 +197,7 @@ impl Rtcp {
             let first = self.timer.use_feedback_minimum(unit_interval);
             self.avpf = Some(AvpfTimer::new(
                 AvpfConfig {
-                    trr_interval: Duration::ZERO,
+                    trr_interval: REPORTS_APART,
                     // a call is two members
                     point_to_point: true,
                 },
@@ -659,7 +665,9 @@ impl VideoSession {
             }
             Protection::Clear => datagram,
         };
-        let received = match ReceivedRtcp::parse(plain, &ReducedSize::new(false)) {
+        // this end sends compound packets only, but a request for a keyframe that
+        // comes by itself is not worth a frozen picture (RFC 5506 §3.4.2)
+        let received = match ReceivedRtcp::parse(plain, &ReducedSize::new(true)) {
             Ok(received) => received,
             Err(error) => return VideoRtcpReceived::Dropped(VideoRtcpDiscard::Malformed(error)),
         };

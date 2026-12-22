@@ -365,6 +365,8 @@ pub struct VideoDatagram {
     /// The socket it leaves from: the call's video socket, or the port after it for RTCP where the
     /// descriptions did not multiplex the two.
     pub local: SocketAddr,
+    /// Whether that is the port after the video socket's.
+    pub from_next_port: bool,
     /// Where it goes.
     pub destination: SocketAddr,
     /// What is sent.
@@ -639,6 +641,7 @@ impl VideoStream {
         if let Some(packet) = self.session.poll_transmit(now) {
             return Some(VideoDatagram {
                 local: self.local,
+                from_next_port: false,
                 destination: packet.to,
                 payload: packet.datagram,
             });
@@ -655,14 +658,12 @@ impl VideoStream {
     }
 
     fn control(&self, packet: VideoTransmit) -> VideoDatagram {
-        let local = match self.settled.plan.rtcp {
-            RtcpPlan::SeparatePort { .. } => {
-                SocketAddr::new(self.local.ip(), self.local.port().saturating_add(1))
-            }
-            RtcpPlan::Muxed | RtcpPlan::Off => self.local,
-        };
+        let from_next_port = matches!(self.settled.plan.rtcp, RtcpPlan::SeparatePort { .. });
+        let port = self.local.port();
+        let port = port.saturating_add(u16::from(from_next_port));
         VideoDatagram {
-            local,
+            local: SocketAddr::new(self.local.ip(), port),
+            from_next_port,
             destination: packet.to,
             payload: packet.datagram,
         }

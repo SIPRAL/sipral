@@ -436,6 +436,10 @@ pub struct MediaEngine {
     /// RTCP goodbyes of videos that ended.
     #[cfg(feature = "video")]
     video_farewells: VecDeque<(CallHandle, crate::VideoDatagram)>,
+    /// Whether running videos are polled through their shares alone; see
+    /// [`MediaEngine::drive_video_by_share`].
+    #[cfg(feature = "video")]
+    videos_by_share: bool,
     /// Calls in a two-call local conference, mapped both ways so [`MediaEngine::joined_with`] works
     /// from either side.
     joins: BTreeMap<CallHandle, CallHandle>,
@@ -632,6 +636,8 @@ impl MediaEngine {
             videos: BTreeMap::new(),
             #[cfg(feature = "video")]
             video_farewells: VecDeque::new(),
+            #[cfg(feature = "video")]
+            videos_by_share: false,
             joins: BTreeMap::new(),
             counters: Counters::default(),
             // forward secure: a later memory read cannot recover keys already drawn
