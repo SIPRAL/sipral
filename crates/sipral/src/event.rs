@@ -185,4 +185,32 @@ pub enum MediaEvent {
         /// Lost blocks: the number of REPLACEMENT CHARACTERs in `text` (RFC 4103 §5.3).
         missing: u32,
     },
+    /// The call has video: [`MediaEngine::video`](crate::MediaEngine::video) gives its stream.
+    #[cfg(feature = "video")]
+    VideoStarted {
+        /// Which way pictures may flow, as seen from here.
+        direction: Direction,
+    },
+    /// The call's video was agreed again: a camera turned on or off, a hold, another format or
+    /// address.
+    #[cfg(feature = "video")]
+    VideoChanged {
+        /// Which way pictures may flow now.
+        direction: Direction,
+    },
+    /// The call goes on without its video: one end took it out. Not raised for a call that ends.
+    #[cfg(feature = "video")]
+    VideoEnded,
+    /// The far end took the call, or the re-INVITE, without the video this end offered. What the
+    /// call was given stands: a far end that adds its video later is answered with it, unless
+    /// [`MediaEngine::remove_video`](crate::MediaEngine::remove_video) took it back.
+    #[cfg(feature = "video")]
+    VideoRefused,
+    /// The far end added video to a call this end gave none, and was answered without it:
+    /// [`MediaEngine::add_video`](crate::MediaEngine::add_video) offers it back.
+    #[cfg(feature = "video")]
+    VideoOffered,
+    /// The call's video could not start or go on. Its audio is as it was.
+    #[cfg(feature = "video")]
+    VideoFailed(MediaError),
 }

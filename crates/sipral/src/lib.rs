@@ -178,6 +178,10 @@ mod tests;
 mod text;
 #[cfg(all(test, feature = "ice"))]
 mod trickle_tests;
+#[cfg(feature = "video")]
+mod video;
+#[cfg(all(test, feature = "video"))]
+mod video_tests;
 mod webrtc;
 #[cfg(all(test, feature = "dtls", feature = "ice"))]
 mod webrtc_tests;
@@ -254,6 +258,21 @@ pub use siprec::{RecordTo, RecordingDatagram};
 #[cfg(feature = "redaction")]
 pub use state::{AccountState, CallSnapshot, EngineState, LISTED, MediaState, StreamState};
 pub use stats::StreamStatistics;
+#[cfg(feature = "video")]
+pub use video::{CallVideo, VideoDatagram, VideoFrameRefused, VideoShare, VideoStream};
+
+/// What a call's video may be: the formats a description names, and what two of them agreed.
+#[cfg(feature = "video")]
+pub use sipral_core::sdp::video::{
+    H264Agreement, H264Format, Level as H264Level, PacketizationMode, Profile as H264Profile,
+    ProfileLevelId, VideoAgreement, VideoCapabilities, VideoCodec, VideoFormat, Vp8Format,
+};
+/// The feedback a video stream asks for and answers, and what the stream says and refuses.
+#[cfg(feature = "video")]
+pub use sipral_rtp::{
+    avpf::PictureFeedbackSupport,
+    video::{EncodedFrame, H264Input, Incomplete, PacketizeError, VideoEvent, VideoSendError},
+};
 
 /// The negotiation's input and output types, re-exported so applications need not depend on
 /// `sipral-core`.

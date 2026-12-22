@@ -14445,6 +14445,36 @@ fn a_call_given_a_text_socket_offers_rfc_4103s_stream_and_the_answer_takes_it() 
     assert_eq!(taken.bandwidth, ["RS:0", "RR:0"]);
 }
 
+/// The text has a socket of its own, so a call that moves its audio leaves it where it is.
+#[test]
+fn a_call_that_moves_does_not_describe_its_text_on_the_audio_socket() {
+    let catalog = CodecCatalog::with_order(&["PCMU"]).expect("an order");
+    let (mut pair, call, _) = text_call(&catalog, true);
+    pair.caller
+        .engine
+        .readdress(&mut pair.caller.agent, call, moved_media(), None, pair.now)
+        .expect("the re-offer goes");
+    let offer = pair
+        .caller
+        .outbound()
+        .iter()
+        .find(|datagram| datagram.starts_with(b"INVITE "))
+        .map(|invite| parse(&wire_message_body(invite)).expect("an offer that reads"))
+        .expect("a re-INVITE went out");
+    let ports: Vec<_> = offer
+        .media
+        .iter()
+        .map(|stream| (stream.media.as_str(), stream.port))
+        .collect();
+    assert_eq!(
+        ports,
+        [
+            ("audio", moved_media().port()),
+            ("text", caller_text().port())
+        ]
+    );
+}
+
 /// An offer whose audio is not its first stream, a video line before it, is answered and its
 /// call set up on the audio: the stream the answer took, wherever it stands (RFC 3264 §6 pairs
 /// the streams by position, not by kind). Plain and keyed with SDES alike, since the keys are

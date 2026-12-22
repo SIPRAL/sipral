@@ -2351,10 +2351,10 @@ impl MediaSession {
 }
 
 /// One direction's keying, as a re-negotiation left it.
-struct Rekey {
-    policy: Policy,
-    master: Master,
-    what: Rekeyed,
+pub(crate) struct Rekey {
+    pub(crate) policy: Policy,
+    pub(crate) master: Master,
+    pub(crate) what: Rekeyed,
 }
 
 impl Rekey {
@@ -2364,7 +2364,10 @@ impl Rekey {
     ///
     /// As [`keying::context`] for a line this build cannot open; [`MediaError::UnusableKeying`] for
     /// the same key under a suite with another cipher mode ([`keying::key_carries_over`]).
-    fn between(was: &CryptoPolicy, now: &CryptoPolicy) -> Result<Option<Self>, MediaError> {
+    pub(crate) fn between(
+        was: &CryptoPolicy,
+        now: &CryptoPolicy,
+    ) -> Result<Option<Self>, MediaError> {
         // only key and salt matter: RFC 3711 §4.3.1 derives session keys from them and the index
         // alone
         let same_key = was
@@ -3078,24 +3081,24 @@ fn stretch(coder: &mut Coder, room: &mut [i16]) -> Playback {
 /// SplitMix64, seeded from above. Not a secret: predicting the report interval only reveals when
 /// the next report is sent.
 #[derive(Debug)]
-struct Draws {
+pub(crate) struct Draws {
     state: u64,
 }
 
 impl Draws {
-    const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
     /// One draw, uniform on `[0, 1)`.
-    fn unit(&mut self) -> f64 {
+    pub(crate) fn unit(&mut self) -> f64 {
         // top 32 bits over 2^32: exact, and below one
         f64::from(self.word()) / 4_294_967_296.0
     }
 
     /// 32 bits, the top half of the next output. Also the starting numbers (RFC 3550 §5.1) for a
     /// second stream of the same call.
-    fn word(&mut self) -> u32 {
+    pub(crate) fn word(&mut self) -> u32 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

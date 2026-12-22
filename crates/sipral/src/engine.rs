@@ -68,7 +68,10 @@ use crate::ports::{PortsExhausted, RtpPorts};
 use crate::session::{MediaConfig, MediaSession, Start, StreamIdentity};
 use crate::share::{self, Held, Ready, SessionGuard, SessionShare};
 
-/// The media type this stack negotiates. There is no video; any other stream is refused.
+#[cfg(feature = "video")]
+mod video;
+
+/// The media type of the stream this engine plans a call on.
 pub(crate) const AUDIO: &str = "audio";
 
 /// RFC 4733 named events. An answer keeps them even though no codec is behind them.
@@ -194,6 +197,9 @@ struct Managed {
     /// Where this call's real-time text arrives, when it was given a socket
     /// for it ([`CallMedia::text`]).
     text: Option<SocketAddr>,
+    /// What this call was given for video ([`CallMedia::video`]).
+    #[cfg(feature = "video")]
+    video: video::CallsVideo,
 }
 
 /// Who besides the far end may hold the SDES key this end wrote for a call.
@@ -236,6 +242,19 @@ impl Managed {
         }
     }
 
+    /// This end's description, to change and offer again: without the streams the far end refused.
+    ///
+    /// # Errors
+    ///
+    /// [`MediaError::NoDescription`] before this end described anything.
+    fn offer_again(&self) -> Result<SessionDescription, MediaError> {
+        let mut offer = self.local.clone().ok_or(MediaError::NoDescription)?;
+        if let Some(theirs) = self.remote.as_ref() {
+            offer.leave_refused(theirs);
+        }
+        Ok(offer)
+    }
+
     /// The far end's side of the call's audio: the line paired with this end's, or, while this end
     /// has described nothing, the one it would take.
     #[cfg(feature = "ice")]
@@ -273,6 +292,9 @@ pub struct CallMedia {
     pub relay: Option<crate::Relay>,
     /// Where real-time text arrives; see [`CallMedia::text`].
     pub text: Option<SocketAddr>,
+    /// Where video arrives and what it may be; see [`CallMedia::video`].
+    #[cfg(feature = "video")]
+    pub video: Option<crate::CallVideo>,
 }
 
 impl CallMedia {
@@ -286,7 +308,21 @@ impl CallMedia {
             #[cfg(feature = "ice")]
             relay: None,
             text: None,
+            #[cfg(feature = "video")]
+            video: None,
         }
+    }
+
+    /// Give the call video on a socket of its own. An offer carries an `m=video` stream, and an
+    /// offer with one is answered with it, in a format both ends have; `crate::video` has the
+    /// details.
+    ///
+    /// Left out when the catalogue offers ICE or DTLS-SRTP.
+    #[cfg(feature = "video")]
+    #[must_use]
+    pub fn video(mut self, video: crate::CallVideo) -> Self {
+        self.video = Some(video);
+        self
     }
 
     /// Give the call real-time text (RFC 4103) on a second socket bound at `address`. An offer
@@ -393,6 +429,13 @@ pub struct MediaEngine {
     /// RTCP goodbyes of ended calls. Owned bytes, since the session is gone by the time they are
     /// polled.
     farewells: VecDeque<(CallHandle, SocketAddr, Vec<u8>)>,
+    /// Each call's video, behind a lock of its own so that a keyframe being sent never holds up
+    /// the audio.
+    #[cfg(feature = "video")]
+    videos: BTreeMap<CallHandle, crate::video::Held>,
+    /// RTCP goodbyes of videos that ended.
+    #[cfg(feature = "video")]
+    video_farewells: VecDeque<(CallHandle, crate::VideoDatagram)>,
     /// Calls in a two-call local conference, mapped both ways so [`MediaEngine::joined_with`] works
     /// from either side.
     joins: BTreeMap<CallHandle, CallHandle>,
@@ -585,6 +628,10 @@ impl MediaEngine {
             calls: BTreeMap::new(),
             events: VecDeque::new(),
             farewells: VecDeque::new(),
+            #[cfg(feature = "video")]
+            videos: BTreeMap::new(),
+            #[cfg(feature = "video")]
+            video_farewells: VecDeque::new(),
             joins: BTreeMap::new(),
             counters: Counters::default(),
             // forward secure: a later memory read cannot recover keys already drawn
@@ -1609,9 +1656,13 @@ impl MediaEngine {
     /// session.
     #[must_use]
     pub fn encryption(&self, call: CallHandle) -> Option<Vec<crate::StreamEncryption>> {
-        self.sessions
-            .get(&call)
-            .map(|held| share::lock(held).session.encryption())
+        let audio = share::lock(self.sessions.get(&call)?).session.encryption();
+        #[cfg(feature = "video")]
+        let audio = audio
+            .into_iter()
+            .chain(self.video_encryption(call))
+            .collect();
+        Some(audio)
     }
 
     /// The catalogue one call is using. `None` for a call this engine has not described.
@@ -1755,6 +1806,10 @@ impl Drop for MediaEngine {
             // nobody left to tell
             let _ = slot.session.stop_recording();
         }
+        #[cfg(feature = "video")]
+        for held in self.videos.values() {
+            crate::video::lock(held).ended = true;
+        }
     }
 }
 
@@ -1818,6 +1873,8 @@ impl MediaEngine {
             config,
             public,
             text,
+            #[cfg(feature = "video")]
+            video,
             ..
         } = media;
         let public = public.or_else(|| handed.mapped());
@@ -1843,6 +1900,8 @@ impl MediaEngine {
         );
         describe_ice(&mut offer, ice.as_ref(), None);
         describe_line(&mut offer, &catalog, None, &config, identity.ssrc);
+        #[cfg(feature = "video")]
+        let video = self.offer_video(agent, &catalog, video, &mut offer);
         let keys_in_clear =
             sdes_in_clear(&catalog, &offer, agent.placing_securely(account, &outgoing))?;
         let dtls = dtls.map(|(_, setup)| (Side::Offering, setup));
@@ -1892,6 +1951,8 @@ impl MediaEngine {
                 refused_keying: false,
                 exposure: Exposure::default(),
                 text,
+                #[cfg(feature = "video")]
+                video,
             },
         );
         if keys_in_clear {
@@ -1997,6 +2058,8 @@ impl MediaEngine {
             config,
             public,
             text,
+            #[cfg(feature = "video")]
+            video,
             ..
         } = media;
         let public = public.or_else(|| handed.mapped());
@@ -2020,6 +2083,8 @@ impl MediaEngine {
         );
         describe_ice(&mut offer, ice.as_ref(), None);
         describe_line(&mut offer, &catalog, None, &config, identity.ssrc);
+        #[cfg(feature = "video")]
+        let video = self.offer_video(agent, &catalog, video, &mut offer);
         // the new call inherits the transferred call's signalling security
         let keys_in_clear = sdes_in_clear(&catalog, &offer, agent.call_signalling_secure(call))?;
         let dtls = dtls.map(|(_, setup)| (Side::Offering, setup));
@@ -2065,6 +2130,8 @@ impl MediaEngine {
                 refused_keying: false,
                 exposure: Exposure::default(),
                 text,
+                #[cfg(feature = "video")]
+                video,
             },
         );
         if keys_in_clear {
@@ -2144,6 +2211,8 @@ impl MediaEngine {
             config,
             public,
             text,
+            #[cfg(feature = "video")]
+            video,
             ..
         } = media;
         let public = public.or_else(|| handed.mapped());
@@ -2181,6 +2250,8 @@ impl MediaEngine {
         )?;
         describe_ice(&mut description, ice.as_ref(), Some(&offer));
         describe_line(&mut description, &catalog, Some(&offer), &config, ssrc);
+        #[cfg(feature = "video")]
+        let video = self.answer_video(agent, &catalog, video, &offer, &mut description);
         let keys_in_clear =
             sdes_in_clear(&catalog, &description, agent.call_signalling_secure(call))?;
         let bytes = description.to_bytes();
@@ -2199,6 +2270,10 @@ impl MediaEngine {
             managed.catalog = catalog;
             managed.config = config;
             managed.text = text;
+            #[cfg(feature = "video")]
+            {
+                managed.video = video;
+            }
             #[cfg(feature = "dtls")]
             {
                 managed.dtls_identity = managed.dtls_identity.take().or(named);
@@ -2290,6 +2365,8 @@ impl MediaEngine {
             config,
             public,
             text,
+            #[cfg(feature = "video")]
+            video,
             ..
         } = media;
         let public = public.or_else(|| handed.mapped());
@@ -2321,34 +2398,21 @@ impl MediaEngine {
             offered.is_none(),
             now,
         )?;
-        let mut description = if let Some(offer) = offered.as_ref() {
-            let keys = self.reoffer_keys(&catalog, offer, None);
-            write_answer(
-                &catalog,
-                offer,
-                described,
-                (session_id, version),
-                keys.as_ref(),
-                keyed(dtls.as_ref()),
-                text,
-            )?
-        } else {
-            let keys = catalog
-                .srtp()
-                .offers()
-                .then(|| self.draw_offer_keys(&catalog));
-            write_offer(
-                &catalog,
-                described,
-                session_id,
-                version,
-                keys,
-                keyed(dtls.as_ref()),
-                text,
-            )
-        };
+        let mut description = self.write_first(
+            &catalog,
+            offered.as_ref(),
+            described,
+            (session_id, version),
+            keyed(dtls.as_ref()),
+            text,
+        )?;
         describe_ice(&mut description, ice.as_ref(), offered.as_ref());
         describe_line(&mut description, &catalog, offered.as_ref(), &config, ssrc);
+        #[cfg(feature = "video")]
+        let video = match offered.as_ref() {
+            Some(offer) => self.answer_video(agent, &catalog, video, offer, &mut description),
+            None => self.offer_video(agent, &catalog, video, &mut description),
+        };
         let keys_in_clear =
             sdes_in_clear(&catalog, &description, agent.call_signalling_secure(call))?;
         let bytes = description.to_bytes();
@@ -2367,6 +2431,10 @@ impl MediaEngine {
             managed.catalog = catalog;
             managed.config = config;
             managed.text = text;
+            #[cfg(feature = "video")]
+            {
+                managed.video = video;
+            }
             #[cfg(feature = "dtls")]
             {
                 managed.dtls_identity = managed.dtls_identity.take().or(named);
@@ -2378,6 +2446,36 @@ impl MediaEngine {
             }
         }
         Ok(())
+    }
+
+    /// What a call that came in is answered with: the answer to its offer, or, when it brought
+    /// none, an offer.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_answer`].
+    fn write_first(
+        &mut self,
+        catalog: &CodecCatalog,
+        offered: Option<&SessionDescription>,
+        address: SocketAddr,
+        (session_id, version): (u64, u64),
+        dtls: Option<Keyed<'_>>,
+        text: Option<SocketAddr>,
+    ) -> Result<SessionDescription, MediaError> {
+        if let Some(offer) = offered {
+            let keys = self.reoffer_keys(catalog, offer, None);
+            let numbered = (session_id, version);
+            write_answer(catalog, offer, address, numbered, keys.as_ref(), dtls, text)
+        } else {
+            let keys = catalog
+                .srtp()
+                .offers()
+                .then(|| self.draw_offer_keys(catalog));
+            Ok(write_offer(
+                catalog, address, session_id, version, keys, dtls, text,
+            ))
+        }
     }
 
     /// The 200 OK for a call [`MediaEngine::ring_with`] already described. The ring's session keeps
@@ -2434,7 +2532,7 @@ impl MediaEngine {
     ) -> Result<(), MediaError> {
         let managed = self.calls.get(&call).ok_or(MediaError::NoSuchCall)?;
         let catalog = managed.catalog.clone().with_codecs(codecs)?;
-        let mut offer = managed.local.clone().ok_or(MediaError::NoDescription)?;
+        let mut offer = managed.offer_again()?;
         let mut payloads = managed.payloads.clone();
         if let Some(remote) = managed.remote.as_ref() {
             payloads.note(remote);
@@ -2512,7 +2610,7 @@ impl MediaEngine {
             }
             slot.session.ice_candidates()
         };
-        let mut offer = managed.local.clone().ok_or(MediaError::NoDescription)?;
+        let mut offer = managed.offer_again()?;
         let version = managed.version.saturating_add(1);
         let restarted = ice.restarted(&mut self.keys, running)?;
 
@@ -2871,7 +2969,7 @@ impl MediaEngine {
         {
             return Err(MediaError::MovesWithIce);
         }
-        let mut offer = managed.local.clone().ok_or(MediaError::NoDescription)?;
+        let mut offer = managed.offer_again()?;
         let version = managed.version.saturating_add(1);
         let described = public.unwrap_or(local);
         let moved = managed.public.or(managed.address) != Some(described);
@@ -2883,6 +2981,8 @@ impl MediaEngine {
         // RFC 4568 §7.1.4: a moved stream gets a new master key, so both ends restart with ROC zero
         if moved {
             let _ = self.fresh_key_line(call, &mut offer);
+            #[cfg(feature = "video")]
+            self.fresh_video_key(call, &mut offer);
         }
         let connection = Connection::new(described.ip());
         if offer.connection.is_some() {
@@ -2892,11 +2992,14 @@ impl MediaEngine {
             if stream.connection.is_some() {
                 stream.connection = Some(connection.clone());
             }
-            if !stream.is_rejected() {
+            // text and video keep sockets of their own
+            if stream.media == AUDIO && !stream.is_rejected() {
                 stream.port = described.port();
             }
             stream.offer_roles_again();
         }
+        #[cfg(feature = "video")]
+        self.readdress_video(call, &mut offer);
         offer.origin.version = version;
 
         agent.change_formats(call, &offer.to_bytes(), now)?;
@@ -2932,6 +3035,8 @@ impl MediaEngine {
             return Some(Event::Media { call, event });
         }
         let Some(signalling) = agent.poll_event() else {
+            #[cfg(feature = "video")]
+            self.ask_for_pictures(agent, now);
             #[cfg(feature = "redaction")]
             self.log_decisions(agent, now);
             return None;
@@ -2953,6 +3058,8 @@ impl MediaEngine {
         for held in self.sessions.values() {
             share::lock(held).session.handle_timeout(now);
         }
+        #[cfg(feature = "video")]
+        self.video_timeout(now);
         // and relayed agents still waiting for a session, whose TURN keepalives run on this clock
         #[cfg(feature = "ice")]
         for ice in self.gathered.values_mut() {
@@ -2978,7 +3085,11 @@ impl MediaEngine {
             .min();
         #[cfg(not(feature = "ice"))]
         let waiting = None;
-        [sessions, waiting].into_iter().flatten().min()
+        #[cfg(feature = "video")]
+        let videos = self.video_deadline();
+        #[cfg(not(feature = "video"))]
+        let videos = None;
+        [sessions, waiting, videos].into_iter().flatten().min()
     }
 
     /// The RTCP BYE of an ended call (RFC 3550 §6.6).
@@ -3376,6 +3487,8 @@ impl MediaEngine {
                 if let Some(held) = self.sessions.get(call) {
                     share::lock(held).session.set_holding(hold.local);
                 }
+                #[cfg(feature = "video")]
+                self.hold_video(*call, hold.local, now);
             }
             UaEvent::Reoffer { call, request } => self.answer_reoffer(*call, request, agent, now),
             // RFC 3261 §14.1: the session stands as it was. A 491 retry is pending
@@ -3394,6 +3507,8 @@ impl MediaEngine {
                         share::lock(held).session.expect_ice_restart(None);
                     }
                 }
+                #[cfg(feature = "video")]
+                self.video_change_refused(*call);
             }
             UaEvent::CallEnded { call, .. } => self.release(*call, agent, now),
             UaEvent::DtmfReceived {
@@ -3403,6 +3518,8 @@ impl MediaEngine {
             } => self.dtmf_received(*call, *digit, *held_ms),
             #[cfg(feature = "ice")]
             UaEvent::TrickleIce { call, body } => self.trickled_in(*call, body, now),
+            #[cfg(feature = "video")]
+            UaEvent::PictureRequested { call } => self.picture_requested(*call, now),
             _ => {}
         }
     }
@@ -3423,13 +3540,15 @@ impl MediaEngine {
         let Some(managed) = self.calls.get(&call) else {
             return;
         };
-        let Some(mut offer) = managed.local.clone() else {
+        let Ok(mut offer) = managed.offer_again() else {
             return;
         };
         let version = managed.version.saturating_add(1);
         if !self.fresh_key_line(call, &mut offer) {
             return;
         }
+        #[cfg(feature = "video")]
+        self.fresh_video_key(call, &mut offer);
         for stream in &mut offer.media {
             stream.offer_roles_again();
         }
@@ -3574,6 +3693,8 @@ impl MediaEngine {
                 refused_keying: false,
                 exposure: Exposure::default(),
                 text: None,
+                #[cfg(feature = "video")]
+                video: video::CallsVideo::default(),
             },
         );
     }
@@ -3598,6 +3719,8 @@ impl MediaEngine {
         parent.exposure.forked = true;
         let parent = parent.clone();
         let (identity, session_id) = draw(agent);
+        #[cfg(feature = "video")]
+        let video = parent.video.clone().for_branch(agent);
         self.calls.insert(
             sibling,
             Managed {
@@ -3606,6 +3729,8 @@ impl MediaEngine {
                 // each branch is a far end of its own, trickling its own candidates
                 #[cfg(feature = "ice")]
                 heard: crate::ice::Heard::default(),
+                #[cfg(feature = "video")]
+                video,
                 ..parent
             },
         );
@@ -3807,17 +3932,14 @@ impl MediaEngine {
         let in_force = self.sessions.get(&call).and_then(|held| {
             keying::key_in_force(share::lock(held).session.plan().keying.as_ref())
         });
-        // refuse here, or an SRTP-required call silently downgrades
-        if let Some(error) = keying_refusal(&catalog, &offer) {
+        // refuse here, or an SRTP-required call silently downgrades; the far end's key under a
+        // suite with another cipher mode would be one key under two transforms
+        let refusal = keying_refusal(&catalog, &offer).or_else(|| {
+            self.moves_key_across_modes(call, &catalog, &offer)
+                .then_some(MediaError::UnusableKeying)
+        });
+        if let Some(error) = refusal {
             self.events.push_back((call, MediaEvent::Failed(error)));
-            let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
-            return;
-        }
-        // the far end's key under a suite with another cipher mode would be one key under two
-        // transforms
-        if self.moves_key_across_modes(call, &catalog, &offer) {
-            self.events
-                .push_back((call, MediaEvent::Failed(MediaError::UnusableKeying)));
             let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
             return;
         }
@@ -3878,6 +4000,8 @@ impl MediaEngine {
                 }
                 #[cfg(feature = "dtls")]
                 let named = self.named(dtls.is_some());
+                #[cfg(feature = "video")]
+                self.answer_video_again(call, &catalog, &offer, &mut answer);
                 let bytes = answer.to_bytes();
                 if agent.accept_reoffer(call, &bytes, now).is_ok()
                     && let Some(managed) = self.calls.get_mut(&call)
@@ -3908,6 +4032,8 @@ impl MediaEngine {
             self.joins.remove(&partner);
             self.events.push_back((partner, MediaEvent::Unjoined));
         }
+        #[cfg(feature = "video")]
+        self.close_video(call, now);
         let address = self.calls.remove(&call).and_then(|managed| managed.address);
         // early checks for this socket were for this call or nobody
         #[cfg(feature = "ice")]
@@ -4022,8 +4148,14 @@ fn set_aside(
 }
 
 impl MediaEngine {
-    /// Work out what the two descriptions agreed and make the stream match it.
+    /// Work out what the two descriptions agreed and make the call's streams match it.
     fn settle(&mut self, call: CallHandle, now: Instant) {
+        self.settle_audio(call, now);
+        #[cfg(feature = "video")]
+        self.settle_video(call, now);
+    }
+
+    fn settle_audio(&mut self, call: CallHandle, now: Instant) {
         if let Some(managed) = self.calls.get_mut(&call) {
             managed.note_payloads();
         }
@@ -5431,28 +5563,13 @@ fn take_stream(
     });
     #[cfg(not(feature = "dtls"))]
     let handshake: Option<Keyed<'_>> = None;
-    // RFC 4568 §7.1.2: accept exactly one crypto line on a secure profile, or refuse the stream
-    let crypto = if keying::is_secure(&offered.proto) && handshake.is_none() {
-        match (keying::acceptable(offered, catalog.srtp_suites()), keys) {
-            (Some(line), Some(keys)) => match keying::answer_line(&line, keys.clone()) {
-                Some(answered) => Some(answered),
-                None => return StreamAnswer::Reject,
-            },
-            _ => return StreamAnswer::Reject,
-        }
-    } else if catalog.srtp().on_plain_profile() {
-        // best effort: a usable line on the plain profile keys the stream, none means plain;
-        // unusable lines refuse the stream rather than downgrade
-        match (keying::acceptable(offered, catalog.srtp_suites()), keys) {
-            (Some(line), Some(keys)) => match keying::answer_line(&line, keys.clone()) {
-                Some(answered) => Some(answered),
-                None => return StreamAnswer::Reject,
-            },
-            _ if keying::wrote_crypto(offered) => return StreamAnswer::Reject,
-            _ => None,
-        }
-    } else {
+    let crypto = if handshake.is_some() {
         None
+    } else {
+        match keying::answering(catalog, offered, keys) {
+            Ok(crypto) => crypto,
+            Err(keying::Unanswerable) => return StreamAnswer::Reject,
+        }
     };
     let names: Vec<&str> = formats.iter().map(String::as_str).collect();
     let mut accepted = AcceptedStream::in_offer_order(address.port(), offered, &names)

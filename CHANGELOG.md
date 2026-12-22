@@ -31,6 +31,12 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A hold is reported when the far end also has a stream this end refused.** The refused stream, repeated in every offer without a direction, made the call look not held.
 
+- **A stream the far end refused is not asked for again at every hold.** The offers the user agent writes by itself, for a hold, a resume or a session refresh, and the engine's own repeated the refused stream with its port, so a call placed with real-time text to a phone without it asked for the text again each time. A refused stream is now offered at port zero, as RFC 3264 §8.2 has it, until the application asks for it again (`SessionDescription::leave_refused` and `MediaDescription::withdraw` in `sipral-core`).
+
+- **A stream the far end brings back into a call reaches the application.** An offer that gave a removed stream a port again was answered by the user agent as a mere refresh, refusing it; it now arrives as the re-offer it is.
+
+- **A call that moves to another network keeps its text's own port.** The offer that follows the new address described every stream on the audio's port, the real-time text included.
+
 - **RTCP feedback stays agreed after a hold.** The answers the user agent writes by itself, to a hold, a resume or a session refresh, left out the `a=rtcp-fb` and `a=rtcp-rsize` lines, so a call with feedback negotiated lost it at the first of them.
 
 - **RTCP after a pause and without bandwidth.** An application away for a minute, or a computer that slept, came back to every feedback-profile report it had missed, one after another; it now sends one. A session given no RTCP bandwidth, or a value that is not a number, sends at the five-second minimum instead of continuously.

@@ -308,6 +308,13 @@ pub enum MediaError {
         /// Characters there is still room for.
         room: usize,
     },
+    /// Video on a call that has none, or that can have none: one that runs ICE or DTLS-SRTP.
+    #[cfg(feature = "video")]
+    NoVideo,
+    /// [`MediaEngine::add_video`](crate::MediaEngine::add_video) on a call whose video runs, or is
+    /// already offered.
+    #[cfg(feature = "video")]
+    VideoRunning,
 }
 
 impl MediaError {
@@ -478,6 +485,10 @@ impl MediaError {
                 "a list of SRTP suites must name each suite once, and at least one"
             }
             Self::UnusableKeying => "the crypto line asks for terms this build will not be held to",
+            #[cfg(feature = "video")]
+            Self::NoVideo => "the call has no video, or runs ICE or DTLS-SRTP and can have none",
+            #[cfg(feature = "video")]
+            Self::VideoRunning => "the call has video already",
             _ => return None,
         })
     }
@@ -671,6 +682,10 @@ mod tests {
             MediaError::MovesWithIce,
             #[cfg(feature = "ice")]
             MediaError::NotTrickling,
+            #[cfg(feature = "video")]
+            MediaError::NoVideo,
+            #[cfg(feature = "video")]
+            MediaError::VideoRunning,
         ];
         let mut said: Vec<String> = Vec::new();
         for refusal in refusals {

@@ -103,6 +103,11 @@ example-tls = ["dep:rustls", "dep:rustls-native-certs", "dep:rustls-pki-types"]
 headless = ["dep:sipral-headless"]
 redaction = ["dep:sipral-diag"]
 stir = ["sipral-ua/stir", "dep:sipral-stir"]
+# video beside a call's audio, over `sipral-core`'s half of the description and
+# `sipral-rtp`'s of the stream. Off by default, and its interface may still
+# change: a build that does not ask for it links none of it, and answers a
+# video stream with port zero as it always has.
+video = ["sipral-core/video", "sipral-rtp/video"]
 
 # with `opus` off there is no `Codec::Opus` and the enumeration is three long,
 # so docs.rs is told to build the whole surface rather than whichever half a

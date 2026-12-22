@@ -307,6 +307,38 @@ pub(crate) fn answer_line(accepted: &CryptoPolicy, keys: KeySalt) -> Option<Cryp
     fits.then(|| CryptoPolicy::new(accepted.tag, accepted.suite, keys).to_crypto())
 }
 
+/// A stream whose `a=crypto` lines this end cannot answer, so the stream is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Unanswerable;
+
+/// What the answer to `offered` writes for SDES under `keys`, this end's own: one line, or none on
+/// a stream that stays plain.
+///
+/// On a secure profile RFC 4568 §7.1.2 has the answer accept exactly one line or refuse the stream.
+/// On the plain one, under [`SrtpPolicy::BestEffort`], a usable line keys the stream and no lines
+/// leave it plain; lines of which none is usable refuse it rather than downgrade.
+///
+/// # Errors
+///
+/// [`Unanswerable`] when the stream is to be refused.
+pub(crate) fn answering(
+    catalog: &crate::codec::CodecCatalog,
+    offered: &MediaDescription,
+    keys: Option<&KeySalt>,
+) -> Result<Option<Crypto>, Unanswerable> {
+    let secure = is_secure(&offered.proto);
+    if !secure && !catalog.srtp().on_plain_profile() {
+        return Ok(None);
+    }
+    match (acceptable(offered, catalog.srtp_suites()), keys) {
+        (Some(line), Some(keys)) => answer_line(&line, keys.clone())
+            .map(Some)
+            .ok_or(Unanswerable),
+        _ if secure || wrote_crypto(offered) => Err(Unanswerable),
+        _ => Ok(None),
+    }
+}
+
 /// How a stream is keyed, as a kind: clear, SDES from the descriptions, or a DTLS-SRTP handshake.
 ///
 /// A running stream cannot switch kind; each is a different `RtpSession` state. A renegotiation
@@ -421,19 +453,28 @@ pub(crate) fn opening(plan: &MediaPlan) -> Result<Opening, MediaError> {
         Some(Keying::Dtls { .. }) => Ok(Opening::Awaiting(crate::dtls::MOST)),
         #[cfg(not(feature = "dtls"))]
         Some(Keying::Dtls { .. }) => Err(MediaError::NoDtlsSrtp),
-        Some(Keying::Sdes { local, remote }) => {
-            // ours protects outgoing, theirs opens incoming: each end keys its own transmission
-            // (§7.1.1)
-            let (sending, sending_key) = context(local)?;
-            let (receiving, receiving_key) = context(remote)?;
-            Ok(Opening::Keyed(Security::new(
-                sending,
-                sending_key,
-                receiving,
-                receiving_key,
-            )))
-        }
+        Some(Keying::Sdes { local, remote }) => security(local, remote).map(Opening::Keyed),
     }
+}
+
+/// Both directions' SRTP contexts from an agreed pair of crypto lines.
+///
+/// # Errors
+///
+/// [`MediaError::UnusableKeying`] for a line this build will not be held to.
+pub(crate) fn security(
+    local: &CryptoPolicy,
+    remote: &CryptoPolicy,
+) -> Result<Security, MediaError> {
+    // ours protects outgoing, theirs opens incoming: each end keys its own transmission (§7.1.1)
+    let (sending, sending_key) = context(local)?;
+    let (receiving, receiving_key) = context(remote)?;
+    Ok(Security::new(
+        sending,
+        sending_key,
+        receiving,
+        receiving_key,
+    ))
 }
 
 /// One direction's transform and master key. [`security`] builds both; a running session re-keys
