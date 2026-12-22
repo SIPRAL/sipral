@@ -726,7 +726,7 @@ impl MediaEngine {
         };
         let running = Shape::of(share::lock(held).session.plan().keying.as_ref());
         matches!(
-            answer.media_plan(offer, 0),
+            answer.media_plan(offer, audio_index(answer, offer)),
             Ok(Some(plan)) if Shape::of(plan.keying.as_ref()) != running
         )
     }
@@ -1112,10 +1112,7 @@ impl MediaEngine {
             return Ok(None);
         };
         let credentials = |description: &SessionDescription| {
-            description
-                .media
-                .iter()
-                .find(|media| !media.is_rejected())
+            live_stream(description)
                 .and_then(|stream| sipral_nat::ice::parse_remote(description, stream))
                 .map(|remote| (remote.ufrag, remote.pwd))
         };
@@ -1243,7 +1240,7 @@ impl MediaEngine {
         let (Some(address), Some(remote)) = (managed.address, managed.remote.as_ref()) else {
             return refuse(());
         };
-        let Some(stream) = remote.media.iter().find(|media| !media.is_rejected()) else {
+        let Some(stream) = live_stream(remote) else {
             return refuse(());
         };
         // check for ICE first: a peer without ICE never agreed to rtcp-mux, so complaining about
@@ -2785,11 +2782,7 @@ impl MediaEngine {
             .and_then(stream_mid)
             .or_else(|| managed.remote.as_ref().and_then(stream_mid));
         let described = managed.remote.as_ref().and_then(|remote| {
-            remote
-                .media
-                .iter()
-                .find(|stream| !stream.is_rejected())
-                .and_then(|stream| sipral_nat::ice::parse_remote(remote, stream))
+            live_stream(remote).and_then(|stream| sipral_nat::ice::parse_remote(remote, stream))
         });
         if let Some(described) = described.as_ref() {
             let generation = (described.ufrag.as_str(), described.pwd.as_str());
@@ -4058,20 +4051,15 @@ impl MediaEngine {
         let mid = crate::webrtc::mid_to_send(local, remote);
         // recorded now from the far end's description and this call's catalogue, never rebuilt
         // later
-        let candidates = remote
-            .media
-            .first()
+        let candidates = live_stream(remote)
             .map_or_else(Vec::new, |stream| managed.catalog.candidates(stream, codec));
         #[cfg(feature = "dtls")]
         let ours = setup_in(local);
         #[cfg(feature = "ice")]
         let settled_ice = managed.ice.clone();
         #[cfg(feature = "ice")]
-        let peer_ice = remote
-            .media
-            .iter()
-            .find(|stream| !stream.is_rejected())
-            .and_then(|stream| sipral_nat::ice::parse_remote(remote, stream));
+        let peer_ice =
+            live_stream(remote).and_then(|stream| sipral_nat::ice::parse_remote(remote, stream));
         let running = self.sessions.get(&call).map(Arc::clone);
         if let Some(held) = running {
             let mut slot = share::lock(&held);
@@ -4792,6 +4780,21 @@ fn live_stream(description: &SessionDescription) -> Option<&MediaDescription> {
         .find(|stream| stream.media == AUDIO && !stream.is_rejected())
 }
 
+/// Where the stream this facade carries stands in `local` and in `remote`, the description it pairs
+/// with: RFC 3264 §6 pairs streams by position, so the two share the index. The first position
+/// where both have audio that neither refused; failing that, `local`'s first audio line, so that a
+/// refusal is read off the audio and not off another stream; failing that, the first.
+fn audio_index(local: &SessionDescription, remote: &SessionDescription) -> usize {
+    let live = |stream: &MediaDescription| stream.media == AUDIO && !stream.is_rejected();
+    local
+        .media
+        .iter()
+        .zip(&remote.media)
+        .position(|(ours, theirs)| live(ours) && live(theirs))
+        .or_else(|| local.media.iter().position(|stream| stream.media == AUDIO))
+        .unwrap_or(0)
+}
+
 /// The formats of the stream this facade carries.
 fn live_formats(description: &SessionDescription) -> Option<&Vec<String>> {
     live_stream(description).map(|stream| &stream.formats)
@@ -4830,12 +4833,10 @@ impl Side {
     }
 }
 
-/// The first stream's `a=setup`, or the session-level one (RFC 4566 §5.13).
+/// The audio stream's `a=setup`, or the session-level one (RFC 4566 §5.13).
 #[cfg(feature = "dtls")]
 fn setup_in(description: &SessionDescription) -> Option<String> {
-    description
-        .media
-        .first()
+    live_stream(description)
         .and_then(|stream| stream.attribute("setup"))
         .or_else(|| description.attribute("setup"))?
         .value
@@ -4872,7 +4873,7 @@ fn roles_hold(
     }
 }
 
-/// The first stream's `a=fingerprint` values, or the session-level ones if the stream has none (RFC
+/// The audio stream's `a=fingerprint` values, or the session-level ones if the stream has none (RFC
 /// 4566 §5.13).
 #[cfg(feature = "dtls")]
 fn fingerprints_in(description: &SessionDescription) -> Vec<String> {
@@ -4883,9 +4884,7 @@ fn fingerprints_in(description: &SessionDescription) -> Vec<String> {
             .filter_map(|attribute| attribute.value.clone())
             .collect()
     };
-    let own = description
-        .media
-        .first()
+    let own = live_stream(description)
         .map(|stream| of(&stream.attributes))
         .unwrap_or_default();
     if own.is_empty() {
@@ -4925,7 +4924,7 @@ fn describe_ice(
     let Some(stream) = description
         .media
         .iter_mut()
-        .find(|media| !media.is_rejected())
+        .find(|media| media.media == AUDIO && !media.is_rejected())
     else {
         return;
     };
@@ -4971,10 +4970,7 @@ fn describe_line(
     if answering.is_none() && !catalog.webrtc() {
         return;
     }
-    let Some(ip) = description
-        .media
-        .iter()
-        .find(|stream| !stream.is_rejected())
+    let Some(ip) = live_stream(description)
         .and_then(|stream| description.connection_of(stream))
         .and_then(Connection::ip)
     else {
@@ -5000,10 +4996,7 @@ const OWN_MID: &str = "0";
 /// Whether a description's ICE declares `trickle` on its stream (RFC 8838 §3).
 #[cfg(feature = "ice")]
 fn peer_trickles(description: &SessionDescription) -> bool {
-    description
-        .media
-        .iter()
-        .find(|stream| !stream.is_rejected())
+    live_stream(description)
         .and_then(|stream| sipral_nat::ice::parse_remote(description, stream))
         .is_some_and(|remote| remote.trickle)
 }
@@ -5011,10 +5004,7 @@ fn peer_trickles(description: &SessionDescription) -> bool {
 /// The identification tag (RFC 5888) of a description's audio stream, when it has one.
 #[cfg(feature = "ice")]
 fn stream_mid(description: &SessionDescription) -> Option<String> {
-    description
-        .media
-        .iter()
-        .find(|stream| !stream.is_rejected())
+    live_stream(description)
         .and_then(|stream| stream.attribute("mid"))
         .and_then(|attribute| attribute.value.as_deref())
         .map(|tag| tag.trim().to_owned())
@@ -5175,11 +5165,9 @@ fn keying_allows(catalog: &CodecCatalog, offered: Option<&SessionDescription>) -
 /// Whether [`SrtpPolicy::BestEffort`] refuses the offer: it has `a=crypto` lines on the plain
 /// profile and none is usable (`keying::best_effort_unkeyable`).
 fn best_effort_refuses(catalog: &CodecCatalog, offered: Option<&SessionDescription>) -> bool {
-    offered
-        .and_then(|offer| offer.media.first())
-        .is_some_and(|stream| {
-            keying::best_effort_unkeyable(catalog.srtp(), catalog.srtp_suites(), stream)
-        })
+    offered.and_then(live_stream).is_some_and(|stream| {
+        keying::best_effort_unkeyable(catalog.srtp(), catalog.srtp_suites(), stream)
+    })
 }
 
 /// Why a re-offer in a live call is refused for its keys, if it is.
@@ -5210,7 +5198,7 @@ fn will_key(catalog: &CodecCatalog, offered: Option<&SessionDescription>) -> boo
 /// Computed here because `write_answer` takes an already drawn key.
 fn suite_for_own_key(offered: Option<&SessionDescription>, catalog: &CodecCatalog) -> CryptoSuite {
     offered
-        .and_then(|offer| offer.media.first())
+        .and_then(live_stream)
         .and_then(|stream| keying::acceptable(stream, catalog.srtp_suites()))
         .map_or(CryptoSuite::AesCm80, |policy| policy.suite)
 }
@@ -5230,7 +5218,8 @@ fn keyed_plan(
     local: &SessionDescription,
     remote: &SessionDescription,
 ) -> Result<MediaPlan, (MediaError, bool)> {
-    let plan = match local.media_plan(remote, 0) {
+    let index = audio_index(local, remote);
+    let plan = match local.media_plan(remote, index) {
         Ok(Some(plan)) => plan,
         Ok(None) => return Err((MediaError::StreamRefused, false)),
         // no key on a secured stream under a key-requiring policy is the policy's refusal
@@ -5256,10 +5245,10 @@ fn keyed_plan(
     // plain
     if plan.keying.is_none()
         && catalog.srtp().on_plain_profile()
-        && local.media.first().is_some_and(keying::wrote_crypto)
+        && local.media.get(index).is_some_and(keying::wrote_crypto)
         && remote
             .media
-            .first()
+            .get(index)
             .is_some_and(|stream| !stream.is_rejected() && keying::wrote_crypto(stream))
     {
         return Err((MediaError::UnusableKeying, true));
@@ -5296,9 +5285,7 @@ fn keying_holds(
             Err(MediaError::DtlsNeedsRtcpMux)
         }
         Some(Keying::Sdes { remote: theirs, .. })
-            if !remote
-                .media
-                .first()
+            if !live_stream(remote)
                 .is_some_and(|stream| keying::peer_line_holds(stream, theirs.tag)) =>
         {
             Err(MediaError::UnusableKeying)
@@ -5484,10 +5471,11 @@ fn annex_b_agreed(
         return false;
     }
     let payload = plan.codec.payload();
+    let index = audio_index(local, remote);
     let said = |description: &SessionDescription| {
         description
             .media
-            .first()
+            .get(index)
             .and_then(|stream| stream.fmtp(payload))
             .map(str::to_owned)
     };

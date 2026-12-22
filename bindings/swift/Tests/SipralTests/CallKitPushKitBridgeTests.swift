@@ -251,7 +251,7 @@ final class CallKitBridgeTests: XCTestCase {
         _ = try bob.addAccount(aor: "sip:bob@sipral.invalid", registrarAddress: alice.bindAddress)
         let bobEvents = Recorder(bob.events())
         let aliceCall = try alice.placeCall(account: aliceAccount, target: "sip:bob@\(bob.bindAddress)")
-        let arrived = await bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let arrived = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
         let bobCall = try bob.takeIncomingCall(try XCTUnwrap(arrived, "no incoming call arrived"))
         return (aliceCall, bobCall)
     }

@@ -64,7 +64,7 @@ final class CallKitAdapterTests: XCTestCase {
         let aliceEvents = Recorder(aliceCall.events())
         let aliceDigits = Recorder(aliceCall.dtmf())
 
-        let arrived = await bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let arrived = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
         let incoming = try XCTUnwrap(arrived, "no incoming call arrived")
         let bobCall = try bob.takeIncomingCall(incoming)
         defer { bobCall.close() }

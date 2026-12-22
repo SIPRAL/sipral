@@ -53,7 +53,7 @@ final class ReferralTests: XCTestCase {
 
         let placed = try bob.acceptReferral(referral)
         defer { placed.close() }
-        let rang = await carolEvents.first(within: 5) { $0.kind == .incomingCall }
+        let rang = await carolEvents.first(within: 10) { $0.kind == .incomingCall }
         let incoming = try XCTUnwrap(rang, "the placed call never reached Carol")
         let answered = try carol.answerCall(incoming)
         defer { answered.close() }

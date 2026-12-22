@@ -14445,6 +14445,120 @@ fn a_call_given_a_text_socket_offers_rfc_4103s_stream_and_the_answer_takes_it() 
     assert_eq!(taken.bandwidth, ["RS:0", "RR:0"]);
 }
 
+/// An offer whose audio is not its first stream, a video line before it, is answered and its
+/// call set up on the audio: the stream the answer took, wherever it stands (RFC 3264 §6 pairs
+/// the streams by position, not by kind). Plain and keyed with SDES alike, since the keys are
+/// read from the audio's own line.
+#[test]
+fn an_offer_with_video_before_its_audio_is_answered_on_the_audio() {
+    for (catalog, keyed) in [
+        (
+            CodecCatalog::with_order(&["PCMU"]).expect("an order"),
+            false,
+        ),
+        (
+            CodecCatalog::with_order(&["PCMU"])
+                .expect("an order")
+                .with_srtp(SrtpPolicy::Required),
+            true,
+        ),
+    ] {
+        let plan = answered_with_video_first(catalog);
+        assert_eq!(plan.remote.port(), caller_media().port());
+        assert_eq!(plan.codec.rtpmap.encoding, "PCMU");
+        assert_eq!(plan.keying.is_some(), keyed);
+    }
+}
+
+/// The same with ICE and DTLS-SRTP, whose credentials, candidates, fingerprint and role are read
+/// from the audio's line and not from the video's, which carries none of them.
+#[cfg(all(feature = "ice", feature = "dtls"))]
+#[test]
+fn ice_and_dtls_are_read_from_the_audio_line_when_video_stands_first() {
+    let catalog = CodecCatalog::with_order(&["PCMU"])
+        .expect("an order")
+        .with_srtp(SrtpPolicy::DtlsRequired)
+        .with_ice(crate::IcePolicy::Offered);
+    let plan = answered_with_video_first(catalog);
+    assert!(
+        matches!(plan.keying, Some(sipral_core::sdp::Keying::Dtls { .. })),
+        "{:?}",
+        plan.keying
+    );
+}
+
+/// Place a call from the caller, put a video line before the INVITE's audio, have the callee
+/// answer it and the caller acknowledge, and return the plan the callee's media runs on.
+fn answered_with_video_first(catalog: CodecCatalog) -> sipral_core::sdp::MediaPlan {
+    let mut pair = Pair::new(catalog);
+    let account = pair.caller.account("alice", callee_sip());
+    let _ = pair.callee.account("bob", caller_sip());
+    pair.caller
+        .engine
+        .place(
+            &mut pair.caller.agent,
+            account,
+            OutgoingCall::new(uri("sip:bob@example.com")).to_address(UDP, callee_sip()),
+            caller_media(),
+            pair.now,
+        )
+        .expect("the INVITE goes");
+    pair.caller.drain(pair.now, false);
+    let video = "m=video 40004 RTP/AVP 102\r\na=rtpmap:102 VP8/90000\r\na=sendrecv\r\n";
+    for datagram in pair.caller.outbound() {
+        let datagram = if datagram.starts_with(b"INVITE ") {
+            stream_before_the_first(&datagram, video)
+        } else {
+            datagram
+        };
+        pair.callee.deliver(&datagram, caller_sip(), pair.now);
+    }
+    pair.callee.drain(pair.now, false);
+    let call = pair.callee.call().expect("the callee heard the INVITE");
+    let offer = pair.callee.offer_received().expect("an offer");
+    assert_eq!(
+        offer
+            .media
+            .iter()
+            .map(|stream| stream.media.as_str())
+            .collect::<Vec<_>>(),
+        ["video", "audio"]
+    );
+    pair.callee
+        .engine
+        .answer(&mut pair.callee.agent, call, callee_media(), pair.now)
+        .expect("the answer goes, on the second stream");
+    // the caller, whose own offer had one stream, acknowledges the 200 all the same
+    pair.settle();
+    let session = pair
+        .callee
+        .engine
+        .session(call)
+        .expect("the callee's media");
+    session.plan().clone()
+}
+
+/// `datagram`, a SIP request with an SDP body, with `stream` put before its first `m=` line and
+/// its Content-Length moved to match.
+fn stream_before_the_first(datagram: &[u8], stream: &str) -> Vec<u8> {
+    let text = std::str::from_utf8(datagram).expect("a text request");
+    let (head, body) = text.split_once("\r\n\r\n").expect("a body");
+    let at = body.find("m=").expect("a media line");
+    let body = format!("{}{stream}{}", &body[..at], &body[at..]);
+    let head: Vec<String> = head
+        .split("\r\n")
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("content-length:") || lower.starts_with("l:") {
+                format!("Content-Length: {}", body.len())
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    format!("{}\r\n\r\n{body}", head.join("\r\n")).into_bytes()
+}
+
 #[test]
 fn what_one_end_types_the_other_reads_in_order_with_erasures_and_new_lines() {
     let (mut pair, call, remote) = text_call(

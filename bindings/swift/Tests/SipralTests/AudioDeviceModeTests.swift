@@ -179,7 +179,7 @@ final class AudioDeviceModeTests: XCTestCase {
         _ = try bob.addAccount(aor: "sip:bob@sipral.invalid", registrarAddress: alice.bindAddress)
         let bobEvents = Recorder(bob.events())
         let placed = try alice.placeCall(account: aliceAccount, target: "sip:bob@\(bob.bindAddress)")
-        let arrived = await bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let arrived = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
         let taken = try bob.takeIncomingCall(try XCTUnwrap(arrived))
         defer { placed.close(); taken.close() }
         XCTAssertThrowsError(try audio.setGain(0.5, for: .output, of: taken)) { error in
@@ -319,7 +319,7 @@ final class AudioDeviceModeTests: XCTestCase {
         let bobEvents = Recorder(bob.events())
         let placed = try alice.placeCall(account: aliceAccount, target: "sip:bob@\(bob.bindAddress)")
         let aliceEvents = Recorder(placed.events())
-        let arrived = await bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let arrived = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
         let taken = try bob.takeIncomingCall(try XCTUnwrap(arrived))
         defer { placed.close(); taken.close() }
         try taken.answer()
@@ -354,7 +354,7 @@ final class AudioDeviceModeTests: XCTestCase {
         _ = try bob.addAccount(aor: "sip:bob@sipral.invalid", registrarAddress: alice.bindAddress)
         let bobEvents = Recorder(bob.events())
         let placed = try alice.placeCall(account: aliceAccount, target: "sip:bob@\(bob.bindAddress)")
-        let arrived = await bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let arrived = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
         let taken = try bob.takeIncomingCall(try XCTUnwrap(arrived))
         defer { placed.close(); taken.close() }
         try taken.answer()

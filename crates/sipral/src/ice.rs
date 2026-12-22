@@ -704,12 +704,12 @@ impl LocalIce {
         self.lite
     }
 
-    /// Whether `description` carries these credentials on its stream.
+    /// Whether `description` carries these credentials on its audio stream.
     pub(crate) fn written_in(&self, description: &SessionDescription) -> bool {
         description
             .media
             .iter()
-            .find(|stream| !stream.is_rejected())
+            .find(|stream| stream.media == crate::engine::AUDIO && !stream.is_rejected())
             .and_then(|stream| sipral_nat::ice::parse_remote(description, stream))
             .is_some_and(|written| {
                 written.ufrag == self.credentials.ufrag() && written.pwd == self.credentials.pwd()

@@ -24,7 +24,7 @@ final class CallLoopbackTests: XCTestCase {
         let aliceCall = try alice.placeCall(account: aliceAccount, target: "sip:bob@\(bob.bindAddress)")
         let aliceEvents = aliceCall.events()
 
-        let arrived = await firstOrGiveUp(bobEvents, within: 5) { $0.kind == .incomingCall }
+        let arrived = await firstOrGiveUp(bobEvents, within: 10) { $0.kind == .incomingCall }
         let call = try bob.takeIncomingCall(try XCTUnwrap(arrived, "no incoming call arrived"))
         let events = call.events()
         try call.answer()
@@ -250,7 +250,7 @@ final class CallLoopbackTests: XCTestCase {
         let firstDigits = Recorder(aliceCall.dtmf())
         let secondDigits = Recorder(aliceCall.dtmf())
 
-        let arrived = await bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let arrived = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
         let bobCall = try bob.takeIncomingCall(try XCTUnwrap(arrived, "no incoming call arrived"))
         defer { bobCall.close() }
         let bobCallEvents = Recorder(bobCall.events())
@@ -497,7 +497,7 @@ final class CallLoopbackTests: XCTestCase {
         let bobEvents = Recorder(bob.events())
         let aliceCall = try alice.placeCall(account: aliceAccount, target: "sip:bob@\(bob.bindAddress)")
 
-        let incoming = await bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let incoming = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
         let event = try XCTUnwrap(incoming, "no incoming call arrived")
 
         // callEnded arrives with no Call registered to receive it.

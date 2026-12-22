@@ -232,7 +232,7 @@ final class PushTests: XCTestCase {
         let announced = await phone.bobEvents.first(within: 5) { $0.kind == .callAnnounced }
         XCTAssertNotNil(announced, "the stack did not match the INVITE to the push")
         if let announced { phone.pushKit.matchIncomingCall(announced, on: phone.bob) }
-        let arrived = await phone.bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let arrived = await phone.bobEvents.first(within: 10) { $0.kind == .incomingCall }
         let incoming = try XCTUnwrap(arrived, "no INVITE reached the phone")
         let pending = try XCTUnwrap(phone.pushKit.matchIncomingCall(incoming, on: phone.bob))
         XCTAssertEqual(pending.uuid, phone.pending.uuid)

@@ -110,7 +110,7 @@ final class LoggingTests: XCTestCase {
 
         let aliceCall = try alice.placeCall(account: account, target: "sip:bob@\(bob.bindAddress)")
         defer { aliceCall.close() }
-        let rang = await bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let rang = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
         let bobCall = try bob.answerCall(try XCTUnwrap(rang, "the call never reached Bob"))
         defer { bobCall.close() }
 

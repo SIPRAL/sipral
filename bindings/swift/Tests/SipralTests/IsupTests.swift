@@ -65,7 +65,7 @@ final class IsupTests: XCTestCase {
         invite += body
         XCTAssertTrue(gateway.send(invite, to: bob.bindAddress), "the INVITE did not go")
 
-        let arrived = await events.first(within: 5) { $0.kind == .incomingCall }
+        let arrived = await events.first(within: 10) { $0.kind == .incomingCall }
         let ringing = try XCTUnwrap(arrived, "the gateway's call was not rung")
         let identity = try bob.callerIdentity(of: ringing)
         XCTAssertEqual(

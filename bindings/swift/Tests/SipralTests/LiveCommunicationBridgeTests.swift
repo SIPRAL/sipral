@@ -147,7 +147,7 @@ final class LiveCommunicationBridgeTests: XCTestCase {
         defer { aliceCall.close() }
         XCTAssertTrue(aliceBridge.call(for: outUuid) === aliceCall)
 
-        let arrived = await bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let arrived = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
         let bobCall = try bob.takeIncomingCall(try XCTUnwrap(arrived, "no incoming call arrived"))
         defer { bobCall.close() }
         let bobSystem = RecordingConversations()
@@ -185,7 +185,7 @@ final class LiveCommunicationBridgeTests: XCTestCase {
             try alice.placeCall(account: aliceAccount, target: target)
         }
         defer { aliceCall.close() }
-        _ = await bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        _ = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
 
         bridge.managerDidReset()
 

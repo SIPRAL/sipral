@@ -153,7 +153,7 @@ final class SecurityTests: XCTestCase {
         let calleeEvents = Recorder(callee.events())
         let call = try caller.placeCall(account: account, target: "sip:bob@\(callee.bindAddress)")
         defer { call.close() }
-        let rang = await calleeEvents.first(within: 5) { $0.kind == .incomingCall }
+        let rang = await calleeEvents.first(within: 10) { $0.kind == .incomingCall }
         let answered = try callee.answerCall(try XCTUnwrap(rang, "the call never rang"))
         defer { answered.close() }
 

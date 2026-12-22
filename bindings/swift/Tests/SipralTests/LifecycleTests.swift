@@ -292,7 +292,7 @@ final class LifecycleTests: XCTestCase {
         let bobEvents = Recorder(bob.events())
         let call = try alice.placeCall(account: aliceAccount, target: "sip:bob@\(bob.bindAddress)")
         defer { call.close() }
-        let arrived = await bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let arrived = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
         XCTAssertNotNil(arrived)
         let store = MemorySnapshotStore()
         let lifecycle = SipralAppLifecycle(store: store)

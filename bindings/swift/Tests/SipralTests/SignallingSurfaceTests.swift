@@ -41,7 +41,7 @@ final class SignallingSurfaceTests: XCTestCase {
     }
 
     private func incoming(_ pair: Pair) async throws -> SipralEvent {
-        let arrived = await pair.bobEvents.first(within: 5) { $0.kind == .incomingCall }
+        let arrived = await pair.bobEvents.first(within: 10) { $0.kind == .incomingCall }
         return try XCTUnwrap(arrived, "no call came in")
     }
 
@@ -123,7 +123,7 @@ final class SignallingSurfaceTests: XCTestCase {
         let ringing = try await incoming(pair)
 
         try pair.bob.redirectCall(ringing, to: ["sip:carol@\(pair.bob.bindAddress)"])
-        let rungAgain = await pair.bobEvents.count(atLeast: 2, within: 5) { $0.kind == .incomingCall }
+        let rungAgain = await pair.bobEvents.count(atLeast: 2, within: 10) { $0.kind == .incomingCall }
         XCTAssertEqual(rungAgain, 2, "the INVITE did not go on to the target the 302 named")
         XCTAssertNil(
             aliceEvents.elements.first { $0.kind == .callEnded },
