@@ -355,6 +355,9 @@
 #                               stereo WAV and Ogg Opus, read back by the
 #                               harness and then by soxi and opusinfo --
 #                               interop/harness/src/inband.rs's module doc
+#   scripts/lab.sh video        a film beside a call to Asterisk's echo, in
+#                               H.264 and in VP8, and each film to and from
+#                               FFmpeg's own RTP (interop/video/run.sh)
 #   scripts/lab.sh volume       a hundred calls (SIPRAL_VOLUME_CALLS) at once
 #                               rather than one -- SIPRAL_VOLUME_STAGGER_MS
 #                               apart, held on the tone for
@@ -769,6 +772,7 @@ else
     # binary builds without libopus (interop/harness/Cargo.toml says why)
     HARNESS_FEATURES=""
     [ "$WANT" = inband ] && HARNESS_FEATURES=opus
+    [ "$WANT" = video ] && HARNESS_FEATURES=video
     cargo build --release -p sipral-interop ${HARNESS_FEATURES:+--features "$HARNESS_FEATURES"} >/dev/null 2>&1 \
         && pass "built" || { fail "cargo build -p sipral-interop"; exit 1; }
     HARNESS="$ROOT/target/release/sipral-interop"
@@ -4152,6 +4156,22 @@ if [ "$WANT" = inband ]; then
     step "digits, ringback, a machine and a recording -- in the audio, at Asterisk"
     inband_flow && pass "heard in the audio, and both recordings read by other readers" \
         || fail "what a call carries in its audio"
+fi
+
+if [ "$WANT" = video ]; then
+    step "a film beside a call -- straight at Asterisk, and to and from FFmpeg"
+    lab_run "the films" $((2 * LAB_START_APT_S + 6 * LAB_CALL_S)) \
+        --network "$LAB_NETWORK" \
+        ${SIPRAL_HARNESS_SEED:+-e SIPRAL_HARNESS_SEED} \
+        -v "$HARNESS:/harness:ro" \
+        -v "$ROOT/interop/video:/video:ro" \
+        debian:trixie-slim bash -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get -qq update >/dev/null 2>&1
+            apt-get -qq install -y --no-install-recommends ffmpeg >/dev/null 2>&1
+            bash /video/run.sh /harness asterisk' \
+        && pass "every picture came back as it was sent" \
+        || fail "a film beside a call"
 fi
 
 # A hundred calls (or SIPRAL_VOLUME_CALLS) at once rather than one,

@@ -63,6 +63,8 @@ mod quality;
 mod referral;
 mod scale;
 mod trickle;
+#[cfg(feature = "video")]
+mod video;
 mod volume;
 #[cfg(all(feature = "wasapi", target_os = "windows"))]
 mod wasapi;
@@ -323,11 +325,14 @@ fn list_audio_devices() -> ExitCode {
 /// What the binary does when it is run as a tool rather than as a flow: the
 /// greeting and the beep `inband`'s machine flow has the far end play,
 /// written where `scripts/lab.sh` then copies them from; or one DTLS-SRTP
-/// handshake against OpenSSL, for `scripts/lab.sh dtls-interop`.
+/// handshake against OpenSSL, for `scripts/lab.sh dtls-interop`; or one film
+/// to or from FFmpeg's RTP, for `scripts/lab.sh video`.
 fn tool() -> Option<ExitCode> {
     match env::args().nth(1).as_deref() {
         Some("--write-greeting") => Some(inband::write_greeting_into(env::args().nth(2))),
         Some("--dtls") => Some(dtls::run(&env::args().skip(2).collect::<Vec<_>>())),
+        #[cfg(feature = "video")]
+        Some("--video-rtp") => Some(video::exchange(&env::args().skip(2).collect::<Vec<_>>())),
         _ => None,
     }
 }
@@ -883,6 +888,16 @@ fn extra_flows(
                 failures += 1;
             }
         }
+    }
+    // a film beside a call's audio, and only when named: `scripts/lab.sh`
+    // has FFmpeg make the films first (see `video`)
+    #[cfg(feature = "video")]
+    if server == "asterisk" && wanted.split(',').any(|name| name.trim() == "video") {
+        failures += video::run_all(&video::Lab {
+            server,
+            remote,
+            pass,
+        });
     }
     // a hundred calls (or however many `SIPRAL_VOLUME_CALLS` asks for) at
     // once rather than one, and only when named: see `volume`'s own module
@@ -3733,6 +3748,14 @@ mod tests {
             nway::MEMBER_MEDIA_SEEDS[1] => crate::nway::MEMBER_MEDIA_SEEDS[1],
             nway::MEMBER_MEDIA_SEEDS[2] => crate::nway::MEMBER_MEDIA_SEEDS[2],
         ];
+        #[cfg(feature = "video")]
+        for at in 0..3 {
+            all.push((format!("video::SEEDS[{at}]"), crate::video::SEEDS[at]));
+            all.push((
+                format!("video::MEDIA_SEEDS[{at}]"),
+                crate::video::MEDIA_SEEDS[at],
+            ));
+        }
         #[cfg(all(feature = "pipewire", target_os = "linux"))]
         all.extend(id![
             pipewire::SEED => crate::pipewire::SEED,
