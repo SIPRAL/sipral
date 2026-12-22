@@ -13,6 +13,8 @@
 //! - [`FrameAssembler`]: packets in any order in, whole frames in sequence
 //!   order out, Generic NACKs (RFC 4585 §6.2.1) for the holes and a keyframe
 //!   request once a hole is given up.
+//! - [`VideoSession`]: one stream each way, encoded frames in and paced RTP
+//!   packets out, RTP packets in and frames out with when they arrived.
 //!
 //! No encoder and no decoder here: a frame goes in as the encoder wrote it
 //! and comes out as the decoder takes it. Sans-I/O like the rest of the
@@ -21,10 +23,15 @@
 mod assembler;
 mod framer;
 pub mod h264;
+mod session;
 pub mod vp8;
 
 pub use assembler::{AssemblerConfig, AssemblerEvent, FrameAssembler};
 pub use h264::{H264Depacketizer, H264FrameInfo, H264Packetizer};
+pub use session::{
+    H264Input, VIDEO_CLOCK_RATE, VideoDiscard, VideoEvent, VideoFormat, VideoReceived,
+    VideoSendError, VideoSession, VideoStreamConfig, VideoTransmit,
+};
 pub use vp8::{PictureId, Vp8Depacketizer, Vp8Descriptor, Vp8FrameOptions, Vp8Packetizer};
 
 use core::fmt;
