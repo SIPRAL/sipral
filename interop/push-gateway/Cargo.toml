@@ -20,7 +20,7 @@ sipral-core.workspace = true
 #
 # The connection to APNs and to Google: TLS 1.2/1.3 with ALPN, and `ring` as
 # the provider, which needs a C compiler and not `cmake`.
-rustls = { version = "0.23.46", default-features = false, features = [
+rustls = { version = "0.23.49", default-features = false, features = [
     "ring",
     "std",
     "tls12",

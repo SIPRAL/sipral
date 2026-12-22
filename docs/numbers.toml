@@ -48,70 +48,75 @@ where = [
 key = "invite.default.first"
 what = "the first INVITE, every default codec, no ICE"
 unit = "B"
-published = 923
-margin = 0
+published = 922
+# the 22 December run's session id drew 19 digits; the gate counts the 20 it may draw
+margin = 1
 where = [
-    "docs/23-compared-with-pjsip.md, The INVITE with ICE: without ICE, 923 and 1222",
-    "the website (sipral.org), its comparison table: 923 / 1222 B",
+    "docs/23-compared-with-pjsip.md, Results, 22 December 2026, The INVITE: 922 / 1221 B",
+    "the website (sipral.org), its comparison table: 922 / 1221 B",
 ]
 
 [[figure]]
 key = "invite.default.authenticated"
 what = "the authenticated INVITE, every default codec, no ICE"
 unit = "B"
-published = 1222
-margin = 0
+published = 1221
+# as above: one more digit of session id
+margin = 1
 ceiling = 1300
 where = [
-    "docs/23-compared-with-pjsip.md, The INVITE with ICE: without ICE, 923 and 1222",
-    "the website (sipral.org), its comparison table: 923 / 1222 B",
+    "docs/23-compared-with-pjsip.md, Results, 22 December 2026, The INVITE: 922 / 1221 B",
+    "the website (sipral.org), its comparison table: 922 / 1221 B",
 ]
 
 [[figure]]
 key = "invite.default_ice.first"
 what = "the first INVITE, every default codec, ICE"
 unit = "B"
-published = 1088
-margin = 0
+published = 1087
+# as above: one more digit of session id
+margin = 1
 where = [
-    "docs/23-compared-with-pjsip.md, The INVITE with ICE: 1088 bytes, 1 candidate",
-    "the website (sipral.org), its comparison table: 1088 / 1236 B",
+    "docs/23-compared-with-pjsip.md, Results, 22 December 2026, The INVITE: 1087 / 1235 B, 1 candidate",
+    "the website (sipral.org), its comparison table: 1087 / 1235 B",
 ]
 
 [[figure]]
 key = "invite.default_ice.authenticated"
 what = "the authenticated INVITE, every default codec, ICE"
 unit = "B"
-published = 1236
-margin = 0
+published = 1235
+# as above: one more digit of session id
+margin = 1
 ceiling = 1300
 where = [
-    "docs/23-compared-with-pjsip.md, The INVITE with ICE: with credentials 1236 bytes, sent over UDP whole",
-    "the website (sipral.org), its INVITE bar chart and comparison table: 1236 B",
+    "docs/23-compared-with-pjsip.md, Results, 22 December 2026, The INVITE: 1087 / 1235 B, 1 candidate",
+    "the website (sipral.org), its INVITE bar chart and comparison table: 1235 B",
 ]
 
 [[figure]]
 key = "invite.g711_ice.first"
 what = "the first INVITE, G.711 alone, ICE"
 unit = "B"
-published = 954
-# the lab run's session id drew 19 digits; the gate counts the 20 it may draw
-margin = 1
+published = 953
+# the 22 December run's session id drew 18 digits; the gate counts the 20 it may draw
+margin = 2
 where = [
-    "docs/23-compared-with-pjsip.md, The INVITE with ICE: G.711 alone, ICE, 954 bytes",
-    "the website (sipral.org), its comparison table: 954 / 1253 B",
+    "docs/23-compared-with-pjsip.md, Results, 22 December 2026, The INVITE: G.711 alone, ICE, 953 / 1252 B",
+    "the website (sipral.org), its comparison table: 953 / 1252 B",
 ]
 
 [[figure]]
 key = "invite.g711_ice.authenticated"
 what = "the authenticated INVITE, G.711 alone, ICE"
 unit = "B"
-published = 1253
-# as above: one more digit of session id
-margin = 1
+published = 1252
+# as above: two more digits of session id
+margin = 2
 ceiling = 1300
 where = [
-    "the website (sipral.org), its comparison table: 954 / 1253 B",
+    "docs/23-compared-with-pjsip.md, Results, 22 December 2026, The INVITE: G.711 alone, ICE, 953 / 1252 B",
+    "the website (sipral.org), its comparison table: 953 / 1252 B",
 ]
 
 [[figure]]
@@ -164,7 +169,7 @@ published = 4600000
 share = 0.1
 where = [
     "docs/23-compared-with-pjsip.md, Memory and CPU: idle, 4.6 MB resident",
-    "the website (sipral.org), its memory chart: 5.8 MB registered and idle (8 October 2026)",
+    "the website (sipral.org), its memory chart: 6.0 MB registered and idle (22 December 2026)",
 ]
 
 [[figure]]

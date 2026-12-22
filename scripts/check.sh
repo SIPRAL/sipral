@@ -1636,6 +1636,32 @@ step_without_opus() {
     fi
 }
 
+# The networking component's two cryptography providers. --all-features above
+# builds it with both, and with both on aws-lc-rs is the one used, so ring --
+# the default, the provider that builds without CMake -- is tested and linted
+# only here, and aws-lc-rs alone, without ring linked beside it, only here too.
+step_network_providers() {
+    step "the networking component's providers"
+    cargo_test "cargo test -p sipral-net (ring)" -p sipral-net
+    cargo clippy -p sipral-net --all-targets -- -D warnings >/dev/null 2>&1 \
+        && pass "cargo clippy -p sipral-net (ring)" \
+        || fail "cargo clippy -p sipral-net --all-targets"
+    cargo_test "cargo test -p sipral-net (aws-lc-rs alone)" \
+        -p sipral-net --no-default-features --features aws-lc-rs
+    cargo clippy -p sipral-net --no-default-features --features aws-lc-rs --all-targets -- -D warnings >/dev/null 2>&1 \
+        && pass "cargo clippy -p sipral-net (aws-lc-rs alone)" \
+        || fail "cargo clippy -p sipral-net --no-default-features --features aws-lc-rs --all-targets"
+    local refused
+    if refused=$(cargo check -p sipral-net --no-default-features 2>&1); then
+        fail "sipral-net builds with no provider at all"
+    elif printf '%s\n' "$refused" | found 'needs a cryptography provider'; then
+        pass "sipral-net with no provider refuses to build, and says why"
+    else
+        fail "sipral-net with no provider fails for another reason:"
+        printf '%s\n' "$refused" | grep -m 5 '^error' | sed 's/^/        /'
+    fi
+}
+
 # the other half of B7: what is committed under bindings/ against what the
 # declarations produce right now. The scans above say a declaration is listed;
 # this says the listed declaration reached the header and all three bindings.
@@ -3219,6 +3245,7 @@ area_rust() {
     step_other_targets
     step_aec_webrtc
     step_without_opus
+    step_network_providers
     step_fuzz_targets
     step_dependency_licences
     step_rust_api

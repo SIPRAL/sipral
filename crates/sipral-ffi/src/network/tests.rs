@@ -192,10 +192,20 @@ fn answer(
 /// What the SIP server was sent: each request's method and body.
 type Heard = Arc<Mutex<Vec<(String, String)>>>;
 
+/// The test servers' cryptography: ring, which every build has, whichever provider the
+/// component itself was built with.
+#[expect(
+    deprecated,
+    reason = "ring's provider, kept for test servers that need no CMake to build"
+)]
+fn ring() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// A SIP server over TLS on loopback, answering 200 to everything but an ACK, and telling the
 /// far end where each offer wants its audio.
 fn sip_server(pki: Pki, rtp: SocketAddr, offers: Sender<SocketAddr>) -> (SocketAddr, Heard) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring());
     let config = Arc::new(
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -1766,7 +1776,7 @@ mod relayed {
     /// A TURN server on loopback over TCP, or over TLS with `tls`'s certificate.
     fn turn_server(tls: Option<Pki>) -> (SocketAddr, Arc<Mutex<Heard>>) {
         let config = tls.map(|pki| {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(super::ring());
             Arc::new(
                 ServerConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()

@@ -16,8 +16,10 @@ as both ends measured it and rated by one formula for every row. Beside them:
 what an application ships to make calls with each, and the four taking calls
 side by side for three hours.
 
-The latest runs are two, on one machine, 8 October 2026; the earlier runs,
-Sipral and pjsua alone from 29 September to 7 October, follow them. They are
+The latest runs are two, on one machine, 22 December 2026, with Sipral 1.4;
+the two of 8 October 2026, with the 1.1 tree and the three hours side by
+side, follow them, then the earlier runs, Sipral and pjsua alone from 29
+September to 7 October. They are
 here so anybody can run them again and get their own numbers, not so the
 numbers below can be quoted without the conditions beside them.
 
@@ -171,6 +173,118 @@ the hundred-call row. The agent has since taken `--max-calls N`, which
 raises the ceiling and what grows with it, and lets the guard's burst
 follow it when `--invite-burst` is not given (the agent's own
 documentation); the refusal at the ceiling now carries `Retry-After: 2`.
+
+## Results, 22 December 2026: Sipral 1.4
+
+Two full runs, one after the other, 15:05 to 15:27 and 15:27 to 15:50 EET,
+with this document's harness. Each cell gives the second run, then the first.
+What changed from 8 October:
+
+| | |
+|---|---|
+| Host | Debian 13, Linux 6.12.95, 16 cores, 7 GB, x86-64, a virtual machine doing other work at the same time |
+| Sipral | the headless agent at `5adcd66f`, the 1.4.0 tree with its dependencies at their newest compatible releases, release build, Rust 1.99.1 |
+| baresip | 4.13.0, Fedora 44's `baresip-4.13.0-1.fc44` with `baresip-opus` and `baresip-g722` of the same version |
+
+Asterisk 22.10.1, `pjsua` 2.17 and `linphonec` 5.3.105 are the builds named
+above. The first run of the day, with the lab just brought up, read some
+registrations and calls slower than any run after it; three more runs of
+those phases alone gave the figures below again, and the two full runs that
+followed are the ones reported.
+
+### Registering and calling
+
+| | Sipral | pjsua | baresip | linphonec |
+|---|---|---|---|---|
+| Registration, first REGISTER to its 200 | 3.9, 3.7 ms | 11.5, 12.0 ms | 6.3, 4.2 ms | 25.4, 23.1 ms |
+| Outgoing call to Asterisk's echo, first INVITE to its 200 | 6.7, 5.1 ms | 3.9, 4.1 ms | 5.5, 5.0 ms | 7.2, 7.6 ms |
+| Incoming call, INVITE to the client's 200 | 0.7, 1.2 ms | 3.2, 3.9 ms | 2.3, 3.5 ms | 32.1, 21.9 ms |
+| Outgoing call with ICE, every codec | 3.6, 3.3 ms | 4.0, 4.2 ms | 3.9, 4.4 ms | 27.7, 27.9 ms |
+
+### Memory and CPU
+
+**Resident and anonymous memory, MB:**
+
+| Calls offered | Sipral | pjsua | baresip | linphonec |
+|---|---|---|---|---|
+| idle | 6.0 / 0.7 | 12.7 / 2.4 | 11.6 / 2.0 | 56.9 / 9.9 |
+| 1 | 6.0 / 0.7 | 13.6 / 3.4 | 11.6 / 2.0 | 58.0 / 10.9 |
+| 4 | 6.2 / 1.0 | 16.7 / 6.4 | 12.2 / 2.6 | 1 up: 58.0 / 10.9 |
+| 10 | 6.8 / 1.5 | 4 up: 16.8 / 6.5 | 13.4 / 3.8 | 1 up: 58.3 / 11.1 |
+| 100 | 14.5 / 9.0 | 4 up: 16.7 / 6.4 | 29.7 / 20.0 | 1 up: 59.8 / 12.7 |
+
+The first run is within 0.3 MB of the second in every cell. Growth per call
+from ten to a hundred, anonymous: Sipral 85 kB, baresip 183 to 185 kB.
+
+**CPU, % of one core over 20 s:**
+
+| Calls offered | Sipral | pjsua | baresip | linphonec |
+|---|---|---|---|---|
+| idle | 0.05, 0.05 | 0.55, 0.60 | 0.05, 0.05 | 0.40, 0.40 |
+| 1 | 1.15, 1.00 | 5.70, 5.70 | 2.50, 2.05 | 1.55, 1.55 |
+| 4 | 1.90, 1.75 | 18.20, 18.25 | 8.15, 7.25 | 1 up: 1.65, 1.55 |
+| 10 | 3.65, 3.40 | 4 up: 25.50, 20.25 | 18.55, 16.00 | 1 up: 1.85, 1.75 |
+| 100 | 28.35, 26.80 | 4 up: 19.50, 18.20 | 166.45, 141.30 | 1 up: 2.00, 1.85 |
+
+Per call above idle at a hundred calls: Sipral 0.27 to 0.28 % of a core,
+baresip 1.4 to 1.7 %. Against 8 October, Sipral reads 0.2 MB more resident
+memory, the same anonymous memory, and a little less processor time at a
+hundred calls; its agent binary grew with what 1.2 to 1.4 added.
+
+### The INVITE
+
+The client's first INVITE in both runs, and, from the second run's capture,
+the one it sent again after Asterisk's 401; "fragmented" as on 8 October:
+
+| | Sipral | pjsua | baresip | linphonec |
+|---|---|---|---|---|
+| No ICE | 922 / 1221 B | 1373, 1371 / 1672 B, the second fragmented | 944, 945 / 1227 B | 1135, 1134 / 1420 B |
+| ICE, every default codec | 1087 / 1235 B, 1 candidate | 1570 / 1868 B, both fragmented, 2 candidates | 1192, 1194 / 1475 B, the second fragmented, 2 candidates | 1308, 1306 / 1593 B, the second fragmented, 2 candidates |
+| ICE, G.711 alone | 953, 954 / 1252 B, 1 candidate | 1165 / 1464 B, 2 candidates | 1104, 1107 / 1387 B, 2 candidates | 1214 / 1499 B, the second fragmented, 2 candidates |
+| Requests over 1300 bytes sent over UDP | none | yes | yes | yes |
+
+### A moved address
+
+| | Sipral | pjsua, alone | pjsua, told (`I`) | baresip, alone | baresip, told (`/netchange`) | linphonec, alone |
+|---|---|---|---|---|---|---|
+| First SIP from the new address | 317, 370 ms, a REGISTER | never | 112, 106 ms, a re-INVITE | 1968, 1970 ms, a REGISTER | 1128, 1104 ms, a REGISTER | 1613, 1770 ms, a re-INVITE |
+| Audio heard there again | 335, 391 ms | never | 114, 114 ms | 1978, 1981 ms | 1136, 1107 ms | 1631, 1783 ms |
+| Call still up after 20 s | yes | yes | yes | yes | yes | yes |
+
+### A bad link
+
+The profiles of "A bad link" below, one 30-second call each, rated by the
+same reduced E-model. Asterisk's view of the audio each client sent, the one
+meter every client is read by; each client's own view is in its log beside
+the captures. Each cell is the lowest and the highest of the two runs:
+
+| Profile | From | Received | Loss | Jitter | RTT | R | MOS |
+|---|---|---|---|---|---|---|---|
+| lossy | Sipral | 1405 to 1414 | 6.85 to 7.20 % | 10 to 13 ms | 77 to 83 ms | 70.0 to 70.9 | 3.60 to 3.64 |
+| lossy | pjsua | 1414 to 1425 | 6.25 to 6.85 % | 7 to 8 ms | 80 to 83 ms | 71.1 to 72.4 | 3.65 to 3.71 |
+| lossy | baresip | 1382 to 1397 | 8.09 to 8.66 % | 9 ms | 80 to 85 ms | 66.9 to 68.2 | 3.45 to 3.51 |
+| lossy | linphonec | 1427 | 5.81 to 5.87 % | 7 to 10 ms | 77 to 85 ms | 73.3 to 73.5 | 3.75 to 3.76 |
+| mobile | Sipral | 1455 to 1458 | 3.19 to 3.51 % | 19 to 21 ms | 116 to 157 ms | 78.2 to 79.7 | 3.95 to 4.01 |
+| mobile | pjsua | 1451 to 1461 | 3.63 to 4.16 % | 18 to 23 ms | 119 to 138 ms | 76.7 to 78.2 | 3.89 to 3.95 |
+| mobile | baresip | 1459 to 1468 | 3.04 to 3.31 % | 17 to 25 ms | 119 to 129 ms | 78.9 to 80.2 | 3.98 to 4.03 |
+| mobile | linphonec | 1116 to 1480 | 2.44 to 4.04 % | 18 to 25 ms | 124 to 163 ms | 76.4 to 82.0 | 3.88 to 4.10 |
+| satellite | Sipral | 1523 to 1538 | 0.13 to 0.85 % | 7 to 10 ms | 493 to 511 ms | 72.0 to 72.6 | 3.69 to 3.72 |
+| satellite | pjsua | 1552 to 1553 | 0.32 to 0.58 % | 8 to 11 ms | 503 to 508 ms | 71.8 to 72.0 | 3.68 to 3.69 |
+| satellite | baresip | 1526 to 1538 | 0.32 to 0.59 % | 9 ms | 493 to 506 ms | 72.4 to 72.5 | 3.71 |
+| satellite | linphonec | 1548 to 1551 | 0.51 to 0.58 % | 9 ms | 498 to 502 ms | 71.8 to 72.4 | 3.68 to 3.71 |
+
+netem draws its loss at random, so the four differ by what each call drew
+more than by the client; on every profile they are within a few tenths of a
+MOS point of each other.
+
+### What each ships
+
+| MB of 10^6 bytes | Sipral | PJSIP | baresip | Linphone |
+|---|---|---|---|---|
+| Everything, as installed | 6.39 MB, 1 file | 11.38 MB, 22 files | 13.46 MB, 23 files | 208.52 MB, 173 files |
+| The project's own libraries | 6.39 MB | 1.94 MB, 11 files | 1.38 MB, 10 files | 18.84 MB, 11 files |
+
+Counted as on 8 October, below.
 
 ## Results, 8 October 2026: four clients
 

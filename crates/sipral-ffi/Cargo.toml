@@ -75,9 +75,11 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 # leave it out. The header does not branch on it either — every
 # `sipral_network_*` entry point is in every build — and a build without it
 # answers `SIPRAL_STATUS_NOT_SUPPORTED`, which `SIPRAL_FEATURE_NETWORK` says
-# first.
+# first. `network-aws-lc-rs` adds `sipral-net`'s `aws-lc-rs` provider, and
+# with it the hybrid post-quantum key exchange; it needs CMake to build.
 default = ["opus", "dtls", "ice", "stun", "stir"]
 network = ["dep:sipral-net"]
+network-aws-lc-rs = ["network", "sipral-net/aws-lc-rs"]
 opus = ["sipral/opus"]
 stir = ["sipral/stir", "sipral-ua/stir"]
 dtls = ["sipral/dtls"]
@@ -135,7 +137,7 @@ sipral-headless = { path = "../sipral-headless", version = "=1.4.0" }
 # table, both on loopback. The same three crates `sipral-net` and its tests
 # already build, so nothing new enters the lockfile.
 rcgen = "0.14.10"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
 
 [lints.rust]

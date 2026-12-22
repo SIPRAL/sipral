@@ -356,17 +356,18 @@ Every licence was read from the component's own manifest.
 
 | Component | What it is | Licence |
 |---|---|---|
-| `rustls` 0.23.46 | TLS 1.2 and 1.3, `default-features = false` plus `ring`, `std`, `tls12` | Apache-2.0 OR ISC OR MIT |
-| `rustls-webpki` 0.103.16 | the certificate path and name check | ISC |
-| `rustls-pki-types` 1.15.1 | DER and PEM containers for certificates and keys | MIT OR Apache-2.0 |
+| `rustls` 0.23.49 | TLS 1.2 and 1.3, `default-features = false` plus `std`, `tls12` and the provider `sipral-net`'s features choose | Apache-2.0 OR ISC OR MIT |
+| `rustls-webpki` 0.103.17 | the certificate path and name check | ISC |
+| `rustls-pki-types` 1.16.0 | DER and PEM containers for certificates and keys | MIT OR Apache-2.0 |
 | `rustls-native-certs` 0.8.5 | reads the platform's trust store; `security-framework` on macOS, `schannel` on Windows, `openssl-probe` elsewhere but Android, whose store is a directory read in-tree | Apache-2.0 OR ISC OR MIT |
 | `security-framework` 3.7.0 | on iOS, the Security framework's own evaluation of a server's chain, since iOS lets no application read its store; with `security-framework-sys` 2.17.0 and `core-foundation` under it | MIT OR Apache-2.0 |
-| `ring` 0.17.14 | the cryptographic provider under `rustls`, and `untrusted` 0.9.0 under it | Apache-2.0 AND ISC; ISC |
-| `hickory-resolver`, `hickory-net`, `hickory-proto` 0.26.3 | the DNS client: NAPTR, SRV, A, AAAA, the system's resolver configuration | MIT OR Apache-2.0 |
-| `tokio` 1.54.1 | the current-thread runtime the resolver runs on, and `mio`, `bytes`, `slab` under it | MIT |
+| `ring` 0.17.14 | the cryptographic provider under `rustls` by default (`sipral-net`'s `ring` feature), and `untrusted` 0.9.0 under it | Apache-2.0 AND ISC; ISC |
+| `aws-lc-rs` 1.18.2, `aws-lc-sys` 0.46.0 | the other provider, behind `sipral-net`'s `aws-lc-rs` feature (`sipral-ffi`'s `network-aws-lc-rs`): AWS-LC, with the hybrid post-quantum key exchange X25519MLKEM768 | ISC AND (Apache-2.0 OR ISC); ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) |
+| `hickory-resolver`, `hickory-net`, `hickory-proto` 0.26.4 | the DNS client: NAPTR, SRV, A, AAAA, the system's resolver configuration | MIT OR Apache-2.0 |
+| `tokio` 1.54.2 | the current-thread runtime the resolver runs on, and `mio`, `bytes`, `slab` under it | MIT |
 | `moka` 0.12.16 | the resolver's answer cache | MIT OR Apache-2.0 |
 | `idna` 1.1.0 and the `icu_*` 2.4.0 crates | international domain names; with them `litemap`, `tinystr`, `writeable`, `yoke`, `zerofrom`, `zerotrie`, `zerovec` and `potential_utf` | MIT OR Apache-2.0; Unicode-3.0 |
-| `tracing` 0.1.44 | the resolver's logging façade; nothing here installs a subscriber | MIT |
+| `tracing` 0.1.45 | the resolver's logging façade; nothing here installs a subscriber | MIT |
 
 The rest arrive through those and are dual MIT OR Apache-2.0 —
 `futures-*`, `parking_lot`, `rand` 0.10, `getrandom` 0.4, `ipnet`,
@@ -377,8 +378,10 @@ carry a notice a binary has to reproduce beyond the MIT one: `ring`'s, ISC
 for its own code and Apache-2.0 or ISC for what it took from BoringSSL, in
 its three files `LICENSE`, `LICENSE-BoringSSL` and `LICENSE-other-bits`; ISC
 for `rustls-webpki` and `untrusted`; and Unicode-3.0 for the `icu_*` family and the crates beside
-it. `crates/sipral-net/THIRD-PARTY-LICENSES.txt` carries every one of those
-texts, generated from the graph with the feature on, and is shipped beside
+it; and with `aws-lc-rs`, AWS-LC's own `LICENSE`, which names the licence of
+each part it took from BoringSSL, OpenSSL and its other sources.
+`crates/sipral-net/THIRD-PARTY-LICENSES.txt` carries every one of those
+texts, generated from the graph with both providers on, and is shipped beside
 `THIRD-PARTY-LICENSES.txt` with such a build; the packages the bindings ship
 carry neither those crates nor that file. Five components under the resolver, on Android and UEFI
 only, ship no licence file in their packages (`jni`, `jni-macros`,
@@ -836,8 +839,8 @@ material, reproduced under the IETF Trust Legal Provisions.
 
 The lab's push gateway under `interop/push-gateway` (the `sipral-push-gateway`
 crate, never published and never linked into anything shipped) links
-`rustls` 0.23.46 with `ring`, `rustls-native-certs` 0.8.5,
-`rustls-pki-types` 1.15.1 and `ring` 0.17.14 directly: TLS to APNs and to
+`rustls` 0.23.49 with `ring`, `rustls-native-certs` 0.8.5,
+`rustls-pki-types` 1.16.0 and `ring` 0.17.14 directly: TLS to APNs and to
 Google, the platform's trust store, the PEM of a `.p8` key and of a service
 account, and ES256, RS256 and SHA-256. Every one is the copy, at the version,
 that `crates/sipral`'s TLS example below already brings into the lockfile,
@@ -884,9 +887,9 @@ of its way to enable the feature and depend on the example's own code.
 
 | Component | What it is | Licence |
 |---|---|---|
-| `rustls` 0.23.46 | the TLS 1.2/1.3 client, `default-features = false` plus `ring`/`std`/`tls12` | MIT OR Apache-2.0 OR ISC |
+| `rustls` 0.23.49 | the TLS 1.2/1.3 client, `default-features = false` plus `ring`/`std`/`tls12` | MIT OR Apache-2.0 OR ISC |
 | `rustls-native-certs` 0.8.5 | reads the platform's trust store into a `rustls::RootCertStore` | MIT OR Apache-2.0 OR ISC |
-| `rustls-pki-types` 1.15.1 | the certificate and server-name types both of the above share | MIT OR Apache-2.0 |
+| `rustls-pki-types` 1.16.0 | the certificate and server-name types both of the above share | MIT OR Apache-2.0 |
 | `ring` (via `rustls`'s `ring` feature) | the cryptographic provider `rustls` calls into; chosen over the default `aws_lc_rs` because it needs only a C compiler, not `cmake` | Apache-2.0 AND ISC |
 
 `ring` pulls in `untrusted` (ISC) and the usual `cfg-if`/`getrandom` layer,

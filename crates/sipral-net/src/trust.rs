@@ -33,6 +33,30 @@ use sipral_core::pin::CertificatePin;
 
 use crate::failure::{Failure, TlsFailure};
 
+#[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
+compile_error!("sipral-net needs a cryptography provider: the `ring` feature or `aws-lc-rs`");
+
+/// The cryptography every connection is set up with: aws-lc-rs when that feature is on, with
+/// its hybrid post-quantum key exchange offered first, and ring otherwise.
+#[cfg(feature = "aws-lc-rs")]
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// The cryptography every connection is set up with: aws-lc-rs when that feature is on, with
+/// its hybrid post-quantum key exchange offered first, and ring otherwise.
+#[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    #[expect(
+        deprecated,
+        reason = "rustls marks ring's provider deprecated for its lack of post-quantum key \
+                  exchange; it is the provider that builds without CMake, and `aws-lc-rs` is the \
+                  feature that has that key exchange"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(provider)
+}
+
 /// Which servers a TLS connection trusts.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -255,7 +279,7 @@ pub(crate) fn prepare(
     platform: &PlatformRoots,
     rules: Option<DomainRules>,
 ) -> Result<Prepared, Failure> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = provider();
     let refused = |why: &str| {
         Failure::new(
             TransportErrorKind::Other,
@@ -666,7 +690,7 @@ mod tests {
         use rustls::pki_types::{ServerName, UnixTime};
         use rustls::{CertificateError, Error};
 
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = super::provider();
         let checked = |chain: &[rustls::pki_types::CertificateDer<'static>; 3],
                        rules: DomainRules,
                        name: &str| {

@@ -32,7 +32,7 @@ It is two things:
 | Piece | Done with | Licence |
 |---|---|---|
 | UDP, TCP | `std::net`, a thread per socket | — |
-| TLS 1.2 and 1.3 | `rustls` 0.23 with the `ring` provider | Apache-2.0 / ISC / MIT |
+| TLS 1.2 and 1.3 | `rustls` 0.23 with the `ring` provider, or `aws-lc-rs` (below) | Apache-2.0 / ISC / MIT |
 | The platform's trust store | `rustls-native-certs` 0.8, checked by `rustls-webpki`; on Android the system's certificate directory, read in-tree; on iOS the Security framework's own evaluation, through `security-framework` 3.7 | Apache-2.0 / ISC / MIT |
 | NAPTR, SRV, A, AAAA | `hickory-resolver` 0.26 on a current-thread `tokio` runtime of its own | MIT / Apache-2.0 |
 | What to ask, in what order, how to rank it | the core's `Locator` (RFC 3263 §4, RFC 2782) | ours |
@@ -42,6 +42,30 @@ Every crate under these is inside the licence set `deny.toml` allows, and
 obvious way to reach the platform's verifier, is not used: its dependency graph
 carries `webpki-root-certs`, whose licence (CDLA-Permissive-2.0) is not in that
 set, on the one target it builds it for.
+
+### Post-quantum key exchange
+
+The cryptography under TLS comes from one of two providers, chosen when the
+library is built:
+
+| | `ring`, the default | `aws-lc-rs` |
+|---|---|---|
+| Turned on by | `sipral-net`'s default `ring` feature; `sipral-ffi`'s `network` | `sipral-net`'s `aws-lc-rs` feature; `sipral-ffi`'s `network-aws-lc-rs` |
+| Key exchange offered first | a classical group | X25519MLKEM768, the hybrid of X25519 and ML-KEM-768 |
+| Builds with | a C compiler | a C compiler and CMake; NASM on Windows x86; bindgen and libclang on targets `aws-lc-sys` has no bindings for, iOS and Android among them |
+
+With both on, `aws-lc-rs` is the one used, and with neither the crate does not
+build. The post-quantum group protects what a recording of today's connection
+would otherwise give away to a quantum computer later, the SRTP keys an SDES
+offer carries among it. It is used only when the server supports it as well;
+with a server that does not, the handshake agrees on a classical group instead. rustls marks
+`ring`'s provider deprecated for lacking post-quantum key exchange, without
+saying when it will remove it; `ring` stays the default here because it builds
+wherever the rest of Sipral does.
+
+```bash
+cargo build --release -p sipral-ffi --features network-aws-lc-rs
+```
 
 The resolver reads the system's configuration — `/etc/resolv.conf` on Linux,
 the System Configuration framework on Apple platforms, the adapters on Windows —

@@ -215,9 +215,22 @@ fn closing_tls_server(serving: Serving, afterwards: Afterwards) -> SocketAddr {
     address
 }
 
+/// The provider a test server is made with: the one the crate's features give its connections.
+fn test_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[cfg(feature = "aws-lc-rs")]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(not(feature = "aws-lc-rs"))]
+    #[expect(
+        deprecated,
+        reason = "ring's provider, the one the crate uses without `aws-lc-rs`"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(provider)
+}
+
 /// The rustls configuration a test server is made with.
 fn server_config(serving: Serving) -> Arc<ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = test_provider();
     let versions: &[&rustls::SupportedProtocolVersion] = if serving.tls12_only {
         &[&rustls::version::TLS12]
     } else {
@@ -336,6 +349,52 @@ fn a_tls_connection_to_a_private_authority_carries_messages_both_ways() {
     assert!(local.ip().is_loopback());
     let message = b"OPTIONS sip:pbx.test SIP/2.0\r\nContent-Length: 0\r\n\r\n";
     assert_eq!(echoed(&mut network, message), message);
+}
+
+#[test]
+fn the_key_exchange_is_post_quantum_exactly_when_aws_lc_rs_is_built_in() {
+    let pki = Pki::new("Sipral test authority");
+    let (chain, key) = pki.leaf(&[NAME], false);
+    let config = server_config(Serving {
+        chain,
+        key,
+        clients: None,
+        tls12_only: false,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = listener.local_addr().unwrap();
+    let (agreed, group) = mpsc::channel();
+    thread::spawn(move || {
+        let Ok((mut tcp, _)) = listener.accept() else {
+            return;
+        };
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut connection = ServerConnection::new(config).unwrap();
+        while connection.is_handshaking() {
+            if connection.complete_io(&mut tcp).is_err() {
+                return;
+            }
+        }
+        let _ = agreed.send(
+            connection
+                .negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name),
+        );
+        let mut rest = [0_u8; 64];
+        while matches!(tcp.read(&mut rest), Ok(read) if read > 0) {}
+    });
+    let mut network = network(Trust::Only(vec![pki.der.clone()]), None);
+    dial(&mut network, TransportProtocol::Tls, server, named(NAME)).unwrap();
+    let group = group
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    // ring has no post-quantum group; which of its own it puts first is rustls's choice
+    assert_eq!(
+        group == rustls::NamedGroup::X25519MLKEM768,
+        cfg!(feature = "aws-lc-rs"),
+        "{group:?}"
+    );
 }
 
 #[test]

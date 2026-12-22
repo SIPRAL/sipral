@@ -461,7 +461,7 @@ mod tests {
 
         let server_cert = cert_der.clone();
         let server = thread::spawn(move || -> Vec<u8> {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = tls_transport::provider();
             let config = ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .unwrap()
@@ -519,7 +519,7 @@ mod tests {
         let remote = listener.local_addr().unwrap();
         let server_cert = CertificateDer::from(der.clone());
         let server = thread::spawn(move || -> io::Result<Vec<u8>> {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = tls_transport::provider();
             let config = ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .unwrap()

@@ -11,7 +11,13 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ## [Unreleased]
 
+### Added
+
+- **Post-quantum key exchange in the networking component.** `sipral-net`'s new `aws-lc-rs` feature (`network-aws-lc-rs` in `sipral-ffi`) sets its TLS up with AWS-LC, which offers the hybrid X25519MLKEM768 first, so that a connection recorded today, with the SRTP keys an SDES offer carries, stays unreadable to a quantum computer later; `ring` stays the default, the provider that builds without CMake (`docs/26-network.md`, "Post-quantum key exchange"). rustls 0.23.49.
+
 ### Changed
+
+- **The comparison with PJSIP, baresip and Linphone, measured again with 1.4.** Two full runs on 22 December 2026 against the same Asterisk, baresip at 4.13.0 (`docs/23-compared-with-pjsip.md`, "Results, 22 December 2026").
 
 - **Dependencies and build tools at their newest compatible releases.** The Rust lockfile's semver-compatible updates (tokio 1.54.2 and the rest, for the tests and the lab); koffi 3.5.1 in the Node.js package; Babel 8.1 and TypeScript 7.1 for the React Native package's build and tests, with `glob` and `minimatch` held to releases past their advisories in its test tools; Gradle 9.9.4 and the Android Gradle Plugin 9.5.3 for the Android builds, Core-Telecom 1.1.0 in the telecom helper, and the newest AndroidX and Firebase releases in the sample and Sipral Phone; xUnit and the .NET test SDK; and the JVM package's Maven plugins.
 

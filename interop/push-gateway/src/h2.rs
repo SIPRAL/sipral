@@ -288,6 +288,11 @@ impl Tls {
         if roots.is_empty() {
             return Err("the platform trust store is empty (install ca-certificates)".to_owned());
         }
+        #[expect(
+            deprecated,
+            reason = "ring's provider, which builds without CMake; the gateway's TLS reaches \
+                      APNs and FCM from the lab only"
+        )]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

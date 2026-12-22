@@ -15,15 +15,23 @@ keywords.workspace = true
 categories.workspace = true
 publish = true
 
+# The cryptography under TLS, one of two providers. `ring`, the default,
+# builds anywhere a C compiler does. `aws-lc-rs` adds the hybrid
+# post-quantum key exchange (X25519MLKEM768, offered first), so that a
+# connection recorded today cannot be read later by a quantum computer, and
+# needs CMake to build, NASM too on Windows x86, and bindgen on targets
+# aws-lc-sys has no bindings for. With both on, `aws-lc-rs` is the one used.
+[features]
+default = ["ring"]
+ring = ["rustls/ring"]
+aws-lc-rs = ["rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
+
 [dependencies]
 sipral-core.workspace = true
-# TLS, protocol and state machine. `default-features = false` plus `ring`
-# drops the default `aws-lc-rs` provider, which needs `cmake` to build, for
-# the same reason the `example-tls` feature of `sipral` gives; `tls12`
-# because a PBX on a LAN still often speaks nothing newer (Asterisk's
-# `method=tlsv1_2` in the lab).
-rustls = { version = "0.23.46", default-features = false, features = [
-    "ring",
+# TLS, protocol and state machine, its cryptography from the provider the
+# features below choose; `tls12` because a PBX on a LAN still often speaks
+# nothing newer (Asterisk's `method=tlsv1_2` in the lab).
+rustls = { version = "0.23.49", default-features = false, features = [
     "std",
     "tls12",
 ] }

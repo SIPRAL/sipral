@@ -1814,9 +1814,9 @@ the figure, the published value, what it now measures and the budget, and
 lists every place that publishes it:
 
 ```
-  FAIL  the authenticated INVITE, every default codec, ICE: published as 1236 B, now 1288 B, over the budget of 1236 B
-        published in docs/23-compared-with-pjsip.md, The INVITE with ICE: with credentials 1236 bytes, sent over UDP whole
-        published in the website (sipral.org), its INVITE bar chart and comparison table: 1236 B
+  FAIL  the authenticated INVITE, every default codec, ICE: published as 1235 B, now 1288 B, over the budget of 1236 B
+        published in docs/23-compared-with-pjsip.md, Results, 22 December 2026, The INVITE: 1087 / 1235 B, 1 candidate
+        published in the website (sipral.org), its INVITE bar chart and comparison table: 1235 B
 ```
 
 Each figure is measured the way that does not move with the machine, so
@@ -1825,8 +1825,8 @@ that the area holds on a loaded one:
 | Figure | Published | Measured as | Budget |
 |---|---|---|---|
 | The shared library | 5.20 MB, "a 5 MB shared library" | `libsipral_ffi.dylib` as the `abi` area's release build leaves it, in bytes | 5 % over |
-| The INVITE, first and authenticated, every default codec, without ICE and with it | 923 and 1222 B, 1088 and 1236 B | `crates/sipral/src/numbers_tests.rs`: the lab's call rebuilt -- its user, target, addresses and Asterisk's challenge, the same lengths -- and the bytes the stack writes, counted with the `o=` line's random session id at its longest | exactly the published size; RFC 3261 §18.1.1's 1300 B is a ceiling no budget may pass, and the test asserts it too |
-| The same, G.711 alone, ICE | 954 and 1253 B | the same | one byte over: the published run's session id drew 19 digits, the gate counts 20 |
+| The INVITE, first and authenticated, every default codec, without ICE and with it | 922 and 1221 B, 1087 and 1235 B | `crates/sipral/src/numbers_tests.rs`: the lab's call rebuilt -- its user, target, addresses and Asterisk's challenge, the same lengths -- and the bytes the stack writes, counted with the `o=` line's random session id at its longest | one byte over: the published run's session id drew 19 digits, the gate counts 20; RFC 3261 §18.1.1's 1300 B is a ceiling no budget may pass, and the test asserts it too |
+| The same, G.711 alone, ICE | 953 and 1252 B | the same | two bytes over: that run's session id drew 18 digits |
 | A live call's memory at one end: signalling, media, and the two together | 16.3–18.6 KB, 48.4–48.5 KB; about 72 KB of resident memory | `crates/sipral-ffi/tests/signalling_load.rs`, its own counting allocator, a hundred calls settled | 10 % over the signalling's top, 5 % over the media's; the two together no more than the 72 KB |
 | An idle stack | 4.6 MB resident (5.4 MB on the website) | the same allocator: a stack's user agent with its transport and account, and its media engine, with no call | a tenth of the published figure, which is what the library's own few kilobytes may grow to before that figure stops being what a reader gets |
 | A frame of the in-band digit detector: silence, speech, loud noise | 0.17, 1.35, 2.71 µs | `published_cost_of_a_frame` in `crates/sipral-media/src/inband/tests.rs`, release build: 41 rounds of the yardstick, the detector and the yardstick again over the same ten seconds, the median ratio, times the yardstick's own time on the Apple M2 the figures were published from (`[yardstick]` in the list) | twice the published figure |

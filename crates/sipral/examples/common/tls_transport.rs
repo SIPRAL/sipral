@@ -23,6 +23,17 @@ use rustls::{
 
 use sipral::CertificatePin;
 
+/// The cryptography the examples' TLS is made with: ring, which builds without CMake. rustls
+/// marks it deprecated for its lack of post-quantum key exchange; `sipral-net` with its
+/// `aws-lc-rs` feature is the component that has it.
+#[expect(
+    deprecated,
+    reason = "ring's provider, the one that builds without CMake"
+)]
+pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// How the server's certificate is trusted.
 pub(crate) enum Trust {
     /// By a chain to one of these roots, and by name, as `rustls` checks it.
@@ -121,7 +132,7 @@ impl TlsTransport {
     }
 
     pub(crate) fn connect(remote: SocketAddr, server_name: &str, trust: Trust) -> io::Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = provider();
         let versions = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?;

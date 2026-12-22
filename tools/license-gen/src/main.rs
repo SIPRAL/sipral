@@ -140,13 +140,15 @@ fn run(check_only: bool) -> Result<bool, String> {
 /// `sipral-ffi`'s `network` feature carries beyond what [`run`] lists, in a
 /// file of its own beside `crates/sipral-net`, as `--aec`'s is beside its
 /// crate. The packages the bindings ship are built without the feature, and
-/// their SBOMs list what [`OUTPUT_FILE`] lists and nothing more.
+/// their SBOMs list what [`OUTPUT_FILE`] lists and nothing more. Both of the
+/// component's cryptography providers are in it, ring and, behind
+/// `network-aws-lc-rs`, aws-lc-rs, so that the file covers either build.
 fn run_net(check_only: bool) -> Result<bool, String> {
     let root = workspace_root()?;
     let members = workspace_member_names(&root)?;
     let shipped = shipped_dependencies(&root, &members, None)?;
     let deps: BTreeSet<(String, String)> =
-        shipped_dependencies(&root, &members, Some("sipral-ffi/network"))?
+        shipped_dependencies(&root, &members, Some("sipral-ffi/network-aws-lc-rs"))?
             .difference(&shipped)
             .cloned()
             .collect();

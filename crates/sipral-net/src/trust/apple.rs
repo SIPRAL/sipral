@@ -205,8 +205,6 @@ impl ServerCertVerifier for PlatformServer {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
         Issuer, KeyPair, KeyUsagePurpose, NameConstraints, SanType,
@@ -253,7 +251,7 @@ mod tests {
         leaf: &CertificateDer<'_>,
         name: &str,
     ) -> Result<(), Error> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::trust::provider();
         let server = PlatformServer::of(trust, rules, &provider)
             .expect("the platform's authorities are in this trust")
             .unwrap();
@@ -386,7 +384,7 @@ mod tests {
                 .clone()
         };
         let trust = Trust::PlatformAnd(vec![root.der().clone()]);
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::trust::provider();
         let checked = |rules: DomainRules, leaf: &CertificateDer<'_>, name: &str| {
             PlatformServer::of(&trust, Some(rules), &provider)
                 .expect("the platform's authorities are in this trust")
@@ -421,7 +419,7 @@ mod tests {
 
     #[test]
     fn a_trust_of_its_own_authorities_or_a_pin_is_not_the_platforms() {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::trust::provider();
         assert!(PlatformServer::of(&Trust::Only(Vec::new()), None, &provider).is_none());
         assert!(
             PlatformServer::of(
