@@ -29,7 +29,7 @@ pub mod vp8;
 pub use assembler::{AssemblerConfig, AssemblerEvent, FrameAssembler};
 pub use h264::{H264Depacketizer, H264FrameInfo, H264Packetizer};
 pub use session::{
-    H264Input, VIDEO_CLOCK_RATE, VideoDiscard, VideoEvent, VideoFormat, VideoReceived,
+    H264Input, VIDEO_CLOCK_RATE, VideoDiscard, VideoEvent, VideoFormat, VideoReceived, VideoRtcp,
     VideoRtcpDiscard, VideoRtcpReceived, VideoSendError, VideoSession, VideoStreamConfig,
     VideoTransmit,
 };

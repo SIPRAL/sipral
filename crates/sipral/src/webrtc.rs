@@ -197,22 +197,17 @@ pub(crate) fn answer(
     }
 }
 
-/// The first audio stream of a description that is not refused.
-fn live_audio(description: &SessionDescription) -> Option<&MediaDescription> {
-    description
-        .media
-        .iter()
-        .find(|stream| stream.media == "audio" && !stream.is_rejected())
-}
-
 /// The tag and extension number this end's audio is to carry (RFC 8843
 /// §15), when both descriptions map the MID header extension to the same
-/// number on their first live audio stream and ours names the stream's tag.
+/// number on the call's audio stream and ours names the stream's tag.
 pub(crate) fn mid_to_send(
     ours: &SessionDescription,
     theirs: &SessionDescription,
 ) -> Option<(u8, String)> {
-    let (mine, far) = (live_audio(ours)?, live_audio(theirs)?);
+    let index = crate::engine::audio_index(ours, theirs);
+    let live = |stream: &&MediaDescription| stream.media == "audio" && !stream.is_rejected();
+    let mine = ours.media.get(index).filter(live)?;
+    let far = theirs.media.get(index).filter(live)?;
     let id = mine.extmap_id(MID_EXTENSION)?;
     if far.extmap_id(MID_EXTENSION)? != id {
         return None;

@@ -228,8 +228,14 @@ impl FeedbackState {
     /// What the packet [`FeedbackState::due`] said is due is to be.
     ///
     /// `regular_interval` is RFC 3550's calculated interval at this moment,
-    /// what the Regular packet after this one is scheduled by.
-    pub(crate) fn next_packet(&mut self, regular_interval: Duration, unit_interval: f64) -> Send {
+    /// what the Regular packet after this one is scheduled by, from `now` when
+    /// its deadline was reached late.
+    pub(crate) fn next_packet(
+        &mut self,
+        now: Duration,
+        regular_interval: Duration,
+        unit_interval: f64,
+    ) -> Send {
         match self.due.take().unwrap_or(Slot::Regular) {
             Slot::Early => {
                 self.timer.early_sent();
@@ -251,7 +257,7 @@ impl FeedbackState {
                 let feedback_pending = !self.pending.is_empty();
                 match self
                     .timer
-                    .regular(feedback_pending, regular_interval, unit_interval)
+                    .regular_at(now, feedback_pending, regular_interval, unit_interval)
                 {
                     RegularPacket::Full => Send::Compound {
                         full: true,

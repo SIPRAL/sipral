@@ -16,6 +16,8 @@ use crate::srtp::{Master, Policy, Security, Suite};
 use crate::video::EncodedFrame;
 use crate::wire::{PacketBuilder, RtpHeader, RtpPacket};
 
+mod follow;
+
 fn alice() -> SocketAddr {
     "192.0.2.10:40002".parse().unwrap()
 }
@@ -341,22 +343,26 @@ fn a_packet_from_another_address_source_or_format_is_dropped() {
         bob_end.receive(&packet(7, 97, 1, false, &[0x10, 0]), alice(), start),
         VideoReceived::Dropped(VideoDiscard::PayloadType(97))
     );
-    bob_end.receive(&packet(7, 96, 1, false, &[0x10, 0]), alice(), start);
+    // Alice sends from another port than the one described
+    let mapped: SocketAddr = "192.0.2.10:61000".parse().unwrap();
+    bob_end.receive(&packet(7, 96, 1, false, &[0x10, 0]), mapped, start);
+    assert_eq!(bob_end.destination(), alice(), "one packet moves nothing");
+    bob_end.receive(&packet(7, 96, 2, false, &[0x00, 0]), mapped, start);
     assert_eq!(
         bob_end.destination(),
-        alice(),
+        mapped,
         "symmetric: back where it came from"
     );
     assert_eq!(
-        bob_end.receive(&packet(7, 96, 2, false, &[0x00, 0]), stranger, start),
+        bob_end.receive(&packet(7, 96, 3, false, &[0x00, 0]), stranger, start),
         VideoReceived::Dropped(VideoDiscard::ForeignAddress)
     );
     assert_eq!(
-        bob_end.receive(&packet(8, 96, 2, false, &[0x00, 0]), alice(), start),
+        bob_end.receive(&packet(8, 96, 3, false, &[0x00, 0]), mapped, start),
         VideoReceived::Dropped(VideoDiscard::SecondSource(8))
     );
     assert!(matches!(
-        bob_end.receive(&[0x80], alice(), start),
+        bob_end.receive(&[0x80], mapped, start),
         VideoReceived::Dropped(VideoDiscard::Malformed(_))
     ));
 }
@@ -448,6 +454,13 @@ fn picture_requests(datagram: &[u8]) -> (usize, Vec<FirEntry>) {
     (plis, firs)
 }
 
+/// How many keyframes `end` was asked for, of the events it has waiting.
+fn asked(end: &mut VideoSession) -> usize {
+    core::iter::from_fn(|| end.poll_event())
+        .filter(|event| *event == VideoEvent::KeyframeRequested)
+        .count()
+}
+
 /// A VP8 frame that is not a keyframe: the P bit set.
 fn vp8_interframe(len: usize) -> Vec<u8> {
     let mut frame = vp8_keyframe(len);
@@ -488,7 +501,7 @@ fn reports_cross_and_give_the_round_trip_time() {
     // fifty milliseconds each way
     let arrived = sent + Duration::from_millis(50);
     assert_eq!(
-        bob_end.receive_rtcp(&report, alice(), ntp(start, arrived)),
+        bob_end.receive_rtcp(&report, alice(), arrived, ntp(start, arrived)),
         VideoRtcpReceived::Read
     );
     let (answer, answered) = next_rtcp(&mut bob_end, start, arrived);
@@ -501,7 +514,7 @@ fn reports_cross_and_give_the_round_trip_time() {
     assert_eq!(block.ssrc, 0x1111_1111);
     assert_eq!(block.fraction_lost, 0);
     let back = answered + Duration::from_millis(50);
-    alice_end.receive_rtcp(&answer, bob(), ntp(start, back));
+    alice_end.receive_rtcp(&answer, bob(), back, ntp(start, back));
     let round_trip = alice_end.round_trip_time().expect("a round trip");
     assert!(
         round_trip.abs_diff(Duration::from_millis(100)) < Duration::from_millis(1),
@@ -530,12 +543,8 @@ fn a_frame_that_cannot_be_decoded_sends_a_pli_at_once() {
         "an Early packet, not the Regular one: {sent:?}"
     );
     assert_eq!(picture_requests(&request), (1, Vec::new()));
-    alice_end.receive_rtcp(&request, bob(), ntp(start, sent));
-    let mut asked = 0;
-    while let Some(event) = alice_end.poll_event() {
-        asked += usize::from(event == VideoEvent::KeyframeRequested);
-    }
-    assert_eq!(asked, 1);
+    alice_end.receive_rtcp(&request, bob(), sent, ntp(start, sent));
+    assert_eq!(asked(&mut alice_end), 1);
 }
 
 #[test]
@@ -550,11 +559,14 @@ fn a_repeated_fir_keeps_its_number_and_is_answered_once() {
         &config(0x1111_1111, 96, 1000, 5000, bob(), VideoFormat::Vp8).with_feedback(fir),
         start,
     );
-    let mut bob_end = session(
+    // the shortest first interval, so that the Regular packet after the Early
+    // one is due within the second
+    let mut bob_end = VideoSession::new(
         &config(0x2222_2222, 96, 7000, 9000, alice(), VideoFormat::Vp8)
             .with_feedback(fir)
             .with_fir_sequence(41),
         start,
+        0.0,
     );
     carry(&mut alice_end, &mut bob_end, &vp8_interframe(2000), start);
     let (first, sent) = next_rtcp(&mut bob_end, start, start);
@@ -579,13 +591,14 @@ fn a_repeated_fir_keeps_its_number_and_is_answered_once() {
         [(0x1111_1111, 41)],
         "a repetition carries the same number"
     );
-    alice_end_fir.receive_rtcp(&first, bob(), ntp(start, sent));
-    alice_end_fir.receive_rtcp(&second, bob(), ntp(start, resent));
-    let mut asked = 0;
-    while let Some(event) = alice_end_fir.poll_event() {
-        asked += usize::from(event == VideoEvent::KeyframeRequested);
-    }
-    assert_eq!(asked, 1, "the repetition asks for nothing new");
+    alice_end_fir.receive_rtcp(&first, bob(), sent, ntp(start, sent));
+    assert_eq!(asked(&mut alice_end_fir), 1);
+    alice_end_fir.receive_rtcp(&second, bob(), resent, ntp(start, resent));
+    assert_eq!(
+        asked(&mut alice_end_fir),
+        0,
+        "the repetition asks for nothing new"
+    );
 }
 
 #[test]
@@ -610,13 +623,13 @@ fn rtcp_from_another_host_is_not_read() {
     let (report, sent) = next_rtcp(&mut alice_end, start, start);
     let stranger: SocketAddr = "198.51.100.9:40005".parse().unwrap();
     assert_eq!(
-        bob_end.receive_rtcp(&report, stranger, ntp(start, sent)),
+        bob_end.receive_rtcp(&report, stranger, sent, ntp(start, sent)),
         VideoRtcpReceived::Dropped(VideoRtcpDiscard::ForeignAddress)
     );
     // the same host on another port is the RTCP of a stream that does not mux
     let other_port: SocketAddr = "192.0.2.10:40003".parse().unwrap();
     assert_eq!(
-        bob_end.receive_rtcp(&report, other_port, ntp(start, sent)),
+        bob_end.receive_rtcp(&report, other_port, sent, ntp(start, sent)),
         VideoRtcpReceived::Read
     );
 }
@@ -665,7 +678,7 @@ fn a_secured_keyframe_crosses_encrypted_within_the_packet_limit() {
     // and the reports cross under SRTCP
     let (report, sent) = next_rtcp(&mut alice_end, start, start);
     assert_eq!(
-        bob_end.receive_rtcp(&report, alice(), ntp(start, sent)),
+        bob_end.receive_rtcp(&report, alice(), sent, ntp(start, sent)),
         VideoRtcpReceived::Read
     );
 }

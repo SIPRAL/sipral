@@ -3,7 +3,7 @@
 
 //! One video stream driven the way a call's loop drives one: RTP and RTCP
 //! datagrams arriving from the far end, frames the application's encoder
-//! hands in, and time passing, in any order.
+//! hands in, a re-negotiation changing it, and time passing, in any order.
 //!
 //! The input's first octet sets the stream up -- VP8 or H.264, the H.264
 //! encoder's framing, and which of NACK, PLI and FIR were agreed -- and the
@@ -13,8 +13,9 @@
 //! a loop would.
 //!
 //! Besides not panicking: every packet it sends is RTP within the packet
-//! limit, every report it sends is RTCP its own reader takes, every frame it
-//! hands out has something in it, and it always says when to call again.
+//! limit, every report it sends is RTCP its own reader takes, within the same
+//! limit and never more than two at one instant, every frame it hands out has
+//! something in it, and it always says when to call again.
 
 #![no_main]
 
@@ -25,7 +26,9 @@ use libfuzzer_sys::fuzz_target;
 use sipral_core::sdp::video::PacketizationMode;
 use sipral_rtp::RtpPacket;
 use sipral_rtp::avpf::{PictureFeedbackSupport, ReceivedRtcp, ReducedSize};
-use sipral_rtp::video::{H264Input, VideoEvent, VideoFormat, VideoSession, VideoStreamConfig};
+use sipral_rtp::video::{
+    H264Input, VideoEvent, VideoFormat, VideoRtcp, VideoSession, VideoStreamConfig,
+};
 
 /// Where the far end sends from.
 const PEER: &str = "192.0.2.20:40004";
@@ -72,6 +75,33 @@ fn ntp(start: Instant, now: Instant) -> u64 {
         + (u64::from(since.subsec_nanos()) << 32) / 1_000_000_000
 }
 
+/// What a re-negotiation changes under a stream, by the record's first octet;
+/// a record without one only lets time pass.
+fn renegotiate(stream: &mut VideoSession, bytes: &[u8], now: Instant) {
+    let Some(&change) = bytes.first() else {
+        return;
+    };
+    let h264 = VideoFormat::H264(PacketizationMode::NonInterleaved);
+    let both = vec![(96, VideoFormat::Vp8), (97, h264)];
+    match change & 0x07 {
+        0 => stream.relocate(SocketAddr::from(([203, 0, 113, 7], 6000))),
+        1 => stream.relocate(SocketAddr::from(([192, 0, 2, 20], 40004))),
+        2 => stream.reformat(h264, 97, both, now),
+        3 => stream.reformat(VideoFormat::Vp8, 96, both, now),
+        4 => stream.set_receiving(change & 0x08 != 0),
+        5 => {
+            let feedback = PictureFeedbackSupport {
+                nack: change & 0x08 != 0,
+                pli: change & 0x10 != 0,
+                fir: change & 0x20 != 0,
+            };
+            stream.set_rtcp(VideoRtcp::Muxed, feedback, now, 0.5);
+        }
+        6 => stream.drop_queued(),
+        _ => stream.keyframe_requested(now),
+    }
+}
+
 /// Everything the stream has to send and say at `now`, checked.
 fn take(stream: &mut VideoSession, start: Instant, now: Instant) {
     stream.handle_timeout(now);
@@ -82,11 +112,15 @@ fn take(stream: &mut VideoSession, start: Instant, now: Instant) {
             "an RTP packet"
         );
     }
+    let mut reports = 0;
     while let Some(transmit) = stream.poll_rtcp(now, ntp(start, now), 0.5) {
+        assert!(transmit.datagram.len() <= VideoStreamConfig::DEFAULT_MAX_PACKET);
         assert!(
             ReceivedRtcp::parse(&transmit.datagram, &ReducedSize::new(false)).is_ok(),
             "an RTCP packet its own reader takes"
         );
+        reports += 1;
+        assert!(reports <= 2, "RTCP that never stops at one instant");
     }
     while let Some(event) = stream.poll_event() {
         if let VideoEvent::Frame { frame, .. } = event {
@@ -119,12 +153,12 @@ fuzz_target!(|data: &[u8]| {
                 stream.receive(bytes, peer, now);
             }
             1 => {
-                stream.receive_rtcp(bytes, peer, ntp(start, now));
+                stream.receive_rtcp(bytes, peer, now, ntp(start, now));
             }
             2 => {
                 let _ = stream.send_frame(bytes, now);
             }
-            _ => {}
+            _ => renegotiate(&mut stream, bytes, now),
         }
         take(&mut stream, start, now);
     }

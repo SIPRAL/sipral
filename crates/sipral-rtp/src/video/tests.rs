@@ -695,12 +695,132 @@ fn a_full_buffer_gives_the_oldest_hole_up() {
     }
     assert!(assembler.missing().is_empty());
     let events = assembler_events(&mut assembler);
-    assert!(events.contains(&AssemblerEvent::KeyframeRequest));
+    assert!(
+        !events.contains(&AssemblerEvent::KeyframeRequest),
+        "the frames behind the hole are keyframes already"
+    );
     let delivered = events
         .iter()
         .filter(|event| matches!(event, AssemblerEvent::Frame(_)))
         .count();
     assert_eq!(delivered, 6, "every frame here is a key frame");
+}
+
+/// A frame in one packet, numbered and timed by `sequence`.
+fn one_packet(sequence: u16, payload: &[u8]) -> VideoPacket<'_> {
+    VideoPacket {
+        sequence,
+        timestamp: u32::from(sequence) * 3000,
+        marker: true,
+        payload,
+    }
+}
+
+#[test]
+fn a_keyframe_waiting_behind_a_hole_repairs_it_without_another_being_asked_for() {
+    let (key, inter) = ([0x10, 0x10, 1], [0x10, 0x11, 1]);
+    let at = start();
+    let mut assembler = FrameAssembler::new(Vp8Depacketizer::new(), AssemblerConfig::default());
+    // 3 is lost; the keyframe 4 and the frame after it wait for it
+    for (sequence, payload) in [(1, &key), (2, &inter), (4, &key), (5, &inter)] {
+        assembler.insert(one_packet(sequence, payload), at);
+    }
+    let given_up = at + AssemblerConfig::default().give_up_after;
+    assembler.handle_timeout(given_up);
+    assembler.insert(one_packet(6, &inter), given_up);
+    let events: Vec<_> = core::iter::from_fn(|| assembler.poll_arrived()).collect();
+    let frames: Vec<(u16, Instant)> = events
+        .iter()
+        .filter_map(|(event, arrived)| match event {
+            AssemblerEvent::Frame(frame) => Some((frame.first_sequence, *arrived)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        frames,
+        [(1, at), (2, at), (4, at), (5, at), (6, given_up)],
+        "each with when it arrived, not when it was let go"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|(event, _)| *event == AssemblerEvent::KeyframeRequest)
+    );
+}
+
+#[test]
+fn a_source_jumping_from_keyframe_to_keyframe_is_never_asked_for_one() {
+    let at = start();
+    let mut assembler = FrameAssembler::new(Vp8Depacketizer::new(), AssemblerConfig::default());
+    keyframes_at(&mut assembler, &[0, 600, 1200, 1800], at);
+    let events = assembler_events(&mut assembler);
+    assert!(!events.contains(&AssemblerEvent::KeyframeRequest));
+    assert_eq!(events.len(), 4, "{events:?}");
+}
+
+#[test]
+fn a_packet_of_padding_alone_takes_a_number_and_touches_no_frame() {
+    let (key, inter) = ([0x10, 0x10, 1], [0x10, 0x11, 1]);
+    let mut depacketizer = Vp8Depacketizer::new();
+    depacketizer.push(one_packet(1, &key));
+    // between two frames, and with the marker its sender may or may not set
+    depacketizer.push(VideoPacket {
+        marker: false,
+        ..one_packet(2, &[])
+    });
+    depacketizer.push(one_packet(3, &[]));
+    depacketizer.push(one_packet(4, &inter));
+    // and in the middle of one, which the padding's own marker ends
+    let (first, second) = ([0x10, 0x11, 2], [0x00, 3]);
+    for (sequence, marker, payload) in [
+        (5, false, &first[..]),
+        (6, false, &[]),
+        (7, false, &second[..]),
+        (8, true, &[]),
+    ] {
+        depacketizer.push(VideoPacket {
+            sequence,
+            timestamp: 90_000,
+            marker,
+            payload,
+        });
+    }
+    let frames: Vec<Vec<u8>> = drain(&mut depacketizer)
+        .into_iter()
+        .map(|event| match event {
+            DepacketizerEvent::Frame(frame) => {
+                assert!(!frame.after_loss);
+                frame.data
+            }
+            DepacketizerEvent::Incomplete { .. } => panic!("{event:?}"),
+        })
+        .collect();
+    assert_eq!(frames, [vec![0x10, 1], vec![0x11, 1], vec![0x11, 2, 3]]);
+}
+
+#[test]
+fn a_gap_before_padding_is_still_a_gap_to_the_packet_after_it() {
+    let mut depacketizer = H264Depacketizer::new();
+    let slice = [0x65, 0x88, 1];
+    depacketizer.push(one_packet(1, &slice));
+    // 2 is lost, 3 is padding, and 4 is the middle of a picture: a slice whose
+    // first_mb_in_slice is not zero
+    depacketizer.push(one_packet(3, &[]));
+    depacketizer.push(one_packet(4, &[0x65, 0x08, 2]));
+    let events = drain(&mut depacketizer);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                DepacketizerEvent::Frame(_),
+                DepacketizerEvent::Incomplete {
+                    reason: Incomplete::NoStart,
+                    ..
+                }
+            ]
+        ),
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -981,10 +1101,22 @@ fn check_subsequence(sent_frames: &[(u32, Vec<u8>)], received: &[EncodedFrame]) 
     }
 }
 
+/// The first frame handed out after a loss is a keyframe: the picture goes on
+/// from one or not at all.
+fn check_after_loss(received: &[EncodedFrame]) {
+    for frame in received {
+        assert!(
+            !frame.after_loss || frame.keyframe,
+            "the frame at {} refers to one that was lost",
+            frame.timestamp
+        );
+    }
+}
+
 #[test]
 fn vp8_round_trips_through_reordering_and_loss() {
     let mut draw = Draw(0x5eed_0001);
-    let (mut frames_lost, mut nacked) = (0, 0);
+    let (mut frames_lost, mut nacked, mut requests) = (0, 0, 0);
     for round in 0..40 {
         let mut packetizer = Vp8Packetizer::new(Some(PictureId::Long(0x7ff0)));
         let budget = 30 + draw.below(1200);
@@ -1018,10 +1150,9 @@ fn vp8_round_trips_through_reordering_and_loss() {
         );
         check_subsequence(&sent_frames, &received.frames);
         if lossy {
-            if received.frames.len() < sent_frames.len() {
-                assert!(received.keyframe_requests > 0, "round {round}");
-                frames_lost += sent_frames.len() - received.frames.len();
-            }
+            check_after_loss(&received.frames);
+            frames_lost += sent_frames.len() - received.frames.len();
+            requests += received.keyframe_requests;
         } else {
             assert_eq!(received.frames.len(), sent_frames.len(), "round {round}");
             assert_eq!(received.keyframe_requests, 0, "round {round}");
@@ -1033,8 +1164,11 @@ fn vp8_round_trips_through_reordering_and_loss() {
         }
         nacked += received.nacked.len();
     }
-    // the draw did reach both: losses, and holes reported
-    assert!(frames_lost > 0 && nacked > 0, "{frames_lost} {nacked}");
+    // the draw did reach all three: losses, holes reported, keyframes asked for
+    assert!(
+        frames_lost > 0 && nacked > 0 && requests > 0,
+        "{frames_lost} {nacked} {requests}"
+    );
 }
 
 #[test]
@@ -1079,10 +1213,8 @@ fn h264_round_trips_through_reordering_and_loss_in_both_modes() {
         );
         check_subsequence(&sent_frames, &received.frames);
         if lossy {
-            if received.frames.len() < sent_frames.len() {
-                assert!(received.keyframe_requests > 0, "round {round}");
-                frames_lost += sent_frames.len() - received.frames.len();
-            }
+            check_after_loss(&received.frames);
+            frames_lost += sent_frames.len() - received.frames.len();
             after_loss += received.frames.iter().filter(|f| f.after_loss).count();
         } else {
             assert_eq!(received.frames.len(), sent_frames.len(), "round {round}");

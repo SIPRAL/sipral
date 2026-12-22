@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
+// Copyright (c) 2026 Sipral
+
+//! The sending half: frames cut into packets, and the packets let out at the
+//! pacing rate.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use super::{
+    H264Input, Protection, VideoEvent, VideoFormat, VideoSendError, VideoSession,
+    VideoStreamConfig, VideoTransmit,
+};
+use crate::video::h264::nal_units;
+use crate::video::{H264Packetizer, PictureId, VideoPayload, Vp8FrameOptions, Vp8Packetizer};
+use crate::wire::{FIXED_HEADER_LEN, PacketBuilder, RtpHeader, RtpPacket};
+
+/// The H.264 NAL unit types the sender looks for.
+const NAL_TYPE: u8 = 0b0001_1111;
+const IDR: u8 = 5;
+const SPS: u8 = 7;
+const PPS: u8 = 8;
+const ACCESS_UNIT_DELIMITER: u8 = 9;
+
+/// The P bit of a VP8 payload header: set on every frame but a keyframe (RFC
+/// 7741 §4.3).
+const VP8_INTER_FRAME: u8 = 1;
+
+/// How long the pacer may be left asleep and still keep its rate: a tick of
+/// a coarse clock, Windows' being 15.6 ms.
+const PACER_SLACK: f64 = 0.02;
+
+/// The sending half's format.
+#[derive(Debug)]
+enum Sender {
+    Vp8(Vp8Packetizer),
+    H264(H264Packetizer),
+}
+
+impl Sender {
+    fn new(format: VideoFormat, vp8_picture_id: Option<PictureId>) -> Self {
+        match format {
+            VideoFormat::Vp8 => Self::Vp8(Vp8Packetizer::new(vp8_picture_id)),
+            VideoFormat::H264(mode) => Self::H264(H264Packetizer::new(mode)),
+        }
+    }
+}
+
+/// One packet waiting for the pacer.
+#[derive(Debug)]
+struct Queued {
+    packet: Vec<u8>,
+    /// Whether it is the first of its frame.
+    opens: bool,
+    /// Whether it is the last of a keyframe.
+    ends_keyframe: bool,
+}
+
+/// What a stream sends, and what waits to be sent.
+#[derive(Debug)]
+pub(super) struct Outbound {
+    pub(super) payload_type: u8,
+    pub(super) max_packet: usize,
+    format: VideoFormat,
+    vp8_picture_id: Option<PictureId>,
+    sender: Sender,
+    h264_input: H264Input,
+    /// The last sequence and picture parameter sets sent.
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+    next_sequence: u16,
+    max_queue_delay: Duration,
+    pacer: Pacer,
+    queue: VecDeque<Queued>,
+    queued: usize,
+    /// When the last packet of the last keyframe left.
+    pub(super) keyframe_left: Option<Instant>,
+}
+
+impl Outbound {
+    pub(super) fn new(config: &VideoStreamConfig, now: Instant) -> Self {
+        Self {
+            payload_type: config.payload_type,
+            max_packet: config.max_packet,
+            format: config.format,
+            vp8_picture_id: config.vp8_picture_id,
+            sender: Sender::new(config.format, config.vp8_picture_id),
+            h264_input: config.h264_input,
+            sps: None,
+            pps: None,
+            next_sequence: config.sequence,
+            max_queue_delay: config.max_queue_delay,
+            pacer: Pacer::new(config.pacing_rate, config.max_packet, now),
+            queue: VecDeque::new(),
+            queued: 0,
+            keyframe_left: None,
+        }
+    }
+
+    /// When the next packet waiting may go.
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.queue
+            .front()
+            .map(|waiting| self.pacer.ready_at(waiting.packet.len()))
+    }
+
+    /// The most the queue holds at the present rate.
+    fn limit(&self) -> usize {
+        // the queue is a few seconds of a rate under a gigabit: no float is near losing
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let limit = (self.pacer.rate * self.max_queue_delay.as_secs_f64()) as usize;
+        limit.max(self.max_packet)
+    }
+
+    /// One frame as payloads of at most `budget` octets, and whether it is a
+    /// keyframe.
+    fn packetize(
+        &mut self,
+        frame: &[u8],
+        budget: usize,
+    ) -> Result<(Vec<VideoPayload>, bool), VideoSendError> {
+        match &mut self.sender {
+            Sender::Vp8(packetizer) => {
+                let keyframe = frame
+                    .first()
+                    .is_some_and(|header| header & VP8_INTER_FRAME == 0);
+                let payloads = packetizer.packetize(frame, Vp8FrameOptions::default(), budget)?;
+                Ok((payloads, keyframe))
+            }
+            Sender::H264(packetizer) => {
+                let units = access_unit(frame, self.h264_input)?;
+                let keyframe = units.iter().any(|unit| nal_kind(unit) == Some(IDR));
+                let units = with_parameter_sets(units, &mut self.sps, &mut self.pps);
+                Ok((packetizer.packetize(&units, budget)?, keyframe))
+            }
+        }
+    }
+
+    /// Send as `payload_type` in `format` from the next frame on, and say
+    /// whether the format is another one.
+    pub(super) fn reformat(&mut self, format: VideoFormat, payload_type: u8) -> bool {
+        self.payload_type = payload_type;
+        if self.format == format {
+            return false;
+        }
+        self.format = format;
+        self.sender = Sender::new(format, self.vp8_picture_id);
+        true
+    }
+
+    /// Forget what waits. Its sequence numbers are used again, since none of
+    /// it left, except one where a frame was cut in the middle: without a gap
+    /// there, the receiver would take the part that left for all of it.
+    pub(super) fn drop_queued(&mut self) {
+        if let Some(front) = self.queue.front()
+            && let Ok(packet) = RtpPacket::parse(&front.packet)
+        {
+            let first = packet.header().sequence;
+            self.next_sequence = if front.opens {
+                first
+            } else {
+                first.wrapping_add(1)
+            };
+        }
+        self.queue.clear();
+        self.queued = 0;
+    }
+}
+
+impl VideoSession {
+    /// Octets waiting for the pacer.
+    #[must_use]
+    pub const fn queued(&self) -> usize {
+        self.out.queued
+    }
+
+    /// Pace at another rate from now on, as the far end's reports and the
+    /// application's encoder settle a new one.
+    pub fn set_pacing_rate(&mut self, bits_per_second: u32, now: Instant) {
+        self.out.pacer.set_rate(bits_per_second, now);
+    }
+
+    /// Forget the packets waiting for the pacer: the descriptions, or the
+    /// application, stopped this end's picture.
+    pub fn drop_queued(&mut self) {
+        self.out.drop_queued();
+    }
+
+    /// Cut one encoded frame captured at `captured` into packets and queue
+    /// them for [`VideoSession::poll_transmit`]. The number of packets queued.
+    ///
+    /// # Errors
+    /// [`VideoSendError`]: a frame the format cannot carry, a malformed
+    /// length-prefixed access unit, or a queue with no room for it; nothing of
+    /// the frame is queued then.
+    pub fn send_frame(&mut self, frame: &[u8], captured: Instant) -> Result<usize, VideoSendError> {
+        if matches!(self.protection, Protection::Awaited(_)) {
+            return Err(VideoSendError::NotKeyed);
+        }
+        let budget = self
+            .out
+            .max_packet
+            .saturating_sub(FIXED_HEADER_LEN + self.rtp_overhead());
+        let (payloads, keyframe) = self.out.packetize(frame, budget)?;
+        let frame_octets: usize = payloads
+            .iter()
+            .map(|payload| FIXED_HEADER_LEN + payload.data.len())
+            .sum();
+        let limit = self.out.limit();
+        if self.out.queued.saturating_add(frame_octets) > limit {
+            return Err(VideoSendError::QueueFull {
+                queued: self.out.queued,
+                frame: frame_octets,
+                limit,
+            });
+        }
+        let timestamp = self.timestamp_at(captured);
+        let mut sequence = self.out.next_sequence;
+        let count = payloads.len();
+        let mut packets = Vec::with_capacity(count);
+        for (index, VideoPayload { data, marker }) in payloads.into_iter().enumerate() {
+            let header = RtpHeader {
+                marker,
+                payload_type: self.out.payload_type,
+                sequence,
+                timestamp,
+                ssrc: self.ssrc,
+            };
+            let builder = PacketBuilder::new(header, &data);
+            let mut packet = vec![0; builder.encoded_len()];
+            let written = builder.write(&mut packet).map_err(VideoSendError::Build)?;
+            packet.truncate(written);
+            packets.push(Queued {
+                packet,
+                opens: index == 0,
+                ends_keyframe: keyframe && index + 1 == count,
+            });
+            sequence = sequence.wrapping_add(1);
+        }
+        self.out.next_sequence = sequence;
+        self.out.queued += frame_octets;
+        self.out.queue.extend(packets);
+        if keyframe {
+            // whatever asked for one has it
+            self.asks.waiting = false;
+            self.events
+                .retain(|event| !matches!(event, VideoEvent::KeyframeRequested));
+        }
+        Ok(count)
+    }
+
+    /// The next packet the pacer lets out at `now`, if one may go.
+    pub fn poll_transmit(&mut self, now: Instant) -> Option<VideoTransmit> {
+        self.out.pacer.fill(now);
+        let len = self.out.queue.front()?.packet.len();
+        if to_f64(len) > self.out.pacer.tokens {
+            return None;
+        }
+        let Queued {
+            packet: plain,
+            ends_keyframe,
+            ..
+        } = self.out.queue.pop_front()?;
+        self.out.pacer.tokens -= to_f64(len);
+        self.out.queued -= len;
+        // protected as it leaves, so that SRTP's index follows the order sent
+        let datagram = match &mut self.protection {
+            Protection::Open(security) => {
+                let mut packet = plain;
+                packet.resize(len + security.rtp_overhead(), 0);
+                // only an index exhausted after 2^48 packets refuses, and that
+                // packet is not sent in the clear
+                let protected = security.protect_rtp(&mut packet, len).ok()?;
+                packet.truncate(protected);
+                packet
+            }
+            Protection::Awaited(_) => return None,
+            Protection::Clear => plain,
+        };
+        if ends_keyframe {
+            self.out.keyframe_left = Some(now);
+        }
+        self.rtcp.sent_rtp(len.saturating_sub(FIXED_HEADER_LEN));
+        Some(VideoTransmit {
+            datagram,
+            to: self.destination,
+        })
+    }
+}
+
+/// A token bucket in octets, filled at the pacing rate.
+#[derive(Debug)]
+struct Pacer {
+    /// Octets a second.
+    rate: f64,
+    /// Octets that may go now.
+    tokens: f64,
+    /// Two packets: the least it holds, so that a packet never waits for room
+    /// it cannot have.
+    floor: f64,
+    /// The most it holds: what the rate brings in [`PACER_SLACK`], so that a
+    /// caller woken by a coarse clock still sends at the rate.
+    depth: f64,
+    filled: Instant,
+}
+
+impl Pacer {
+    fn new(bits_per_second: u32, max_packet: usize, now: Instant) -> Self {
+        let floor = to_f64(max_packet.saturating_mul(2).max(1));
+        let rate = octets_per_second(bits_per_second);
+        let depth = floor.max(rate * PACER_SLACK);
+        Self {
+            rate,
+            tokens: depth,
+            floor,
+            depth,
+            filled: now,
+        }
+    }
+
+    fn set_rate(&mut self, bits_per_second: u32, now: Instant) {
+        self.fill(now);
+        self.rate = octets_per_second(bits_per_second);
+        self.depth = self.floor.max(self.rate * PACER_SLACK);
+        self.tokens = self.tokens.min(self.depth);
+    }
+
+    fn fill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.filled).as_secs_f64();
+        self.tokens = elapsed.mul_add(self.rate, self.tokens).min(self.depth);
+        self.filled = self.filled.max(now);
+    }
+
+    /// When `len` octets may go, from what the bucket held when last filled.
+    fn ready_at(&self, len: usize) -> Instant {
+        let short = to_f64(len) - self.tokens;
+        if short <= 0.0 {
+            return self.filled;
+        }
+        // a microsecond late rather than a rounding early: a wake-up at the
+        // instant named must find the room there
+        self.filled + Duration::from_secs_f64(short / self.rate) + Duration::from_micros(1)
+    }
+}
+
+/// A rate in bits per second as octets per second, never zero.
+fn octets_per_second(bits_per_second: u32) -> f64 {
+    f64::from(bits_per_second.max(8)) / 8.0
+}
+
+/// A length as a float; packet and queue sizes are far below the 2^53 where
+/// that loses anything.
+#[allow(clippy::cast_precision_loss)]
+const fn to_f64(len: usize) -> f64 {
+    len as f64
+}
+
+/// The NAL units of one access unit as the encoder wrote it.
+fn access_unit(frame: &[u8], input: H264Input) -> Result<Vec<&[u8]>, VideoSendError> {
+    match input {
+        H264Input::AnnexB => Ok(nal_units(frame).collect()),
+        H264Input::LengthPrefixed => {
+            let mut units = Vec::new();
+            let mut rest = frame;
+            while !rest.is_empty() {
+                let (length, after) = rest
+                    .split_first_chunk::<4>()
+                    .ok_or(VideoSendError::Malformed)?;
+                let length = usize::try_from(u32::from_be_bytes(*length))
+                    .map_err(|_| VideoSendError::Malformed)?;
+                let unit = after.get(..length).ok_or(VideoSendError::Malformed)?;
+                units.push(unit);
+                rest = after.get(length..).unwrap_or_default();
+            }
+            Ok(units)
+        }
+    }
+}
+
+/// The type of a NAL unit, from its first octet.
+fn nal_kind(unit: &[u8]) -> Option<u8> {
+    unit.first().map(|header| header & NAL_TYPE)
+}
+
+/// `units` with the last parameter sets sent put in front of an IDR slice
+/// that came without them, after an access unit delimiter if it starts with
+/// one; and the parameter sets it does carry kept for the next.
+fn with_parameter_sets<'a>(
+    units: Vec<&'a [u8]>,
+    sps: &'a mut Option<Vec<u8>>,
+    pps: &'a mut Option<Vec<u8>>,
+) -> Vec<&'a [u8]> {
+    let carries = |kind: u8| units.iter().any(|unit| nal_kind(unit) == Some(kind));
+    let (sequence_set, picture_set, idr) = (carries(SPS), carries(PPS), carries(IDR));
+    for unit in &units {
+        match nal_kind(unit) {
+            Some(SPS) => *sps = Some(unit.to_vec()),
+            Some(PPS) => *pps = Some(unit.to_vec()),
+            _ => {}
+        }
+    }
+    if !idr || (sequence_set && picture_set) {
+        return units;
+    }
+    let (sps, pps): (&'a Option<Vec<u8>>, &'a Option<Vec<u8>>) = (sps, pps);
+    let missing: Vec<&'a [u8]> = [(sequence_set, sps), (picture_set, pps)]
+        .into_iter()
+        .filter(|(carried, _)| !carried)
+        .filter_map(|(_, kept)| kept.as_deref())
+        .collect();
+    let at =
+        usize::from(units.first().and_then(|unit| nal_kind(unit)) == Some(ACCESS_UNIT_DELIMITER));
+    let mut out = Vec::with_capacity(units.len() + missing.len());
+    out.extend(units.iter().take(at).copied());
+    out.extend(missing);
+    out.extend(units.iter().skip(at).copied());
+    out
+}

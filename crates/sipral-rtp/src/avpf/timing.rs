@@ -204,6 +204,21 @@ impl AvpfTimer {
         next_interval: Duration,
         unit_interval: f64,
     ) -> RegularPacket {
+        self.regular_at(self.tn, feedback_pending, next_interval, unit_interval)
+    }
+
+    /// The same, for a caller that got to the deadline only at `now`: the
+    /// schedule goes on from the later of the two. Without it a caller held up
+    /// for a minute, a device asleep, would send every packet it missed in
+    /// one burst.
+    pub fn regular_at(
+        &mut self,
+        now: Duration,
+        feedback_pending: bool,
+        next_interval: Duration,
+        unit_interval: f64,
+    ) -> RegularPacket {
+        self.tn = self.tn.max(now);
         let current = current_interval(self.config.trr_interval, unit_interval);
         let full = self.config.trr_interval.is_zero()
             || self
@@ -367,6 +382,17 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(timer.regular(false, ms(100), 0.5), RegularPacket::Full);
         }
+    }
+
+    #[test]
+    fn a_deadline_reached_late_does_not_bring_back_the_ones_missed() {
+        let mut timer = two_party(Duration::ZERO);
+        let late = Duration::from_secs(60);
+        assert_eq!(
+            timer.regular_at(late, false, ms(100), 0.5),
+            RegularPacket::Full
+        );
+        assert_eq!(timer.next_regular(), late + ms(100));
     }
 
     #[test]

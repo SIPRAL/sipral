@@ -111,6 +111,7 @@ struct Held {
     timestamp: u32,
     marker: bool,
     payload: Vec<u8>,
+    arrived: Instant,
 }
 
 /// Puts the packets of one source back in order and hands them to a
@@ -128,8 +129,12 @@ pub struct FrameAssembler<D> {
     holes: BTreeMap<u64, Instant>,
     /// Whether frames are thrown away until a keyframe arrives.
     awaiting_keyframe: bool,
+    /// Whether a keyframe is to be asked for once the packets at hand have
+    /// all been walked, unless one of them turns out to complete one.
+    request: bool,
     last_request: Option<Instant>,
-    events: VecDeque<AssemblerEvent>,
+    /// What to say, and when the packet that brought each about arrived.
+    events: VecDeque<(AssemblerEvent, Instant)>,
     /// The number of a packet that came far behind the stream: a source that started its
     /// numbering again if the next one follows it, a resend that came too late if not.
     renumbered: Option<u16>,
@@ -149,6 +154,7 @@ impl<D: Depacketizer> FrameAssembler<D> {
             held: BTreeMap::new(),
             holes: BTreeMap::new(),
             awaiting_keyframe: true,
+            request: false,
             last_request: None,
             events: VecDeque::new(),
             renumbered: None,
@@ -183,6 +189,36 @@ impl<D: Depacketizer> FrameAssembler<D> {
 
     /// Take one packet that arrived at `now`.
     pub fn insert(&mut self, packet: VideoPacket<'_>, now: Instant) {
+        self.take(packet, now);
+        self.ask(now);
+    }
+
+    /// Take the packet a source starts its numbering again with, for a caller
+    /// that has judged it so itself (RFC 3550 A.1), however near the old
+    /// numbers the new ones are.
+    pub(crate) fn insert_restarted(&mut self, packet: VideoPacket<'_>, now: Instant) {
+        self.restart(packet, now);
+        self.ask(now);
+    }
+
+    /// Forget the source and wait for the next one's first packet, and for a
+    /// keyframe. What was not read yet stays to be read.
+    pub(crate) fn reset(&mut self) {
+        self.next = None;
+        self.held.clear();
+        self.holes.clear();
+        self.renumbered = None;
+        self.depacketizer.reset();
+        self.awaiting_keyframe = true;
+        self.request = false;
+    }
+
+    /// Report holes, or stop.
+    pub(crate) fn set_nack(&mut self, nack: bool) {
+        self.config.nack = nack;
+    }
+
+    fn take(&mut self, packet: VideoPacket<'_>, now: Instant) {
         let Some(next) = self.next else {
             let first = ORIGIN + u64::from(packet.sequence);
             self.next = Some(first + 1);
@@ -224,7 +260,7 @@ impl<D: Depacketizer> FrameAssembler<D> {
             }
             if self.config.nack && !fresh.is_empty() {
                 let entries = NackEntry::pack(fresh.iter().map(|&hole| low_bits(hole)));
-                self.events.push_back(AssemblerEvent::Nack(entries));
+                self.events.push_back((AssemblerEvent::Nack(entries), now));
             }
             self.highest = extended;
         } else {
@@ -233,7 +269,7 @@ impl<D: Depacketizer> FrameAssembler<D> {
         if extended == next {
             self.next = Some(next + 1);
             self.feed(packet, now);
-            self.release(now);
+            self.release();
         } else {
             self.held.insert(
                 extended,
@@ -242,6 +278,7 @@ impl<D: Depacketizer> FrameAssembler<D> {
                     timestamp: packet.timestamp,
                     marker: packet.marker,
                     payload: packet.payload.to_vec(),
+                    arrived: now,
                 },
             );
         }
@@ -256,7 +293,7 @@ impl<D: Depacketizer> FrameAssembler<D> {
             if self.held.is_empty() {
                 break;
             }
-            self.give_up(now);
+            self.give_up();
         }
     }
 
@@ -273,12 +310,19 @@ impl<D: Depacketizer> FrameAssembler<D> {
     /// Give up every hole whose time has run out.
     pub fn handle_timeout(&mut self, now: Instant) {
         while self.poll_timeout().is_some_and(|deadline| deadline <= now) {
-            self.give_up(now);
+            self.give_up();
         }
+        self.ask(now);
     }
 
     /// The next thing to act on, oldest first.
     pub fn poll_event(&mut self) -> Option<AssemblerEvent> {
+        self.poll_arrived().map(|(event, _)| event)
+    }
+
+    /// The same, with when the packet that brought it about arrived: for a
+    /// frame that waited behind a hole, before it was let go.
+    pub fn poll_arrived(&mut self) -> Option<(AssemblerEvent, Instant)> {
         self.events.pop_front()
     }
 
@@ -290,7 +334,7 @@ impl<D: Depacketizer> FrameAssembler<D> {
     }
 
     /// Hand the packets waiting for no one on to the depacketizer.
-    fn release(&mut self, now: Instant) {
+    fn release(&mut self) {
         while let Some(next) = self.next
             && let Some(held) = self.held.remove(&next)
         {
@@ -302,14 +346,15 @@ impl<D: Depacketizer> FrameAssembler<D> {
                     marker: held.marker,
                     payload: &held.payload,
                 },
-                now,
+                held.arrived,
             );
         }
     }
 
     /// Stop waiting for the oldest hole: everything up to the first packet
-    /// held goes, and the depacketizer sees the jump.
-    fn give_up(&mut self, now: Instant) {
+    /// held goes, and the depacketizer sees the jump. The keyframe that
+    /// repairs it may be waiting behind the hole already.
+    fn give_up(&mut self) {
         let Some((&first_held, _)) = self.held.first_key_value() else {
             // no packet behind a hole means no hole either
             self.holes.clear();
@@ -317,8 +362,8 @@ impl<D: Depacketizer> FrameAssembler<D> {
         };
         self.holes.retain(|&hole, _| hole > first_held);
         self.next = Some(first_held);
-        self.release(now);
-        self.request_keyframe(now);
+        self.need_keyframe();
+        self.release();
     }
 
     /// A source whose numbering jumped: drop what was waiting and start
@@ -328,55 +373,68 @@ impl<D: Depacketizer> FrameAssembler<D> {
         self.holes.clear();
         self.depacketizer.reset();
         let first = ORIGIN + u64::from(packet.sequence);
+        self.renumbered = None;
         self.next = Some(first + 1);
         self.highest = first;
+        self.need_keyframe();
         self.feed(packet, now);
-        self.request_keyframe(now);
     }
 
     /// One packet to the depacketizer, and what it made of it.
-    fn feed(&mut self, packet: VideoPacket<'_>, now: Instant) {
+    fn feed(&mut self, packet: VideoPacket<'_>, arrived: Instant) {
         self.depacketizer.push(packet);
         while let Some(event) = self.depacketizer.poll() {
             match event {
-                DepacketizerEvent::Frame(frame) => self.frame(frame, now),
+                DepacketizerEvent::Frame(frame) => self.frame(frame, arrived),
                 DepacketizerEvent::Incomplete { timestamp, reason } => {
                     self.events
-                        .push_back(AssemblerEvent::Incomplete { timestamp, reason });
-                    self.awaiting_keyframe = true;
-                    self.request_keyframe(now);
+                        .push_back((AssemblerEvent::Incomplete { timestamp, reason }, arrived));
+                    self.need_keyframe();
                 }
             }
         }
     }
 
-    fn frame(&mut self, frame: EncodedFrame, now: Instant) {
+    fn frame(&mut self, frame: EncodedFrame, arrived: Instant) {
         if frame.keyframe {
             self.awaiting_keyframe = false;
-            self.last_request = None;
+            self.request = false;
         } else if frame.after_loss {
             self.awaiting_keyframe = true;
         }
         if self.awaiting_keyframe && self.config.hold_until_keyframe {
-            self.events.push_back(AssemblerEvent::Incomplete {
-                timestamp: frame.timestamp,
-                reason: Incomplete::NeedsKeyframe,
-            });
-            self.request_keyframe(now);
+            self.events.push_back((
+                AssemblerEvent::Incomplete {
+                    timestamp: frame.timestamp,
+                    reason: Incomplete::NeedsKeyframe,
+                },
+                arrived,
+            ));
+            self.need_keyframe();
             return;
         }
-        self.events.push_back(AssemblerEvent::Frame(frame));
+        self.events
+            .push_back((AssemblerEvent::Frame(frame), arrived));
     }
 
-    /// Ask for a keyframe, unless one was asked for too recently.
-    fn request_keyframe(&mut self, now: Instant) {
+    /// Nothing decodes until a keyframe comes: [`FrameAssembler::ask`] asks
+    /// for one when the packets at hand do not hold it.
+    fn need_keyframe(&mut self) {
         self.awaiting_keyframe = true;
+        self.request = true;
+    }
+
+    /// Ask for the keyframe wanted, if one still is, unless one was asked for
+    /// too recently; then a later packet asks again.
+    fn ask(&mut self, now: Instant) {
         let due = self
             .last_request
             .is_none_or(|last| now.saturating_duration_since(last) >= self.config.keyframe_retry);
-        if due {
+        if self.request && due {
+            self.request = false;
             self.last_request = Some(now);
-            self.events.push_back(AssemblerEvent::KeyframeRequest);
+            self.events
+                .push_back((AssemblerEvent::KeyframeRequest, now));
         }
     }
 }

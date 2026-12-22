@@ -63,6 +63,8 @@ struct Asked {
     /// The one retry §14.1 allows after a 491.
     retried: bool,
     author: Author,
+    /// The stream whose unheld direction this offer changes, and to what.
+    redirected: Option<(usize, sdp::Direction)>,
 }
 
 /// Advertised so the far end knows UPDATE is usable (RFC 3311 §4).
@@ -146,6 +148,7 @@ impl UserAgent {
             held,
             retried: false,
             author: Author::Application,
+            redirected: None,
         };
         self.send_offer(call, description, asked, &fields, now)
     }
@@ -165,13 +168,48 @@ impl UserAgent {
         sdp: &[u8],
         now: Instant,
     ) -> Result<(), UaError> {
+        self.change_described(call, sdp, None, now)
+    }
+
+    /// Offer the session again with one stream changed: `direction` becomes
+    /// what the stream at `stream` is when nothing is held, a camera turned
+    /// off or on again, or a stream that joins the call.
+    ///
+    /// Every other direction is rewritten from the hold state, as
+    /// [`UserAgent::change_formats`] does, and a held call stays held: the
+    /// stream then takes `direction` when it is resumed. A refused offer
+    /// leaves it as it was.
+    ///
+    /// # Errors
+    /// As [`UserAgent::reoffer`].
+    pub fn change_stream(
+        &mut self,
+        call: CallHandle,
+        sdp: &[u8],
+        stream: usize,
+        direction: sdp::Direction,
+        now: Instant,
+    ) -> Result<(), UaError> {
+        self.change_described(call, sdp, Some((stream, direction)), now)
+    }
+
+    fn change_described(
+        &mut self,
+        call: CallHandle,
+        sdp: &[u8],
+        redirected: Option<(usize, sdp::Direction)>,
+        now: Instant,
+    ) -> Result<(), UaError> {
         let mut description = sdp::parse_with_limits(sdp, self.sdp_limits).map_err(UaError::Sdp)?;
         self.carrier(call)?;
         let held = {
             let state = self.calls.get_mut(&call).ok_or(UaError::NoSuchCall)?;
             state.session.stamp(&mut description);
             let held = state.session.hold.local;
-            state.session.direct(&mut description, held);
+            match redirected {
+                Some(stream) => state.session.direct_with(&mut description, held, stream),
+                None => state.session.direct(&mut description, held),
+            }
             held
         };
         let fields = self.application_headers(call);
@@ -179,6 +217,7 @@ impl UserAgent {
             held,
             retried: false,
             author: Author::Application,
+            redirected,
         };
         self.send_offer(call, description, asked, &fields, now)
     }
@@ -322,6 +361,7 @@ impl UserAgent {
             held,
             retried: false,
             author: Author::Session,
+            redirected: None,
         };
         self.send_offer(call, offer, asked, &fields, now)
     }
@@ -366,6 +406,7 @@ impl UserAgent {
             held: as_held,
             retried: false,
             author: Author::Session,
+            redirected: None,
         };
         self.send_offer(call, offer, asked, &fields, now)
     }
@@ -472,6 +513,7 @@ impl UserAgent {
                 retried: asked.retried,
                 author: asked.author,
                 overtaken: false,
+                redirected: asked.redirected,
             });
         }
         self.by_offer.insert(transaction, call);
@@ -533,6 +575,7 @@ impl UserAgent {
             held: offer.held,
             retried: true,
             author: offer.author,
+            redirected: offer.redirected,
         };
         match self.send_offer(call, description.clone(), asked, &fields, now) {
             Ok(()) => {}
@@ -819,6 +862,9 @@ impl UserAgent {
         }
         if let Some(description) = offer.description {
             held.session.set_local(description);
+        }
+        if let Some((stream, direction)) = offer.redirected {
+            held.session.redirect(stream, direction);
         }
         held.session.hold.local = offer.held;
         if let Ok(described) = sdp::parse_with_limits(answer, self.sdp_limits) {

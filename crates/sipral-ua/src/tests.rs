@@ -17,7 +17,7 @@ use sipral_core::diag::Reason;
 use sipral_core::dialog::CallId;
 use sipral_core::endpoint::Event;
 use sipral_core::msg::{HeaderName, Method, ParseMode, ParseScratch, RawMessage, parse};
-use sipral_core::sdp;
+use sipral_core::sdp::{self, Direction as SdpDirection};
 
 use crate::account::{Account, AccountId};
 use crate::agent::UserAgent;
@@ -5351,6 +5351,81 @@ fn a_codec_change_keeps_a_held_call_held() {
     assert_eq!(agent.hold_state(call).map(|hold| hold.local), Some(true));
 }
 
+/// This end's description with a video stream beside its audio, and the far
+/// end's answers to it.
+const WITH_VIDEO: &[u8] = b"v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\n\
+t=0 0\r\nm=audio 8000 RTP/AVP 0\r\nm=video 8010 RTP/AVP 96\r\na=rtpmap:96 VP8/90000\r\n";
+const THEIR_VIDEO: &[u8] = b"v=0\r\no=- 2 4 IN IP4 192.0.2.9\r\ns=-\r\nc=IN IP4 192.0.2.9\r\n\
+t=0 0\r\nm=audio 9000 RTP/AVP 0\r\nm=video 9010 RTP/AVP 96\r\na=rtpmap:96 VP8/90000\r\n";
+
+/// The direction lines of a description, in order.
+fn directions(sdp: &str) -> Vec<&str> {
+    sdp.lines()
+        .filter(|line| {
+            ["a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive"].contains(&line.trim_end())
+        })
+        .map(str::trim_end)
+        .collect()
+}
+
+#[test]
+fn a_stream_changed_in_a_call_keeps_its_direction_once_accepted_and_not_before() {
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let id = agent.add_account(account());
+    let (call, _) = call_up(&mut agent, id, t0);
+    let accept = |agent: &mut UserAgent, request: &[u8]| {
+        deliver(
+            agent,
+            &answered(request, 200, "OK", "desk", Some(THEIR_VIDEO)),
+            t0,
+        );
+        transmits(agent);
+        events(agent);
+    };
+
+    // video joins, both ways
+    agent
+        .change_stream(call, WITH_VIDEO, 1, SdpDirection::SendRecv, t0)
+        .expect("the re-INVITE goes");
+    let joined = sent(&mut agent);
+    assert_eq!(directions(&body_of(&joined)), ["a=sendrecv", "a=sendrecv"]);
+    accept(&mut agent, &joined);
+
+    // the camera goes off, and the far end refuses the change
+    agent
+        .change_stream(call, WITH_VIDEO, 1, SdpDirection::RecvOnly, t0)
+        .expect("the re-INVITE goes");
+    let off = sent(&mut agent);
+    assert_eq!(directions(&body_of(&off)), ["a=sendrecv", "a=recvonly"]);
+    deliver(
+        &mut agent,
+        &answered(&off, 488, "Not Acceptable Here", "desk", None),
+        t0,
+    );
+    transmits(&mut agent);
+    events(&mut agent);
+    agent.hold(call, t0).expect("the re-INVITE goes");
+    let held = sent(&mut agent);
+    assert_eq!(
+        directions(&body_of(&held)),
+        ["a=sendonly", "a=sendonly"],
+        "a refused change leaves the stream as it was"
+    );
+    accept(&mut agent, &held);
+
+    // off again while held, accepted: still held, and off when resumed
+    agent
+        .change_stream(call, WITH_VIDEO, 1, SdpDirection::RecvOnly, t0)
+        .expect("the re-INVITE goes");
+    let off = sent(&mut agent);
+    assert_eq!(directions(&body_of(&off)), ["a=sendonly", "a=inactive"]);
+    accept(&mut agent, &off);
+    agent.resume(call, t0).expect("the re-INVITE goes");
+    let resumed = sent(&mut agent);
+    assert_eq!(directions(&body_of(&resumed)), ["a=sendrecv", "a=recvonly"]);
+}
+
 #[test]
 fn a_codec_change_on_a_call_held_from_the_far_end_does_not_hold_it_from_here() {
     // this end's last description is its answer to their hold, recvonly — a
@@ -5687,6 +5762,55 @@ fn the_far_end_holding_us_is_answered_and_reported() {
             remote: true
         })
     );
+    assert_eq!(agent.hold_state(call).map(|hold| hold.remote), Some(true));
+}
+
+#[test]
+fn a_stream_this_end_refused_does_not_keep_the_far_ends_hold_from_being_heard() {
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let id = agent.add_account(account());
+    let (call, ack) = call_up(&mut agent, id, t0);
+    let offered = |version: u8, audio: &str| {
+        format!(
+            "v=0\r\no=- 2 {version} IN IP4 192.0.2.9\r\ns=-\r\nc=IN IP4 192.0.2.9\r\nt=0 0\r\n\
+             m=audio 9000 RTP/AVP 0\r\na={audio}\r\n\
+             m=image 9002 udptl t38\r\n"
+        )
+    };
+    let answer: &[u8] = b"v=0\r\no=- 1 2 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\n\
+t=0 0\r\nm=audio 8000 RTP/AVP 0\r\nm=image 0 udptl t38\r\n";
+    deliver(
+        &mut agent,
+        &reversed(
+            &ack,
+            "INVITE",
+            "second",
+            1,
+            Some(offered(3, "sendrecv").as_bytes()),
+        ),
+        t0,
+    );
+    agent
+        .accept_reoffer(call, answer, t0)
+        .expect("the 200 goes");
+    deliver(&mut agent, &reversed(&ack, "ACK", "secondack", 1, None), t0);
+    transmits(&mut agent);
+    events(&mut agent);
+
+    // it holds the audio, and repeats the line this end turned down
+    deliver(
+        &mut agent,
+        &reversed(
+            &ack,
+            "INVITE",
+            "theirhold",
+            2,
+            Some(offered(4, "sendonly").as_bytes()),
+        ),
+        t0,
+    );
+    transmits(&mut agent);
     assert_eq!(agent.hold_state(call).map(|hold| hold.remote), Some(true));
 }
 

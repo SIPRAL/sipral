@@ -4287,8 +4287,8 @@ fn through_session(run: &[u8]) -> Result<(usize, usize, usize), Wrong> {
                 stream.receive(bytes, peer, now);
             }
             1 => {
-                if stream.receive_rtcp(bytes, peer, seed_ntp(start, now)) == VideoRtcpReceived::Read
-                {
+                let outcome = stream.receive_rtcp(bytes, peer, now, seed_ntp(start, now));
+                if outcome == VideoRtcpReceived::Read {
                     read += 1;
                 }
             }
@@ -4297,7 +4297,15 @@ fn through_session(run: &[u8]) -> Result<(usize, usize, usize), Wrong> {
                     .send_frame(bytes, now)
                     .map_err(|why| Wrong(format!("a video session seed's own frame: {why}")))?;
             }
-            _ => {}
+            // the changes a seed makes, as the target reads them
+            _ => match bytes.first().copied() {
+                None => {}
+                Some(0x00) => stream.relocate(SocketAddr::from(([203, 0, 113, 7], 6000))),
+                Some(change @ (0x04 | 0x0c)) => stream.set_receiving(change & 0x08 != 0),
+                Some(other) => {
+                    return Err(Wrong(format!("a video session seed changes {other:#x}")));
+                }
+            },
         }
         stream.handle_timeout(now);
         while stream.poll_transmit(now).is_some() {}
@@ -4360,7 +4368,25 @@ fn video_session_seeds() -> Result<Vec<Seed>, Wrong> {
         session_record(&mut undecodable, 0, 5, &packet)?;
     }
 
+    // a keyframe, the far end moved with the next still coming from where it
+    // was, then its picture paused and started again
+    let mut far = far_video_end(vp8, pli, start)?;
+    let mut changed = vec![0x04];
+    for (change, after) in [(None, 0), (Some(0x00), 1), (Some(0x04), 2)] {
+        if let Some(change) = change {
+            session_record(&mut changed, 3, 0, &[change])?;
+        }
+        if change == Some(0x04) {
+            session_record(&mut changed, 3, 0, &[0x0c])?;
+        }
+        let at = start + Duration::from_secs(after);
+        for packet in sent_by(&mut far, &vp8_frame(300, true), at)? {
+            session_record(&mut changed, 0, 5, &packet)?;
+        }
+    }
+
     for (name, run, wanted) in [
+        ("vp8-moved-then-paused", &changed, (3, 0, 0)),
         ("vp8-a-keyframe-and-its-report", &keyframe, (1, 1, 0)),
         ("h264-an-idr-from-the-far-end", &idr, (1, 0, 0)),
         ("vp8-a-frame-that-needs-a-keyframe", &undecodable, (0, 0, 1)),
@@ -4373,6 +4399,7 @@ fn video_session_seeds() -> Result<Vec<Seed>, Wrong> {
         }
     }
     Ok(vec![
+        ("vp8-moved-then-paused", changed),
         ("vp8-a-keyframe-and-its-report", keyframe),
         ("h264-an-idr-from-the-far-end", idr),
         ("vp8-a-frame-that-needs-a-keyframe", undecodable),

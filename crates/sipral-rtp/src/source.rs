@@ -59,7 +59,7 @@ impl SeqUpdate {
 }
 
 /// What is remembered about one synchronization source.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct SequenceState {
     started: bool,
     probation: u8,
@@ -68,6 +68,14 @@ pub struct SequenceState {
     bad: Option<u16>,
     cycles: u32,
     received: u64,
+    /// How far behind the highest a packet still belongs to the stream.
+    misorder: u32,
+}
+
+impl Default for SequenceState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SequenceState {
@@ -82,6 +90,18 @@ impl SequenceState {
             bad: None,
             cycles: 0,
             received: 0,
+            misorder: MAX_MISORDER,
+        }
+    }
+
+    /// One that takes a packet up to `behind` numbers late, never fewer than
+    /// A.1's hundred. For video, whose packets come hundreds a second and are
+    /// asked for again: a hundred of them is less time than a resend takes.
+    #[cfg(feature = "video")]
+    pub(crate) fn tolerating(behind: u16) -> Self {
+        Self {
+            misorder: u32::from(behind.min(0x4000)).max(MAX_MISORDER),
+            ..Self::new()
         }
     }
 
@@ -121,7 +141,7 @@ impl SequenceState {
             }
             self.max = sequence;
             SeqUpdate::InOrder
-        } else if step <= SEQ_MOD - MAX_MISORDER {
+        } else if step <= SEQ_MOD - self.misorder {
             if self.bad != Some(sequence) {
                 self.bad = Some(sequence.wrapping_add(1));
                 return SeqUpdate::Rejected;
@@ -140,7 +160,10 @@ impl SequenceState {
     /// Forget everything and wait for a first packet again. For a source that
     /// has been replaced rather than one that has moved.
     pub fn reset(&mut self) {
-        *self = Self::new();
+        *self = Self {
+            misorder: self.misorder,
+            ..Self::new()
+        };
     }
 
     /// Whether two packets in a row have been seen, so the source is one this

@@ -463,6 +463,7 @@ impl UserAgent {
                 retried,
                 author: Author::Refresh,
                 overtaken: false,
+                redirected: None,
             });
             if let Some(timer) = held.timer.as_mut() {
                 timer.rearm(now);

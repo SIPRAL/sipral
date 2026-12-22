@@ -15,6 +15,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **Post-quantum key exchange in the networking component.** `sipral-net`'s new `aws-lc-rs` feature (`network-aws-lc-rs` in `sipral-ffi`) sets its TLS up with AWS-LC, which offers the hybrid X25519MLKEM768 first, so that a connection recorded today, with the SRTP keys an SDES offer carries, stays unreadable to a quantum computer later; `ring` stays the default, the provider that builds without CMake (`docs/26-network.md`, "Post-quantum key exchange"). rustls 0.23.49.
 
+- **One stream of a call changed by itself.** `UserAgent::change_stream` in `sipral-ua` offers a session again with one stream turned to another direction, or added, and every other direction written from the hold state as `change_formats` does; a stream changed on a held call takes its new direction when the call is resumed (`docs/04-ua.md`).
+
 ### Changed
 
 - **The comparison with PJSIP, baresip and Linphone, measured again with 1.4.** Two full runs on 22 December 2026 against the same Asterisk, baresip at 4.13.0 (`docs/23-compared-with-pjsip.md`, "Results, 22 December 2026").
@@ -23,7 +25,15 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
-- **An offer whose audio is not its first stream sets up its call.** The answer kept the audio where the offer had it, but the call's media was then planned on the first stream, so an INVITE with its video before its audio was answered and its call confirmed with no audio. The plan, the SDES and DTLS keys, the ICE credentials and candidates, and the Annex B parameters are now read from the audio stream wherever it stands.
+- **An offer whose audio is not its first stream sets up its call.** The answer kept the audio where the offer had it, but the call's media was then planned on the first stream, so an INVITE with its video before its audio was answered and its call confirmed with no audio. The plan, the SDES and DTLS keys, the ICE credentials and candidates, and the Annex B parameters are now read from the audio stream wherever it stands, and from the one the answer took where the offer has several.
+
+- **A call that requires SRTP counts only its audio's keys.** An offer with a keyed stream of another kind beside a plain audio line was answered, and its call then ended for want of keys. It is refused with 488 at once, and of several audio lines the keyed one is taken.
+
+- **A hold is reported when the far end also has a stream this end refused.** The refused stream, repeated in every offer without a direction, made the call look not held.
+
+- **RTCP feedback stays agreed after a hold.** The answers the user agent writes by itself, to a hold, a resume or a session refresh, left out the `a=rtcp-fb` and `a=rtcp-rsize` lines, so a call with feedback negotiated lost it at the first of them.
+
+- **RTCP after a pause and without bandwidth.** An application away for a minute, or a computer that slept, came back to every feedback-profile report it had missed, one after another; it now sends one. A session given no RTCP bandwidth, or a value that is not a number, sends at the five-second minimum instead of continuously.
 
 - **A `BargeInGuard` on OpenAI Realtime keeps the rest of the agent's answer.** The service cancelled its own response at any sound it took for speech, before the guard could weigh it, so a cough the guard ignored still cost the caller everything the agent had not yet said. A guarded call now sets `interrupt_response` off and sends `response.cancel` itself once the guard has heard the caller speak; `Provider.guard()` tells any service that a guard decides. The service's refused try at answering a sound the guard let pass (`conversation_already_has_active_response`) is no longer reported as an error.
 

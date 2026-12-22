@@ -1381,7 +1381,7 @@ impl RtpSession {
         let plan = self
             .feedback
             .as_mut()
-            .map(|feedback| feedback.next_packet(interval, unit_interval));
+            .map(|feedback| feedback.next_packet(now, interval, unit_interval));
         let (full, regular, nacks) = match plan {
             None => (true, true, Vec::new()),
             Some(FeedbackSend::Nothing) => return Ok((0, self.next_rtcp_deadline())),
@@ -4894,6 +4894,27 @@ mod tests {
             fed_first < plain_first,
             "and one second, not two and a half, before it"
         );
+    }
+
+    #[test]
+    fn a_caller_away_for_a_minute_comes_back_to_one_report_not_every_one_missed() {
+        let mut session = with_feedback(nack_only());
+        let mut out = [0_u8; 512];
+        let Due::Wait(first) = session.rtcp_due(Duration::ZERO, 0.5) else {
+            panic!("nothing due yet");
+        };
+        assert_eq!(session.rtcp_due(first, 0.5), Due::Send);
+        let _ = session
+            .build_report(&mut out, first, 0, 0.5, None)
+            .expect("room");
+        let back = first + Duration::from_secs(60);
+        assert_eq!(session.rtcp_due(back, 0.5), Due::Send);
+        let (len, next) = session
+            .build_report(&mut out, back, 0, 0.5, None)
+            .expect("room");
+        assert!(len > 0);
+        assert!(next > back, "{next:?} after coming back at {back:?}");
+        assert_eq!(session.rtcp_due(back, 0.5), Due::Wait(next));
     }
 
     #[test]

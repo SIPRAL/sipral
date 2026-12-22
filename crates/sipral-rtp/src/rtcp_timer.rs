@@ -41,15 +41,24 @@ fn as_f64(count: u32) -> f64 {
     f64::from(count)
 }
 
-/// A non-negative, finite number of seconds as a [`Duration`], with a
-/// hostile or nonsensical input turned into zero rather than a panic —
-/// [`Duration::from_secs_f64`] would abort on exactly the kind of input a
-/// caller-supplied bandwidth or random draw could produce.
+/// The shortest interval AVPF's zero minimum is let fall to. At the bandwidth
+/// of any real session the calculated interval is far above it; it keeps a
+/// nonsensical one from naming the moment it was asked at, over and over.
+const FEEDBACK_FLOOR_SECS: f64 = 0.001;
+
+/// The longest interval: what a bandwidth too small to divide by comes to.
+const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A number of seconds as a [`Duration`] rather than a panic, which is what
+/// [`Duration::from_secs_f64`] makes of the kind of input a caller-supplied
+/// bandwidth or random draw could produce: zero for a negative one, and
+/// [`LONGEST`] for one past it or not a number. Zero there would be a report
+/// due again the moment it was sent.
 fn duration_from_secs(seconds: f64) -> Duration {
     if seconds <= 0.0 {
         return Duration::ZERO;
     }
-    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO)
+    Duration::try_from_secs_f64(seconds).map_or(LONGEST, |interval| interval.min(LONGEST))
 }
 
 /// A `unit_interval` sanitized into `[0, 1]`; the same fallback either way
@@ -223,7 +232,7 @@ impl IntervalTimer {
     fn interval(&self, unit_interval: f64) -> Duration {
         let minimum = match (self.minimum, self.initial) {
             (Minimum::Avpf, true) => FEEDBACK_INITIAL_MIN_SECS,
-            (Minimum::Avpf, false) => 0.0,
+            (Minimum::Avpf, false) => FEEDBACK_FLOOR_SECS,
             (Minimum::Rfc3550, true) => MIN_INTERVAL_SECS / 2.0,
             (Minimum::Rfc3550, false) => MIN_INTERVAL_SECS,
         };
@@ -239,10 +248,13 @@ impl IntervalTimer {
         };
 
         let bandwidth = self.rtcp_bandwidth * share;
-        let deterministic = if bandwidth > 0.0 {
+        let deterministic = if bandwidth > 0.0 && bandwidth.is_finite() {
             (self.avg_packet_size * as_f64(n) / bandwidth).max(minimum)
-        } else {
+        } else if self.initial {
             minimum
+        } else {
+            // nothing to divide by: RFC 3550's minimum, whatever the profile
+            MIN_INTERVAL_SECS
         };
 
         let t = deterministic * (unit(unit_interval) + 0.5) / REDRAW_COMPENSATION;
@@ -524,6 +536,17 @@ mod tests {
         // `initial` back to true, so the interval is the smaller one again
         assert_eq!(timer.due(deadline, 0.5), Due::Send);
         assert!(timer.is_departing());
+    }
+
+    #[test]
+    fn no_bandwidth_leaves_a_feedback_schedule_that_never_moves() {
+        for bandwidth in [0.0, -1.0, 1e-300, 1e300, f64::INFINITY, f64::NAN] {
+            let mut timer = IntervalTimer::new(bandwidth, PACKET, 0.5);
+            timer.use_feedback_minimum(0.5);
+            let next = timer.calculated_after_report(0.0);
+            assert!(next > Duration::ZERO, "{bandwidth}: {next:?}");
+            assert!(next <= super::LONGEST, "{bandwidth}: {next:?}");
+        }
     }
 
     #[test]

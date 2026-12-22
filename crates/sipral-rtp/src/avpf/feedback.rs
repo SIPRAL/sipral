@@ -8,6 +8,8 @@
 //! Reading borrows from the datagram, the same as [`crate::CompoundPacket`];
 //! building writes into a buffer the caller supplies.
 
+use std::collections::BTreeSet;
+
 use core::fmt;
 
 use crate::wire::{VERSION, put};
@@ -97,8 +99,9 @@ impl NackEntry {
     #[must_use]
     pub fn pack(lost: impl IntoIterator<Item = u16>) -> Vec<Self> {
         let mut entries: Vec<Self> = Vec::new();
+        let mut packed = BTreeSet::new();
         for seq in lost {
-            if entries.iter().any(|entry| entry.lost().any(|s| s == seq)) {
+            if !packed.insert(seq) {
                 continue;
             }
             let covered = entries.last_mut().is_some_and(|entry| entry.cover(seq));

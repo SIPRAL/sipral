@@ -14487,9 +14487,61 @@ fn ice_and_dtls_are_read_from_the_audio_line_when_video_stands_first() {
     );
 }
 
+/// The same with the first line audio too, in a codec this end does not have: refused, and nothing
+/// of it read, its keys, credentials and certificate no more than its codecs.
+#[test]
+fn an_offer_with_an_audio_line_this_end_refuses_first_is_answered_on_the_next() {
+    let refused = |proto: &str, lines: &str| {
+        format!("m=audio 40004 {proto} 102\r\na=rtpmap:102 speex/8000\r\na=sendrecv\r\n{lines}")
+    };
+    let pcmu = || CodecCatalog::with_order(&["PCMU"]).expect("an order");
+    let plan = answered_with_first(pcmu(), &refused("RTP/AVP", ""), "audio");
+    assert_eq!(plan.remote.port(), caller_media().port());
+
+    // keyed, on another suite and another tag than the line that is taken
+    let first = refused(
+        "RTP/SAVP",
+        "a=crypto:9 AES_CM_128_HMAC_SHA1_32 \
+         inline:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\r\n",
+    );
+    let plan = answered_with_first(pcmu().with_srtp(SrtpPolicy::Required), &first, "audio");
+    let Some(sipral_core::sdp::Keying::Sdes { remote, .. }) = plan.keying else {
+        panic!("{:?}", plan.keying);
+    };
+    assert_ne!(remote.tag, 9);
+}
+
+#[cfg(all(feature = "ice", feature = "dtls"))]
+#[test]
+fn ice_and_dtls_are_read_from_the_audio_line_taken_when_a_refused_one_stands_first() {
+    let catalog = CodecCatalog::with_order(&["PCMU"])
+        .expect("an order")
+        .with_srtp(SrtpPolicy::DtlsRequired)
+        .with_ice(crate::IcePolicy::Required);
+    let first = "m=audio 40004 UDP/TLS/RTP/SAVP 102\r\na=rtpmap:102 speex/8000\r\n\
+                 a=sendrecv\r\na=setup:passive\r\na=fingerprint:sha-256 AA:BB\r\n";
+    let plan = answered_with_first(catalog, first, "audio");
+    assert_eq!(plan.remote.port(), caller_media().port());
+    assert!(
+        matches!(plan.keying, Some(sipral_core::sdp::Keying::Dtls { .. })),
+        "{:?}",
+        plan.keying
+    );
+}
+
 /// Place a call from the caller, put a video line before the INVITE's audio, have the callee
 /// answer it and the caller acknowledge, and return the plan the callee's media runs on.
 fn answered_with_video_first(catalog: CodecCatalog) -> sipral_core::sdp::MediaPlan {
+    let video = "m=video 40004 RTP/AVP 102\r\na=rtpmap:102 VP8/90000\r\na=sendrecv\r\n";
+    answered_with_first(catalog, video, "video")
+}
+
+/// The same with `first`, a stream of kind `media`, before the audio.
+fn answered_with_first(
+    catalog: CodecCatalog,
+    first: &str,
+    media: &str,
+) -> sipral_core::sdp::MediaPlan {
     let mut pair = Pair::new(catalog);
     let account = pair.caller.account("alice", callee_sip());
     let _ = pair.callee.account("bob", caller_sip());
@@ -14504,10 +14556,9 @@ fn answered_with_video_first(catalog: CodecCatalog) -> sipral_core::sdp::MediaPl
         )
         .expect("the INVITE goes");
     pair.caller.drain(pair.now, false);
-    let video = "m=video 40004 RTP/AVP 102\r\na=rtpmap:102 VP8/90000\r\na=sendrecv\r\n";
     for datagram in pair.caller.outbound() {
         let datagram = if datagram.starts_with(b"INVITE ") {
-            stream_before_the_first(&datagram, video)
+            stream_before_the_first(&datagram, first)
         } else {
             datagram
         };
@@ -14522,7 +14573,7 @@ fn answered_with_video_first(catalog: CodecCatalog) -> sipral_core::sdp::MediaPl
             .iter()
             .map(|stream| stream.media.as_str())
             .collect::<Vec<_>>(),
-        ["video", "audio"]
+        [media, "audio"]
     );
     pair.callee
         .engine

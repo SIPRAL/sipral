@@ -499,6 +499,9 @@ pub(crate) struct Offer {
     /// The far end's change was answered while this one waited out a 491,
     /// so its description is out of date.
     pub(crate) overtaken: bool,
+    /// The stream whose unheld direction it changes once accepted, and to
+    /// what ([`UserAgent::change_stream`](crate::UserAgent::change_stream)).
+    pub(crate) redirected: Option<(usize, sipral_core::sdp::Direction)>,
 }
 
 /// Who wrote the description an offer of ours carries.

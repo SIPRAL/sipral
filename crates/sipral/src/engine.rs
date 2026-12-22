@@ -235,6 +235,25 @@ impl Managed {
             self.payloads.note(remote);
         }
     }
+
+    /// The far end's side of the call's audio: the line paired with this end's, or, while this end
+    /// has described nothing, the one it would take.
+    #[cfg(feature = "ice")]
+    fn peer_stream(&self) -> Option<&MediaDescription> {
+        let remote = self.remote.as_ref()?;
+        match self.local.as_ref() {
+            Some(local) => paired_stream(local, remote),
+            None => wanted_stream(&self.catalog, remote),
+        }
+    }
+
+    /// Whether the far end's description declares trickle ICE for the call's audio.
+    #[cfg(feature = "ice")]
+    fn peer_trickles(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|remote| peer_trickles(remote, self.peer_stream()))
+    }
 }
 
 /// What one call opens with when it does not use the engine defaults.
@@ -684,7 +703,7 @@ impl MediaEngine {
         }
         // refuse before any description names a fingerprint
         crate::dtls::profiles(catalog.srtp_suites())?;
-        let theirs = offered.and_then(setup_in);
+        let theirs = offered.and_then(|offer| setup_in(offer, wanted_stream(catalog, offer)));
         let role = running
             .and_then(|call| self.sessions.get(&call))
             .and_then(|held| share::lock(held).session.dtls_role());
@@ -744,6 +763,7 @@ impl MediaEngine {
     fn keeps_certificate(
         &self,
         call: CallHandle,
+        catalog: &CodecCatalog,
         offer: &SessionDescription,
     ) -> Result<(), MediaError> {
         let Some(held) = self.sessions.get(&call) else {
@@ -756,7 +776,7 @@ impl MediaEngine {
         else {
             return Ok(());
         };
-        let offered = fingerprints_in(offer);
+        let offered = fingerprints_in(offer, wanted_stream(catalog, offer));
         if offered.is_empty() || crate::dtls::same_fingerprints(had, &offered) {
             Ok(())
         } else {
@@ -817,8 +837,7 @@ impl MediaEngine {
     ) -> crate::IceTrickle {
         let offered = call
             .and_then(|call| self.calls.get(&call))
-            .and_then(|managed| managed.remote.as_ref())
-            .is_some_and(peer_trickles);
+            .is_some_and(Managed::peer_trickles);
         if we_are_offerer || offered {
             catalog.ice_trickle()
         } else {
@@ -1111,17 +1130,16 @@ impl MediaEngine {
         let Some(held) = self.ice_lines(Some(call), catalog, address, public, false, now)? else {
             return Ok(None);
         };
-        let credentials = |description: &SessionDescription| {
-            live_stream(description)
+        let credentials = |description: &SessionDescription, stream: Option<&MediaDescription>| {
+            stream
                 .and_then(|stream| sipral_nat::ice::parse_remote(description, stream))
                 .map(|remote| (remote.ufrag, remote.pwd))
         };
         let before = self
             .calls
             .get(&call)
-            .and_then(|managed| managed.remote.as_ref())
-            .and_then(credentials);
-        match (before, credentials(offer)) {
+            .and_then(|managed| credentials(managed.remote.as_ref()?, managed.peer_stream()));
+        match (before, credentials(offer, wanted_stream(catalog, offer))) {
             (Some(before), Some(offered)) if before.0 != offered.0 && before.1 != offered.1 => {
                 let running = self
                     .sessions
@@ -1240,7 +1258,7 @@ impl MediaEngine {
         let (Some(address), Some(remote)) = (managed.address, managed.remote.as_ref()) else {
             return refuse(());
         };
-        let Some(stream) = live_stream(remote) else {
+        let Some(stream) = managed.peer_stream() else {
             return refuse(());
         };
         // check for ICE first: a peer without ICE never agreed to rtcp-mux, so complaining about
@@ -1609,10 +1627,7 @@ impl MediaEngine {
     #[cfg(feature = "ice")]
     #[must_use]
     pub fn far_end_trickles(&self, call: CallHandle) -> bool {
-        self.calls
-            .get(&call)
-            .and_then(|managed| managed.remote.as_ref())
-            .is_some_and(peer_trickles)
+        self.calls.get(&call).is_some_and(Managed::peer_trickles)
     }
 
     /// The health counters since this engine was created. A plain copy, cheap enough to sample on a
@@ -1846,7 +1861,7 @@ impl MediaEngine {
         // repeating them, and it shows an answerer that trickles early that the dialog is up
         #[cfg(feature = "ice")]
         if let Some(local) = ice.as_ref().filter(|local| local.trickles()) {
-            let body = local.frag(stream_mid(&offer).as_deref());
+            let body = local.frag(stream_mid(live_stream(&offer)).as_deref());
             agent.trickle_ice(call, Arc::from(body), now).ok();
         }
         self.keep(call, handed, now);
@@ -2019,7 +2034,7 @@ impl MediaEngine {
         let new = agent.accept_transfer(call, Some(Arc::from(offer.to_bytes())), extra, now)?;
         #[cfg(feature = "ice")]
         if let Some(local) = ice.as_ref().filter(|local| local.trickles()) {
-            let body = local.frag(stream_mid(&offer).as_deref());
+            let body = local.frag(stream_mid(live_stream(&offer)).as_deref());
             agent.trickle_ice(new, Arc::from(body), now).ok();
         }
         self.keep(new, handed, now);
@@ -2719,10 +2734,7 @@ impl MediaEngine {
         let managed = self.calls.get(&call).ok_or(MediaError::NoSuchCall)?;
         let address = managed.address.ok_or(MediaError::NoDescription)?;
         let local = managed.ice.as_ref().ok_or(MediaError::NotTrickling)?;
-        let refused = managed
-            .remote
-            .as_ref()
-            .is_some_and(|remote| !peer_trickles(remote));
+        let refused = managed.remote.is_some() && !managed.peer_trickles();
         if !local.trickles() || local.ended() || refused {
             return Err(MediaError::NotTrickling);
         }
@@ -2749,7 +2761,7 @@ impl MediaEngine {
         let Some(local) = managed.ice.as_ref() else {
             return Err(MediaError::NotTrickling);
         };
-        let mid = managed.local.as_ref().and_then(stream_mid);
+        let mid = stream_mid(managed.local.as_ref().and_then(live_stream));
         let body = local.frag(mid.as_deref());
         agent.trickle_ice(call, Arc::from(body), now)?;
         Ok(())
@@ -2776,14 +2788,14 @@ impl MediaEngine {
         if !takes {
             return;
         }
-        let mid = managed
-            .local
+        let theirs = managed.peer_stream();
+        let mid =
+            stream_mid(managed.local.as_ref().and_then(live_stream)).or_else(|| stream_mid(theirs));
+        let described = managed
+            .remote
             .as_ref()
-            .and_then(stream_mid)
-            .or_else(|| managed.remote.as_ref().and_then(stream_mid));
-        let described = managed.remote.as_ref().and_then(|remote| {
-            live_stream(remote).and_then(|stream| sipral_nat::ice::parse_remote(remote, stream))
-        });
+            .zip(theirs)
+            .and_then(|(remote, stream)| sipral_nat::ice::parse_remote(remote, stream));
         if let Some(described) = described.as_ref() {
             let generation = (described.ufrag.as_str(), described.pwd.as_str());
             if frag.credentials_for(mid.as_deref()) != Some(generation) {
@@ -3684,8 +3696,8 @@ impl MediaEngine {
         }) else {
             return false;
         };
-        let Some(taken) =
-            live_stream(offer).and_then(|stream| keying::acceptable(stream, catalog.srtp_suites()))
+        let Some(taken) = wanted_stream(catalog, offer)
+            .and_then(|stream| keying::acceptable(stream, catalog.srtp_suites()))
         else {
             return false;
         };
@@ -3812,7 +3824,7 @@ impl MediaEngine {
         // RFC 8842 §5.3: refuse an offer for a new association we will not start, and the session
         // stands (RFC 3261 §14.2)
         #[cfg(feature = "dtls")]
-        if let Err(error) = self.keeps_certificate(call, &offer) {
+        if let Err(error) = self.keeps_certificate(call, &catalog, &offer) {
             self.events.push_back((call, MediaEvent::Failed(error)));
             let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
             return;
@@ -4041,7 +4053,8 @@ impl MediaEngine {
             }
         };
         let annex_b = annex_b_in_use(&managed.catalog, local, remote, &plan);
-        let feedback = match (live_stream(local), live_stream(remote)) {
+        let theirs = paired_stream(local, remote);
+        let feedback = match (live_stream(local), theirs) {
             (Some(ours), Some(theirs)) => {
                 crate::feedback::negotiated(ours, theirs, (plan.codec_in, plan.codec.payload()))
             }
@@ -4051,15 +4064,14 @@ impl MediaEngine {
         let mid = crate::webrtc::mid_to_send(local, remote);
         // recorded now from the far end's description and this call's catalogue, never rebuilt
         // later
-        let candidates = live_stream(remote)
-            .map_or_else(Vec::new, |stream| managed.catalog.candidates(stream, codec));
+        let candidates =
+            theirs.map_or_else(Vec::new, |stream| managed.catalog.candidates(stream, codec));
         #[cfg(feature = "dtls")]
-        let ours = setup_in(local);
+        let ours = setup_in(local, live_stream(local));
         #[cfg(feature = "ice")]
         let settled_ice = managed.ice.clone();
         #[cfg(feature = "ice")]
-        let peer_ice =
-            live_stream(remote).and_then(|stream| sipral_nat::ice::parse_remote(remote, stream));
+        let peer_ice = theirs.and_then(|stream| sipral_nat::ice::parse_remote(remote, stream));
         let running = self.sessions.get(&call).map(Arc::clone);
         if let Some(held) = running {
             let mut slot = share::lock(&held);
@@ -4784,7 +4796,7 @@ fn live_stream(description: &SessionDescription) -> Option<&MediaDescription> {
 /// with: RFC 3264 §6 pairs streams by position, so the two share the index. The first position
 /// where both have audio that neither refused; failing that, `local`'s first audio line, so that a
 /// refusal is read off the audio and not off another stream; failing that, the first.
-fn audio_index(local: &SessionDescription, remote: &SessionDescription) -> usize {
+pub(crate) fn audio_index(local: &SessionDescription, remote: &SessionDescription) -> usize {
     let live = |stream: &MediaDescription| stream.media == AUDIO && !stream.is_rejected();
     local
         .media
@@ -4793,6 +4805,47 @@ fn audio_index(local: &SessionDescription, remote: &SessionDescription) -> usize
         .position(|(ours, theirs)| live(ours) && live(theirs))
         .or_else(|| local.media.iter().position(|stream| stream.media == AUDIO))
         .unwrap_or(0)
+}
+
+/// The far end's side of the stream this facade carries, once both descriptions are there: the
+/// line [`audio_index`] pairs, and not another audio line this end refused.
+fn paired_stream<'a>(
+    local: &SessionDescription,
+    remote: &'a SessionDescription,
+) -> Option<&'a MediaDescription> {
+    remote
+        .media
+        .get(audio_index(local, remote))
+        .filter(|stream| stream.media == AUDIO && !stream.is_rejected())
+}
+
+/// The audio line of `offer` that [`write_answer`] would take under `catalog`, read before there is
+/// an answer; the first live one when it would take none, so that a refusal has its reason.
+fn wanted_stream<'a>(
+    catalog: &CodecCatalog,
+    offer: &'a SessionDescription,
+) -> Option<&'a MediaDescription> {
+    offer
+        .media
+        .iter()
+        .find(|stream| takes(catalog, stream))
+        .or_else(|| live_stream(offer))
+}
+
+/// Whether `catalog` takes an offered stream: live audio, with a codec it holds, keyed as its
+/// policy asks and in a way this end can answer.
+fn takes(catalog: &CodecCatalog, offered: &MediaDescription) -> bool {
+    if offered.media != AUDIO || offered.is_rejected() || !keepable(catalog, offered).1 {
+        return false;
+    }
+    let policy = catalog.srtp();
+    if keying::is_secure(&offered.proto) {
+        let handshake = policy.wants_dtls()
+            && (!policy.falls_back() || offered.attribute("fingerprint").is_some());
+        handshake || keying::acceptable(offered, catalog.srtp_suites()).is_some()
+    } else {
+        !policy.requires() && !keying::best_effort_unkeyable(policy, catalog.srtp_suites(), offered)
+    }
 }
 
 /// The formats of the stream this facade carries.
@@ -4833,10 +4886,10 @@ impl Side {
     }
 }
 
-/// The audio stream's `a=setup`, or the session-level one (RFC 4566 §5.13).
+/// `stream`'s `a=setup`, or the session-level one (RFC 4566 §5.13).
 #[cfg(feature = "dtls")]
-fn setup_in(description: &SessionDescription) -> Option<String> {
-    live_stream(description)
+fn setup_in(description: &SessionDescription, stream: Option<&MediaDescription>) -> Option<String> {
+    stream
         .and_then(|stream| stream.attribute("setup"))
         .or_else(|| description.attribute("setup"))?
         .value
@@ -4873,10 +4926,12 @@ fn roles_hold(
     }
 }
 
-/// The audio stream's `a=fingerprint` values, or the session-level ones if the stream has none (RFC
-/// 4566 §5.13).
+/// `stream`'s `a=fingerprint` values, or the session-level ones if it has none (RFC 4566 §5.13).
 #[cfg(feature = "dtls")]
-fn fingerprints_in(description: &SessionDescription) -> Vec<String> {
+fn fingerprints_in(
+    description: &SessionDescription,
+    stream: Option<&MediaDescription>,
+) -> Vec<String> {
     let of = |attributes: &[Attribute]| -> Vec<String> {
         attributes
             .iter()
@@ -4884,7 +4939,7 @@ fn fingerprints_in(description: &SessionDescription) -> Vec<String> {
             .filter_map(|attribute| attribute.value.clone())
             .collect()
     };
-    let own = live_stream(description)
+    let own = stream
         .map(|stream| of(&stream.attributes))
         .unwrap_or_default();
     if own.is_empty() {
@@ -4913,28 +4968,27 @@ fn describe_ice(
     let Some(local) = local else {
         return;
     };
-    if let Some(offer) = answering
-        && !offer
-            .media
-            .iter()
-            .any(|stream| sipral_nat::ice::parse_remote(offer, stream).is_some())
-    {
-        return;
-    }
-    let Some(stream) = description
+    let Some((index, stream)) = description
         .media
         .iter_mut()
-        .find(|media| media.media == AUDIO && !media.is_rejected())
+        .enumerate()
+        .find(|(_, media)| media.media == AUDIO && !media.is_rejected())
     else {
         return;
     };
+    let offered = answering.and_then(|offer| offer.media.get(index));
+    if let Some((offer, offered)) = answering.zip(offered)
+        && sipral_nat::ice::parse_remote(offer, offered).is_none()
+    {
+        return;
+    }
     sipral_nat::ice::write_stream(stream, local.credentials(), local.candidates());
     // RFC 8840 §4.1.1 and §4.1.3: `trickle` among the options and an `a=mid` on the stream, for
     // an offer of a call that trickles and an answer to an offer that did
-    if local.trickles() && answering.is_none_or(peer_trickles) {
+    if local.trickles() && answering.is_none_or(|offer| peer_trickles(offer, offered)) {
         let mid = match answering {
             // RFC 5888 §9.1: the answer's tag is the offer's, and none when it had none
-            Some(offer) => stream_mid(offer),
+            Some(_) => stream_mid(offered),
             None => Some(OWN_MID.to_owned()),
         };
         if let Some(mid) = mid
@@ -4995,16 +5049,16 @@ const OWN_MID: &str = "0";
 
 /// Whether a description's ICE declares `trickle` on its stream (RFC 8838 §3).
 #[cfg(feature = "ice")]
-fn peer_trickles(description: &SessionDescription) -> bool {
-    live_stream(description)
+fn peer_trickles(description: &SessionDescription, stream: Option<&MediaDescription>) -> bool {
+    stream
         .and_then(|stream| sipral_nat::ice::parse_remote(description, stream))
         .is_some_and(|remote| remote.trickle)
 }
 
-/// The identification tag (RFC 5888) of a description's audio stream, when it has one.
+/// The identification tag (RFC 5888) of an audio stream, when it has one.
 #[cfg(feature = "ice")]
-fn stream_mid(description: &SessionDescription) -> Option<String> {
-    live_stream(description)
+fn stream_mid(stream: Option<&MediaDescription>) -> Option<String> {
+    stream
         .and_then(|stream| stream.attribute("mid"))
         .and_then(|attribute| attribute.value.as_deref())
         .map(|tag| tag.trim().to_owned())
@@ -5159,15 +5213,22 @@ fn text_answered(catalog: &CodecCatalog, offer: &SessionDescription) -> bool {
 /// answered under the first and refused under the second. An INVITE without an offer is answered
 /// with our keyed offer and passes.
 fn keying_allows(catalog: &CodecCatalog, offered: Option<&SessionDescription>) -> bool {
-    !catalog.srtp().requires() || offered.is_none_or(any_secure_stream)
+    !catalog.srtp().requires()
+        || offered.is_none_or(|offer| {
+            offer.media.iter().any(|stream| {
+                stream.media == AUDIO && !stream.is_rejected() && keying::is_secure(&stream.proto)
+            })
+        })
 }
 
 /// Whether [`SrtpPolicy::BestEffort`] refuses the offer: it has `a=crypto` lines on the plain
 /// profile and none is usable (`keying::best_effort_unkeyable`).
 fn best_effort_refuses(catalog: &CodecCatalog, offered: Option<&SessionDescription>) -> bool {
-    offered.and_then(live_stream).is_some_and(|stream| {
-        keying::best_effort_unkeyable(catalog.srtp(), catalog.srtp_suites(), stream)
-    })
+    offered
+        .and_then(|offer| wanted_stream(catalog, offer))
+        .is_some_and(|stream| {
+            keying::best_effort_unkeyable(catalog.srtp(), catalog.srtp_suites(), stream)
+        })
 }
 
 /// Why a re-offer in a live call is refused for its keys, if it is.
@@ -5198,7 +5259,7 @@ fn will_key(catalog: &CodecCatalog, offered: Option<&SessionDescription>) -> boo
 /// Computed here because `write_answer` takes an already drawn key.
 fn suite_for_own_key(offered: Option<&SessionDescription>, catalog: &CodecCatalog) -> CryptoSuite {
     offered
-        .and_then(live_stream)
+        .and_then(|offer| wanted_stream(catalog, offer))
         .and_then(|stream| keying::acceptable(stream, catalog.srtp_suites()))
         .map_or(CryptoSuite::AesCm80, |policy| policy.suite)
 }
@@ -5237,7 +5298,7 @@ fn keyed_plan(
         }
         Err(error) => return Err((MediaError::from(error), false)),
     };
-    keying_holds(catalog, &plan, remote).map_err(|error| {
+    keying_holds(catalog, &plan, remote.media.get(index)).map_err(|error| {
         let refused = error == MediaError::SrtpRequired;
         (error, refused)
     })?;
@@ -5258,13 +5319,13 @@ fn keyed_plan(
 
 /// Whether the plan's keys are ones this call accepts.
 ///
-/// The policy decides if an unkeyed stream is allowed. Session parameters are re-read from the
-/// description because the `sipral-core` parser drops unknown ones, while RFC 4568 §6.3.7 says they
-/// invalidate the line.
+/// The policy decides if an unkeyed stream is allowed. Session parameters are re-read from `line`,
+/// the far end's side of the stream, because the `sipral-core` parser drops unknown ones, while RFC
+/// 4568 §6.3.7 says they invalidate the line.
 fn keying_holds(
     catalog: &CodecCatalog,
     plan: &MediaPlan,
-    remote: &SessionDescription,
+    line: Option<&MediaDescription>,
 ) -> Result<(), MediaError> {
     match &plan.keying {
         None if catalog.srtp().requires() => Err(MediaError::SrtpRequired),
@@ -5285,8 +5346,7 @@ fn keying_holds(
             Err(MediaError::DtlsNeedsRtcpMux)
         }
         Some(Keying::Sdes { remote: theirs, .. })
-            if !live_stream(remote)
-                .is_some_and(|stream| keying::peer_line_holds(stream, theirs.tag)) =>
+            if !line.is_some_and(|stream| keying::peer_line_holds(stream, theirs.tag)) =>
         {
             Err(MediaError::UnusableKeying)
         }
@@ -5358,13 +5418,10 @@ fn take_stream(
     #[cfg_attr(not(feature = "dtls"), allow(unused_variables))] dtls: Option<Keyed<'_>>,
     mux: bool,
 ) -> StreamAnswer {
-    if offered.media != AUDIO || offered.is_rejected() {
+    if !takes(catalog, offered) {
         return StreamAnswer::Reject;
     }
-    let (formats, any_codec) = keepable(catalog, offered);
-    if !any_codec {
-        return StreamAnswer::Reject;
-    }
+    let (formats, _) = keepable(catalog, offered);
     // answer a DTLS offer with our certificate and role, never a crypto line. Under
     // `SrtpPolicy::DtlsOrSdes` the answer follows the offer
     #[cfg(feature = "dtls")]
@@ -6028,7 +6085,9 @@ mod keying_guards {
         SessionDescription, parse,
     };
 
-    use super::{keying_allows, keying_holds};
+    use super::{
+        KeySource, draw_key_for, keying_allows, keying_holds, suite_for_own_key, write_answer,
+    };
     use crate::codec::CodecCatalog;
     use crate::error::MediaError;
     use crate::keying::SrtpPolicy;
@@ -6073,7 +6132,7 @@ mod keying_guards {
 
         let mut muxed = plan(keyed());
         muxed.rtcp = sipral_core::sdp::RtcpPlan::Muxed;
-        assert!(keying_holds(&catalog, &muxed, &theirs).is_ok());
+        assert!(keying_holds(&catalog, &muxed, theirs.media.first()).is_ok());
 
         let mut split = plan(keyed());
         split.rtcp = sipral_core::sdp::RtcpPlan::SeparatePort {
@@ -6081,12 +6140,12 @@ mod keying_guards {
             remote: "192.0.2.2:40003".parse().expect("an address"),
         };
         assert_eq!(
-            keying_holds(&catalog, &split, &theirs),
+            keying_holds(&catalog, &split, theirs.media.first()),
             Err(MediaError::DtlsNeedsRtcpMux)
         );
 
         // a call with no RTCP needs no second association
-        assert!(keying_holds(&catalog, &plan(keyed()), &theirs).is_ok());
+        assert!(keying_holds(&catalog, &plan(keyed()), theirs.media.first()).is_ok());
     }
 
     /// A policy that named one keying method is not answered with the other.
@@ -6115,7 +6174,7 @@ mod keying_guards {
             keying_holds(
                 &CodecCatalog::new().with_srtp(SrtpPolicy::DtlsRequired),
                 &plan(sdes),
-                &anything
+                anything.media.first()
             ),
             Err(MediaError::SrtpRequired)
         );
@@ -6123,7 +6182,7 @@ mod keying_guards {
             keying_holds(
                 &CodecCatalog::new().with_srtp(SrtpPolicy::Required),
                 &plan(handshake),
-                &anything
+                anything.media.first()
             ),
             Err(MediaError::SrtpRequired)
         );
@@ -6140,6 +6199,12 @@ mod keying_guards {
 
         assert!(!keying_allows(&required, Some(&plain)));
         assert!(keying_allows(&required, Some(&secure)));
+        // keys on another stream are no keys for the audio
+        let mixed = described(
+            "m=video 40004 RTP/SAVP 96\r\na=rtpmap:96 VP8/90000\r\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\r\n\
+             m=audio 40002 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n",
+        );
+        assert!(!keying_allows(&required, Some(&mixed)));
         assert!(
             keying_allows(&required, None),
             "an INVITE with no offer is answered with one of ours, which carries a key"
@@ -6150,15 +6215,47 @@ mod keying_guards {
         );
     }
 
+    /// Of two audio lines the call takes the keyed one, wherever it stands, under a key drawn for
+    /// its suite; a plain one in a codec we have is refused with it.
+    #[test]
+    fn a_call_that_requires_keys_takes_the_audio_line_that_has_them() {
+        let required = CodecCatalog::with_order(&["PCMU"])
+            .expect("an order")
+            .with_srtp(SrtpPolicy::Required);
+        // 46 octets of key and salt in base64
+        let wide = format!("{}QQ==", "QUFB".repeat(15));
+        let offer = described(&format!(
+            "m=audio 40002 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n\
+             m=audio 40004 RTP/SAVP 0\r\na=rtpmap:0 PCMU/8000\r\n\
+             a=crypto:1 AES_256_CM_HMAC_SHA1_80 inline:{wide}\r\n",
+        ));
+        assert!(keying_allows(&required, Some(&offer)));
+        let suite = suite_for_own_key(Some(&offer), &required);
+        assert_eq!(suite, CryptoSuite::Aes256Cm80);
+        let mut seed = KeySource::forward_secure([7; 32]);
+        let answer = write_answer(
+            &required,
+            &offer,
+            "192.0.2.1:40000".parse().expect("an address"),
+            (1, 1),
+            Some(&draw_key_for(suite, &mut seed)),
+            None,
+            None,
+        )
+        .expect("an answer");
+        assert!(answer.media[0].is_rejected(), "{answer:?}");
+        assert!(!answer.media[1].is_rejected(), "{answer:?}");
+    }
+
     #[test]
     fn a_stream_that_would_run_unkeyed_does_not_open_on_a_call_that_required_keys() {
         let required = CodecCatalog::new().with_srtp(SrtpPolicy::Required);
         let plain = described("m=audio 40002 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n");
         assert_eq!(
-            keying_holds(&required, &plan(None), &plain),
+            keying_holds(&required, &plan(None), plain.media.first()),
             Err(MediaError::SrtpRequired)
         );
-        assert!(keying_holds(&CodecCatalog::new(), &plan(None), &plain).is_ok());
+        assert!(keying_holds(&CodecCatalog::new(), &plan(None), plain.media.first()).is_ok());
     }
 
     /// The peer's line is re-read because `sipral-core` drops unknown session parameters, while RFC
@@ -6175,14 +6272,14 @@ mod keying_guards {
             "m=audio 40002 RTP/SAVP 0\r\na=rtpmap:0 PCMU/8000\r\n\
              a=crypto:1 AES_CM_128_HMAC_SHA1_80 {KEY}\r\n"
         ));
-        assert!(keying_holds(&catalog, &plan(keyed.clone()), &honest).is_ok());
+        assert!(keying_holds(&catalog, &plan(keyed.clone()), honest.media.first()).is_ok());
 
         let unread = described(&format!(
             "m=audio 40002 RTP/SAVP 0\r\na=rtpmap:0 PCMU/8000\r\n\
              a=crypto:1 AES_CM_128_HMAC_SHA1_80 {KEY} FEC_ORDER=FEC_SRTP\r\n"
         ));
         assert_eq!(
-            keying_holds(&catalog, &plan(keyed), &unread),
+            keying_holds(&catalog, &plan(keyed), unread.media.first()),
             Err(MediaError::UnusableKeying)
         );
     }

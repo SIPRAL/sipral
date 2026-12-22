@@ -49,6 +49,8 @@ pub(crate) struct Framer<B> {
     builder: B,
     /// The sequence number of the last packet taken.
     last: Option<u16>,
+    /// Whether what came before the next packet with a payload is unknown.
+    uncertain: bool,
     open: Option<Open>,
     /// The timestamp of a frame being thrown away, whose remaining packets
     /// are skipped.
@@ -65,6 +67,7 @@ impl<B: FrameBuilder> Framer<B> {
         Self {
             builder,
             last: None,
+            uncertain: true,
             open: None,
             discarding: None,
             lost: false,
@@ -74,7 +77,7 @@ impl<B: FrameBuilder> Framer<B> {
     }
 
     pub(crate) fn push(&mut self, packet: VideoPacket<'_>) {
-        let uncertain = match self.last {
+        let gap = match self.last {
             Some(last) => {
                 let ahead = packet.sequence.wrapping_sub(last);
                 // a repeat, or one from before the last: already walked past
@@ -83,16 +86,21 @@ impl<B: FrameBuilder> Framer<B> {
                 }
                 ahead != 1
             }
-            None => true,
+            None => false,
         };
-        let gap = uncertain && self.last.is_some();
         self.last = Some(packet.sequence);
         if gap {
             self.lost = true;
+            self.uncertain = true;
             if let Some(open) = self.open.take() {
                 self.throw_away(open.timestamp, Incomplete::Gap, false);
             }
         }
+        if packet.payload.is_empty() {
+            self.nothing_but_padding(packet);
+            return;
+        }
+        let uncertain = core::mem::take(&mut self.uncertain);
         // a new picture ends the one before it, finished or not: with nothing
         // lost in between, nothing is missing from it
         if let Some(open) = self.open
@@ -156,12 +164,32 @@ impl<B: FrameBuilder> Framer<B> {
         }
     }
 
+    /// A packet that carried only padding, as a sender probing for bandwidth or
+    /// keeping a pinhole open writes: it has a number and no part in any
+    /// frame (RFC 3550 §5.1), except that its marker ends the one it belongs
+    /// to.
+    fn nothing_but_padding(&mut self, packet: VideoPacket<'_>) {
+        if !packet.marker {
+            return;
+        }
+        if self.discarding == Some(packet.timestamp) {
+            self.discarding = None;
+        }
+        if let Some(open) = self.open
+            && open.timestamp == packet.timestamp
+        {
+            self.open = None;
+            self.close(open);
+        }
+    }
+
     pub(crate) fn poll(&mut self) -> Option<DepacketizerEvent> {
         self.events.pop_front()
     }
 
     pub(crate) fn reset(&mut self) {
         self.last = None;
+        self.uncertain = true;
         self.open = None;
         self.discarding = None;
         self.lost = true;
