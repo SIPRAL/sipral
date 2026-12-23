@@ -481,7 +481,13 @@ impl MediaSession {
             handshake_suite: None,
             device: config.device.clone(),
             #[cfg(feature = "dtls")]
-            dtls: handshake.map(crate::dtls::Association::new),
+            dtls: handshake.map(|handshake| {
+                #[cfg_attr(not(feature = "ice"), allow(unused_mut))]
+                let mut association = crate::dtls::Association::new(handshake);
+                #[cfg(feature = "ice")]
+                association.run_over(ice.as_ref());
+                association
+            }),
             #[cfg(feature = "dtls")]
             dtls_out: Vec::new(),
             #[cfg(feature = "ice")]
@@ -1089,10 +1095,11 @@ impl MediaSession {
             // the agent's checks supersede the RTP latch, which would otherwise cut audio on a
             // mid-call re-selection
             self.rtp.relocate(pair.remote);
-            // same for the DTLS latch, or records from the newly chosen pair would be dropped
+            // same for the DTLS latch, or records from the newly chosen pair would be dropped. It
+            // holds from the first, so it takes the relay's address where the pair is relayed
             #[cfg(feature = "dtls")]
-            if let Some(dtls) = self.dtls.as_mut() {
-                dtls.follow(pair.remote);
+            if let (Some(dtls), Some(from)) = (self.dtls.as_mut(), ice.chosen_source()) {
+                dtls.follow(from);
             }
             self.events.push_back(MediaEvent::PathChosen {
                 local: pair.local,
@@ -1106,6 +1113,11 @@ impl MediaSession {
             self.events
                 .push_back(MediaEvent::Failed(MediaError::IcePathLost));
         }
+        #[cfg(feature = "dtls")]
+        if let Some(dtls) = self.dtls.as_mut().filter(|_| ice.route().is_some()) {
+            dtls.path_found(now);
+        }
+        #[cfg(not(feature = "dtls"))]
         let _ = now;
     }
 
@@ -1179,7 +1191,8 @@ impl MediaSession {
     }
 
     /// Whether a handshake record from `from` may close the DTLS latch
-    /// ([`crate::dtls::Association::receive`]).
+    /// ([`crate::dtls::Association::receive`]). With ICE, one that is not from an address the far
+    /// end proved has been dropped already (`Ice::handle_datagram`).
     #[cfg(feature = "dtls")]
     fn handshake_source_possible(&self, from: SocketAddr) -> bool {
         #[cfg(feature = "ice")]

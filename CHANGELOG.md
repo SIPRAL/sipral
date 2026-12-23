@@ -53,6 +53,24 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A `BargeInGuard` asking half a second or more can be met.** It counted the caller's speech only while it never dipped, and the pauses between words cut real speech into pieces of 420 ms at most: a guard of `min_speech_ms=500` never let the caller cut the agent off. Pauses up to 250 ms now count as between words.
 
+- **A DTLS-SRTP call through its own TURN relay hears the far end's later handshakes.** Once ICE had chosen a relayed pair, only handshake records from the far end's own address were taken, and those arrive from the TURN server. A far end that started its handshake over, as Asterisk does at a hold, was not answered, and a first handshake still under way when the pair was chosen never finished. The records are now taken from the relay.
+
+- **A second phone of a forked call that only rings opens no early media.** Its call began with the first phone's description, so a bare 180 from it opened a second stream towards the first phone; with ICE the answer that followed was then checked under the first phone's credentials and found no path, and a first phone that refused the call's encryption had the second one hung up. Each phone's call now waits for that phone's own description.
+
+- **A plain call with a far end that also names a certificate has its audio.** An `a=fingerprint` beside a stream on `RTP/AVP`, for the whole session or on the stream, was read as an agreement to DTLS-SRTP though this end had answered plainly, and the call waited for a handshake that nobody would start. On a plain stream both ends now have to name a certificate.
+
+- **`DtlsOrSdes` answers an offer whose certificate stands for the whole session.** Only a fingerprint on the stream itself was looked for, so an offer with it at session level, as Firefox writes it, had its audio refused. It is now answered with a handshake, as RFC 8122 §5 allows either place.
+
+- **A policy that offers DTLS-SRTP answers a far end that has only SDES.** Under `DtlsOffered` and `DtlsRequired` every offer on `RTP/SAVP` was answered with a certificate, crypto lines or not, and the call was up with no keys and no audio. `DtlsOffered` now takes a crypto line, `DtlsRequired` refuses the INVITE with 488, and so does every policy that asks for encryption where the offer's keys are none it can use.
+
+- **An ICE offer whose addresses were rewritten on the way is told so.** A router that changes the address of an offer and not its candidates makes this end run the call without ICE, but the answer still carried ICE credentials and candidates, so the far end checked paths that nobody answered on and could send no audio. The answer now says `a=ice-mismatch` instead (RFC 8839 §5.3), and a call running without ICE describes none in its later answers.
+
+- **A hold keeps all that a call's ICE said.** The answers the user agent writes by itself, to a hold, a resume or a session refresh, left out `a=end-of-candidates` and `a=mid`, so a far end that trickles was told to expect more candidates and could not tie one of its own to the stream (RFC 8840 §4), and `a=ice-lite` and `a=ice-pacing`, so a lite end read as a full one.
+
+- **With ICE, only the far end can take part in a DTLS-SRTP handshake.** Until the checks had chosen a path, a handshake record was taken from any address, so somebody else who could reach the call's port could make the handshake fail. A record is now taken only from an address that proved itself with a signed ICE check, and dropped otherwise (`IceAgent::vouches_for` in `sipral-nat`).
+
+- **A call whose first ICE path comes with a restart can still be keyed.** The two minutes a DTLS-SRTP handshake is given ran while there was nowhere to send it, so a call that found no path at first had its handshake given up before a later ICE restart found one, and stayed without audio. They now start with the first path; that there is none is still reported as `MediaError::IcePathLost`.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

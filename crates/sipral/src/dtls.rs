@@ -197,10 +197,13 @@ pub(crate) struct Handshake {
     keyed: Option<Result<Exported, MediaError>>,
     /// Whether failure was already reported, so it is reported once.
     reported: bool,
-    /// When this handshake gives up regardless of the connection's timer; see [`budget`].
-    expires: Instant,
+    /// When this handshake gives up regardless of the connection's timer; see [`budget`]. `None`
+    /// while there is no path and somebody else to say so ([`Association::run_over`]).
+    expires: Option<Instant>,
     /// Whether the budget ran out, which the connection cannot know.
     expired: bool,
+    /// Nothing can be sent yet: no flight is sent again, and the budget starts with the path.
+    awaits_path: bool,
     /// What a new association on the same call starts with ([`Handshake::renewal`]): our
     /// certificate, the far end's fingerprints, and this handshake's randomness.
     identity: Arc<Identity>,
@@ -347,10 +350,12 @@ impl Handshake {
             outbound: VecDeque::new(),
             keyed: None,
             reported: false,
-            expires: now
-                .checked_add(budget(schedule))
-                .ok_or(MediaError::DtlsHandshake)?,
+            expires: Some(
+                now.checked_add(budget(schedule))
+                    .ok_or(MediaError::DtlsHandshake)?,
+            ),
             expired: false,
+            awaits_path: false,
             identity,
             peers,
             profiles,
@@ -400,21 +405,26 @@ impl Handshake {
     /// When to wake the handshake: the connection's retransmission deadline or the budget,
     /// whichever is first.
     ///
-    /// Never `None` while running. A server waiting for a ClientHello has no deadline of its own.
+    /// Never `None` while running over a path. A server waiting for a ClientHello has no deadline of
+    /// its own.
     pub(crate) fn poll_timeout(&self) -> Option<Instant> {
         if self.finished() {
             return None;
         }
-        Some(match self.connection.poll_timeout() {
-            Some(deadline) => deadline.min(self.expires),
-            None => self.expires,
-        })
+        let resend = self.connection.poll_timeout();
+        [resend.filter(|_| !self.awaits_path), self.expires]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Let time pass.
     pub(crate) fn on_timeout(&mut self, now: Instant) {
-        self.connection.handle_timeout(now);
-        if now >= self.expires && !self.expired && !self.finished() {
+        if !self.awaits_path {
+            self.connection.handle_timeout(now);
+        }
+        let spent = self.expires.is_some_and(|expires| now >= expires);
+        if spent && !self.expired && !self.finished() {
             self.expired = true;
             if !self.reported {
                 self.reported = true;
@@ -503,9 +513,10 @@ pub(crate) struct Association {
     /// closes only on a handshake record, never an alert, and without ICE only from the signalled
     /// host. An attacker then has to spoof the far end's address and beat its first flight.
     ///
-    /// This narrows the race but does not close it; only ICE does (`docs/06-nat.md`). With ICE the
-    /// selected pair moves the latch, and a renegotiation that moves the far end's address reopens
-    /// it. Until RTP has a latch, this end's flights also go here; see
+    /// This narrows the race but does not close it; only ICE does (`docs/06-nat.md`). With ICE a
+    /// record gets here only from an address a signed check proved, the selected pair moves the
+    /// latch, and a renegotiation that moves the far end's address reopens it. Until RTP has a
+    /// latch, this end's flights also go here; see
     /// [`MediaSession::poll_transmit`](crate::MediaSession::poll_transmit).
     peer: Option<SocketAddr>,
 }
@@ -540,6 +551,28 @@ impl Association {
         self.peer = Some(peer);
     }
 
+    /// Run over the path `ice` finds: until there is one the handshake waits, and is given its time
+    /// from then ([`Association::path_found`]). A full agent says that it found none; a lite end
+    /// never does, so there the handshake's own time runs from the start as well.
+    #[cfg(feature = "ice")]
+    pub(crate) fn run_over(&mut self, ice: Option<&crate::ice::Ice>) {
+        if let Some(ice) = ice.filter(|ice| ice.route().is_none()) {
+            self.handshake.awaits_path = true;
+            if !ice.is_lite() {
+                self.handshake.expires = None;
+            }
+        }
+    }
+
+    /// There is a path to send on. Only the first counts.
+    #[cfg(feature = "ice")]
+    pub(crate) fn path_found(&mut self, now: Instant) {
+        if self.handshake.awaits_path {
+            self.handshake.awaits_path = false;
+            self.handshake.expires = now.checked_add(budget(Retransmission::default()));
+        }
+    }
+
     /// Reopen the latch: the far end's media address moved.
     pub(crate) const fn forget_peer(&mut self) {
         self.peer = None;
@@ -552,8 +585,8 @@ impl Association {
     /// one forged byte (22) from anyone who read the SDP would block the real handshake. So without
     /// ICE only the signalled host may close it, any port (for NATs that move ports), as
     /// `rtcp_origin_possible` in `sipral-rtp` does. Spoofing the far end's own address remains
-    /// possible; only ICE closes that: its agent already drops unchecked sources and the chosen
-    /// pair moves the latch.
+    /// possible; only ICE closes that: a record from an address that signed no check has been
+    /// dropped before it comes here (`Ice::handle_datagram`), and the chosen pair moves the latch.
     pub(crate) fn receive(
         &mut self,
         datagram: &[u8],

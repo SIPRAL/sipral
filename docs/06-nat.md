@@ -152,7 +152,10 @@ its candidate lines — RFC 8839 §4.2.5's ICE mismatch, which is what an ALG
 rewriting `c=` and the `m=` port without touching `a=candidate` looks like
 from this end. RFC 8445 §2.6 requires the fallback, and without it turning ICE
 on against an Asterisk with `ice_support=no` — its default — would turn a call
-that works into a call with no audio. `IcePolicy::Required` is the setting for
+that works into a call with no audio. An offer in mismatch is answered with
+`a=ice-mismatch` and no ICE lines (RFC 8839 §5.3), so that its sender falls
+back too, and a stream that started without an agent is described without ICE
+in later answers. `IcePolicy::Required` is the setting for
 a deployment that would rather have neither, and it ends the media with
 `MediaError::IceRequired` instead of falling back.
 
@@ -167,7 +170,12 @@ is the poor version of the same question — leaving either armed on the old
 address would cut the audio, or the handshake, for good the first time a
 mid-call re-selection moved the pair. Before the first selection RTP's latch
 does not hold at all, for the reason under [ICE, full role](#ice-full-role):
-the far end may send on any pair it has proved.
+the far end may send on any pair it has proved. A handshake record is taken
+from a proved address only: until a signed check has come from an address, or
+been answered there, a record from it is dropped, and the far end sends its
+flight again.
+The two minutes a handshake is given start with the first path, so one that a
+restart finds late can still key the call.
 
 The handshake's latch still does its own work on every call that is not using
 ICE, which is most of them. A DTLS-SRTP handshake is authenticated by a

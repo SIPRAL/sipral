@@ -88,10 +88,13 @@ pub enum SrtpPolicy {
     /// The key never travels in the body, so this is the one policy that is sound over readable SIP
     /// (RFC 4568 §7 says the reverse about SDES). Costs a round trip of silence per call while the
     /// handshake runs; a PBX without DTLS-SRTP refuses the stream.
+    ///
+    /// Answering: a fingerprint offer gets ours and a handshake, crypto lines alone get SDES, as
+    /// under every policy that does not rule it out.
     #[cfg(feature = "dtls")]
     DtlsOffered,
     /// Offer DTLS-SRTP and carry audio no other way: [`SrtpPolicy::Required`]'s refusals, plus
-    /// refusing an `a=crypto` answer, since its keys travelled in a message body.
+    /// refusing an `a=crypto` offer or answer, since its keys travelled in a message body.
     #[cfg(feature = "dtls")]
     DtlsRequired,
     /// Offer DTLS-SRTP with SDES as fallback, and carry no unencrypted audio.
@@ -166,6 +169,14 @@ impl SrtpPolicy {
             Self::DtlsOrSdes => true,
             _ => false,
         }
+    }
+
+    /// Whether an offer keyed with `a=crypto` lines is answered with one:
+    /// by every policy but the one that carries audio under a handshake's
+    /// keys alone ([`SrtpPolicy::DtlsRequired`]).
+    #[must_use]
+    pub(crate) const fn takes_sdes(self) -> bool {
+        !self.wants_dtls() || self.falls_back() || !self.requires()
     }
 
     /// Whether this policy refuses everything `other` refuses. A call may name its own policy, but

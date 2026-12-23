@@ -30,7 +30,8 @@ impl VideoStream {
         from: SocketAddr,
         now: Instant,
     ) -> bool {
-        // the far end may shake hands on any pair that proved itself, not only the signalled host
+        // the far end may shake hands on any pair that proved itself, not only the signalled host,
+        // and a record from anywhere else has been dropped already (`Ice::handle_datagram`)
         #[cfg(feature = "ice")]
         let anywhere = self.ice.is_some();
         #[cfg(not(feature = "ice"))]
@@ -104,14 +105,6 @@ impl VideoStream {
     }
 }
 
-/// Where the far end's datagrams come from on the pair ICE selected: from the TURN server where
-/// that pair is relayed at this end.
-#[cfg(feature = "ice")]
-fn chosen_source(ice: &Ice) -> Option<SocketAddr> {
-    let pair = ice.selected_pair()?;
-    Some(ice.route().map_or(pair.remote, |route| route.destination))
-}
-
 #[cfg(feature = "ice")]
 impl VideoStream {
     /// The pair ICE chose for the call's video, as local and remote address: `None` until it has
@@ -156,7 +149,7 @@ impl VideoStream {
         let settled = self
             .ice
             .as_ref()
-            .and_then(chosen_source)
+            .and_then(Ice::chosen_source)
             .is_some_and(|from| self.session.has_latched() && self.session.destination() == from);
         self.session.set_following(!settled);
     }
@@ -171,7 +164,7 @@ impl VideoStream {
             match news {
                 PathNews::Selected(_) => {
                     #[cfg(feature = "dtls")]
-                    if let (Some(dtls), Some(from)) = (self.dtls.as_mut(), chosen_source(ice)) {
+                    if let (Some(dtls), Some(from)) = (self.dtls.as_mut(), ice.chosen_source()) {
                         dtls.follow(from);
                     }
                     self.session.path_changed();
@@ -188,6 +181,10 @@ impl VideoStream {
             self.session.set_suspended(!routed);
             // whatever the encoder wrote meanwhile went nowhere
             if routed {
+                #[cfg(feature = "dtls")]
+                if let Some(dtls) = self.dtls.as_mut() {
+                    dtls.path_found(now);
+                }
                 self.ask_encoder(now);
             }
         }
@@ -265,8 +262,10 @@ impl VideoStream {
         self.session.set_suspended(waiting);
         // an agent that chose its pair for the stream before this one says nothing of it again
         #[cfg(feature = "dtls")]
-        if let (Some(dtls), Some(from)) = (self.dtls.as_mut(), ice.as_ref().and_then(chosen_source))
-        {
+        if let (Some(dtls), Some(from)) = (
+            self.dtls.as_mut(),
+            ice.as_ref().and_then(Ice::chosen_source),
+        ) {
             dtls.follow(from);
         }
         self.ice = ice;

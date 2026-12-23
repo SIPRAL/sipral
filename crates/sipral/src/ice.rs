@@ -1003,6 +1003,7 @@ impl LocalIce {
                     news: None,
                     pending: None,
                     awaiting: VecDeque::new(),
+                    proven: VecDeque::new(),
                 })),
             });
         }
@@ -1154,11 +1155,17 @@ struct Lite {
     /// Checks signed with the pending credentials, with source and time, until the restart is taken
     /// up: the newest [`AWAITING`].
     awaiting: VecDeque<(SocketAddr, Vec<u8>, Instant)>,
+    /// Where the peer signed a check from: the newest [`PROVEN`].
+    proven: VecDeque<SocketAddr>,
 }
 
 /// How many restart checks a lite end keeps, as many as the full agent.
 #[cfg(feature = "ice")]
 const AWAITING: usize = 32;
+
+/// How many addresses of the far end's a lite end remembers.
+#[cfg(feature = "ice")]
+const PROVEN: usize = 32;
 
 /// What a datagram handed to [`Ice::handle_datagram`] turned out to be.
 #[cfg(feature = "ice")]
@@ -1282,17 +1289,23 @@ impl Ice {
     /// Feed a datagram from the media socket.
     ///
     /// A lite end answers checks; anything not STUN is application data from any source, as for the
-    /// full agent (RFC 8445 §12.2). The session's latch follows the nominated pair.
+    /// full agent (RFC 8445 §12.2), except a DTLS record ([`Ice::admit`]). The session's latch
+    /// follows the nominated pair.
     pub(crate) fn handle_datagram(&mut self, from: SocketAddr, data: &[u8], now: Instant) -> Taken {
         match &mut self.running {
-            Running::Full(full) => match full.agent.handle_datagram(self.local, from, data, now) {
-                Received::Data { range, .. } => Taken::Data(range),
-                Received::Consumed => Taken::Consumed,
-                Received::Foreign => Taken::Foreign,
-            },
+            Running::Full(full) => {
+                let received = full.agent.handle_datagram(self.local, from, data, now);
+                self.admit(received, from, data)
+            }
             Running::Lite(lite) => {
                 if sipral_nat::classify(data) != sipral_nat::Demux::Stun {
-                    return Taken::Data(0..data.len());
+                    let proven = sipral_nat::classify(data) != sipral_nat::Demux::Dtls
+                        || lite.proven.contains(&from);
+                    return if proven {
+                        Taken::Data(0..data.len())
+                    } else {
+                        Taken::Foreign
+                    };
                 }
                 // signed for our offered restart: keep it for later instead of refusing it as a
                 // stranger's
@@ -1312,6 +1325,26 @@ impl Ice {
             }
         }
     }
+
+    /// What the full agent made of `data`, which came from `from`. A DTLS record is the far end's
+    /// only from where a signed check says it is: nothing in one is authenticated before the
+    /// handshake ends, and a stranger's could end it.
+    fn admit(&self, received: Received, from: SocketAddr, data: &[u8]) -> Taken {
+        let range = match received {
+            Received::Data { range, .. } => range,
+            Received::Consumed => return Taken::Consumed,
+            Received::Foreign => return Taken::Foreign,
+        };
+        let record = data
+            .get(range.clone())
+            .is_some_and(|inner| sipral_nat::classify(inner) == sipral_nat::Demux::Dtls);
+        match &self.running {
+            Running::Full(full) if record && !full.agent.vouches_for(self.local, from, data) => {
+                Taken::Foreign
+            }
+            _ => Taken::Data(range),
+        }
+    }
 }
 
 #[cfg(feature = "ice")]
@@ -1327,7 +1360,15 @@ impl Lite {
             // looks like loss to the peer. Strangers' refusals stop at half, leaving room for the
             // peer
             let (reply, ceiling) = match answer {
-                CheckAnswer::Signed(reply) => (reply, TRANSMIT_CEILING),
+                CheckAnswer::Signed(reply) => {
+                    if !self.proven.contains(&from) {
+                        if self.proven.len() >= PROVEN {
+                            self.proven.pop_front();
+                        }
+                        self.proven.push_back(from);
+                    }
+                    (reply, TRANSMIT_CEILING)
+                }
                 CheckAnswer::Refused(reply) => (reply, REFUSAL_CEILING),
             };
             if self.outbox.len() < ceiling {
@@ -1553,11 +1594,8 @@ impl Ice {
         let (Some(server), Running::Full(full)) = (self.stream, &mut self.running) else {
             return Taken::Foreign;
         };
-        match full.agent.take_stream_frame(self.local, server, frame, now) {
-            Received::Data { range, .. } => Taken::Data(range),
-            Received::Consumed => Taken::Consumed,
-            Received::Foreign => Taken::Foreign,
-        }
+        let received = full.agent.take_stream_frame(self.local, server, frame, now);
+        self.admit(received, server, frame)
     }
 
     /// The relay's TURN connection closed and the relay is lost ([`IceAgent::stream_closed`]).
@@ -1743,12 +1781,26 @@ impl Ice {
         self.local
     }
 
+    /// Whether this is a lite end, which checks nothing and never says it has no path.
+    #[cfg(feature = "dtls")]
+    pub(crate) const fn is_lite(&self) -> bool {
+        matches!(self.running, Running::Lite(_))
+    }
+
     /// The pair the agent selected, once it has one.
     pub(crate) fn selected_pair(&self) -> Option<SelectedPair> {
         match &self.running {
             Running::Full(full) => full.agent.selected_pair(full.stream, ComponentId::RTP),
             Running::Lite(lite) => lite.selected,
         }
+    }
+
+    /// Where the far end's datagrams come from on the pair the agent selected: the TURN server
+    /// where that pair is relayed at this end, not the address the pair names.
+    #[cfg(any(feature = "dtls", feature = "video"))]
+    pub(crate) fn chosen_source(&self) -> Option<SocketAddr> {
+        let pair = self.selected_pair()?;
+        Some(self.route().map_or(pair.remote, |route| route.destination))
     }
 
     /// Candidates this agent still holds: what it gathered, minus a relay released after choosing

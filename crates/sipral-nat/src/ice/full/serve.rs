@@ -60,6 +60,9 @@ impl IceAgent {
         if !is_previous && self.names_another_session(local, accepted.remote_ufrag) {
             return;
         }
+        if let Some(entry) = self.locals.get(local) {
+            self.prove(entry.stream, entry.candidate.component, from);
+        }
 
         // PRIORITY "MUST be included in a Binding request" (RFC 8445 §7.1.1);
         // without it there is no priority for the peer-reflexive candidate

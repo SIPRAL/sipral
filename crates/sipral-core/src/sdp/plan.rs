@@ -509,7 +509,7 @@ impl SessionDescription {
             dtmf: dtmf.map(|common| common.theirs),
             dtmf_in: dtmf.map(|common| common.ours),
             rtcp,
-            keying: keying(ours, remote, theirs, stream)?,
+            keying: keying(self, ours, remote, theirs, stream)?,
             voip_metrics_xr: remote.wants_voip_metrics_xr(theirs),
         }))
     }
@@ -772,10 +772,11 @@ fn signalled_rtcp(value: &str, rtp: SocketAddr) -> Option<SocketAddr> {
     Some(SocketAddr::new(address, port))
 }
 
-/// The keys for one stream. Only the peer's description falls back to
-/// session level: `a=crypto` is media-level only, and the fingerprint
-/// that matters authenticates the far end.
+/// The keys for one stream. `a=crypto` is media-level only; a fingerprint
+/// falls back to session level, and the one carried authenticates the far
+/// end.
 fn keying(
+    ours: &SessionDescription,
     our_stream: &MediaDescription,
     theirs: &SessionDescription,
     their_stream: &MediaDescription,
@@ -804,15 +805,21 @@ fn keying(
         return Err(SdpError::CryptoNotOffered { stream });
     }
 
+    // on a plain profile the keying is DTLS-SRTP's only where both ends named a
+    // certificate (RFC 5763 §5): a session-level one is there for whichever
+    // streams run DTLS, and an answer without one declined it
+    let secured = our_stream.is_secured() || their_stream.is_secured();
     let fingerprints = attribute_values(theirs, their_stream, "fingerprint");
-    if !fingerprints.is_empty() {
+    if !fingerprints.is_empty()
+        && (secured || attribute_value(ours, our_stream, "fingerprint").is_some())
+    {
         return Ok(Some(Keying::Dtls {
             fingerprints,
             setup: attribute_value(theirs, their_stream, "setup").map(str::to_owned),
         }));
     }
 
-    if our_stream.is_secured() || their_stream.is_secured() {
+    if secured {
         return Err(SdpError::CryptoMissing { stream });
     }
     Ok(None)
@@ -1754,6 +1761,36 @@ a=setup:active\r\n"
                 setup: Some("active".to_owned()),
             })
         );
+    }
+
+    #[test]
+    fn a_certificate_one_end_named_keys_a_plain_stream_only_where_the_other_named_one_too() {
+        // a session-level fingerprint is for the streams on a DTLS profile, and one on a plain
+        // stream is an offer to encrypt that the answer has to take up
+        const PRINT: &str = "sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:\
+AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+        let line = format!("a=fingerprint:{PRINT}\r\na=setup:actpass\r\n");
+        let described = |media: &str, session: &str, stream: &str| {
+            sdp(&format!(
+                "v=0\r\no=- 2 2 IN IP4 198.51.100.9\r\ns=-\r\nc=IN IP4 198.51.100.9\r\nt=0 0\r\n\
+{session}m={media} 49170 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n{stream}"
+            ))
+        };
+        let keyed = |ours: &SessionDescription, theirs: &SessionDescription| {
+            let plan = ours.media_plan(theirs, 0).expect("a plan");
+            plan.expect("not rejected").keying
+        };
+        for media in ["audio", "video"] {
+            let plain = described(media, "", "");
+            let named = [described(media, &line, ""), described(media, "", &line)];
+            for theirs in &named {
+                assert_eq!(keyed(&plain, theirs), None, "{theirs:?}");
+                assert_eq!(keyed(theirs, &plain), None, "{theirs:?}");
+                for ours in &named {
+                    assert!(matches!(keyed(ours, theirs), Some(Keying::Dtls { .. })));
+                }
+            }
+        }
     }
 
     #[test]
