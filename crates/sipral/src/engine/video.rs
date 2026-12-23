@@ -17,7 +17,7 @@ use sipral_core::sdp::{
 };
 #[cfg(feature = "dtls")]
 use sipral_dtls::setup::{Party, Setup};
-use sipral_ua::{CallHandle, PictureRequest, UaError, UserAgent};
+use sipral_ua::{CallHandle, PictureRequest, UaError, UaEvent, UserAgent};
 
 use super::{
     AUDIO, FAREWELL_CEILING, Handed, Managed, MediaEngine, Side, draw, draw_key_for, keyed,
@@ -93,6 +93,9 @@ pub(super) struct CallsVideo {
     /// Whether the call still describes a video that is over, for an offer without it to say so
     /// ([`MediaEngine::withdraw_videos`]).
     leaving: bool,
+    /// The `o=` version of that offer, until the far end has answered it: what becomes of it is
+    /// nothing the application asked for.
+    withdrawn: Option<u64>,
     /// What the INVITE offered. Every phone a proxy sent it to answers that offer, whatever became
     /// of the first one's video.
     invited: Option<(CallVideo, Option<LocalIce>)>,
@@ -128,6 +131,7 @@ impl CallsVideo {
     fn forget(&mut self) {
         *self = Self {
             invited: self.invited.take(),
+            withdrawn: self.withdrawn,
             ..Self::default()
         };
     }
@@ -673,7 +677,7 @@ impl MediaEngine {
     /// stops sending it. One in the middle of another change, or not up yet, is offered once it can
     /// be.
     pub(super) fn withdraw_videos(&mut self, agent: &mut UserAgent, now: Instant) {
-        let leaving: Vec<(CallHandle, Option<SessionDescription>)> = self
+        let leaving: Vec<(CallHandle, Option<(SessionDescription, usize)>)> = self
             .calls
             .iter()
             .filter(|(_, managed)| managed.video.leaving)
@@ -683,30 +687,61 @@ impl MediaEngine {
                     .local
                     .as_ref()
                     .zip(managed.remote.as_ref())
-                    .is_some_and(|(local, remote)| {
-                        let index = video::position(local);
-                        index
-                            .and_then(|index| remote.media.get(index))
-                            .is_some_and(video::is_live)
-                    });
-                let offer = (managed.video.is_over() && described)
-                    .then(|| managed.offer_again().ok())
-                    .flatten();
+                    .and_then(|(local, remote)| {
+                        let index = video::position(local)?;
+                        video::is_live(remote.media.get(index)?).then_some(index)
+                    })
+                    .filter(|_| managed.video.is_over());
+                let offer = described.and_then(|index| Some((managed.offer_again().ok()?, index)));
                 (*call, offer)
             })
             .collect();
         for (call, offer) in leaving {
-            let waits = offer.is_some_and(|offer| {
-                matches!(
-                    self.offer_changed(agent, call, offer, None, now),
-                    Err(MediaError::Signalling(
-                        UaError::ChangeInProgress | UaError::CannotRenegotiate
-                    ))
-                )
+            let offered = offer.map(|(offer, index)| {
+                self.offer_changed(agent, call, offer, (index, Direction::Inactive), now)
             });
-            if !waits {
-                managed_video(&mut self.calls, call, |video| video.leaving = false);
+            if matches!(
+                offered,
+                Some(Err(MediaError::Signalling(
+                    UaError::ChangeInProgress | UaError::CannotRenegotiate
+                )))
+            ) {
+                continue;
             }
+            managed_video(&mut self.calls, call, |video| {
+                video.leaving = false;
+                if let Some(Ok(version)) = offered {
+                    video.withdrawn = Some(version);
+                }
+            });
+        }
+    }
+
+    /// Whether `event` is what became of an offer without a video that is over: the application
+    /// asked for no change, and is told of none that failed.
+    pub(super) fn about_withdrawal(&mut self, event: &UaEvent) -> bool {
+        match event {
+            UaEvent::SessionChanged { call, local, .. } => {
+                let version = local
+                    .as_deref()
+                    .and_then(|bytes| super::parse(bytes).ok())
+                    .map(|described| described.origin.version);
+                managed_video(&mut self.calls, *call, |video| {
+                    video.withdrawn.take_if(|at| Some(*at) == version);
+                });
+                false
+            }
+            UaEvent::SessionChangeFailed { call, retry_in, .. } => {
+                let mut ours = false;
+                managed_video(&mut self.calls, *call, |video| {
+                    ours = video.withdrawn.is_some();
+                    if retry_in.is_none() {
+                        video.withdrawn = None;
+                    }
+                });
+                ours
+            }
+            _ => false,
         }
     }
 
@@ -740,7 +775,9 @@ impl MediaEngine {
     fn follow_video(&mut self, call: CallHandle, given: &Given, settled: Settled, now: Instant) {
         let direction = settled.plan.direction;
         #[cfg(feature = "ice")]
-        self.follow_video_ice(call, settled.index, now);
+        if let Err(error) = self.follow_video_ice(call, settled.index, now) {
+            return self.fail_video(call, error, now);
+        }
         let running = self.videos.get(&call).map(Arc::clone);
         let followed = running.and_then(|held| {
             let mut slot = video::lock(&held);
@@ -1179,7 +1216,7 @@ impl MediaEngine {
             offer.media.push(line);
         }
         let in_clear = super::sdes_in_clear(&catalog, &offer, agent.call_signalling_secure(call))?;
-        self.offer_changed(agent, call, offer, Some((index, direction)), now)?;
+        self.offer_changed(agent, call, offer, (index, direction), now)?;
         if in_clear {
             self.mark_keys_in_clear(call, now);
         }
@@ -1220,9 +1257,9 @@ impl MediaEngine {
         now: Instant,
     ) -> Result<(), MediaError> {
         let (offer, index) = self.described_video(call)?;
-        let version = self.offer_changed(agent, call, offer, Some((index, direction)), now)?;
+        let version = self.offer_changed(agent, call, offer, (index, direction), now)?;
         managed_video(&mut self.calls, call, |was| {
-            was.asked = version.map(|version| (version, direction));
+            was.asked = Some((version, direction));
         });
         Ok(())
     }
@@ -1257,7 +1294,7 @@ impl MediaEngine {
         }
         let (mut offer, index) = self.described_video(call)?;
         offer.leave_out(|at, _| at == index);
-        self.offer_changed(agent, call, offer, None, now)?;
+        self.offer_changed(agent, call, offer, (index, Direction::Inactive), now)?;
         Ok(())
     }
 
@@ -1276,25 +1313,22 @@ impl MediaEngine {
     /// Offer the description, with the stream at `directed` going that way: the `o=` version it went
     /// under then.
     fn offer_changed(
-        &self,
+        &mut self,
         agent: &mut UserAgent,
         call: CallHandle,
         mut offer: SessionDescription,
-        directed: Option<(usize, Direction)>,
+        (index, direction): (usize, Direction),
         now: Instant,
-    ) -> Result<Option<u64>, MediaError> {
-        let managed = self.calls.get(&call).ok_or(MediaError::NoSuchCall)?;
+    ) -> Result<u64, MediaError> {
+        let managed = self.calls.get_mut(&call).ok_or(MediaError::NoSuchCall)?;
         offer.origin.version = managed.version.saturating_add(1);
         for stream in &mut offer.media {
             stream.offer_roles_again();
         }
-        let bytes = offer.to_bytes();
-        let Some((index, direction)) = directed else {
-            agent.change_formats(call, &bytes, now)?;
-            return Ok(None);
-        };
-        let version = agent.change_stream(call, &bytes, index, direction, now)?;
-        Ok(Some(version))
+        let version = agent.change_stream(call, &offer.to_bytes(), index, direction, now)?;
+        // the far end's own offer may cross this one, and its answer is another description
+        managed.version = version;
+        Ok(version)
     }
 
     /// Give the call's video another socket, for the [`MediaEngine::readdress`] about to move the

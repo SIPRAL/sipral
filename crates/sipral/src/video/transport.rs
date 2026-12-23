@@ -181,19 +181,23 @@ impl VideoStream {
         let routed = ice.route().is_some();
         if routed == self.session.is_suspended() {
             self.session.set_suspended(!routed);
-            // whatever the encoder wrote meanwhile went nowhere
             if routed {
-                #[cfg(feature = "dtls")]
-                if let Some(dtls) = self.dtls.as_mut() {
-                    dtls.path_found(now);
-                }
-                if self.pathless.take().is_some() {
-                    self.regained = Some(now);
-                    self.news_told = false;
-                }
-                self.ask_encoder(now);
+                self.path_found(now);
             }
         }
+    }
+
+    fn path_found(&mut self, now: Instant) {
+        #[cfg(feature = "dtls")]
+        if let Some(dtls) = self.dtls.as_mut() {
+            dtls.path_found(now);
+        }
+        if self.pathless.take().is_some() {
+            self.regained = Some(now);
+            self.news_told = false;
+        }
+        // whatever the encoder wrote meanwhile went nowhere
+        self.ask_encoder(now);
     }
 
     /// The agent's next datagram: a check, an answer to one, or a keepalive.
@@ -288,6 +292,23 @@ impl VideoStream {
     /// The agent of a stream that is over, for the one that takes its place.
     pub(crate) const fn take_agent(&mut self) -> Option<Ice> {
         self.ice.take()
+    }
+
+    /// One of the two descriptions says nothing of ICE for the stream any more: from now on it goes
+    /// where the far end's says (RFC 8839 §4.2.5), and the agent is handed back.
+    pub(crate) fn leave_ice(&mut self, now: Instant) -> Option<Ice> {
+        let ice = self.ice.take()?;
+        self.session.relocate(self.settled.plan.remote);
+        self.session.set_following(false);
+        #[cfg(feature = "dtls")]
+        if let Some(dtls) = self.dtls.as_mut() {
+            dtls.forget_peer();
+        }
+        if self.session.is_suspended() {
+            self.session.set_suspended(false);
+            self.path_found(now);
+        }
+        Some(ice)
     }
 
     /// Whether the stream runs an ICE agent.

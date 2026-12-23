@@ -3,6 +3,7 @@
 
 //! Video over a path its own ICE agent finds, beside an audio with another.
 
+use sipral_core::sdp::Connection;
 use sipral_nat::ice::IceError;
 
 use super::*;
@@ -688,6 +689,66 @@ fn a_hold_keeps_the_path_and_repeats_the_credentials() {
     call.settle();
     assert!(path_of(&call.pair.caller, ends.0).is_some());
     assert_pictures_cross(&mut call, ends);
+}
+
+/// The far end describes both streams at a new address and without ICE, as a B2BUA that puts
+/// somebody else on the call does: the pictures go there, found or lost as their path was, and a
+/// call that requires ICE goes on without its video.
+#[test]
+fn a_video_moved_to_a_far_end_without_ice_goes_where_it_says() {
+    for (policy, lost) in [
+        (IcePolicy::Offered, false),
+        (IcePolicy::Offered, true),
+        (IcePolicy::Required, false),
+    ] {
+        let (mut call, ends) = checked_call(&ice(policy));
+        if lost {
+            silence_the_video(&mut call, SILENCE);
+        }
+        let (_, mut offer) = call.last_exchange();
+        offer.origin.version += 1;
+        let plain = policy == IcePolicy::Offered;
+        for line in &mut offer.media {
+            if plain || line.media == "video" {
+                line.connection = Some(Connection::new("192.0.2.77".parse().expect("an address")));
+                let says_ice = |name: &str| name.starts_with("ice-") || name == "candidate";
+                line.attributes.retain(|line| !says_ice(&line.name));
+            }
+        }
+        let elsewhere = SocketAddr::new(
+            "192.0.2.77".parse().expect("an address"),
+            video_line(&offer).port,
+        );
+        let now = call.pair.now;
+        let agent = &mut call.pair.callee.agent;
+        agent
+            .reoffer(ends.1, &offer.to_bytes(), now)
+            .expect("the offer goes");
+        call.settle();
+        let (_, answer) = call.last_exchange();
+        assert_eq!(value(video_line(&answer), "ice-ufrag"), None);
+        let events = video_events(&call.pair.caller);
+        if !plain {
+            assert_eq!(
+                events.last(),
+                Some(&MediaEvent::VideoFailed(MediaError::IceRequired))
+            );
+            assert!(call.pair.caller.engine.video(ends.0).is_none());
+            continue;
+        }
+        assert_eq!(
+            events.contains(&MediaEvent::VideoPathFound),
+            lost,
+            "{events:?}"
+        );
+        let share = call.pair.caller.engine.video(ends.0).expect("video");
+        let sent = share.with(|stream| stream.send_frame(&picture(100, true), now));
+        assert!(matches!(sent, Ok(Ok(_))), "{sent:?}");
+        let engine = &mut call.pair.caller.engine;
+        let mut went = std::iter::from_fn(|| engine.poll_video(now)).peekable();
+        assert!(went.peek().is_some());
+        assert!(went.all(|(_, sent)| sent.destination == elsewhere));
+    }
 }
 
 #[test]

@@ -438,6 +438,38 @@ impl SessionDescription {
         }
     }
 
+    /// Say nothing of ICE on each stream where `theirs`, the far end's last
+    /// description, has none: an offer without it is answered without it (RFC
+    /// 8839 §4.3.2), and a far end that answered without it runs none, so
+    /// that nobody at this end would answer the checks a later offer asks for.
+    pub fn leave_ice_out(&mut self, theirs: &Self) {
+        let mut carried = false;
+        for (index, stream) in self.media.iter_mut().enumerate() {
+            if theirs
+                .media
+                .get(index)
+                .is_some_and(|media| !media.is_rejected() && theirs.carries_ice(media))
+            {
+                carried = true;
+            } else {
+                stream.attributes.retain(|line| {
+                    !matches!(
+                        line.name.as_str(),
+                        "ice-ufrag" | "ice-pwd" | "ice-options" | "candidate" | "end-of-candidates"
+                    )
+                });
+            }
+        }
+        if !carried {
+            self.attributes.retain(|line| {
+                !matches!(
+                    line.name.as_str(),
+                    "ice-ufrag" | "ice-pwd" | "ice-options" | "ice-pacing" | "ice-lite"
+                )
+            });
+        }
+    }
+
     /// Whether one stream asks for the RFC 3611 `voip-metrics` XR block. A
     /// media-level `a=rtcp-xr` replaces the session one (§5.1), whatever it lists.
     #[must_use]

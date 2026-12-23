@@ -465,24 +465,56 @@ impl MediaEngine {
         }
     }
 
-    /// Have the running stream's agent take up a restart the two descriptions agreed.
-    pub(super) fn follow_video_ice(&mut self, call: CallHandle, index: usize, now: Instant) {
+    /// Have the running stream's agent take up a restart the two descriptions agreed, or run
+    /// without one where they agree on ICE no more.
+    ///
+    /// # Errors
+    ///
+    /// [`MediaError::IceRequired`] for the latter where the call requires ICE.
+    pub(super) fn follow_video_ice(
+        &mut self,
+        call: CallHandle,
+        index: usize,
+        now: Instant,
+    ) -> Result<(), MediaError> {
         let (Some(managed), Some(held)) = (self.calls.get(&call), self.videos.get(&call)) else {
-            return;
+            return Ok(());
         };
+        let described = |description: Option<&SessionDescription>| {
+            let description = description?;
+            sipral_nat::ice::parse_remote(description, description.media.get(index)?)
+        };
+        let remote = described(managed.remote.as_ref());
+        if remote.is_none() || described(managed.local.as_ref()).is_none() {
+            let required = managed.catalog.ice().requires();
+            if required && self.video_runs_ice(call) {
+                return Err(MediaError::IceRequired);
+            }
+            self.leave_video_ice(call, now);
+            return Ok(());
+        }
         let Some(local) = managed.video.ice.as_ref() else {
-            return;
+            return Ok(());
         };
-        let remote = managed
-            .remote
-            .as_ref()
-            .and_then(|remote| sipral_nat::ice::parse_remote(remote, remote.media.get(index)?));
         let followed = video::lock(held)
             .stream
             .follow_ice(local, remote.as_ref(), now);
         if let Err(error) = followed {
             self.events
                 .push_back((call, MediaEvent::VideoFailed(error)));
+        }
+        Ok(())
+    }
+
+    /// The call's video goes on without ICE.
+    fn leave_video_ice(&mut self, call: CallHandle, now: Instant) {
+        let agent = self
+            .videos
+            .get(&call)
+            .and_then(|held| video::lock(held).stream.leave_ice(now));
+        managed_video(&mut self.calls, call, CallsVideo::withdraw_ice);
+        if let Some(agent) = agent {
+            self.release_video_ice(call, agent, now);
         }
     }
 

@@ -146,8 +146,8 @@ call in the same way, from the same socket.
 
 **A peer that does not do ICE is not a peer that loses its call.** Three
 conditions each drop the agent and leave the stream on `c=`/`m=` and symmetric
-RTP: a description with no ICE attributes at all, candidates none of which can
-be paired, and a description whose own default destinations are missing from
+RTP: a description with no ICE attributes at all, credentials without a single
+candidate line, and a description whose own default destinations are missing from
 its candidate lines — RFC 8839 §4.2.5's ICE mismatch, which is what an ALG
 rewriting `c=` and the `m=` port without touching `a=candidate` looks like
 from this end. RFC 8445 §2.6 requires the fallback, and without it turning ICE
@@ -155,9 +155,15 @@ on against an Asterisk with `ice_support=no` — its default — would turn a ca
 that works into a call with no audio. An offer in mismatch is answered with
 `a=ice-mismatch` and no ICE lines (RFC 8839 §5.3), so that its sender falls
 back too, and a stream that started without an agent is described without ICE
-in later answers. `IcePolicy::Required` is the setting for
-a deployment that would rather have neither, and it ends the media with
-`MediaError::IceRequired` instead of falling back.
+in later offers and answers. The same holds in the middle of a call: a far end
+that describes itself again without ICE, as a B2BUA does when it puts somebody
+else on, has the agent dropped, its relay given back and the audio sent where
+the new description says. `IcePolicy::Required` is the setting for
+a deployment that would rather have neither: it ends the media with
+`MediaError::IceRequired` instead of falling back, and refuses such a change
+with 488. A browser that hides its addresses behind names is not a fourth
+condition: nothing can be paired from its candidates, but it checks, and its
+checks bring the address.
 
 Two things follow from having the agent, and both are visible from outside.
 Offering ICE asks for `a=rtcp-mux` whatever the catalogue said, because a

@@ -773,8 +773,10 @@ impl LocalIce {
     /// What `stream` of the far end's description `remote` says for these to check against, or
     /// `None` for a stream that runs on its `c=` and `m=` instead: one without ICE lines, one whose
     /// default destination an ALG moved away from its candidates (RFC 8839 §4.2.5), one with no
-    /// candidate, and two lite ends, which never check (RFC 8445 §6.1.1). A far end that trickles
-    /// may describe none and send them all later (RFC 8838 §4).
+    /// candidate line, and two lite ends, which never check (RFC 8445 §6.1.1). Candidates that say
+    /// nothing here, the names a browser hides its addresses behind among them, still come from an
+    /// end that checks, and its checks bring its address (RFC 8445 §7.3.1.3); a far end that
+    /// trickles may describe none and send them all later (RFC 8838 §4).
     pub(crate) fn peer(
         &self,
         remote: &SessionDescription,
@@ -784,7 +786,7 @@ impl LocalIce {
         let peer = sipral_nat::ice::parse_remote(remote, stream)?;
         let unusable = (self.lite && peer.lite)
             || peer.mismatch
-            || (peer.candidates.is_empty() && !(self.trickles() && peer.trickle))
+            || (stream.attribute("candidate").is_none() && !(self.trickles() && peer.trickle))
             || sipral_nat::ice::ice_mismatch(remote, stream, &peer, rtcp_muxed);
         (!unusable).then_some(peer)
     }

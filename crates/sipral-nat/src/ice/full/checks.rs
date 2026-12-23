@@ -171,6 +171,8 @@ impl IceAgent {
             // is set even when pairs were formed: a checklist whose pairs all
             // fail arrives at the same place one round trip later.
             entry.patience_until = now.checked_add(patience);
+            // and the peer has another pair to nominate
+            entry.nominated_by = None;
         }
         self.wake_pacer(now);
     }

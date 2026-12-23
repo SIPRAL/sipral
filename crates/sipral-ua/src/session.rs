@@ -270,6 +270,7 @@ impl Session {
         let mut offer = self.local.clone()?;
         if let Some(theirs) = self.remote.as_ref() {
             offer.leave_refused(theirs, left_out);
+            offer.leave_ice_out(theirs);
         }
         self.version = self.version.saturating_add(1);
         offer.origin.version = self.version;
@@ -356,6 +357,7 @@ impl Session {
                 own_formats(stream, ours);
             }
         }
+        answer.leave_ice_out(offer);
         // RFC 8839 §5.3 and §5.5: what this end's ICE says for the session
         if answer
             .media
@@ -510,7 +512,8 @@ impl Session {
 /// for the far end's reports) only while the offer still carries them.
 /// `ptime`, `maxptime` and ICE (RFC 8839 §4.4: on every description) are
 /// ours regardless; there can be several `candidate` lines, and
-/// `end-of-candidates` after them (RFC 8840 §4.4).
+/// `end-of-candidates` after them (RFC 8840 §4.4). [`Session::answer`] takes
+/// the ICE out again where the offer has none.
 ///
 /// `mid`, where this end has one, is the offer's (RFC 5888 §9.1).
 ///
