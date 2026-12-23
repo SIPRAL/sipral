@@ -1753,6 +1753,7 @@ impl Ice {
 
     /// Where the far end's datagrams come from on the pair the agent selected: the TURN server
     /// where that pair is relayed at this end, not the address the pair names.
+    #[cfg(any(feature = "dtls", feature = "video"))]
     pub(crate) fn chosen_source(&self) -> Option<SocketAddr> {
         let pair = self.selected_pair()?;
         Some(self.route().map_or(pair.remote, |route| route.destination))

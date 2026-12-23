@@ -1083,8 +1083,8 @@ agree with the call it stands in for.
 | `Offered` | `RTP/SAVP`, one `a=crypto` per suite | answered plainly | answered, with a key of our own |
 | `BestEffort` | `RTP/AVP`, one `a=crypto` per suite: keyed if the answer takes a line, plain if it takes none | answered plainly; one on `RTP/AVP` carrying a line we take is answered with a key | answered, with a key of our own |
 | `Required` | `RTP/SAVP`, one `a=crypto` per suite | **refused, 488** | answered, with a key of our own |
-| `DtlsOffered` | `UDP/TLS/RTP/SAVP`, `a=fingerprint` | answered plainly | answered with our fingerprint |
-| `DtlsRequired` | `UDP/TLS/RTP/SAVP`, `a=fingerprint` | **refused, 488** | answered with our fingerprint |
+| `DtlsOffered` | `UDP/TLS/RTP/SAVP`, `a=fingerprint` | answered plainly | answered the way it was keyed: a fingerprint with ours, crypto lines alone with SDES |
+| `DtlsRequired` | `UDP/TLS/RTP/SAVP`, `a=fingerprint` | **refused, 488** | a fingerprint is answered with ours, crypto lines alone **refused, 488** |
 | `DtlsOrSdes` | `RTP/SAVP`, `a=fingerprint` **and** the `a=crypto` lines | **refused, 488** | answered the way it was keyed: a fingerprint with ours, crypto lines alone with SDES |
 
 A plain offer is one on `RTP/AVP`, whatever certificate it names. A
@@ -1111,7 +1111,21 @@ turns it on, per call.
 writes. A peer that has already put `RTP/SAVP` and a key in front of us has
 asked for encryption; refusing there would turn a call that would have worked,
 encrypted, into a silent one, and buys nothing. So every policy answers a
-secure offer with a key, and only `Required` refuses a plain one.
+secure offer with a key, `DtlsRequired` with a handshake's alone, and only the
+ones that require keys refuse a plain offer.
+
+A fingerprint is the stream's own or the session's, which stands for every
+stream without one (RFC 8866 §5.13).
+
+**An offer that wants encryption and cannot have it.** A policy that asks for
+keys, every one but `NotOffered`, refuses with 488 an INVITE on `RTP/SAVP`
+whose lines give none it can use: `MediaError::UnusableKeying`, or
+`SrtpRequired` for crypto lines under `DtlsRequired`. So it does one to be
+keyed by a handshake whose RTCP would have a port of its own
+(`DtlsNeedsRtcpMux`), which one association cannot key (RFC 5764 §4.2);
+`DtlsOrSdes` takes the crypto lines there, if it has them. Answered instead,
+the call would be up with its one stream refused, or waiting for keys that
+never come.
 
 **Why `BestEffort` exists beside `Offered`.** `Offered` names `RTP/SAVP`, and
 a PBX that does not do SRTP rejects a stream on a profile it does not know

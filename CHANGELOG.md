@@ -57,6 +57,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A plain call with a far end that also names a certificate has its audio.** An `a=fingerprint` beside a stream on `RTP/AVP`, for the whole session or on the stream, was read as an agreement to DTLS-SRTP though this end had answered plainly, and the call waited for a handshake that nobody would start. On a plain stream both ends now have to name a certificate.
 
+- **`DtlsOrSdes` answers an offer whose certificate stands for the whole session.** Only a fingerprint on the stream itself was looked for, so an offer with it at session level, as Firefox writes it, had its audio refused. It is now answered with a handshake, as RFC 8122 §5 allows either place.
+
+- **A policy that offers DTLS-SRTP answers a far end that has only SDES.** Under `DtlsOffered` and `DtlsRequired` every offer on `RTP/SAVP` was answered with a certificate, crypto lines or not, and the call was up with no keys and no audio. `DtlsOffered` now takes a crypto line, `DtlsRequired` refuses the INVITE with 488, and so does every policy that asks for encryption where the offer's keys are none it can use.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

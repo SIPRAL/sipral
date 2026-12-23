@@ -307,6 +307,11 @@ impl Pair {
     /// Place a call and take it as far as the callee hearing about it,
     /// without answering — what a test about the answer itself needs.
     pub(crate) fn ring(&mut self) -> CallHandle {
+        self.ring_with(<[u8]>::to_vec)
+    }
+
+    /// [`Pair::ring`], with the INVITE rewritten on its way.
+    pub(crate) fn ring_with(&mut self, rewrite: impl Fn(&[u8]) -> Vec<u8>) -> CallHandle {
         let account = self.caller.account("alice", callee_sip());
         let _ = self.callee.account("bob", caller_sip());
         self.caller
@@ -321,7 +326,8 @@ impl Pair {
             .expect("the INVITE goes");
         self.caller.drain(self.now, false);
         for datagram in self.caller.outbound() {
-            self.callee.deliver(&datagram, caller_sip(), self.now);
+            self.callee
+                .deliver(&rewrite(&datagram), caller_sip(), self.now);
         }
         self.callee.drain(self.now, false);
         self.callee.call().expect("the callee heard the INVITE")
@@ -2980,7 +2986,7 @@ fn a_digit_sent_by_info_is_heard_as_the_same_event_rfc_4733_uses() {
 /// [`UserAgent::send_dtmf_info`](sipral_ua::UserAgent::send_dtmf_info) itself
 /// reads zero as "say nothing" and sends the hundred-millisecond default
 /// instead (8.3.11-ter(d)).
-fn with_body(datagram: &[u8], content_type: &str, body: &str) -> Vec<u8> {
+pub(crate) fn with_body(datagram: &[u8], content_type: &str, body: &str) -> Vec<u8> {
     let boundary = datagram
         .windows(4)
         .position(|window| window == b"\r\n\r\n")

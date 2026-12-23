@@ -2287,11 +2287,8 @@ impl MediaEngine {
         let Some(offer) = managed.remote.clone() else {
             return Err(MediaError::NoDescription);
         };
-        if !keying_allows(&catalog, Some(&offer)) {
-            return Err(refuse_insecure(agent, call, now));
-        }
-        if best_effort_refuses(&catalog, Some(&offer)) {
-            return Err(refuse_unkeyable(agent, call, now));
+        if let Some(error) = keying_refusal(&catalog, Some(&offer)) {
+            return Err(refuse_for_keys(agent, call, error, now));
         }
         let keys = will_key(&catalog, Some(&offer))
             .then(|| draw_key_for(suite_for_own_key(Some(&offer), &catalog), &mut self.keys));
@@ -2306,6 +2303,7 @@ impl MediaEngine {
             keyed(dtls.as_ref()),
             text,
         )?;
+        refuse_split(agent, call, &catalog, (&description, &offer), now)?;
         describe_ice(&mut description, ice.as_ref(), Some(&offer));
         describe_line(&mut description, &catalog, Some(&offer), &config, ssrc);
         #[cfg(feature = "video")]
@@ -2388,8 +2386,9 @@ impl MediaEngine {
     ///
     /// # Errors
     ///
-    /// As [`MediaEngine::answer`]. On [`MediaError::SrtpRequired`] nothing is sent and the call is
-    /// still ringing, so the application can reject it.
+    /// As [`MediaEngine::answer`]. An offer whose keys the call's SRTP policy does not take is
+    /// answered 488 and the call ends: [`MediaError::SrtpRequired`], [`MediaError::UnusableKeying`]
+    /// or [`MediaError::DtlsNeedsRtcpMux`].
     ///
     /// For a call already described by [`MediaEngine::ring_with`], `local` and `media` are ignored:
     /// the ring's session and description are reused (see there). A relay in `media` then comes
@@ -2449,11 +2448,8 @@ impl MediaEngine {
         let (session_id, version) = (managed.session_id, managed.version.saturating_add(1));
         let ssrc = managed.identity.ssrc;
         let offered = managed.remote.clone();
-        if !keying_allows(&catalog, offered.as_ref()) {
-            return Err(refuse_insecure(agent, call, now));
-        }
-        if best_effort_refuses(&catalog, offered.as_ref()) {
-            return Err(refuse_unkeyable(agent, call, now));
+        if let Some(error) = keying_refusal(&catalog, offered.as_ref()) {
+            return Err(refuse_for_keys(agent, call, error, now));
         }
         // with no offer this end is the offerer, whichever method was called
         let side = if offered.is_some() {
@@ -2479,6 +2475,9 @@ impl MediaEngine {
             keyed(dtls.as_ref()),
             text,
         )?;
+        if let Some(offer) = offered.as_ref() {
+            refuse_split(agent, call, &catalog, (&description, offer), now)?;
+        }
         describe_ice(&mut description, ice.as_ref(), offered.as_ref());
         describe_line(&mut description, &catalog, offered.as_ref(), &config, ssrc);
         #[cfg(feature = "video")]
@@ -4040,7 +4039,7 @@ impl MediaEngine {
         });
         // refuse here, or an SRTP-required call silently downgrades; the far end's key under a
         // suite with another cipher mode would be one key under two transforms
-        let refusal = keying_refusal(&catalog, &offer).or_else(|| {
+        let refusal = keying_refusal(&catalog, Some(&offer)).or_else(|| {
             self.moves_key_across_modes(call, &catalog, &offer)
                 .then_some(MediaError::UnusableKeying)
         });
@@ -5082,24 +5081,57 @@ fn wanted_stream<'a>(
     offer
         .media
         .iter()
-        .find(|stream| takes(catalog, stream))
+        .find(|stream| takes(catalog, offer, stream))
         .or_else(|| live_stream(offer))
 }
 
-/// Whether `catalog` takes an offered stream: live audio, with a codec it holds, keyed as its
+/// Whether `catalog` takes a stream of `offer`: live audio, with a codec it holds, keyed as its
 /// policy asks and in a way this end can answer.
-fn takes(catalog: &CodecCatalog, offered: &MediaDescription) -> bool {
-    if offered.media != AUDIO || offered.is_rejected() || !keepable(catalog, offered).1 {
+fn takes(catalog: &CodecCatalog, offer: &SessionDescription, offered: &MediaDescription) -> bool {
+    if !in_codec(catalog, offered) {
         return false;
     }
     let policy = catalog.srtp();
     if keying::is_secure(&offered.proto) {
-        let handshake = policy.wants_dtls()
-            && (!policy.falls_back() || offered.attribute("fingerprint").is_some());
-        handshake || keying::acceptable(offered, catalog.srtp_suites()).is_some()
+        shakes_hands(catalog, offer, offered)
+            || (policy.takes_sdes() && keying::acceptable(offered, catalog.srtp_suites()).is_some())
     } else {
         !policy.requires() && !keying::best_effort_unkeyable(policy, catalog.srtp_suites(), offered)
     }
+}
+
+/// Whether an offered stream is live audio with a codec `catalog` holds.
+fn in_codec(catalog: &CodecCatalog, offered: &MediaDescription) -> bool {
+    offered.media == AUDIO && !offered.is_rejected() && keepable(catalog, offered).1
+}
+
+/// Whether the answer to a stream of `offer` keys it with a handshake: the policy has one, and the
+/// far end named its certificate, on the stream or for the whole session (RFC 8122 §5). One the
+/// policy may key with SDES too is keyed with that where RTCP has a port of its own, which a
+/// handshake here cannot key (RFC 5764 §4.2).
+#[cfg(feature = "dtls")]
+fn shakes_hands(
+    catalog: &CodecCatalog,
+    offer: &SessionDescription,
+    offered: &MediaDescription,
+) -> bool {
+    let policy = catalog.srtp();
+    policy.wants_dtls()
+        && keying::is_secure(&offered.proto)
+        && !fingerprints_in(offer, Some(offered)).is_empty()
+        && (!policy.falls_back()
+            || offered.has_rtcp_mux()
+            || keying::acceptable(offered, catalog.srtp_suites()).is_none())
+}
+
+/// Without the feature there is no handshake.
+#[cfg(not(feature = "dtls"))]
+const fn shakes_hands(
+    _catalog: &CodecCatalog,
+    _offer: &SessionDescription,
+    _offered: &MediaDescription,
+) -> bool {
+    false
 }
 
 /// The formats of the stream this facade carries.
@@ -5453,12 +5485,17 @@ const fn fall_back(
     stream
 }
 
-/// Refuse an INVITE the SRTP policy cannot carry audio on, with 488 (RFC 3261 §21.4.26), and return
-/// the error.
-fn refuse_insecure(agent: &mut UserAgent, call: CallHandle, now: Instant) -> MediaError {
+/// Refuse an INVITE whose audio has no keys the SRTP policy takes, with 488 (RFC 3261 §21.4.26),
+/// and return the reason.
+fn refuse_for_keys(
+    agent: &mut UserAgent,
+    call: CallHandle,
+    error: MediaError,
+    now: Instant,
+) -> MediaError {
     // already answered or gone; the error still explains
     let _ = agent.reject(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
-    MediaError::SrtpRequired
+    error
 }
 
 /// RFC 4568 §8.3 for a description about to be sent; `secure` is how the signalling travels
@@ -5520,20 +5557,67 @@ fn best_effort_refuses(catalog: &CodecCatalog, offered: Option<&SessionDescripti
         })
 }
 
-/// Why a re-offer in a live call is refused for its keys, if it is.
-fn keying_refusal(catalog: &CodecCatalog, offer: &SessionDescription) -> Option<MediaError> {
-    if keying_allows(catalog, Some(offer)) {
-        best_effort_refuses(catalog, Some(offer)).then_some(MediaError::UnusableKeying)
-    } else {
+/// Why an offer is refused for its keys, if it is.
+fn keying_refusal(
+    catalog: &CodecCatalog,
+    offered: Option<&SessionDescription>,
+) -> Option<MediaError> {
+    if !keying_allows(catalog, offered) {
         Some(MediaError::SrtpRequired)
+    } else if best_effort_refuses(catalog, offered) {
+        Some(MediaError::UnusableKeying)
+    } else {
+        offered.and_then(|offer| no_keys_for_audio(catalog, offer))
     }
 }
 
-/// Refuse an INVITE whose keys the best-effort policy cannot use, with 488 like
-/// [`refuse_insecure`].
-fn refuse_unkeyable(agent: &mut UserAgent, call: CallHandle, now: Instant) -> MediaError {
-    let _ = agent.reject(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
-    MediaError::UnusableKeying
+/// Why a policy that asks for encryption takes none of the offer's audio for want of keys alone:
+/// answered, the call would be up with its one stream refused. `None` where a line is taken, or the
+/// codecs are what is missing.
+fn no_keys_for_audio(catalog: &CodecCatalog, offer: &SessionDescription) -> Option<MediaError> {
+    let policy = catalog.srtp();
+    if !policy.offers() || offer.media.iter().any(|line| takes(catalog, offer, line)) {
+        return None;
+    }
+    let refused = offer.media.iter().find(|line| in_codec(catalog, line))?;
+    let otherwise = !keying::is_secure(&refused.proto)
+        || (!policy.takes_sdes() && keying::acceptable(refused, catalog.srtp_suites()).is_some());
+    Some(if otherwise {
+        MediaError::SrtpRequired
+    } else {
+        MediaError::UnusableKeying
+    })
+}
+
+/// Refuse with 488 an INVITE whose handshake would key the audio and not its RTCP, which it would
+/// have on another port (RFC 5764 §4.2): the call would be up and silent.
+#[cfg(feature = "dtls")]
+fn refuse_split(
+    agent: &mut UserAgent,
+    call: CallHandle,
+    catalog: &CodecCatalog,
+    (answer, offer): (&SessionDescription, &SessionDescription),
+    now: Instant,
+) -> Result<(), MediaError> {
+    match keyed_plan(catalog, answer, offer) {
+        Err((error @ MediaError::DtlsNeedsRtcpMux, _)) => {
+            Err(refuse_for_keys(agent, call, error, now))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Without the feature there is no handshake.
+#[cfg(not(feature = "dtls"))]
+#[allow(clippy::unnecessary_wraps)]
+const fn refuse_split(
+    _agent: &mut UserAgent,
+    _call: CallHandle,
+    _catalog: &CodecCatalog,
+    _descriptions: (&SessionDescription, &SessionDescription),
+    _now: Instant,
+) -> Result<(), MediaError> {
+    Ok(())
 }
 
 /// Whether the next description will carry a key.
@@ -5679,7 +5763,7 @@ fn write_answer(
                 return StreamAnswer::Reject;
             }
             let mux = crate::webrtc::mux_required(offer, offered);
-            let answer = take_stream(catalog, offered, address, keys, dtls, mux);
+            let answer = take_stream(catalog, (offer, offered), address, keys, dtls, mux);
             taken = matches!(answer, StreamAnswer::Accept(_));
             answer
         })
@@ -5697,29 +5781,23 @@ fn write_answer(
     Ok(answer)
 }
 
-/// What to do with one offered stream, kept to what `catalog` holds. `mux` says the offer leaves
+/// What to do with one stream of `offer`, kept to what `catalog` holds. `mux` says the offer leaves
 /// no choice but to multiplex RTP and RTCP (`crate::webrtc::mux_required`).
 fn take_stream(
     catalog: &CodecCatalog,
-    offered: &MediaDescription,
+    (offer, offered): (&SessionDescription, &MediaDescription),
     address: SocketAddr,
     keys: Option<&KeySalt>,
-    #[cfg_attr(not(feature = "dtls"), allow(unused_variables))] dtls: Option<Keyed<'_>>,
+    dtls: Option<Keyed<'_>>,
     mux: bool,
 ) -> StreamAnswer {
-    if !takes(catalog, offered) {
+    if !takes(catalog, offer, offered) {
         return StreamAnswer::Reject;
     }
     let (formats, _) = keepable(catalog, offered);
-    // answer a DTLS offer with our certificate and role, never a crypto line. Under
-    // `SrtpPolicy::DtlsOrSdes` the answer follows the offer
-    #[cfg(feature = "dtls")]
-    let handshake = dtls.filter(|_| {
-        keying::is_secure(&offered.proto)
-            && (!catalog.srtp().falls_back() || offered.attribute("fingerprint").is_some())
-    });
-    #[cfg(not(feature = "dtls"))]
-    let handshake: Option<Keyed<'_>> = None;
+    // answer a DTLS offer with our certificate and role, never a crypto line, and one that has
+    // crypto lines alone with one of ours
+    let handshake = dtls.filter(|_| shakes_hands(catalog, offer, offered));
     let crypto = if handshake.is_some() {
         None
     } else {
