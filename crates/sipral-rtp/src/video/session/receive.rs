@@ -422,6 +422,15 @@ impl VideoSession {
         self.inbound.restart_frames();
     }
 
+    /// Give back what [`VideoSession::poll_event`] just gave, for it to give
+    /// again first.
+    pub fn put_back(&mut self, event: VideoEvent) {
+        if let VideoEvent::Frame { frame, .. } = &event {
+            self.inbound.waiting = self.inbound.waiting.saturating_add(frame.data.len());
+        }
+        self.events.push_front(event);
+    }
+
     /// Whether [`VideoSession::poll_event`] has something to give.
     #[must_use]
     pub fn has_events(&self) -> bool {

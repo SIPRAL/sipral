@@ -1915,18 +1915,7 @@ fn drain(
         farewell(state, call, bytes.destination, bytes.payload, protocol);
     }
     for call in ended {
-        // a call expected that never got media lets the devices go too
-        if state.audio.is_some()
-            && let Ok(handle) = state.calls.name_of(call)
-        {
-            state.audio_backlog.push(AudioOp::Detach(handle));
-        }
-        if let Some(dialog) = state.agent.call_dialog(call) {
-            state.dialogs.forget(dialog);
-        }
-        state.calls.forget(call);
-        state.unmanage(call);
-        state.identities.remove(&call);
+        retire(state, call);
     }
     // retired after its own event is queued
     for message in messages_sent {
@@ -1936,6 +1925,24 @@ fn drain(
     for referral in lapsed {
         state.calls.forget(referral);
     }
+}
+
+/// Forget a call that ended, its name last.
+fn retire(state: &mut StackState, call: CallHandle) {
+    if let Ok(handle) = state.calls.name_of(call) {
+        #[cfg(feature = "video")]
+        crate::video::forget(state, handle);
+        // a call expected that never got media lets the devices go too
+        if state.audio.is_some() {
+            state.audio_backlog.push(AudioOp::Detach(handle));
+        }
+    }
+    if let Some(dialog) = state.agent.call_dialog(call) {
+        state.dialogs.forget(dialog);
+    }
+    state.calls.forget(call);
+    state.unmanage(call);
+    state.identities.remove(&call);
 }
 
 /// Queue one of `call`'s farewells for `sipral_stack_poll_farewell`.

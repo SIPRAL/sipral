@@ -704,6 +704,11 @@ impl VideoStream {
         }
     }
 
+    /// Give back what [`VideoStream::poll_event`] just gave, for it to give again first.
+    pub fn put_back(&mut self, event: VideoEvent) {
+        self.session.put_back(event);
+    }
+
     /// Whether [`VideoStream::poll_event`] has something to give: not all of it comes with a
     /// datagram, so whoever drives the stream's timers asks here.
     #[must_use]

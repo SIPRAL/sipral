@@ -487,6 +487,7 @@ impl Beside {
     }
 
     /// The video's own socket.
+    #[cfg_attr(not(feature = "video"), allow(clippy::unused_self))]
     fn video_socket(&self) -> Option<SocketAddr> {
         #[cfg(feature = "video")]
         {
