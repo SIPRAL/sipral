@@ -182,6 +182,21 @@ impl Film {
         })
     }
 
+    /// Take out the first picture where it was sent once more to push the last
+    /// one out: at the end of this showing, or at the start of the next.
+    fn without_the_push(&self, got: &mut Vec<Vec<u8>>) {
+        let Some(first) = self.pictures.first() else {
+            return;
+        };
+        let is_first = |picture: Option<&Vec<u8>>| picture.is_some_and(|got| self.same(first, got));
+        if is_first(got.first()) && is_first(got.get(1)) {
+            got.remove(0);
+        }
+        if got.len() > self.pictures.len() && is_first(got.last()) {
+            got.pop();
+        }
+    }
+
     /// H.264 loses its access unit delimiters, which RTP has a marker bit
     /// for, and has its start codes written anew: the units are what counts.
     fn same(&self, sent: &[u8], got: &[u8]) -> bool {
@@ -431,6 +446,9 @@ struct Filming<'a> {
     /// Where the video's own ICE agent found the far end.
     path: Option<SocketAddr>,
     film: &'a Film,
+    /// FreeSWITCH gives a picture on once the next has come, so one more goes
+    /// after the last of the film.
+    pushed: bool,
     call: Option<CallHandle>,
     stage: Stage,
     since: Instant,
@@ -496,6 +514,7 @@ impl<'a> Filming<'a> {
             line,
             path: None,
             film,
+            pushed: extension == FREESWITCH_VIDEO_ECHO,
             call: None,
             stage: Stage::Registering,
             since: now,
@@ -684,13 +703,16 @@ impl<'a> Filming<'a> {
             Stage::Filming => {
                 let due = PICTURE * u32::try_from(self.shown).unwrap_or(u32::MAX);
                 if waited >= due {
-                    match self.film.pictures.get(self.shown) {
-                        Some(picture) => {
-                            self.send(picture, now)
-                                .map_err(|why| format!("picture {}: {why}", self.shown))?;
-                            self.shown += 1;
+                    if let Some(picture) = self.film.pictures.get(self.shown) {
+                        self.send(picture, now)
+                            .map_err(|why| format!("picture {}: {why}", self.shown))?;
+                        self.shown += 1;
+                    } else {
+                        if self.pushed {
+                            let first = self.film.pictures.first().ok_or("an empty film")?;
+                            self.send(first, now)?;
                         }
-                        None => self.enter(Stage::Trailing, now),
+                        self.enter(Stage::Trailing, now);
                     }
                 }
             }
@@ -728,6 +750,11 @@ impl<'a> Filming<'a> {
             .and_then(|call| self.endpoint.media.get(&call))
             .map_or(0, |media| media.heard().audible);
         crate::join::give_back(&mut self.endpoint, self.account);
+        if self.pushed {
+            for showing in &mut self.showings {
+                self.film.without_the_push(showing);
+            }
+        }
         let said = format!(
             "{} pictures each way before a hold and {} after it, {audible} audible frames, \
              {} keyframes asked for, {} of them by INFO{}",
