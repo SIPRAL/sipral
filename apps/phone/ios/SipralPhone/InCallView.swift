@@ -6,7 +6,8 @@ import SwiftUI
 
 /// The call on screen: who, how long, and three small pills (on hold, the
 /// connection's quality and network, encrypted or not); then Mute, Keypad,
-/// Speaker / Hold, Transfer, Audio / End. A call ringing in the
+/// Speaker / Hold, Transfer, Audio / Video, End. While video runs the far
+/// end's picture takes the screen (`VideoCallScreen`). A call ringing in the
 /// application's own screen (the simulator's) has Answer and Decline.
 struct InCallView: View {
     @EnvironmentObject private var phone: PhoneModel
@@ -14,7 +15,7 @@ struct InCallView: View {
     var body: some View {
         Group {
             if let session = phone.session {
-                CallScreen(session: session)
+                CallScreen(session: session, video: session.video)
             } else if let offer = phone.offer {
                 RingingScreen(offer: offer)
             } else {
@@ -40,16 +41,22 @@ private struct RingingScreen: View {
                 Text(offer.number)
                     .foregroundColor(.secondary)
             }
-            Text("Incoming call")
+            Text(offer.video ? "Incoming video call" : "Incoming call")
                 .font(.title3)
                 .foregroundColor(.secondary)
             Spacer()
             HStack {
                 RoundAction(title: "Decline", symbol: "phone.down.fill", fill: .red) { phone.decline() }
                 Spacer()
-                RoundAction(title: "Answer", symbol: "phone.fill", fill: .green) { phone.answer() }
+                RoundAction(title: offer.video ? "Audio only" : "Answer", symbol: "phone.fill", fill: .green) {
+                    phone.answer()
+                }
+                if offer.video {
+                    Spacer()
+                    RoundAction(title: "Video", symbol: "video.fill", fill: .green) { phone.answer(video: true) }
+                }
             }
-            .padding(.horizontal, 48)
+            .padding(.horizontal, offer.video ? 24 : 48)
             .padding(.bottom, 48)
         }
         .padding(.horizontal)
@@ -59,13 +66,28 @@ private struct RingingScreen: View {
 private struct CallScreen: View {
     @EnvironmentObject private var phone: PhoneModel
     @ObservedObject var session: CallSession
+    @ObservedObject var video: VideoControl
     @State private var keypad = false
     @State private var transferring = false
+    /// The call's own buttons, over the picture put aside.
+    @State private var buttons = false
 
     var body: some View {
+        if video.state == .running, !buttons {
+            VideoCallScreen(session: session, video: video, showButtons: { buttons = true })
+        } else {
+            callBody
+        }
+    }
+
+    private var callBody: some View {
         VStack(spacing: 0) {
             header
                 .padding(.top, 40)
+            if video.state == .offered {
+                VideoOffer(accept: { video.add() }, dismiss: { video.dismissOffer() })
+                    .padding(.top, 16)
+            }
             Spacer(minLength: 16)
             if keypad {
                 VStack(spacing: 16) {
@@ -89,6 +111,19 @@ private struct CallScreen: View {
                         Button("Hide") { keypad = false }
                             .font(.body.weight(.medium))
                             .padding(.trailing, 40)
+                    }
+                } else {
+                    HStack(spacing: 0) {
+                        ToggleAction(title: videoTitle, symbol: "video.fill", on: videoOn) { phone.toggleVideo() }
+                            .disabled(session.phase != .connected)
+                        Color.clear.frame(height: 1).frame(maxWidth: .infinity)
+                        if video.state == .running {
+                            ToggleAction(title: "Picture", symbol: "rectangle.inset.filled.and.person.filled", on: false) {
+                                buttons = false
+                            }
+                        } else {
+                            Color.clear.frame(height: 1).frame(maxWidth: .infinity)
+                        }
                     }
                 }
             }
@@ -134,6 +169,12 @@ private struct CallScreen: View {
                 }
             }
             .padding(.top, 4)
+            if let text = video.message {
+                Text(text)
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            }
             if let text = session.transferText {
                 Text(text)
                     .font(.footnote)
@@ -162,16 +203,10 @@ private struct CallScreen: View {
         }
     }
 
-    private func status(at now: Date) -> String {
-        switch session.phase {
-        case .calling: return session.outgoing ? "Calling…" : "Connecting…"
-        case .ringing: return session.outgoing ? "Ringing…" : "Incoming call"
-        case .ended: return "Call ended"
-        case .connected:
-            guard let since = session.confirmedAt else { return "Connected" }
-            return Dialling.duration(Int(now.timeIntervalSince(since)))
-        }
-    }
+    private var videoOn: Bool { video.state == .running || video.state == .asked }
+    private var videoTitle: String { video.state == .asked ? "Asking…" : "Video" }
+
+    private func status(at now: Date) -> String { session.status(at: now) }
 
     private func qualityTint(_ quality: String) -> Color {
         switch quality {
@@ -179,6 +214,27 @@ private struct CallScreen: View {
         case "Fair": return .orange
         default: return .red
         }
+    }
+}
+
+/// The far end asks to add video to the call.
+private struct VideoOffer: View {
+    let accept: () -> Void
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            Text("The other side wants to add video")
+                .font(.subheadline.weight(.medium))
+            HStack(spacing: 12) {
+                Button("Not now", action: dismiss)
+                    .buttonStyle(.bordered)
+                Button("Show video", action: accept)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color(.secondarySystemBackground)))
     }
 }
 
@@ -199,7 +255,7 @@ private struct Pill: View {
     }
 }
 
-/// One of the six round buttons: lit while on.
+/// One of the round buttons: lit while on.
 private struct ToggleAction: View {
     let title: String
     let symbol: String
@@ -255,7 +311,7 @@ private struct AudioOutputAction: View {
 }
 
 /// Answer, Decline and End: a filled circle with a white receiver.
-private struct RoundAction: View {
+struct RoundAction: View {
     let title: String?
     let symbol: String
     let fill: Color

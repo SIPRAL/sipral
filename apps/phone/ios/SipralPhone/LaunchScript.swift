@@ -22,11 +22,23 @@ import Foundation
 ///   placed; `SIPRAL_PHONE_DTMF`: digits sent three seconds in.
 /// - `SIPRAL_PHONE_ANSWER=1`: answer a call ringing in the application's
 ///   own screen (the simulator's) at once.
+/// - `SIPRAL_PHONE_VIDEO=1`: calls go out with video, and calls that offer it
+///   are answered with it; `SIPRAL_PHONE_VIDEO=accept`: only what the far
+///   end offers, with the call or in it, is taken.
+///   `SIPRAL_PHONE_CAMERA=drawn`: a drawn picture with a frame counter in
+///   the camera's place (always so on the simulator).
+///   `SIPRAL_PHONE_VIDEO_AFTER`, `_VIDEO_OFF_AFTER`, `_CAMERA_OFF_AFTER`,
+///   `_CAMERA_ON_AFTER`, `_CAMERA_SWITCH_AFTER`: what the in-call buttons do,
+///   that many seconds after the call was placed or taken.
 /// - `SIPRAL_PHONE_EVIDENCE=1`: write the log file when a call ends;
 ///   `SIPRAL_PHONE_UNREGISTER=1`: unregister when it ends.
 /// - `SIPRAL_PHONE_SCREEN_ON=1`: keep the screen on while the application
 ///   is in front.
 struct LaunchScript {
+    enum Video {
+        case off, accepted, calls
+    }
+
     let settings: PhoneSettings?
     let password: String?
     let call: String?
@@ -38,6 +50,13 @@ struct LaunchScript {
     let unregisters: Bool
     let keepsScreenOn: Bool
     let saves: Bool
+    let video: Video
+    let drawsPicture: Bool
+    let videoAfter: Int?
+    let videoOffAfter: Int?
+    let cameraOffAfter: Int?
+    let cameraOnAfter: Int?
+    let cameraSwitchAfter: Int?
 
     /// The process's own environment in a debug build, none in a release.
     static var current: LaunchScript {
@@ -78,6 +97,35 @@ struct LaunchScript {
         unregisters = value("UNREGISTER") == "1"
         keepsScreenOn = value("SCREEN_ON") == "1"
         saves = value("SAVE") == "1"
+        switch value("VIDEO") {
+        case "1": video = .calls
+        case "accept": video = .accepted
+        default: video = .off
+        }
+        drawsPicture = value("CAMERA") == "drawn"
+        videoAfter = value("VIDEO_AFTER").flatMap(Int.init)
+        videoOffAfter = value("VIDEO_OFF_AFTER").flatMap(Int.init)
+        cameraOffAfter = value("CAMERA_OFF_AFTER").flatMap(Int.init)
+        cameraOnAfter = value("CAMERA_ON_AFTER").flatMap(Int.init)
+        cameraSwitchAfter = value("CAMERA_SWITCH_AFTER").flatMap(Int.init)
+    }
+
+    /// The in-call video buttons, each at its second of `session`.
+    @MainActor
+    func driveVideo(of session: CallSession, on model: PhoneModel) {
+        func after(_ seconds: Int?, _ action: @escaping @MainActor () -> Void) {
+            guard let seconds else { return }
+            session.tasks.append(Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+                if !Task.isCancelled { action() }
+            })
+        }
+        session.video.acceptsOffers = video != .off
+        after(videoAfter) { model.toggleVideo() }
+        after(videoOffAfter) { model.toggleVideo() }
+        after(cameraOffAfter) { [weak session] in session?.video.setCamera(false) }
+        after(cameraOnAfter) { [weak session] in session?.video.setCamera(true) }
+        after(cameraSwitchAfter) { [weak session] in session?.video.switchCamera() }
     }
 
     @MainActor

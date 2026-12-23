@@ -56,6 +56,11 @@ public struct CallVideoEvent: Sendable, Equatable {
     public let change: SipralVideoChange
     /// Why, for `.failed`.
     public let fault: SipralMediaFault
+
+    public init(change: SipralVideoChange, fault: SipralMediaFault = .none) {
+        self.change = change
+        self.fault = fault
+    }
 }
 
 /// What a call's video runs with now (`CallVideo.info()`).

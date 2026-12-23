@@ -145,7 +145,7 @@ final class PhoneModel: ObservableObject {
 
     private func setUpSystemCalls() {
         let configuration = CXProviderConfiguration()
-        configuration.supportsVideo = false
+        configuration.supportsVideo = true
         configuration.maximumCallGroups = 1
         configuration.maximumCallsPerCallGroup = 1
         configuration.supportedHandleTypes = [.generic, .phoneNumber]
@@ -467,14 +467,19 @@ final class PhoneModel: ObservableObject {
         let target = settings.target(for: number)
         note("dialling \(target)")
         let placedAt = Date()
+        let video = script.video == .calls && takesVideo
         if let callKit {
             callStarting = true
             Task {
                 do {
+                    let options = video ? VideoControl.options(.recvOnly) : nil
                     let (uuid, call) = try await callKit.startOutgoingCall(callee: number) {
-                        try stack.placeCall(account: account, target: target)
+                        try stack.placeCall(account: account, target: target, video: options)
                     }
-                    attach(CallSession(call: call, uuid: uuid, remote: target, name: name, outgoing: true, placedAt: placedAt))
+                    let session = CallSession(call: call, uuid: uuid, remote: target, name: name, outgoing: true,
+                                              placedAt: placedAt)
+                    if options != nil { session.video.offered(.recvOnly) }
+                    attach(session)
                 } catch {
                     callStarting = false
                     callNotPlaced(error)
@@ -482,8 +487,12 @@ final class PhoneModel: ObservableObject {
             }
         } else {
             do {
-                let call = try stack.placeCall(account: account, target: target)
-                attach(CallSession(call: call, uuid: nil, remote: target, name: name, outgoing: true, placedAt: placedAt))
+                let options = video ? VideoControl.options(.sendRecv) : nil
+                let call = try stack.placeCall(account: account, target: target, video: options)
+                let session = CallSession(call: call, uuid: nil, remote: target, name: name, outgoing: true,
+                                          placedAt: placedAt)
+                if options != nil { session.video.offered(.sendRecv) }
+                attach(session)
             } catch {
                 callNotPlaced(error)
             }
@@ -523,8 +532,10 @@ final class PhoneModel: ObservableObject {
                                    outcome: .missed, seconds: 0, endText: "Busy"))
             return
         }
+        let video = takesVideo && (try? stack.offersVideo(event)) == true
+        if video { note("video offered with the call") }
         guard let bridge else {
-            offer = IncomingOffer(event: event, caller: caller, name: name)
+            offer = IncomingOffer(event: event, caller: caller, name: name, video: video)
             // rung on the application's own screen, so the caller hears it
             do {
                 try stack.ringCall(event)
@@ -532,19 +543,26 @@ final class PhoneModel: ObservableObject {
                 note("ringing not sent: \(error)")
             }
             if script.answers {
-                answer()
+                answer(video: script.video != .off)
             }
             return
         }
         do {
             let call = try stack.takeIncomingCall(event)
+            // answered on the system's screen, the camera waits for the person to turn it on
+            if video { call.videoAnswer = VideoControl.options(.recvOnly) }
             callStarting = true
             Task {
                 do {
                     let uuid = try await bridge.reportIncomingCall(callerId: Dialling.user(of: caller), displayName: name)
                     bridge.bind(uuid: uuid, to: call)
-                    attach(CallSession(call: call, uuid: uuid, remote: caller, name: name, outgoing: false))
-                    session?.phase = .ringing
+                    let session = CallSession(call: call, uuid: uuid, remote: caller, name: name, outgoing: false)
+                    if video {
+                        callKit?.reportVideo(uuid: uuid, true)
+                        session.video.offered(.recvOnly, camera: script.video != .off)
+                    }
+                    attach(session)
+                    session.phase = .ringing
                 } catch {
                     callStarting = false
                     note("CallKit refused the call: \(error)")
@@ -559,16 +577,19 @@ final class PhoneModel: ObservableObject {
         }
     }
 
-    /// The application's own Answer, where CallKit does not show the call.
-    func answer() {
+    /// The application's own Answer, where CallKit does not show the call,
+    /// with the video the caller offers or without.
+    func answer(video: Bool = false) {
         guard let stack, let offer else { return }
         self.offer = nil
         do {
             let call = try stack.takeIncomingCall(offer.event)
             let session = CallSession(call: call, uuid: nil, remote: offer.caller, name: offer.name, outgoing: false,
                                       placedAt: offer.arrivedAt)
+            let options = video && offer.video ? VideoControl.options(.sendRecv) : nil
+            if options != nil { session.video.offered(.sendRecv) }
             attach(session)
-            try call.answer()
+            try call.answer(video: options)
         } catch {
             note("answer failed: \(error)")
         }
@@ -601,6 +622,11 @@ final class PhoneModel: ObservableObject {
             }
         })
         note("call \(session.outgoing ? "to" : "from") \(session.remote)\(session.uuid.map { ", CallKit \($0)" } ?? "")")
+        session.video.begin(drawn: script.drawsPicture, note: { [log] in log.note($0) }) { [weak self, weak session] on in
+            guard let self, let session else { return }
+            self.videoRuns(on, session: session)
+        }
+        script.driveVideo(of: session, on: self)
         if session.outgoing, let digits = script.digits {
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -655,10 +681,47 @@ final class PhoneModel: ObservableObject {
             if (200..<300).contains(status) {
                 session.transferredTo = event.transferData?.target.map(Dialling.user(of:)) ?? session.transferredTo
             }
+        case .sessionChangeFailed?:
+            session.video.changeRefused()
         case .callEnded?:
             ended(session, event: event)
         default:
             break
+        }
+    }
+
+    // MARK: - video
+
+    /// Video is not carried over ICE yet.
+    var takesVideo: Bool { !settings.ice }
+
+    /// The in-call Video button: added, or taken away.
+    func toggleVideo() {
+        guard let session else { return }
+        if session.video.state == .running || session.video.state == .asked {
+            session.video.remove()
+        } else if takesVideo {
+            session.video.add()
+        } else {
+            session.video.message = "Video does not work together with ICE. Turn ICE off in Settings to use it."
+        }
+    }
+
+    /// A video call is held at arm's length: on the speaker unless the person
+    /// wears something, and the screen stays on.
+    private func videoRuns(_ on: Bool, session: CallSession) {
+        UIApplication.shared.isIdleTimerDisabled = on || script.keepsScreenOn
+        if let uuid = session.uuid {
+            callKit?.reportVideo(uuid: uuid, on)
+        }
+        guard self.session === session else { return }
+        let output = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portType
+        if on, output == .builtInReceiver {
+            session.speakerForVideo = true
+            setSpeaker(true)
+        } else if !on, session.speakerForVideo {
+            session.speakerForVideo = false
+            if output == .builtInSpeaker { setSpeaker(false) }
         }
     }
 
@@ -693,6 +756,10 @@ final class PhoneModel: ObservableObject {
     }
 
     private func sample(_ session: CallSession) {
+        session.video.tick()
+        if let report = session.video.report, Int(Date().timeIntervalSince(session.placedAt)) % 10 == 0 {
+            note("video \(report)")
+        }
         guard let media = session.call.media else { return }
         if let info = try? media.info() {
             session.encrypted = info.secured != 0
@@ -868,6 +935,7 @@ final class PhoneModel: ObservableObject {
             guard !inBackground else { return }
             inBackground = true
             note("background")
+            session?.video.scene(visible: false)
             if session == nil, offer == nil {
                 suspendForBackground()
             }
@@ -875,6 +943,7 @@ final class PhoneModel: ObservableObject {
             guard inBackground else { return }
             inBackground = false
             note("foreground")
+            session?.video.scene(visible: true)
             readMicrophone()
             // an account that could not open at launch (no network, no name found) is tried
             // again each time the screen comes back, not only from Check again

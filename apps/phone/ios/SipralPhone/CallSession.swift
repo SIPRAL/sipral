@@ -24,6 +24,7 @@ final class CallSession: ObservableObject, Identifiable {
     let name: String?
     let outgoing: Bool
     let placedAt: Date
+    let video: VideoControl
 
     @Published var phase = Phase.calling
     @Published var confirmedAt: Date?
@@ -41,6 +42,8 @@ final class CallSession: ObservableObject, Identifiable {
     var transferredTo: String?
     /// The last SIP code seen on the call, for Recents and the error text.
     var statusCode: UInt32 = 0
+    /// The speaker was turned on for the video, and goes off with it.
+    var speakerForVideo = false
     /// Declined here, rather than missed.
     var declined = false
 
@@ -56,10 +59,23 @@ final class CallSession: ObservableObject, Identifiable {
         self.name = name.flatMap { $0.isEmpty ? nil : $0 }
         self.outgoing = outgoing
         self.placedAt = placedAt
+        video = VideoControl(call: call)
     }
 
     /// The name if the far end gave one, else the number.
     var title: String { name ?? number }
+
+    /// How far the call has come, or how long it has lasted.
+    func status(at now: Date) -> String {
+        switch phase {
+        case .calling: return outgoing ? "Calling…" : "Connecting…"
+        case .ringing: return outgoing ? "Ringing…" : "Incoming call"
+        case .ended: return "Call ended"
+        case .connected:
+            guard let since = confirmedAt else { return "Connected" }
+            return Dialling.duration(Int(now.timeIntervalSince(since)))
+        }
+    }
 
     /// Lets go of everything the session holds; the call itself is the
     /// stack's to end.
@@ -68,6 +84,7 @@ final class CallSession: ObservableObject, Identifiable {
             task.cancel()
         }
         tasks = []
+        video.finish()
         observer?.cancel()
         observer = nil
         audio?.close()
@@ -82,6 +99,8 @@ struct IncomingOffer: Identifiable {
     let event: SipralEvent
     let caller: String
     let name: String?
+    /// The far end would show its picture, and see this end's.
+    let video: Bool
     let arrivedAt = Date()
 
     var number: String { Dialling.user(of: caller) }
