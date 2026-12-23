@@ -67,7 +67,7 @@ fn before_direction(stream: &MediaDescription) -> usize {
 
 /// `a=rtcp-mux-only` right after the `a=rtcp-mux` it goes with (RFC 8858
 /// §4.2 has one never without the other).
-fn add_mux_only(stream: &mut MediaDescription) {
+pub(crate) fn add_mux_only(stream: &mut MediaDescription) {
     if stream.has_rtcp_mux_only() {
         return;
     }

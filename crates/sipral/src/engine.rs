@@ -1901,7 +1901,7 @@ impl MediaEngine {
         describe_ice(&mut offer, ice.as_ref(), None);
         describe_line(&mut offer, &catalog, None, &config, identity.ssrc);
         #[cfg(feature = "video")]
-        let video = self.offer_video(agent, &catalog, video, &mut offer);
+        let video = self.offer_video(agent, &catalog, video, keyed(dtls.as_ref()), &mut offer);
         let keys_in_clear =
             sdes_in_clear(&catalog, &offer, agent.placing_securely(account, &outgoing))?;
         let dtls = dtls.map(|(_, setup)| (Side::Offering, setup));
@@ -2084,7 +2084,7 @@ impl MediaEngine {
         describe_ice(&mut offer, ice.as_ref(), None);
         describe_line(&mut offer, &catalog, None, &config, identity.ssrc);
         #[cfg(feature = "video")]
-        let video = self.offer_video(agent, &catalog, video, &mut offer);
+        let video = self.offer_video(agent, &catalog, video, keyed(dtls.as_ref()), &mut offer);
         // the new call inherits the transferred call's signalling security
         let keys_in_clear = sdes_in_clear(&catalog, &offer, agent.call_signalling_secure(call))?;
         let dtls = dtls.map(|(_, setup)| (Side::Offering, setup));
@@ -2251,7 +2251,14 @@ impl MediaEngine {
         describe_ice(&mut description, ice.as_ref(), Some(&offer));
         describe_line(&mut description, &catalog, Some(&offer), &config, ssrc);
         #[cfg(feature = "video")]
-        let video = self.answer_video(agent, (call, &catalog), video, &offer, &mut description);
+        let video = self.answer_video(
+            agent,
+            (call, &catalog),
+            video,
+            keyed(dtls.as_ref()),
+            &offer,
+            &mut description,
+        );
         let keys_in_clear =
             sdes_in_clear(&catalog, &description, agent.call_signalling_secure(call))?;
         let bytes = description.to_bytes();
@@ -2409,11 +2416,15 @@ impl MediaEngine {
         describe_ice(&mut description, ice.as_ref(), offered.as_ref());
         describe_line(&mut description, &catalog, offered.as_ref(), &config, ssrc);
         #[cfg(feature = "video")]
-        let video = match offered.as_ref() {
-            Some(offer) => {
-                self.answer_video(agent, (call, &catalog), video, offer, &mut description)
+        let video = {
+            let named = keyed(dtls.as_ref());
+            match offered.as_ref() {
+                Some(offer) => {
+                    let numbered = (call, &catalog);
+                    self.answer_video(agent, numbered, video, named, offer, &mut description)
+                }
+                None => self.offer_video(agent, &catalog, video, named, &mut description),
             }
-            None => self.offer_video(agent, &catalog, video, &mut description),
         };
         let keys_in_clear =
             sdes_in_clear(&catalog, &description, agent.call_signalling_secure(call))?;
@@ -3028,6 +3039,8 @@ impl MediaEngine {
     /// Drain until `None`. Media events follow the signalling event that caused them.
     pub fn poll_event(&mut self, agent: &mut UserAgent, now: Instant) -> Option<Event> {
         self.claim_ports();
+        #[cfg(feature = "video")]
+        self.video_failures(now);
         if let Some((call, event)) = self.events.pop_front() {
             self.counters.observe_media(&event);
             #[cfg(feature = "redaction")]
@@ -3947,32 +3960,28 @@ impl MediaEngine {
                 .then_some(MediaError::UnusableKeying)
         });
         if let Some(error) = refusal {
-            self.events.push_back((call, MediaEvent::Failed(error)));
-            let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
+            self.refuse_reoffer(call, error, agent, now);
             return;
         }
         // RFC 8842 §5.3: refuse an offer for a new association we will not start, and the session
         // stands (RFC 3261 §14.2)
         #[cfg(feature = "dtls")]
         if let Err(error) = self.keeps_certificate(call, &catalog, &offer) {
-            self.events.push_back((call, MediaEvent::Failed(error)));
-            let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
+            self.refuse_reoffer(call, error, agent, now);
             return;
         }
         let keys = self.reoffer_keys(&catalog, &offer, in_force);
         let dtls = match self.dtls_lines(&catalog, Side::Answering, Some(&offer), Some(call), now) {
             Ok(lines) => lines,
             Err(error) => {
-                self.events.push_back((call, MediaEvent::Failed(error)));
-                let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
+                self.refuse_reoffer(call, error, agent, now);
                 return;
             }
         };
         let ice = match self.reoffer_ice(call, &catalog, (address, public), &offer, now) {
             Ok(ice) => ice,
             Err(error) => {
-                self.events.push_back((call, MediaEvent::Failed(error)));
-                let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
+                self.refuse_reoffer(call, error, agent, now);
                 return;
             }
         };
@@ -4001,15 +4010,19 @@ impl MediaEngine {
                 // a running stream cannot change its kind of keying, so refuse instead of answering
                 // and not following
                 if self.changes_keying(call, &answer, &offer) {
-                    self.events
-                        .push_back((call, MediaEvent::Failed(MediaError::KeyingChanged)));
-                    let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
+                    self.refuse_reoffer(call, MediaError::KeyingChanged, agent, now);
                     return;
                 }
                 #[cfg(feature = "dtls")]
                 let named = self.named(dtls.is_some());
                 #[cfg(feature = "video")]
-                self.answer_video_again(agent, (call, &catalog), &offer, &mut answer);
+                self.answer_video_again(
+                    agent,
+                    (call, &catalog),
+                    keyed(dtls.as_ref()),
+                    &offer,
+                    &mut answer,
+                );
                 let bytes = answer.to_bytes();
                 if agent.accept_reoffer(call, &bytes, now).is_ok()
                     && let Some(managed) = self.calls.get_mut(&call)
@@ -4025,11 +4038,20 @@ impl MediaEngine {
                     // the result comes back as UaEvent::SessionChanged, which settles the plan
                 }
             }
-            Err(error) => {
-                self.events.push_back((call, MediaEvent::Failed(error)));
-                let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
-            }
+            Err(error) => self.refuse_reoffer(call, error, agent, now),
         }
+    }
+
+    /// Refuse a re-offer with 488, leaving the session as it stands (RFC 3261 §14.2), and say why.
+    fn refuse_reoffer(
+        &mut self,
+        call: CallHandle,
+        error: MediaError,
+        agent: &mut UserAgent,
+        now: Instant,
+    ) {
+        self.events.push_back((call, MediaEvent::Failed(error)));
+        let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
     }
 
     /// The call is over: release the stream, close any recording, report its cost, and publish the
@@ -5028,7 +5050,10 @@ impl Side {
 
 /// `stream`'s `a=setup`, or the session-level one (RFC 4566 §5.13).
 #[cfg(feature = "dtls")]
-fn setup_in(description: &SessionDescription, stream: Option<&MediaDescription>) -> Option<String> {
+pub(crate) fn setup_in(
+    description: &SessionDescription,
+    stream: Option<&MediaDescription>,
+) -> Option<String> {
     stream
         .and_then(|stream| stream.attribute("setup"))
         .or_else(|| description.attribute("setup"))?

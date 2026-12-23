@@ -326,7 +326,7 @@ pub struct MediaSession {
     device: Option<String>,
     /// The running DTLS-SRTP handshake. `None` once keyed or failed, and on non-DTLS calls.
     #[cfg(feature = "dtls")]
-    dtls: Option<Dtls>,
+    dtls: Option<crate::dtls::Association>,
     /// Reusable handshake record buffer, so [`MediaSession::poll_transmit`] can return a borrow.
     #[cfg(feature = "dtls")]
     dtls_out: Vec<u8>,
@@ -365,34 +365,6 @@ enum Built {
     /// `dtls_out`: a handshake record.
     #[cfg(feature = "dtls")]
     Handshake,
-}
-
-/// The DTLS handshake content type (RFC 6347 §4.1). Only this is accepted from an address not heard
-/// from before; alerts are believed only from the latched address.
-#[cfg(feature = "dtls")]
-const HANDSHAKE_RECORD: u8 = 22;
-
-/// A running handshake and the address its records are believed from.
-#[cfg(feature = "dtls")]
-#[derive(Debug)]
-struct Dtls {
-    handshake: crate::dtls::Handshake,
-    /// A new association the far end started while the current one keys the call (RFC 6347 §4.2.8).
-    /// Replaces it once keyed; dropped if it fails. See [`crate::dtls::Handshake::renewal`].
-    next: Option<crate::dtls::Handshake>,
-    /// Where the far end's records come from, once one has arrived.
-    ///
-    /// A separate latch from RTP's, because no RTP arrives during the handshake. Any fatal alert
-    /// ends a DTLS connection, and before keys exist an alert cannot be authenticated. So the latch
-    /// closes only on a handshake record, never an alert, and without ICE only from the signalled
-    /// host ([`MediaSession::handshake_source_possible`]). An attacker then has to spoof the far
-    /// end's address and beat its first flight.
-    ///
-    /// This narrows the race but does not close it; only ICE does (`docs/06-nat.md`). With ICE the
-    /// selected pair moves the latch, and a renegotiation that moves the far end's address reopens
-    /// it. Until RTP has a latch, this end's flights also go here; see
-    /// [`MediaSession::poll_transmit`].
-    peer: Option<SocketAddr>,
 }
 
 impl MediaSession {
@@ -502,11 +474,7 @@ impl MediaSession {
             handshake_suite: None,
             device: config.device.clone(),
             #[cfg(feature = "dtls")]
-            dtls: handshake.map(|handshake| Dtls {
-                handshake,
-                peer: None,
-                next: None,
-            }),
+            dtls: handshake.map(crate::dtls::Association::new),
             #[cfg(feature = "dtls")]
             dtls_out: Vec::new(),
             #[cfg(feature = "ice")]
@@ -1081,7 +1049,7 @@ impl MediaSession {
             // same for the DTLS latch, or records from the newly chosen pair would be dropped
             #[cfg(feature = "dtls")]
             if let Some(dtls) = self.dtls.as_mut() {
-                dtls.peer = Some(pair.remote);
+                dtls.follow(pair.remote);
             }
             self.events.push_back(MediaEvent::PathChosen {
                 local: pair.local,
@@ -1150,31 +1118,8 @@ impl MediaSession {
             // already keyed or failed: a late retransmission, or nobody's
             return Arrival::Dropped(Discard::ForeignAddress);
         };
-        match dtls.peer {
-            Some(latched) if latched != from => {
-                return Arrival::Dropped(Discard::ForeignAddress);
-            }
-            Some(_) => {}
-            // RFC 6347 §4.1: content type 22 is a handshake. Latch only on that, never on an
-            // unauthenticated alert, and only from a plausible source (`handshake_source_possible`)
-            None if possible && datagram.first() == Some(&HANDSHAKE_RECORD) => {
-                dtls.peer = Some(from);
-            }
-            None => return Arrival::Dropped(Discard::ForeignAddress),
-        }
-        // RFC 6347 §4.2.8: a fresh ClientHello to an established server starts a new association.
-        // Asterisk does this on hold. One at a time
-        if dtls.next.is_none()
-            && dtls.handshake.role() == sipral_dtls::Role::Server
-            && dtls.handshake.is_keyed()
-            && crate::dtls::begins_an_association(datagram)
-            && let Ok(next) = dtls.handshake.renewal(now)
-        {
-            dtls.next = Some(next);
-        }
-        match dtls.next.as_mut() {
-            Some(next) => next.on_datagram(datagram, now),
-            None => dtls.handshake.on_datagram(datagram, now),
+        if !dtls.receive(datagram, from, possible, now) {
+            return Arrival::Dropped(Discard::ForeignAddress);
         }
         self.settle_handshake();
         Arrival::Handshake
@@ -1186,19 +1131,12 @@ impl MediaSession {
     fn forget_handshake_source(&mut self) {
         #[cfg(feature = "dtls")]
         if let Some(dtls) = self.dtls.as_mut() {
-            dtls.peer = None;
+            dtls.forget_peer();
         }
     }
 
-    /// Whether a handshake record from `from` may close the DTLS latch.
-    ///
-    /// Nothing is authenticated before the fingerprint check. If any source could close the latch,
-    /// one forged byte (22) from anyone who read the SDP would block the real handshake. So without
-    /// ICE only the signalled host may close it, any port (for NATs that move ports), as
-    /// `rtcp_origin_possible` in `sipral-rtp` does. Spoofing the far end's own address remains
-    /// possible; only ICE closes that.
-    ///
-    /// With ICE the agent already drops unchecked sources and the chosen pair moves the latch.
+    /// Whether a handshake record from `from` may close the DTLS latch
+    /// ([`crate::dtls::Association::receive`]).
     #[cfg(feature = "dtls")]
     fn handshake_source_possible(&self, from: SocketAddr) -> bool {
         #[cfg(feature = "ice")]
@@ -1212,37 +1150,24 @@ impl MediaSession {
     /// installed exactly once.
     #[cfg(feature = "dtls")]
     fn settle_handshake(&mut self) {
+        use crate::dtls::Outcome;
         let Some(dtls) = self.dtls.as_mut() else {
             return;
         };
-        let peer = dtls.peer;
-        if let Some(next) = dtls.next.as_mut() {
-            match next.take_outcome() {
-                // RFC 6347 §4.2.8: after Finished, abandon the old association. Sending switches
-                // now; receiving keeps the old context for packets in flight. New keys, so
-                // restarting the index reuses nothing (RFC 3711 §9.1)
-                Some(Ok(exported)) => {
-                    let suite = exported.suite;
-                    self.handshake_suite = Some(suite);
-                    self.rtp
-                        .rekey_local(exported.policy, exported.local, Rekeyed::Key);
-                    self.rtp
-                        .rekey_remote(exported.policy, exported.remote, Rekeyed::Key);
-                    if let Some(next) = dtls.next.take() {
-                        dtls.handshake = next;
-                    }
-                    self.events.push_back(MediaEvent::Secured { suite, peer });
-                }
-                // a failed renewal is dropped and the call stays on its association. Not reported:
-                // anyone able to spoof the far end could trigger it. A real failure stops traffic
-                // and the stall watchdog reports it
-                Some(Err(_)) => dtls.next = None,
-                None => {}
+        let peer = dtls.peer();
+        match dtls.take_outcome() {
+            // sending switches now; receiving keeps the old context for packets in flight. New
+            // keys, so restarting the index reuses nothing (RFC 3711 §9.1)
+            Some(Outcome::Renewed(exported)) => {
+                let suite = exported.suite;
+                self.handshake_suite = Some(suite);
+                self.rtp
+                    .rekey_local(exported.policy, exported.local, Rekeyed::Key);
+                self.rtp
+                    .rekey_remote(exported.policy, exported.remote, Rekeyed::Key);
+                self.events.push_back(MediaEvent::Secured { suite, peer });
             }
-            return;
-        }
-        match dtls.handshake.take_outcome() {
-            Some(Ok(exported)) => {
+            Some(Outcome::Keyed(exported)) => {
                 let suite = exported.suite;
                 // `keyed` is false if the stream was already keyed, so the event is sent once
                 let installed = self.rtp.keyed(exported.into_security());
@@ -1251,10 +1176,9 @@ impl MediaSession {
                     self.events.push_back(MediaEvent::Secured { suite, peer });
                 }
             }
-            Some(Err(error)) => self.events.push_back(MediaEvent::Failed(error)),
+            Some(Outcome::Failed(error)) => self.events.push_back(MediaEvent::Failed(error)),
             None => {}
         }
-        // keep the handshake: a peer that lost our last flight retransmits, and must be answered
     }
 
     /// A datagram owed to the far end that is neither audio nor RTCP: ICE traffic or a DTLS record.
@@ -1292,21 +1216,11 @@ impl MediaSession {
             if !self.has_path() {
                 return None;
             }
-            // a new association's records first; the running one only answers retransmissions
-            let dtls = self.dtls.as_mut()?;
-            let record = match dtls
-                .next
-                .as_mut()
-                .and_then(crate::dtls::Handshake::take_outbound)
-            {
-                Some(record) => record,
-                None => dtls.handshake.take_outbound()?,
-            };
-            self.dtls_out = record;
+            self.dtls_out = self.dtls.as_mut()?.take_outbound()?;
             // while RTP has no latch (none before keys), use the DTLS latch; following only the
             // stream address broke peers whose port the path moved. Once RTP latched on an
             // authenticated packet, prefer it; before anything arrived, use the signalled address
-            let latched = self.dtls.as_ref().and_then(|dtls| dtls.peer);
+            let latched = self.dtls.as_ref()?.peer();
             let destination = match (self.rtp.latched(), latched) {
                 (None, Some(peer)) => peer,
                 _ => self.rtp.destination(),
@@ -1862,10 +1776,7 @@ impl MediaSession {
     #[cfg(feature = "dtls")]
     pub fn close_handshake(&mut self) {
         if let Some(dtls) = self.dtls.as_mut() {
-            dtls.handshake.close();
-            if let Some(next) = dtls.next.as_mut() {
-                next.close();
-            }
+            dtls.close();
         }
     }
 
@@ -1873,16 +1784,7 @@ impl MediaSession {
     /// tests can see the answer. `false` when not DTLS-keyed.
     #[cfg(all(test, feature = "dtls"))]
     pub(crate) fn start_the_handshake_over(&mut self, now: Instant) -> bool {
-        let Some(dtls) = self.dtls.as_mut() else {
-            return false;
-        };
-        match dtls.handshake.renewal(now) {
-            Ok(next) => {
-                dtls.next = Some(next);
-                true
-            }
-            Err(_) => false,
-        }
+        self.dtls.as_mut().is_some_and(|dtls| dtls.start_over(now))
     }
 
     /// This end's DTLS role, or `None` when not DTLS-keyed.
@@ -1890,7 +1792,7 @@ impl MediaSession {
     /// Kept for the whole session, since every renegotiation must keep it (RFC 8842 §5.3).
     #[cfg(feature = "dtls")]
     pub(crate) fn dtls_role(&self) -> Option<sipral_dtls::Role> {
-        self.dtls.as_ref().map(|dtls| dtls.handshake.role())
+        self.dtls.as_ref().map(crate::dtls::Association::role)
     }
 
     /// The RTCP BYE (RFC 3550 §6.6), sent once when the call ends so the far end stops waiting
@@ -1939,14 +1841,10 @@ impl MediaSession {
             .filter(|_| self.is_receiving() && !self.stalled)
             .map(|after| self.heard_from() + after);
         #[cfg(feature = "dtls")]
-        let handshake = self.dtls.as_ref().and_then(|dtls| {
-            let running = dtls.handshake.poll_timeout();
-            let next = dtls
-                .next
-                .as_ref()
-                .and_then(crate::dtls::Handshake::poll_timeout);
-            [running, next].into_iter().flatten().min()
-        });
+        let handshake = self
+            .dtls
+            .as_ref()
+            .and_then(crate::dtls::Association::poll_timeout);
         #[cfg(not(feature = "dtls"))]
         let handshake = None;
         #[cfg(feature = "ice")]
@@ -1970,10 +1868,7 @@ impl MediaSession {
         // retransmit and time out
         #[cfg(feature = "dtls")]
         if let Some(dtls) = self.dtls.as_mut() {
-            dtls.handshake.on_timeout(now);
-            if let Some(next) = dtls.next.as_mut() {
-                next.on_timeout(now);
-            }
+            dtls.on_timeout(now);
             self.settle_handshake();
         }
         // likewise the ICE agent's timers

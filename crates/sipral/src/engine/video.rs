@@ -15,17 +15,23 @@ use sipral_core::sdp::{
     Attribute, Connection, CryptoPolicy, CryptoSuite, Direction, KeySalt, Keying, MediaDescription,
     SessionDescription, SrtpSupport,
 };
+#[cfg(feature = "dtls")]
+use sipral_dtls::setup::{Party, Setup};
 use sipral_ua::{CallHandle, PictureRequest, UaError, UserAgent};
 
-use super::{AUDIO, FAREWELL_CEILING, Managed, MediaEngine, draw, draw_key_for, live_stream};
+use super::{
+    AUDIO, FAREWELL_CEILING, Managed, MediaEngine, Side, draw, draw_key_for, keyed, live_stream,
+};
 use crate::capabilities::SrtpKeying;
-use crate::codec::CodecCatalog;
+use crate::codec::{CodecCatalog, Keyed};
 use crate::error::MediaError;
 use crate::event::MediaEvent;
-use crate::keying;
+use crate::keying::{self, Shape};
 use crate::session::{StreamEncryption, StreamIdentity};
 use crate::share;
-use crate::video::{self, CallVideo, Given, Settled, VideoDatagram, VideoShare, VideoStream};
+use crate::video::{
+    self, CallVideo, Given, Keys, Opening, Settled, VideoDatagram, VideoShare, VideoStream,
+};
 
 /// What a call was given for video, and a change to it on its way to the far end.
 ///
@@ -76,19 +82,74 @@ fn numbers(agent: &mut UserAgent) -> StreamIdentity {
     draw(agent).0
 }
 
-/// Whether the live audio of a description this end wrote carries SDES keys.
-fn audio_keyed(description: &SessionDescription) -> bool {
-    live_stream(description)
-        .is_some_and(|stream| keying::is_secure(&stream.proto) || keying::wrote_crypto(stream))
+/// How a description this end wrote keys its live audio: by the handshake only where it wrote no
+/// SDES line beside the fingerprint.
+fn audio_shape(description: &SessionDescription) -> Shape {
+    let Some(stream) = live_stream(description) else {
+        return Shape::Clear;
+    };
+    if keying::wrote_crypto(stream) {
+        Shape::Sdes
+    } else if stream.attribute("fingerprint").is_some() {
+        Shape::Dtls
+    } else if keying::is_secure(&stream.proto) {
+        Shape::Sdes
+    } else {
+        Shape::Clear
+    }
+}
+
+/// What keys a running video stream, for the answer to a re-offer to keep.
+#[derive(Debug, Default)]
+struct InForce {
+    /// Its SDES key, where the answer may repeat it.
+    key: Option<(CryptoSuite, KeySalt)>,
+    /// This end's role in its association, and the far end's fingerprints.
+    #[cfg(feature = "dtls")]
+    association: Option<(sipral_dtls::Role, Vec<String>)>,
+}
+
+impl InForce {
+    fn of(stream: &VideoStream, moved: bool) -> Self {
+        Self {
+            // RFC 4568 §7.1.4: a stream described at another address or port starts under a new key
+            key: keying::key_in_force(stream.keying()).filter(|_| !moved),
+            #[cfg(feature = "dtls")]
+            association: stream.association(),
+        }
+    }
+
+    /// The `a=setup` that answers `offered`: the role in force while the association goes on (RFC
+    /// 8842 §5.3), and a role for a new one where the offer asks for that, with another certificate
+    /// or the role this end does not have.
+    #[cfg(feature = "dtls")]
+    fn setup(
+        &self,
+        offer: &SessionDescription,
+        offered: &MediaDescription,
+    ) -> Result<Setup, MediaError> {
+        let theirs = super::setup_in(offer, Some(offered));
+        let fingerprints = super::fingerprints_in(offer, Some(offered));
+        self.association
+            .as_ref()
+            .filter(|(_, had)| crate::dtls::same_fingerprints(had, &fingerprints))
+            .and_then(|(role, _)| crate::dtls::setup_to_keep(*role, theirs.as_deref()).ok())
+            .map_or_else(
+                || crate::dtls::setup_to_write(Party::Answerer, theirs.as_deref()),
+                Ok,
+            )
+    }
 }
 
 impl MediaEngine {
-    /// Add the call's video to an offer this end is about to send, after its audio.
+    /// Add the call's video to an offer this end is about to send, after its audio. `dtls` is what
+    /// the audio's line names, where the call offers a handshake.
     pub(super) fn offer_video(
         &mut self,
         agent: &mut UserAgent,
         catalog: &CodecCatalog,
         video: Option<CallVideo>,
+        dtls: Option<Keyed<'_>>,
         offer: &mut SessionDescription,
     ) -> CallsVideo {
         let Some(video) = video.filter(|_| video::allowed_under(catalog)) else {
@@ -98,7 +159,7 @@ impl MediaEngine {
             video,
             identity: numbers(agent),
         };
-        let line = self.video_line(catalog, &given.video, offer);
+        let line = self.video_line(catalog, &given.video, dtls, offer);
         let at = offer
             .media
             .iter()
@@ -118,28 +179,36 @@ impl MediaEngine {
         &mut self,
         catalog: &CodecCatalog,
         video: &CallVideo,
+        dtls: Option<Keyed<'_>>,
         offer: &SessionDescription,
     ) -> MediaDescription {
-        let srtp = if catalog.srtp().offers() {
-            let keys = self.draw_offer_keys(catalog);
-            catalog.offering(Some(keys), None).srtp
-        } else if audio_keyed(offer) {
-            // a far end that keyed the audio of a call whose policy would not have offered to
-            SrtpSupport::Sdes(keying::offer_lines(self.draw_offer_keys(catalog)))
+        let policy = catalog.srtp();
+        let (srtp, mux) = if policy.offers() {
+            let keys = (!policy.wants_dtls() || policy.falls_back())
+                .then(|| self.draw_offer_keys(catalog));
+            let offered = catalog.offering(keys, dtls);
+            (offered.srtp, offered.rtcp_mux)
         } else {
-            SrtpSupport::None
+            let srtp = if audio_shape(offer) == Shape::Clear {
+                SrtpSupport::None
+            } else {
+                // a far end that keyed the audio of a call whose policy would not have offered to
+                SrtpSupport::Sdes(keying::offer_lines(self.draw_offer_keys(catalog)))
+            };
+            (srtp, catalog.capabilities().rtcp_mux)
         };
-        let mux = catalog.capabilities().rtcp_mux;
-        video::offer(video, srtp, mux, offer.connection.as_ref())
+        let line = video::offer(video, catalog, (srtp, mux), offer.connection.as_ref());
+        super::fall_back(line, catalog, dtls)
     }
 
     /// Answer the offer's video, if this call was given a socket for it, in the place the answer
-    /// refused it.
+    /// refused it. `dtls` as in [`MediaEngine::offer_video`].
     pub(super) fn answer_video(
         &mut self,
         agent: &mut UserAgent,
         (call, catalog): (CallHandle, &CodecCatalog),
         video: Option<CallVideo>,
+        dtls: Option<Keyed<'_>>,
         offer: &SessionDescription,
         answer: &mut SessionDescription,
     ) -> CallsVideo {
@@ -147,8 +216,10 @@ impl MediaEngine {
             video,
             identity: numbers(agent),
         });
+        let in_force = InForce::default();
         if let Some(given) = given.as_ref()
-            && let Some(index) = self.answer_video_line(catalog, &given.video, None, offer, answer)
+            && let Some(index) =
+                self.answer_video_line(catalog, &given.video, (&in_force, dtls), offer, answer)
         {
             allow(agent, call, index, given.video.direction);
         }
@@ -165,6 +236,7 @@ impl MediaEngine {
         &mut self,
         agent: &mut UserAgent,
         (call, catalog): (CallHandle, &CodecCatalog),
+        dtls: Option<Keyed<'_>>,
         offer: &SessionDescription,
         answer: &mut SessionDescription,
     ) {
@@ -188,13 +260,13 @@ impl MediaEngine {
             }
             return;
         };
-        // RFC 4568 §7.1.4: a stream described at another address or port starts under a new key
+        let moved = self.video_moved(call);
         let in_force = self
             .videos
             .get(&call)
-            .filter(|_| !self.video_moved(call))
-            .and_then(|held| keying::key_in_force(video::lock(held).stream.keying()));
-        let line = self.answer_video_line(catalog, &video, in_force.as_ref(), offer, answer);
+            .map(|held| InForce::of(&video::lock(held).stream, moved))
+            .unwrap_or_default();
+        let line = self.answer_video_line(catalog, &video, (&in_force, dtls), offer, answer);
         if let Some(index) = line {
             allow(agent, call, index, video.direction);
         }
@@ -206,30 +278,24 @@ impl MediaEngine {
         &mut self,
         catalog: &CodecCatalog,
         video: &CallVideo,
-        in_force: Option<&(CryptoSuite, KeySalt)>,
+        keyed: (&InForce, Option<Keyed<'_>>),
         offer: &SessionDescription,
         answer: &mut SessionDescription,
     ) -> Option<usize> {
         // a call without audio is not one this engine runs
         live_stream(answer)?;
-        let audio_keyed = audio_keyed(answer);
+        let audio = audio_shape(answer);
         let lines = offer.media.iter().enumerate();
         for (index, offered) in lines.filter(|(_, stream)| video::is_live(stream)) {
-            // RFC 4568 §7.1.2: a key of its own, never the audio's; one in force is repeated
-            let keys =
-                keying::acceptable(offered, catalog.srtp_suites()).map(|line| match in_force {
-                    Some((suite, keys)) if *suite == line.suite => keys.clone(),
-                    _ => draw_key_for(line.suite, &mut self.keys),
-                });
-            let Ok(crypto) = keying::answering(catalog, offered, keys.as_ref()) else {
+            let Some(keys) = self.video_keys(catalog, keyed, (offer, offered)) else {
                 continue;
             };
             let line = video::answer(
                 video,
                 catalog,
                 (offer, offered),
-                audio_keyed,
-                crypto,
+                audio,
+                &keys,
                 answer.connection.as_ref(),
             );
             if let (Some(line), Some(refused)) = (line, answer.media.get_mut(index)) {
@@ -238,6 +304,39 @@ impl MediaEngine {
             }
         }
         None
+    }
+
+    /// What to key the answer to `offered` with, `None` where its keys are ones this end cannot
+    /// answer: a handshake where the offer names a certificate and this end's policy has one, and
+    /// SDES otherwise.
+    fn video_keys(
+        &mut self,
+        catalog: &CodecCatalog,
+        (in_force, dtls): (&InForce, Option<Keyed<'_>>),
+        (offer, offered): (&SessionDescription, &MediaDescription),
+    ) -> Option<Keys> {
+        #[cfg(feature = "dtls")]
+        if let Some(keyed) = dtls.filter(|_| {
+            keying::is_secure(&offered.proto)
+                && !super::fingerprints_in(offer, Some(offered)).is_empty()
+        }) {
+            let setup = in_force.setup(offer, offered).ok()?;
+            return Some(Keys::Dtls(
+                keyed.fingerprint.to_owned(),
+                setup.name().to_owned(),
+            ));
+        }
+        #[cfg(not(feature = "dtls"))]
+        let _ = (dtls, offer);
+        // RFC 4568 §7.1.2: a key of its own, never the audio's; one in force is repeated
+        let key = keying::acceptable(offered, catalog.srtp_suites()).map(|line| {
+            match in_force.key.as_ref() {
+                Some((suite, key)) if *suite == line.suite => key.clone(),
+                _ => draw_key_for(line.suite, &mut self.keys),
+            }
+        });
+        let crypto = keying::answering(catalog, offered, key.as_ref()).ok()?;
+        Some(crypto.map_or(Keys::Plain, Keys::Sdes))
     }
 
     /// Whether the call's video has an address its last description does not say
@@ -260,7 +359,7 @@ impl MediaEngine {
         let Some(audio) = self.sessions.get(&call) else {
             return;
         };
-        let audio_keyed = share::lock(audio).session.plan().keying.is_some();
+        let audio = Shape::of(share::lock(audio).session.plan().keying.as_ref());
         let Some(managed) = self.calls.get(&call) else {
             return;
         };
@@ -274,7 +373,7 @@ impl MediaEngine {
         // an offer of the far end's own, agreed while this end's is on its way, says nothing of it
         let offered = managed.video.offered && video::position(local).is_some();
         let version = local.origin.version;
-        match video::settle(&managed.catalog, local, remote, audio_keyed) {
+        match video::settle(&managed.catalog, local, remote, audio) {
             Ok(Some(settled)) => {
                 managed_video(&mut self.calls, call, |video| {
                     video.offered = false;
@@ -296,12 +395,29 @@ impl MediaEngine {
                     self.events.push_back((call, MediaEvent::VideoRefused));
                 }
             }
-            Err(error) => {
-                self.close_video(call, now);
-                managed_video(&mut self.calls, call, CallsVideo::forget);
-                self.events
-                    .push_back((call, MediaEvent::VideoFailed(error)));
-            }
+            Err(error) => self.fail_video(call, error, now),
+        }
+    }
+
+    /// The call's video cannot start or go on: close it, forget what it was given, so that no later
+    /// re-offer brings it back unasked, and say so. The audio goes on.
+    fn fail_video(&mut self, call: CallHandle, error: MediaError, now: Instant) {
+        self.close_video(call, now);
+        managed_video(&mut self.calls, call, CallsVideo::forget);
+        self.events
+            .push_back((call, MediaEvent::VideoFailed(error)));
+    }
+
+    /// Report the streams that failed since the last time, a handshake that came to nothing among
+    /// them. The thread that found out may be the one that runs the video, so this end looks.
+    pub(super) fn video_failures(&mut self, now: Instant) {
+        let failed: Vec<(CallHandle, MediaError)> = self
+            .videos
+            .iter()
+            .filter_map(|(call, held)| Some((*call, video::lock(held).stream.take_failure()?)))
+            .collect();
+        for (call, error) in failed {
+            self.fail_video(call, error, now);
         }
     }
 
@@ -325,8 +441,8 @@ impl MediaEngine {
             Some(Ok(true)) => Ok(MediaEvent::VideoChanged { direction }),
             Some(Err(error)) => Err(error),
             None => {
-                // a stream that moves between plain and keyed is another one: the shares of the old
-                // one ended, and the application takes a new one
+                // a stream that moves between plain and keyed, or to another association, is another
+                // one: the shares of the old one ended, and the application takes a new one
                 if self.close_video(call, now) {
                     self.events.push_back((call, MediaEvent::VideoEnded));
                 }
@@ -351,6 +467,8 @@ impl MediaEngine {
         settled: Settled,
         now: Instant,
     ) -> Result<(), MediaError> {
+        #[cfg(feature = "dtls")]
+        let handshake = self.video_handshake(call, &settled, now)?;
         let managed = self.calls.get(&call).ok_or(MediaError::NoSuchCall)?;
         // the audio's own name, which is what lets a far end pair the two (RFC 3550 §6.5.1)
         let at = managed
@@ -358,12 +476,42 @@ impl MediaEngine {
             .or(managed.address)
             .unwrap_or(settled.plan.local);
         let cname = crate::session::cname(&managed.config, at.ip());
-        let stream = VideoStream::open(given, settled, &cname, self.clock, now)?;
+        let opening = Opening {
+            cname: &cname,
+            clock: self.clock,
+            #[cfg(feature = "dtls")]
+            handshake,
+            now,
+        };
+        let stream = VideoStream::open(given, settled, opening)?;
         self.videos.insert(call, video::hold(stream));
         Ok(())
     }
 
-    /// Close the call's video, if it runs, with its RTCP BYE. Whether it ran.
+    /// The handshake the call's video is to be keyed by, an association of its own under the
+    /// certificate the call named (`handshake_for` is the audio's).
+    #[cfg(feature = "dtls")]
+    fn video_handshake(
+        &mut self,
+        call: CallHandle,
+        settled: &Settled,
+        now: Instant,
+    ) -> Result<Option<crate::dtls::Handshake>, MediaError> {
+        let (Some(Keying::Dtls { fingerprints, .. }), Some(role)) =
+            (settled.plan.keying.as_ref(), settled.role)
+        else {
+            return Ok(None);
+        };
+        let identity = self.identity_for(Some(call), now)?;
+        let managed = self.calls.get(&call).ok_or(MediaError::NoSuchCall)?;
+        let profiles = crate::dtls::profiles(managed.catalog.srtp_suites())?;
+        let keys = &mut self.keys;
+        crate::dtls::Handshake::in_role(&identity, fingerprints, role, profiles, keys, now)
+            .map(Some)
+    }
+
+    /// Close the call's video, if it runs, saying so to the far end ([`VideoStream::goodbye`]).
+    /// Whether it ran.
     pub(super) fn close_video(&mut self, call: CallHandle, now: Instant) -> bool {
         let Some(held) = self.videos.remove(&call) else {
             return false;
@@ -371,7 +519,7 @@ impl MediaEngine {
         let mut slot = video::lock(&held);
         // ended first, under the lock, so that a waiting share sends nothing after the BYE
         slot.ended = true;
-        if let Some(bye) = slot.stream.goodbye(now) {
+        for bye in slot.stream.goodbye(now) {
             if self.video_farewells.len() >= FAREWELL_CEILING {
                 self.video_farewells.pop_front();
             }
@@ -443,14 +591,19 @@ impl MediaEngine {
     /// How the call's video is protected, for [`MediaEngine::encryption`].
     pub(super) fn video_encryption(&self, call: CallHandle) -> Option<StreamEncryption> {
         let slot = video::lock(self.videos.get(&call)?);
-        let suite = keying::key_in_force(slot.stream.keying()).map(|(suite, _)| suite);
+        let encrypted = slot.stream.is_encrypted();
+        let key_exchange = slot.stream.keying().map(|keying| match keying {
+            Keying::Sdes { .. } => SrtpKeying::Sdes,
+            Keying::Dtls { .. } => SrtpKeying::Dtls,
+        });
         Some(StreamEncryption {
             media: sipral_core::sdp::video::VIDEO,
-            encrypted: slot.stream.is_encrypted(),
-            key_exchange: suite.map(|_| SrtpKeying::Sdes),
-            suite: suite.map(keying::transform),
-            authenticated: false,
-            awaiting_keys: false,
+            encrypted,
+            key_exchange,
+            suite: slot.stream.suite(),
+            // no keys come of a certificate the signalling did not name
+            authenticated: encrypted && key_exchange == Some(SrtpKeying::Dtls),
+            awaiting_keys: slot.stream.is_awaiting_keys(),
         })
     }
 
@@ -458,6 +611,7 @@ impl MediaEngine {
         for held in self.videos.values() {
             video::lock(held).stream.handle_timeout(now);
         }
+        self.video_failures(now);
     }
 
     pub(super) fn video_deadline(&self) -> Option<Instant> {
@@ -466,7 +620,7 @@ impl MediaEngine {
             .filter_map(|held| {
                 let slot = video::lock(held);
                 let stream = &slot.stream;
-                [stream.poll_timeout(), stream.picture_deadline()]
+                [stream.poll_timeout(), stream.engine_deadline()]
                     .into_iter()
                     .flatten()
                     .min()
@@ -561,7 +715,7 @@ impl MediaEngine {
     /// # Errors
     ///
     /// [`MediaError::NoSuchCall`]; [`MediaError::NoDescription`] before the call is described;
-    /// [`MediaError::NoVideo`] for a call that runs ICE or DTLS-SRTP, and
+    /// [`MediaError::NoVideo`] for a call that runs ICE, and
     /// [`MediaError::VideoRunning`] for one that has video; [`MediaError::KeysWouldTravelInClear`]
     /// as for the call itself; [`MediaError::Signalling`], mainly
     /// [`UaError::ChangeInProgress`](crate::UaError::ChangeInProgress).
@@ -582,7 +736,8 @@ impl MediaEngine {
             return Err(MediaError::NoVideo);
         }
         let direction = video.direction;
-        let line = self.video_line(&catalog, &video, &offer);
+        let dtls = self.dtls_lines(&catalog, Side::Offering, None, Some(call), now)?;
+        let line = self.video_line(&catalog, &video, keyed(dtls.as_ref()), &offer);
         // RFC 3264 §8.1: the slot of a stream refused or removed before is used again
         let index = offer
             .media
