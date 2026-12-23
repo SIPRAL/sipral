@@ -168,10 +168,12 @@ final class VideoSockets: @unchecked Sendable {
 
     var debugDescriptors: [Int32] { [rtp.fd, rtcp.fd] }
 
-    func send(_ payload: [UInt8], to destination: String, control: Bool) {
+    /// Whether the datagram left. One that does not costs the far end every
+    /// picture until the next keyframe, so a full socket is waited for.
+    func send(_ payload: [UInt8], to destination: String, control: Bool) -> Bool {
         queue.sync {
-            guard !closed else { return }
-            (control ? rtcp : rtp).send(payload, to: destination)
+            guard !closed else { return false }
+            return (control ? rtcp : rtp).send(payload, to: destination, patienceMs: 20)
         }
     }
 
@@ -465,8 +467,7 @@ public final class CallVideo: @unchecked Sendable {
                 )
                 break
             }
-            sockets.send(taken.payload, to: taken.destination, control: packet.control != 0)
-            sent += 1
+            if sockets.send(taken.payload, to: taken.destination, control: packet.control != 0) { sent += 1 }
         }
         count { $0.packetsSent += sent }
         return news

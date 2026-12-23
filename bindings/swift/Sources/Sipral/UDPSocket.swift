@@ -255,6 +255,16 @@ public final class UDPSocket: @unchecked Sendable {
         return send(payload, toHost: host, port: port)
     }
 
+    /// `send`, and once more when it failed and the socket has room again
+    /// within `patienceMs`: a few datagrams in a row can find it full
+    /// (`EAGAIN`) for some milliseconds.
+    func send(_ payload: [UInt8], to address: String, patienceMs: Int32) -> Bool {
+        if send(payload, to: address) { return true }
+        var writable = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&writable, 1, patienceMs) > 0 else { return false }
+        return send(payload, to: address)
+    }
+
     public static func parse(_ address: String) -> (host: String, port: UInt16) {
         guard let colon = address.lastIndex(of: ":") else { return (address, 0) }
         let host = String(address[address.startIndex..<colon])
