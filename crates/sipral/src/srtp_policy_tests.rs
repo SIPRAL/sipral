@@ -314,6 +314,176 @@ mod fallback {
     }
 }
 
+/// Where an offer says how it is keyed, and what each policy makes of it.
+#[cfg(feature = "dtls")]
+mod offered_by_another_stack {
+    use super::*;
+    use crate::tests::{caller_sip, with_body};
+
+    const CRYPTO: &str = "a=crypto:1 AES_CM_128_HMAC_SHA1_80 \
+                          inline:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\r\n";
+    const FINGERPRINT: &str = "a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:\
+                               AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\na=setup:actpass\r\n";
+
+    /// How a call offered `session` and one PCMU stream of `proto` with `stream` came out: the
+    /// kind of keying it runs under, `None` for plain; or the refusal, which went with a 488.
+    fn answered(
+        policy: SrtpPolicy,
+        session: &str,
+        proto: &str,
+        stream: &str,
+    ) -> Result<Option<SrtpKeying>, MediaError> {
+        let offer = format!(
+            "v=0\r\no=- 7 7 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n{session}\
+             m=audio 40000 {proto} 0\r\na=rtpmap:0 PCMU/8000\r\n{stream}a=sendrecv\r\n"
+        );
+        let mut pair = Pair::asymmetric(pcmu(), pcmu().with_srtp(policy));
+        let remote = pair.ring_with(|invite| with_body(invite, "application/sdp", &offer));
+        let _ = pair.callee.outbound();
+        let outcome =
+            pair.callee
+                .engine
+                .answer(&mut pair.callee.agent, remote, callee_media(), pair.now);
+        let sent = pair.callee.outbound();
+        if let Err(error) = outcome {
+            assert_eq!(statuses(&sent), ["SIP/2.0 488 Not Acceptable Here"]);
+            return Err(error);
+        }
+        assert_eq!(statuses(&sent), ["SIP/2.0 200 OK"]);
+        for datagram in sent {
+            pair.caller.deliver(&datagram, callee_sip(), pair.now);
+        }
+        pair.caller.drain(pair.now, false);
+        for datagram in pair.caller.outbound() {
+            pair.callee.deliver(&datagram, caller_sip(), pair.now);
+        }
+        pair.callee.drain(pair.now, false);
+        let failed: Vec<_> = pair
+            .callee
+            .media_events()
+            .into_iter()
+            .filter(|event| matches!(event, MediaEvent::Failed(_)))
+            .collect();
+        assert!(failed.is_empty(), "{policy:?} on {offer}: {failed:?}");
+        Ok(report(&pair, remote, false).key_exchange)
+    }
+
+    #[test]
+    fn a_certificate_named_for_the_session_is_the_streams() {
+        // RFC 8122 §5 has it at either level, and RFC 8866 §5.13 has every stream without a value
+        // of its own take the session's
+        for policy in [
+            SrtpPolicy::DtlsOffered,
+            SrtpPolicy::DtlsRequired,
+            SrtpPolicy::DtlsOrSdes,
+        ] {
+            for proto in ["UDP/TLS/RTP/SAVP", "UDP/TLS/RTP/SAVPF", "RTP/SAVP"] {
+                for (session, stream) in [
+                    (FINGERPRINT, "a=rtcp-mux\r\n".to_owned()),
+                    ("", format!("{FINGERPRINT}a=rtcp-mux\r\n")),
+                ] {
+                    assert_eq!(
+                        answered(policy, session, proto, &stream),
+                        Ok(Some(SrtpKeying::Dtls)),
+                        "{policy:?} {proto} {session}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_offer_with_crypto_lines_alone_is_answered_with_sdes_unless_the_policy_has_dtls_only() {
+        for policy in [
+            SrtpPolicy::NotOffered,
+            SrtpPolicy::Offered,
+            SrtpPolicy::Required,
+            SrtpPolicy::DtlsOffered,
+            SrtpPolicy::DtlsOrSdes,
+        ] {
+            assert_eq!(
+                answered(policy, "", "RTP/SAVP", CRYPTO),
+                Ok(Some(SrtpKeying::Sdes)),
+                "{policy:?}"
+            );
+        }
+        assert_eq!(
+            answered(SrtpPolicy::DtlsRequired, "", "RTP/SAVP", CRYPTO),
+            Err(MediaError::SrtpRequired)
+        );
+    }
+
+    #[test]
+    fn a_secure_offer_this_end_cannot_key_is_refused_by_a_policy_that_asks_for_keys() {
+        let unknown = "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:short\r\n";
+        for policy in [
+            SrtpPolicy::Offered,
+            SrtpPolicy::Required,
+            SrtpPolicy::BestEffort,
+            SrtpPolicy::DtlsOffered,
+            SrtpPolicy::DtlsRequired,
+            SrtpPolicy::DtlsOrSdes,
+        ] {
+            for stream in ["", unknown] {
+                assert_eq!(
+                    answered(policy, "", "RTP/SAVP", stream),
+                    Err(MediaError::UnusableKeying),
+                    "{policy:?} {stream}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_handshake_that_would_key_the_audio_and_not_its_reports_is_refused() {
+        // RFC 5764 §4.2: one association keys both only where they share a port
+        for policy in [SrtpPolicy::DtlsOffered, SrtpPolicy::DtlsRequired] {
+            assert_eq!(
+                answered(policy, "", "UDP/TLS/RTP/SAVP", FINGERPRINT),
+                Err(MediaError::DtlsNeedsRtcpMux),
+                "{policy:?}"
+            );
+        }
+        // with crypto lines to fall back to, those
+        let both = format!("{FINGERPRINT}{CRYPTO}");
+        assert_eq!(
+            answered(SrtpPolicy::DtlsOrSdes, "", "RTP/SAVP", &both),
+            Ok(Some(SrtpKeying::Sdes))
+        );
+    }
+
+    #[test]
+    fn a_plain_stream_beside_a_certificate_is_a_plain_offer() {
+        // the certificate is for streams on a DTLS profile, and a far end that would encrypt if it
+        // could writes it all the same
+        for (session, stream) in [(FINGERPRINT, ""), ("", FINGERPRINT)] {
+            for policy in [
+                SrtpPolicy::NotOffered,
+                SrtpPolicy::Offered,
+                SrtpPolicy::BestEffort,
+                SrtpPolicy::DtlsOffered,
+            ] {
+                assert_eq!(
+                    answered(policy, session, "RTP/AVP", stream),
+                    Ok(None),
+                    "{policy:?} {session}"
+                );
+            }
+            for policy in [
+                SrtpPolicy::Required,
+                SrtpPolicy::DtlsRequired,
+                SrtpPolicy::DtlsOrSdes,
+            ] {
+                assert_eq!(
+                    answered(policy, session, "RTP/AVP", stream),
+                    Err(MediaError::SrtpRequired),
+                    "{policy:?} {session}"
+                );
+            }
+        }
+    }
+}
+
 /// SRTP best effort: SDES offered on plain `RTP/AVP`, keyed when the answer
 /// takes a line and plain when it takes none.
 mod best_effort {

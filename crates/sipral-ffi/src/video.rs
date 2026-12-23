@@ -122,11 +122,16 @@ codes! {
         /// not touched. With `SIPRAL_MEDIA_FAULT_ICE`, of a video that had
         /// started, its path is lost and its handle stays good:
         /// `sipral_call_restart_ice` looks for another. After any other fault,
-        /// and for one that never started, it is over.
+        /// and for one that never started, it is over: the library takes it out
+        /// of the call with a re-INVITE of its own, nothing is left to remove,
+        /// and [`sipral_call_add_video`] offers another once that is answered.
         Failed = 6,
         /// The far end asked for a keyframe by SIP: [`sipral_video_next`] says
         /// it, and no datagram of the video's came to wake its thread.
         KeyframeRequested = 7,
+        /// A video whose path was lost has another, after an ICE restart of
+        /// either end: its pictures go on under the same handle.
+        PathFound = 8,
     }
 }
 
@@ -424,6 +429,7 @@ pub(crate) fn told(state: &mut StackState, call: CallHandle, event: &MediaEvent)
         MediaEvent::VideoRefused => (SipralVideoChange::Refused, SipralMediaFault::None),
         MediaEvent::VideoOffered => (SipralVideoChange::Offered, SipralMediaFault::None),
         MediaEvent::VideoFailed(error) => (SipralVideoChange::Failed, fault_of(error)),
+        MediaEvent::VideoPathFound => (SipralVideoChange::PathFound, SipralMediaFault::None),
         MediaEvent::VideoKeyframeRequested => {
             (SipralVideoChange::KeyframeRequested, SipralMediaFault::None)
         }

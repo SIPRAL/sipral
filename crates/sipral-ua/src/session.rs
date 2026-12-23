@@ -276,6 +276,8 @@ impl Session {
         self.direct(&mut offer, held);
         for media in &mut offer.media {
             media.offer_roles_again();
+            // an answer's word on the offer before it (RFC 8839 §5.3)
+            media.attributes.retain(|line| line.name != "ice-mismatch");
         }
         Some(offer)
     }
@@ -353,6 +355,16 @@ impl Session {
             {
                 own_formats(stream, ours);
             }
+        }
+        // RFC 8839 §5.3 and §5.5: what this end's ICE says for the session
+        if answer
+            .media
+            .iter()
+            .any(|media| media.attribute("ice-ufrag").is_some())
+        {
+            let ours = &self.local.as_ref()?.attributes;
+            let said = |line: &&Attribute| matches!(line.name.as_str(), "ice-lite" | "ice-pacing");
+            answer.attributes.extend(ours.iter().filter(said).cloned());
         }
         Some(answer)
     }
@@ -497,7 +509,10 @@ impl Session {
 /// `rtcp-mux` (RFC 5761 §5.1.1) and `rtcp-xr` (RFC 3611 §5.2, our request
 /// for the far end's reports) only while the offer still carries them.
 /// `ptime`, `maxptime` and ICE (RFC 8839 §4.4: on every description) are
-/// ours regardless; there can be several `candidate` lines.
+/// ours regardless; there can be several `candidate` lines, and
+/// `end-of-candidates` after them (RFC 8840 §4.4).
+///
+/// `mid`, where this end has one, is the offer's (RFC 5888 §9.1).
 ///
 /// `rtcp-rsize` (RFC 5506 §5) and `rtcp-fb` (RFC 4585 §4.2): what the offer
 /// still has, since an answer may not add one or alter it, and one left out
@@ -514,12 +529,16 @@ fn carried(ours: &MediaDescription, offered: &MediaDescription) -> Vec<Attribute
     let single = mutual
         .chain(ours_alone)
         .filter_map(|name| ours.attribute(name).cloned());
-    let candidates = ours
-        .attributes
-        .iter()
-        .filter(|attribute| attribute.name == "candidate")
-        .cloned();
-    let mut carried: Vec<Attribute> = single.chain(candidates).collect();
+    let tag = offered
+        .attribute("mid")
+        .filter(|_| ours.attribute("mid").is_some());
+    let candidates = lines(ours, "candidate").chain(lines(ours, "end-of-candidates"));
+    let mut carried: Vec<Attribute> = tag
+        .cloned()
+        .into_iter()
+        .chain(single)
+        .chain(candidates.cloned())
+        .collect();
     for asked in lines(offered, "rtcp-fb") {
         for line in lines(ours, "rtcp-fb").filter_map(|line| feedback(line, asked)) {
             if !carried.contains(line) {
@@ -797,6 +816,46 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    /// RFC 8840 §4.4: the end of candidates stays said, and the tag of a
+    /// stream is the offer's (RFC 5888 §9.1), only while the offer has one.
+    #[test]
+    fn an_answer_this_layer_writes_keeps_the_end_of_candidates_and_the_tag() {
+        let ice = |mut more: Vec<Attribute>| {
+            more.push(Attribute::with_value("ice-ufrag", "8hhY"));
+            more.push(Attribute::with_value("ice-pwd", "asd88fgpdd777uzjYhagZg"));
+            more
+        };
+        let tag = |mid: &str| Attribute::with_value("mid", mid);
+        let ours = ice(vec![tag("0"), Attribute::flag("end-of-candidates")]);
+        let answer = answered(ours.clone(), ice(vec![tag("0")]));
+        assert!(answer.has_flag("end-of-candidates"));
+        assert_eq!(answer.mid(), Some("0"));
+        assert_eq!(answered(ours, ice(Vec::new())).mid(), None);
+        // ours is not said on the far end's word
+        let theirs = ice(vec![tag("0"), Attribute::flag("end-of-candidates")]);
+        let answer = answered(ice(Vec::new()), theirs);
+        assert!(!answer.has_flag("end-of-candidates"));
+    }
+
+    /// RFC 8839 §5.3: without the line the far end takes a lite end for a
+    /// full one.
+    #[test]
+    fn an_answer_this_layer_writes_still_says_the_end_is_lite() {
+        let ice = vec![
+            Attribute::with_value("ice-ufrag", "8hhY"),
+            Attribute::with_value("ice-pwd", "asd88fgpdd777uzjYhagZg"),
+        ];
+        let mut ours = description(40_000, ice.clone());
+        ours.attributes.push(Attribute::flag("ice-lite"));
+        let mut session = Session::default();
+        session.set_local(ours);
+        let offer = description(40_002, ice);
+        session.set_remote(offer.clone());
+        let answer = session.answer(&offer, false).expect("an answer");
+        assert!(answer.attribute("ice-lite").is_some(), "{answer}");
+        assert_eq!(answer.attributes.len(), 1, "{answer}");
     }
 
     #[test]

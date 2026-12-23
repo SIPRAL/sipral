@@ -757,8 +757,10 @@ entry! {
     /// on the number it would have bound, waiting requests stop waiting (RFC 3261 §18.1.1:
     /// trimmed into a datagram if it fits, else ended with 513), and an account waiting for a
     /// connection of its own to a server found by RFC 3263 sends its REGISTER to the next
-    /// address at once (§4.3), asking for a connection there. A never-bound number is
-    /// `SIPRAL_STATUS_INVALID_ARGUMENT` when nothing waits.
+    /// address at once (§4.3), asking for a connection there. A call refused at once for want
+    /// of the stream waits nowhere: place it again, and it goes over the datagram where
+    /// `datagram_without_stream_bytes` allows. A never-bound number is
+    /// `SIPRAL_STATUS_INVALID_ARGUMENT` when no stream was asked for.
     ///
     /// The next poll raises `SIPRAL_EVENT_KIND_TRANSPORT_FAILED` before the effects.
     /// [`sipral_stack_transport_failed_with`] adds the TLS reason.
@@ -1045,8 +1047,11 @@ fn lose(
     detail: String,
     now: std::time::Instant,
 ) -> Result<(), Fail> {
-    let streaming = state.agent.wants_a_stream();
     let flowing = state.agent.wants_a_flow();
+    // a call the application placed was refused with the stream it asks for, and waits nowhere:
+    // the application places it again, over the datagram where the stack allows that
+    let refused = state.agent.endpoint_ref().streams_wanted() > 0;
+    let streaming = state.agent.wants_a_stream() || (refused && !flowing);
     let waiting = streaming || flowing;
     let answers_the_ask = streaming && !flowing && state.agent.endpoint_ref().streams_wanted() <= 1;
     let answers_the_flow = flowing && !streaming;
@@ -4325,6 +4330,51 @@ pub(crate) mod tests {
         let json = String::from_utf8_lossy(&json);
         assert!(json.contains("transport.kept.datagram"), "{json}");
         assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+    }
+
+    /// The first INVITE of a call can outgrow a datagram too. It is refused rather than held, and
+    /// goes when the application, having found no stream to open, places the call again.
+    #[test]
+    fn a_first_invite_goes_over_udp_when_placed_again_after_no_stream_was_had() {
+        let sdp = format!(
+            "{}a=x-long:{}\r\n",
+            String::from_utf8_lossy(crate::call::tests::OFFER),
+            "x".repeat(1_300)
+        );
+        let call = crate::call::SipralCallConfig {
+            sdp: sdp.as_ptr(),
+            sdp_len: sdp.len(),
+            ..crate::call::tests::call_config()
+        };
+        for allowed in [true, false] {
+            let mut seen = Outgrown::default();
+            let mut observed = Observed::default();
+            let mut settings = config(keep_outgrown, &mut observed);
+            settings.event_user_data = ptr::from_mut(&mut seen).cast::<std::ffi::c_void>();
+            settings.datagram_without_stream_bytes = if allowed { 4_000 } else { 0 };
+            let (status, handle) = create(&settings);
+            assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+            let account = line(handle);
+            let placed = |now| crate::call::tests::place(handle, account, &call, now).0;
+            let failed = |now| unsafe {
+                let refused = SipralTransportError::ConnectionRefused as u32;
+                sipral_stack_transport_failed(handle, 2, refused, now)
+            };
+            assert_eq!(failed(990), SipralStatus::InvalidArgument, "nobody asked");
+            assert_ne!(placed(1_000), SipralStatus::Ok, "§18.1.1 first");
+            poll(handle, 1_000);
+            assert!(!seen.wanted.is_empty(), "a stream was asked for");
+            assert_eq!(failed(1_050), SipralStatus::Ok, "{}", last_error_text());
+            poll(handle, 1_050);
+            assert_eq!(placed(1_060) == SipralStatus::Ok, allowed);
+            if allowed {
+                let (invite, to, _) = take_one(handle);
+                assert!(invite.starts_with(b"INVITE "), "{}", start_of(&invite));
+                assert_eq!(to, REGISTRAR);
+                assert!(invite.len() > 1_300, "whole: {}", invite.len());
+            }
+            assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+        }
     }
 
     /// A known larger path MTU moves RFC 3261 §18.1.1's limit: the retry fits at once.

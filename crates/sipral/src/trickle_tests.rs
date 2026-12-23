@@ -137,6 +137,34 @@ fn a_half_trickle_offer_is_whole_and_says_so() {
     assert!(invite_field(&pair.callee, HeaderName::Supported).contains("trickle-ice"));
 }
 
+/// The user agent answers a hold by itself, from this end's last description.
+#[test]
+fn a_hold_answered_on_a_call_that_trickles_still_says_what_the_first_answer_did() {
+    let (mut pair, call, _) = trickling(IceTrickle::Half, IceTrickle::Half);
+    let first = pair.caller.answer_received().expect("the answer");
+    pair.caller.agent.hold(call, pair.now).expect("the hold");
+    pair.caller.drain(pair.now, false);
+    pair.settle();
+    let held = pair
+        .caller
+        .heard
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Signalling(UaEvent::SessionChanged {
+                remote: Some(remote),
+                ..
+            }) => sipral_core::sdp::parse(remote).ok(),
+            _ => None,
+        });
+    let held = held.expect("the hold's answer");
+    assert!(value(&held, "recvonly").is_some(), "{held}");
+    for name in ["ice-ufrag", "ice-options", "mid", "end-of-candidates"] {
+        assert!(value(&first, name).is_some(), "{name}: {first}");
+        assert_eq!(value(&held, name), value(&first, name), "{name}: {held}");
+    }
+}
+
 #[test]
 fn a_reflexive_candidate_learned_after_the_offer_reaches_the_far_end_and_is_checked() {
     let (mut pair, call, remote) = trickling(IceTrickle::Full, IceTrickle::Full);

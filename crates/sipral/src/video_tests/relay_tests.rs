@@ -23,7 +23,12 @@ fn offered() -> CodecCatalog {
 }
 
 /// A relay for `local`, a socket of the stack's.
-fn relay_for(stack: &mut Stack, local: SocketAddr, over: TurnTransport, now: Instant) -> Relay {
+pub(super) fn relay_for(
+    stack: &mut Stack,
+    local: SocketAddr,
+    over: TurnTransport,
+    now: Instant,
+) -> Relay {
     let engine = &mut stack.engine;
     let mut relays = engine
         .relays(at(SERVER), "alice", "correct horse")
@@ -42,14 +47,14 @@ fn relay_for(stack: &mut Stack, local: SocketAddr, over: TurnTransport, now: Ins
 
 /// The TURN server in front of the caller's video socket, over UDP or over a connection. Nothing
 /// else of either end's reaches the other.
-struct Turn {
+pub(super) struct Turn {
     over: TurnTransport,
     framing: StreamFraming,
     channels: Vec<(ChannelNumber, SocketAddr)>,
     /// What goes back to the caller, message by message.
-    back: Vec<Vec<u8>>,
+    pub(super) back: Vec<Vec<u8>>,
     /// What it sends from the relayed address, and to whom.
-    out: Vec<(SocketAddr, Vec<u8>)>,
+    pub(super) out: Vec<(SocketAddr, Vec<u8>)>,
     /// The lifetime of every Refresh it was asked for, its own ten minutes where one names none.
     refreshed: Vec<u32>,
     /// How many DTLS records of the caller's it relayed.
@@ -57,7 +62,7 @@ struct Turn {
 }
 
 impl Turn {
-    fn new(over: TurnTransport) -> Self {
+    pub(super) fn new(over: TurnTransport) -> Self {
         Self {
             over,
             framing: StreamFraming::default(),
@@ -91,7 +96,7 @@ impl Turn {
         }
     }
 
-    fn message(&mut self, bytes: &[u8]) {
+    pub(super) fn message(&mut self, bytes: &[u8]) {
         if let Ok(data) = ChannelData::parse_frame(bytes) {
             let bound = self.channels.iter().find(|(at, _)| *at == data.channel());
             let (_, peer) = bound.expect("a channel bound before it is used");
@@ -124,7 +129,7 @@ impl Turn {
     }
 
     /// Relay what `peer` sent to the relayed address.
-    fn relay(&mut self, peer: SocketAddr, data: &[u8]) {
+    pub(super) fn relay(&mut self, peer: SocketAddr, data: &[u8]) {
         let mut wrapped = Vec::new();
         if let Some((number, _)) = self.channels.iter().find(|(_, to)| *to == peer) {
             ChannelData::encode(*number, data, self.over, &mut wrapped).expect("fits");
@@ -178,7 +183,7 @@ impl Turn {
         self.answer(&mut caller.engine, now);
     }
 
-    fn carry(&mut self, call: &mut Call, span: Duration) {
+    pub(super) fn carry(&mut self, call: &mut Call, span: Duration) {
         let end = call.pair.now + span;
         while call.pair.now < end {
             let Pair {
@@ -193,7 +198,7 @@ impl Turn {
 }
 
 /// Place a call with a relay for its video, and give back both handles once it is answered.
-fn relayed_call(call: &mut Call, over: TurnTransport) -> (CallHandle, CallHandle) {
+pub(super) fn relayed_call(call: &mut Call, over: TurnTransport) -> (CallHandle, CallHandle) {
     let now = call.pair.now;
     let account = call.pair.caller.account("alice", callee_sip());
     let _ = call.pair.callee.account("bob", caller_sip());
@@ -210,7 +215,7 @@ fn relayed_call(call: &mut Call, over: TurnTransport) -> (CallHandle, CallHandle
 
 /// What the caller's video says after its call ended or left it: every relay given back with it,
 /// from the socket it was allocated on.
-fn given_back(call: &mut Call, turn: &mut Turn) -> Vec<u32> {
+pub(super) fn given_back(call: &mut Call, turn: &mut Turn) -> Vec<u32> {
     turn.refreshed.clear();
     let now = call.pair.now;
     while let Some((_, sent)) = call.pair.caller.engine.poll_video(now) {
@@ -319,6 +324,97 @@ fn a_handshake_started_over_goes_through_the_relay() {
     heard(&call.pair.caller, ends.0);
     heard(&call.pair.callee, ends.1);
     assert_pictures_cross_the_relay(&mut turn, &mut call, ends);
+}
+
+/// Carry a call's audio for `span`, its caller behind a TURN server and reached in no other way.
+/// The far end's DTLS records are lost on the way until the caller has chosen its path.
+#[cfg(feature = "dtls")]
+fn carry_audio_over(turn: &mut Turn, call: &mut Call, placed: CallHandle, span: Duration) {
+    let end = call.pair.now + span;
+    while call.pair.now < end {
+        let Pair {
+            caller,
+            callee,
+            now,
+        } = &mut call.pair;
+        let at_now = *now;
+        caller.engine.handle_timeout(at_now);
+        callee.engine.handle_timeout(at_now);
+        while let Some((_, to, datagram)) = caller.engine.poll_transmit(at_now) {
+            if to == at(SERVER) {
+                turn.message(&datagram);
+            }
+        }
+        for (peer, data) in turn.out.drain(..) {
+            callee
+                .engine
+                .receive_early(peer, at(RELAYED), &data, at_now);
+        }
+        while let Some((_, to, datagram)) = callee.engine.poll_transmit(at_now) {
+            let mut chosen = || {
+                let session = caller.engine.session(placed).expect("audio");
+                session.ice_path().is_some()
+            };
+            if to == at(RELAYED) && (!(20..=63).contains(&datagram[0]) || chosen()) {
+                turn.relay(callee_media(), &datagram);
+            }
+        }
+        for message in turn.back.drain(..) {
+            caller
+                .engine
+                .receive_early(caller_media(), at(SERVER), &message, at_now);
+        }
+        *now += Duration::from_millis(5);
+    }
+}
+
+/// The audio's records come from the TURN server too, whatever pair was chosen.
+#[cfg(feature = "dtls")]
+#[test]
+fn an_audio_on_a_relayed_path_takes_the_far_ends_records_from_the_server() {
+    let both = offered().with_srtp(SrtpPolicy::DtlsRequired);
+    let mut call = Call::new(both, None, None);
+    let now = call.pair.now;
+    let over = TurnTransport::Udp;
+    let relay = relay_for(&mut call.pair.caller, caller_media(), over, now);
+    let account = call.pair.caller.account("alice", callee_sip());
+    let _ = call.pair.callee.account("bob", caller_sip());
+    let given = media(&call.pair.caller, None).relay(relay);
+    let to = OutgoingCall::new(uri("sip:bob@example.com")).to_address(UDP, callee_sip());
+    let (engine, agent) = halves(&mut call.pair.caller);
+    let placed = engine
+        .place_with(agent, account, to, caller_media(), given, now)
+        .expect("the INVITE goes");
+    call.settle();
+    let mut turn = Turn::new(over);
+    // the server passes on what any port of the far end's host sends: not all of it is the far end's
+    carry_audio_over(&mut turn, &mut call, placed, Duration::from_millis(60));
+    let mut session = call.pair.caller.engine.session(placed).expect("audio");
+    assert_eq!(session.ice_path(), None);
+    let beside_it = SocketAddr::new(callee_media().ip(), 6666);
+    let [record, _] = crate::tests::forged_records();
+    for (peer, arrival) in [
+        (
+            beside_it,
+            crate::Arrival::Dropped(crate::Discard::ForeignAddress),
+        ),
+        (callee_media(), crate::Arrival::Handshake),
+    ] {
+        turn.relay(peer, &record);
+        let mut message = turn.back.pop().expect("relayed");
+        assert_eq!(
+            session.receive(&mut message, at(SERVER), call.pair.now),
+            arrival,
+            "{peer}"
+        );
+    }
+    drop(session);
+    carry_audio_over(&mut turn, &mut call, placed, Duration::from_secs(20));
+    let session = call.pair.caller.engine.session(placed).expect("audio");
+    assert_eq!(session.ice_path(), Some((at(RELAYED), callee_media())));
+    drop(session);
+    let report = call.pair.caller.engine.encryption(placed).expect("media");
+    assert!(report[0].encrypted, "the handshake never ends");
 }
 
 /// The far end that has the relay is the one called, and its answer names it.

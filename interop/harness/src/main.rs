@@ -895,7 +895,7 @@ fn extra_flows(
     // a film beside a call's audio, and only when named: `scripts/lab.sh`
     // has FFmpeg make the films first (see `video`)
     #[cfg(feature = "video")]
-    if server == "asterisk" && wanted.split(',').any(|name| name.trim() == "video") {
+    if wanted.split(',').any(|name| name.trim() == "video") {
         failures += video::run_all(&video::Lab {
             server,
             remote,

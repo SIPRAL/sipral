@@ -610,11 +610,12 @@ this end directly rather than through the line's own proxy.
   ever keying. That narrows the window to an attacker who can send from the
   far end's own address and beat its first flight. Closing it needs the
   candidate exchange of ICE, which this stack negotiates and does not assume
-  (`docs/06-nat.md`) — and which is now there to be asked for: on a call whose
-  checks have chosen a pair, the latch follows the pair and the agent's
-  signed transaction is what says whose datagram this is. On every call that
-  has not, which is every call at the default policy, the latch is still the
-  whole of the answer. RTP's own latch is the one thing ICE loosens: until a
+  (`docs/06-nat.md`) — and which is now there to be asked for: on a call with
+  ICE a record is taken only from an address where the far end signed a check
+  or answered one, before a pair is chosen as after, and once one is the latch
+  follows the pair. On every call without ICE, which is every call at the
+  default policy, the latch is still the whole of the answer.
+  RTP's own latch is the one thing ICE loosens: until a
   pair is selected it follows the far end rather than holding, because the
   far end may send on any pair it has proved (RFC 8445 §12.1) and a latch
   that held refused a second of its audio. A packet moves it only once the

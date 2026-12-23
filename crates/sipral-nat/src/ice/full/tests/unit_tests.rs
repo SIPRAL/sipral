@@ -271,6 +271,53 @@ fn a_check_for_another_branch_of_the_fork_is_neither_answered_nor_claimed() {
 }
 
 #[test]
+fn the_agent_vouches_for_an_address_once_a_signed_check_came_from_it_or_was_answered_there() {
+    let record = [22, 254, 253];
+    let mapped = |builder: &mut MessageBuilder| {
+        builder
+            .add_xor_address(AttributeType::XOR_MAPPED_ADDRESS, address(LOCAL))
+            .expect("address");
+    };
+    for theirs_first in [true, false] {
+        let (mut agent, stream, mut ids, now) = gathered(Role::Controlling, config(false, false));
+        agent
+            .set_remote(
+                stream,
+                &from_peer(vec![host(PEER, PEER_PRIORITY, "1")]),
+                now,
+            )
+            .expect("the answer");
+        ids.feed(&mut agent);
+        agent.handle_timeout(now);
+        let sent = requests(&drain(&mut agent));
+        let vouches = |agent: &IceAgent, from| agent.vouches_for(address(LOCAL), from, &record);
+        assert!(!vouches(&agent, address(PEER)), "only named so far");
+        let proof = if theirs_first {
+            check_named(41, b"Afrag:Bfrag", &credentials("A"))
+        } else {
+            let (_, id) = *sent.first().expect("a check of this agent's");
+            response(id, Class::Success, mapped)
+        };
+        agent.handle_datagram(address(LOCAL), address(PEER), &proof, now);
+        assert!(vouches(&agent, address(PEER)), "{theirs_first}");
+
+        // an unsigned request, and a check signed for nobody here
+        let stranger = address("198.51.100.30:7000");
+        for other in [
+            unsigned_request(1),
+            check_named(42, b"Afrag:Bfrag", &credentials("C")),
+        ] {
+            agent.handle_datagram(address(LOCAL), stranger, &other, now);
+            assert!(!vouches(&agent, stranger));
+        }
+
+        // the old session's path carries data until the new one has its own
+        agent.restart(credentials("Anew")).expect("a restart");
+        assert!(vouches(&agent, address(PEER)));
+    }
+}
+
+#[test]
 fn checks_signed_for_a_restart_this_end_offered_wait_for_it_rather_than_being_refused() {
     let (mut agent, stream, mut ids, now) = gathered(Role::Controlling, config(false, false));
     agent
@@ -2164,6 +2211,72 @@ fn checks_answered(
         *now += Duration::from_millis(10);
     }
     sent
+}
+
+/// The pair works and the peer, whose choice it is, never makes it: the wait
+/// ends in a failure, and every deadline on the way is one to sleep until.
+#[test]
+fn a_peer_that_never_nominates_is_given_up_on_and_asks_for_no_busy_loop() {
+    let (mut agent, stream, mut ids, start) = gathered(Role::Controlled, config(false, false));
+    agent
+        .set_remote(
+            stream,
+            &from_peer(vec![host(PEER, PEER_PRIORITY, "1")]),
+            start,
+        )
+        .expect("the answer");
+    let mut now = start;
+    checks_answered(&mut agent, &mut ids, &mut now, &[address(PEER)], |agent| {
+        !agent.valid.is_empty()
+    });
+    assert!(!agent.valid.is_empty(), "the check was answered");
+    let patience = IceConfig::default().patience;
+    let mut wakes = 0;
+    let failed = loop {
+        if events(&mut agent).contains(&IceEvent::StreamFailed { stream }) {
+            break now;
+        }
+        let deadline = agent.deadline().expect("something to wait for");
+        assert!(deadline > now, "asked to come back at once");
+        now = deadline;
+        agent.handle_timeout(now);
+        drain(&mut agent);
+        wakes += 1;
+        assert!(wakes < 100, "still waiting after {:?}", now - start);
+    };
+    // its own patience, then the same again for the peer's choice
+    assert_eq!(failed, start + patience * 2);
+    assert_eq!(agent.state(), IceState::Failed);
+}
+
+/// The same peer, choosing late rather than never.
+#[test]
+fn a_peer_that_nominates_after_patience_still_connects_the_call() {
+    let (mut agent, stream, mut ids, start) = gathered(Role::Controlled, config(false, false));
+    agent
+        .set_remote(
+            stream,
+            &from_peer(vec![host(PEER, PEER_PRIORITY, "1")]),
+            start,
+        )
+        .expect("the answer");
+    let mut now = start;
+    checks_answered(&mut agent, &mut ids, &mut now, &[address(PEER)], |agent| {
+        !agent.valid.is_empty()
+    });
+    let now = start + IceConfig::default().patience + Duration::from_secs(10);
+    agent.handle_timeout(now);
+    agent.handle_datagram(
+        address(LOCAL),
+        address(PEER),
+        &nomination_from_peer(9, b"Afrag:Bfrag"),
+        now,
+    );
+    assert_eq!(agent.state(), IceState::Completed);
+    let later = now + IceConfig::default().patience * 3;
+    assert!(agent.deadline().is_none_or(|deadline| deadline > now));
+    agent.handle_timeout(later);
+    assert!(!events(&mut agent).contains(&IceEvent::StreamFailed { stream }));
 }
 
 #[test]

@@ -2188,7 +2188,7 @@ pub(crate) mod tests {
     /// What a media test offers, so the answer has one format to agree with.
     const ONE_CODEC: &str = "PCMU";
 
-    const OFFER: &[u8] = b"v=0\r\n\
+    pub(crate) const OFFER: &[u8] = b"v=0\r\n\
 o=alice 1 1 IN IP4 192.0.2.10\r\n\
 s=-\r\n\
 c=IN IP4 192.0.2.10\r\n\

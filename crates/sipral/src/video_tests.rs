@@ -28,6 +28,8 @@ use crate::{
 mod dtls_tests;
 #[cfg(feature = "ice")]
 mod ice_tests;
+#[cfg(all(feature = "dtls", feature = "ice"))]
+mod lifecycle_tests;
 #[cfg(feature = "ice")]
 mod relay_tests;
 
@@ -267,6 +269,7 @@ fn video_events(stack: &Stack) -> Vec<MediaEvent> {
                     | MediaEvent::VideoRefused
                     | MediaEvent::VideoOffered
                     | MediaEvent::VideoKeyframeRequested
+                    | MediaEvent::VideoPathFound
                     | MediaEvent::VideoFailed(_)
             )
         })
