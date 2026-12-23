@@ -2205,6 +2205,41 @@ fn a_stranger_does_not_end_a_handshake_before_ice_has_chosen_a_path() {
     }
 }
 
+/// No path for longer than a handshake is given, and then a restart that finds one.
+#[cfg(all(feature = "ice", feature = "dtls"))]
+#[test]
+fn a_call_whose_path_comes_with_a_restart_is_keyed_over_it() {
+    let catalog = CodecCatalog::with_order(&["PCMU"])
+        .expect("an order")
+        .with_srtp(SrtpPolicy::DtlsRequired)
+        .with_ice(crate::IcePolicy::Offered);
+    let mut pair = Pair::new(catalog);
+    let call = pair.connect();
+    let remote = pair.callee.call().expect("the callee's side of the call");
+    let end = pair.now + Duration::from_secs(130);
+    while pair.now < end {
+        pair.now += Duration::from_millis(50);
+        for stack in [&mut pair.caller, &mut pair.callee] {
+            stack.engine.handle_timeout(pair.now);
+            while stack.engine.poll_transmit(pair.now).is_some() {}
+        }
+    }
+    pair.settle();
+    let Pair { caller, now, .. } = &mut pair;
+    caller
+        .engine
+        .restart_ice(&mut caller.agent, call, *now)
+        .expect("the offer goes");
+    pair.caller.drain(pair.now, false);
+    pair.settle();
+    pair.check_paths(call, remote);
+    pair.shake_hands(call, remote);
+    let ended = (failures(&pair).into_iter()).find(|(_, why)| *why == MediaError::DtlsHandshake);
+    assert_eq!(ended, None);
+    let heard = tone_after(&mut pair, call, remote);
+    assert!(heard > 4_000, "the callee heard {heard}");
+}
+
 /// The far end checks, is answered and shakes hands at once: its check is what this end has of it
 /// then, its own being on the way and no pair chosen.
 #[cfg(all(feature = "ice", feature = "dtls"))]

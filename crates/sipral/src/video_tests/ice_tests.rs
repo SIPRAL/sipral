@@ -151,6 +151,37 @@ fn a_stranger_cannot_fail_the_videos_handshake_before_its_path_is_chosen() {
     assert_pictures_cross(&mut call, ends);
 }
 
+/// A path found late, after a restart: the handshake is given its time from then.
+#[cfg(feature = "dtls")]
+#[test]
+fn a_video_whose_path_comes_with_a_restart_is_keyed_over_it() {
+    let both = offered().with_srtp(SrtpPolicy::DtlsRequired);
+    let (mut call, ends) = connected(both.clone(), both);
+    let end = call.pair.now + Duration::from_secs(130);
+    while call.pair.now < end {
+        call.pair.now += Duration::from_millis(50);
+        let now = call.pair.now;
+        for stack in [&mut call.pair.caller, &mut call.pair.callee] {
+            stack.engine.handle_timeout(now);
+            while stack.engine.poll_video(now).is_some() {}
+        }
+    }
+    call.settle();
+    let now = call.pair.now;
+    let (engine, agent) = halves(&mut call.pair.caller);
+    engine
+        .restart_ice(agent, ends.0, now)
+        .expect("the offer goes");
+    call.settle();
+    call.carry(CHECKED);
+    let events = video_events(&call.pair.caller);
+    assert!(
+        call.pair.caller.engine.video(ends.0).is_some(),
+        "{events:?}"
+    );
+    assert_pictures_cross(&mut call, ends);
+}
+
 #[test]
 fn a_video_finds_a_path_of_its_own_and_sends_nothing_before() {
     let (mut call, ends) = connected(offered(), offered());

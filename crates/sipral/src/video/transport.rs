@@ -181,6 +181,10 @@ impl VideoStream {
             self.session.set_suspended(!routed);
             // whatever the encoder wrote meanwhile went nowhere
             if routed {
+                #[cfg(feature = "dtls")]
+                if let Some(dtls) = self.dtls.as_mut() {
+                    dtls.path_found(now);
+                }
                 self.ask_encoder(now);
             }
         }

@@ -174,6 +174,8 @@ the far end may send on any pair it has proved. A handshake record is taken
 from a proved address only: until a signed check has come from an address, or
 been answered there, a record from it is dropped, and the far end sends its
 flight again.
+The two minutes a handshake is given start with the first path, so one that a
+restart finds late can still key the call.
 
 The handshake's latch still does its own work on every call that is not using
 ICE, which is most of them. A DTLS-SRTP handshake is authenticated by a

@@ -1781,6 +1781,12 @@ impl Ice {
         self.local
     }
 
+    /// Whether this is a lite end, which checks nothing and never says it has no path.
+    #[cfg(feature = "dtls")]
+    pub(crate) const fn is_lite(&self) -> bool {
+        matches!(self.running, Running::Lite(_))
+    }
+
     /// The pair the agent selected, once it has one.
     pub(crate) fn selected_pair(&self) -> Option<SelectedPair> {
         match &self.running {

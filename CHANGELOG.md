@@ -67,6 +67,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **With ICE, only the far end can take part in a DTLS-SRTP handshake.** Until the checks had chosen a path, a handshake record was taken from any address, so somebody else who could reach the call's port could make the handshake fail. A record is now taken only from an address that proved itself with a signed ICE check, and dropped otherwise (`IceAgent::vouches_for` in `sipral-nat`).
 
+- **A call whose first ICE path comes with a restart can still be keyed.** The two minutes a DTLS-SRTP handshake is given ran while there was nowhere to send it, so a call that found no path at first had its handshake given up before a later ICE restart found one, and stayed without audio. They now start with the first path; that there is none is still reported as `MediaError::IcePathLost`.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

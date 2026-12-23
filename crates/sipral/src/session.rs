@@ -481,7 +481,13 @@ impl MediaSession {
             handshake_suite: None,
             device: config.device.clone(),
             #[cfg(feature = "dtls")]
-            dtls: handshake.map(crate::dtls::Association::new),
+            dtls: handshake.map(|handshake| {
+                #[cfg_attr(not(feature = "ice"), allow(unused_mut))]
+                let mut association = crate::dtls::Association::new(handshake);
+                #[cfg(feature = "ice")]
+                association.run_over(ice.as_ref());
+                association
+            }),
             #[cfg(feature = "dtls")]
             dtls_out: Vec::new(),
             #[cfg(feature = "ice")]
@@ -1107,6 +1113,11 @@ impl MediaSession {
             self.events
                 .push_back(MediaEvent::Failed(MediaError::IcePathLost));
         }
+        #[cfg(feature = "dtls")]
+        if let Some(dtls) = self.dtls.as_mut().filter(|_| ice.route().is_some()) {
+            dtls.path_found(now);
+        }
+        #[cfg(not(feature = "dtls"))]
         let _ = now;
     }
 

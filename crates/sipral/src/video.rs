@@ -676,6 +676,10 @@ impl VideoStream {
     /// The stream is the call's from now on. An encoder that already runs, for another call or
     /// before, is mid-stream, and is asked for a keyframe.
     pub(crate) fn start(&mut self, now: Instant) {
+        #[cfg(all(feature = "dtls", feature = "ice"))]
+        if let Some(dtls) = self.dtls.as_mut() {
+            dtls.run_over(self.ice.as_ref());
+        }
         self.ask_encoder(now);
     }
 
