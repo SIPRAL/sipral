@@ -67,6 +67,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use super::{RateControl, SenderClock};
 use crate::srtp::{Master, Policy, Rekeyed, Security};
 
 mod config;
@@ -98,6 +99,8 @@ pub struct VideoSession {
     inbound: Inbound,
     rtcp: Rtcp,
     asks: Asks,
+    /// The encoder's rate, while the far end's reports settle it.
+    rate: Option<RateControl>,
     events: VecDeque<VideoEvent>,
     protection: Protection,
     /// Whether there is nowhere to send.
@@ -139,6 +142,7 @@ impl VideoSession {
             inbound: Inbound::new(config, rtcp.feedback.nack),
             rtcp,
             asks: Asks::default(),
+            rate: None,
             events: VecDeque::new(),
             protection: Protection::Clear,
             suspended: false,
@@ -210,8 +214,17 @@ impl VideoSession {
     pub fn relocate(&mut self, remote: SocketAddr) {
         self.inbound.relocate(self.signalled, remote);
         self.rtcp.moved();
+        self.path_changed();
         self.signalled = remote;
         self.destination = remote;
+    }
+
+    /// The way to the far end is another, an ICE agent's choice among them:
+    /// what the reports said of the last one is not held against this one.
+    pub fn path_changed(&mut self) {
+        if let Some(rate) = &mut self.rate {
+            rate.start_again();
+        }
     }
 
     /// Say whether there is nowhere to send, for a stream whose path is ICE's
@@ -283,6 +296,13 @@ impl VideoSession {
         self.rtcp.round_trip
     }
 
+    /// What the last report of the source being received said of its clock,
+    /// for [`shown_at`](super::shown_at).
+    #[must_use]
+    pub fn sender_clock(&self) -> Option<SenderClock> {
+        self.rtcp.reception.sender_clock(VIDEO_CLOCK_RATE)
+    }
+
     /// Our SSRC.
     #[must_use]
     pub const fn ssrc(&self) -> u32 {
@@ -304,15 +324,23 @@ impl VideoSession {
         self.inbound.latch.is_some()
     }
 
-    /// The RTP timestamp of a frame captured at `captured`.
+    /// The RTP timestamp of a frame captured at `captured`, which may be before
+    /// the stream started: an encoder already running has such frames.
     #[must_use]
     pub fn timestamp_at(&self, captured: Instant) -> u32 {
-        let elapsed = captured.saturating_duration_since(self.epoch);
-        let ticks = elapsed.as_nanos() * u128::from(VIDEO_CLOCK_RATE) / 1_000_000_000;
-        // the timestamp wraps, and so does its offset from the start (RFC 3550 §5.1)
-        #[allow(clippy::cast_possible_truncation)]
-        let ticks = ticks as u32;
-        self.timestamp.wrapping_add(ticks)
+        let ticks = |time: Duration| {
+            let ticks = time.as_nanos() * u128::from(VIDEO_CLOCK_RATE) / 1_000_000_000;
+            // the timestamp wraps, and so does its offset from the start (RFC 3550 §5.1)
+            #[allow(clippy::cast_possible_truncation)]
+            let ticks = ticks as u32;
+            ticks
+        };
+        // one of the two is zero
+        let after = captured.saturating_duration_since(self.epoch);
+        let before = self.epoch.saturating_duration_since(captured);
+        self.timestamp
+            .wrapping_add(ticks(after))
+            .wrapping_sub(ticks(before))
     }
 
     /// When to call again: the pacer's next packet, the next RTCP packet, the

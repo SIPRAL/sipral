@@ -12,7 +12,9 @@ use super::{
     VideoStreamConfig, VideoTransmit,
 };
 use crate::video::h264::nal_units;
-use crate::video::{H264Packetizer, PictureId, VideoPayload, Vp8FrameOptions, Vp8Packetizer};
+use crate::video::{
+    H264Packetizer, PictureId, RateControl, VideoPayload, Vp8FrameOptions, Vp8Packetizer,
+};
 use crate::wire::{FIXED_HEADER_LEN, PacketBuilder, RtpHeader, RtpPacket};
 
 /// The H.264 NAL unit types the sender looks for.
@@ -29,6 +31,12 @@ const VP8_INTER_FRAME: u8 = 1;
 /// How long the pacer may be left asleep and still keep its rate: a tick of
 /// a coarse clock, Windows' being 15.6 ms.
 const PACER_SLACK: f64 = 0.02;
+
+/// The pacing rate for an encoder's: a frame is out well before the next one,
+/// and a keyframe still does not leave as one burst.
+const fn paced(bits_per_second: u32) -> u32 {
+    bits_per_second.saturating_mul(5) / 2
+}
 
 /// The sending half's format.
 #[derive(Debug)]
@@ -131,8 +139,20 @@ impl Outbound {
                 let units = access_unit(frame, self.h264_input)?;
                 let keyframe = units.iter().any(|unit| nal_kind(unit) == Some(IDR));
                 let units = with_parameter_sets(units, &mut self.sps, &mut self.pps);
+                let without = |kind| !units.iter().any(|unit| nal_kind(unit) == Some(kind));
+                if keyframe && (without(SPS) || without(PPS)) {
+                    return Err(VideoSendError::NoParameterSets);
+                }
                 Ok((packetizer.packetize(&units, budget)?, keyframe))
             }
+        }
+    }
+
+    fn keep_parameter_sets(&mut self, frame: &[u8]) {
+        if matches!(self.sender, Sender::H264(_))
+            && let Ok(units) = access_unit(frame, self.h264_input)
+        {
+            keep_parameter_sets(&units, &mut self.sps, &mut self.pps);
         }
     }
 
@@ -180,10 +200,53 @@ impl VideoSession {
         self.out.pacer.set_rate(bits_per_second, now);
     }
 
+    /// The encoder writes at this rate, whatever the far end reports: packets
+    /// leave at two and a half times it.
+    pub fn set_bit_rate(&mut self, bits_per_second: u32, now: Instant) {
+        self.rate = None;
+        self.events
+            .retain(|event| !matches!(event, VideoEvent::BitRate(_)));
+        self.set_pacing_rate(paced(bits_per_second), now);
+    }
+
+    /// Let the far end's reports settle the encoder's rate, up to `ceiling`
+    /// bits a second: [`VideoEvent::BitRate`] says it, now and whenever it
+    /// moves, and packets leave at two and a half times it.
+    pub fn adapt_bit_rate(&mut self, ceiling: u32, now: Instant) {
+        match &mut self.rate {
+            Some(rate) => rate.set_ceiling(ceiling),
+            None => self.rate = Some(RateControl::new(ceiling)),
+        }
+        self.follow_rate(now);
+    }
+
+    /// What the encoder should aim for, while the reports settle it.
+    #[must_use]
+    pub fn target_bit_rate(&self) -> Option<u32> {
+        self.rate.as_ref().map(RateControl::target)
+    }
+
+    pub(super) fn follow_rate(&mut self, now: Instant) {
+        let Some(target) = self.target_bit_rate() else {
+            return;
+        };
+        self.set_pacing_rate(paced(target), now);
+        // only the last one counts
+        self.events
+            .retain(|event| !matches!(event, VideoEvent::BitRate(_)));
+        self.events.push_back(VideoEvent::BitRate(target));
+    }
+
     /// Forget the packets waiting for the pacer: the descriptions, or the
     /// application, stopped this end's picture.
     pub fn drop_queued(&mut self) {
         self.out.drop_queued();
+    }
+
+    /// A frame that is not to be sent. Its H.264 parameter sets are kept: an
+    /// encoder may give them once, with its first frame.
+    pub fn pass_over(&mut self, frame: &[u8]) {
+        self.out.keep_parameter_sets(frame);
     }
 
     /// Cut one encoded frame captured at `captured` into packets and queue
@@ -194,11 +257,13 @@ impl VideoSession {
     /// length-prefixed access unit, a stream without its keys or a path, or a
     /// queue with no room for it; nothing of the frame is queued then.
     pub fn send_frame(&mut self, frame: &[u8], captured: Instant) -> Result<usize, VideoSendError> {
-        if matches!(self.protection, Protection::Awaited(_)) {
-            return Err(VideoSendError::NotKeyed);
-        }
-        if self.suspended {
-            return Err(VideoSendError::NoPath);
+        if self.is_mute() {
+            self.pass_over(frame);
+            return Err(if self.suspended {
+                VideoSendError::NoPath
+            } else {
+                VideoSendError::NotKeyed
+            });
         }
         let budget = self
             .out
@@ -211,6 +276,8 @@ impl VideoSession {
             .sum();
         let limit = self.out.limit();
         if self.out.queued.saturating_add(frame_octets) > limit {
+            // the far end sees no gap in the numbers, so it would never ask
+            self.keyframe_requested(captured);
             return Err(VideoSendError::QueueFull {
                 queued: self.out.queued,
                 frame: frame_octets,
@@ -282,6 +349,9 @@ impl VideoSession {
         };
         if ends_keyframe {
             self.out.keyframe_left = Some(now);
+        }
+        if let Some(rate) = &mut self.rate {
+            rate.sent(len);
         }
         self.rtcp.sent_rtp(len.saturating_sub(FIXED_HEADER_LEN));
         Some(VideoTransmit {
@@ -385,6 +455,17 @@ fn nal_kind(unit: &[u8]) -> Option<u8> {
     unit.first().map(|header| header & NAL_TYPE)
 }
 
+/// Keep the parameter sets among `units` for the keyframes to come.
+fn keep_parameter_sets(units: &[&[u8]], sps: &mut Option<Vec<u8>>, pps: &mut Option<Vec<u8>>) {
+    for unit in units {
+        match nal_kind(unit) {
+            Some(SPS) => *sps = Some(unit.to_vec()),
+            Some(PPS) => *pps = Some(unit.to_vec()),
+            _ => {}
+        }
+    }
+}
+
 /// `units` with the last parameter sets sent put in front of an IDR slice
 /// that came without them, after an access unit delimiter if it starts with
 /// one; and the parameter sets it does carry kept for the next.
@@ -395,13 +476,7 @@ fn with_parameter_sets<'a>(
 ) -> Vec<&'a [u8]> {
     let carries = |kind: u8| units.iter().any(|unit| nal_kind(unit) == Some(kind));
     let (sequence_set, picture_set, idr) = (carries(SPS), carries(PPS), carries(IDR));
-    for unit in &units {
-        match nal_kind(unit) {
-            Some(SPS) => *sps = Some(unit.to_vec()),
-            Some(PPS) => *pps = Some(unit.to_vec()),
-            _ => {}
-        }
-    }
+    keep_parameter_sets(&units, sps, pps);
     if !idr || (sequence_set && picture_set) {
         return units;
     }

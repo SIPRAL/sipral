@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use crate::rtcp::ReportBlock;
+use crate::rtcp::{ReportBlock, SenderInfo};
 use crate::source::SequenceState;
 
 /// Read `ntp`'s middle 32 bits: seconds in the top half, fraction in the
@@ -122,6 +122,9 @@ pub(crate) struct ReceptionTracker {
     jitter: InterarrivalJitter,
     last_sr_ntp: Option<u64>,
     last_sr_arrival_ntp: Option<u64>,
+    /// The RTP timestamp that SR gave for the same instant.
+    #[cfg(feature = "video")]
+    last_sr_timestamp: u32,
 }
 
 impl ReceptionTracker {
@@ -134,6 +137,8 @@ impl ReceptionTracker {
             jitter: InterarrivalJitter::new(),
             last_sr_ntp: None,
             last_sr_arrival_ntp: None,
+            #[cfg(feature = "video")]
+            last_sr_timestamp: 0,
         }
     }
 
@@ -146,9 +151,23 @@ impl ReceptionTracker {
 
     /// Remember an SR just received from this source, so a future report
     /// about it can carry LSR and DLSR.
-    pub(crate) fn on_sender_report(&mut self, sender_ntp: u64, arrival_ntp: u64) {
-        self.last_sr_ntp = Some(sender_ntp);
+    pub(crate) fn on_sender_report(&mut self, sender: SenderInfo, arrival_ntp: u64) {
+        self.last_sr_ntp = Some(sender.ntp);
         self.last_sr_arrival_ntp = Some(arrival_ntp);
+        #[cfg(feature = "video")]
+        {
+            self.last_sr_timestamp = sender.rtp_timestamp;
+        }
+    }
+
+    /// What that SR said of the source's clock, which runs at `rate`.
+    #[cfg(feature = "video")]
+    pub(crate) fn sender_clock(&self, rate: u32) -> Option<crate::video::SenderClock> {
+        self.last_sr_ntp.map(|ntp| crate::video::SenderClock {
+            timestamp: self.last_sr_timestamp,
+            ntp,
+            rate,
+        })
     }
 
     /// Forget the interval snapshot, the SR bookkeeping and the last transit,
@@ -388,7 +407,13 @@ mod tests {
         let sequence = SequenceState::new();
         let sender_ntp = 0xb705_2000_u64 << 16;
         let arrival_ntp = sender_ntp;
-        tracker.on_sender_report(sender_ntp, arrival_ntp);
+        let report = crate::rtcp::SenderInfo {
+            ntp: sender_ntp,
+            rtp_timestamp: 0,
+            packet_count: 0,
+            octet_count: 0,
+        };
+        tracker.on_sender_report(report, arrival_ntp);
 
         let now_ntp = arrival_ntp + (0x0006_2000_u64 << 16);
         let block = tracker.block(1, &sequence, now_ntp);

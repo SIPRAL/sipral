@@ -135,6 +135,11 @@ impl CallsVideo {
         };
     }
 
+    /// The socket the call was given for its video, for as long as it may be used.
+    pub(super) fn address(&self) -> Option<std::net::SocketAddr> {
+        self.given.as_ref().map(|given| given.video.address)
+    }
+
     fn video_mut(&mut self) -> Option<&mut CallVideo> {
         self.given.as_mut().map(|given| &mut given.video)
     }
@@ -540,7 +545,10 @@ impl MediaEngine {
         let Some(audio) = self.sessions.get(&call) else {
             return;
         };
-        let audio = Shape::of(share::lock(audio).session.plan().keying.as_ref());
+        let (audio, heard) = {
+            let audio = &share::lock(audio).session;
+            (Shape::of(audio.plan().keying.as_ref()), audio.heard_slot())
+        };
         let Some(managed) = self
             .calls
             .get(&call)
@@ -569,6 +577,9 @@ impl MediaEngine {
                     }
                 });
                 self.follow_video(call, &given, settled, now);
+                if let Some(held) = self.videos.get(&call) {
+                    video::lock(held).stream.listen_beside(heard);
+                }
             }
             Ok(None) => {
                 if self.close_video(call, now) {
@@ -818,6 +829,9 @@ impl MediaEngine {
     }
 
     pub(super) fn video_timeout(&mut self, now: Instant) {
+        if self.videos_by_share {
+            return;
+        }
         for held in self.videos.values() {
             video::lock(held).stream.handle_timeout(now);
         }
@@ -830,10 +844,10 @@ impl MediaEngine {
             .filter_map(|held| {
                 let slot = video::lock(held);
                 let stream = &slot.stream;
-                [stream.poll_timeout(), stream.engine_deadline()]
-                    .into_iter()
-                    .flatten()
-                    .min()
+                let own = (!self.videos_by_share)
+                    .then(|| stream.poll_timeout())
+                    .flatten();
+                [own, stream.engine_deadline()].into_iter().flatten().min()
             })
             .min()
     }
@@ -859,9 +873,12 @@ impl MediaEngine {
     }
 
     /// The far end asked for a keyframe by SIP INFO.
-    pub(super) fn picture_requested(&self, call: CallHandle, now: Instant) {
+    pub(super) fn picture_requested(&mut self, call: CallHandle, now: Instant) {
         if let Some(held) = self.videos.get(&call) {
             video::lock(held).stream.keyframe_requested(now);
+            // no datagram of the video's own says so to the thread that drives it
+            self.events
+                .push_back((call, MediaEvent::VideoKeyframeRequested));
         }
     }
 }
@@ -907,8 +924,19 @@ impl MediaEngine {
         self.videos.get(&call).map(VideoShare::of)
     }
 
-    /// Whether the far end's description has video that this end has not refused: for a call that
-    /// came in, whether to give its answer a socket for it ([`CallMedia::video`](crate::CallMedia::video)).
+    /// Leave every call's video to the threads that hold its [`VideoShare`]: they call
+    /// [`VideoStream::handle_timeout`](crate::VideoStream::handle_timeout) and
+    /// [`VideoStream::poll_transmit`](crate::VideoStream::poll_transmit) themselves, at the times
+    /// [`VideoStream::poll_timeout`](crate::VideoStream::poll_timeout) gives. The engine's own
+    /// timers no longer wake for a stream's packets, and [`MediaEngine::poll_video`] gives only the
+    /// RTCP BYEs of videos that ended.
+    pub const fn drive_video_by_share(&mut self) {
+        self.videos_by_share = true;
+    }
+
+    /// Whether the far end's last description has video: for a call that came in, whether to give
+    /// its answer a socket for it ([`CallMedia::video`](crate::CallMedia::video)), and for a
+    /// running one without video, whether the far end wanted it.
     #[must_use]
     pub fn far_end_offers_video(&self, call: CallHandle) -> bool {
         self.calls
@@ -1140,6 +1168,9 @@ impl MediaEngine {
     pub fn poll_video(&mut self, now: Instant) -> Option<(CallHandle, VideoDatagram)> {
         if let Some(farewell) = self.video_farewells.pop_front() {
             return Some(farewell);
+        }
+        if self.videos_by_share {
+            return None;
         }
         self.videos.iter().find_map(|(call, held)| {
             video::lock(held)

@@ -264,6 +264,7 @@ fn video_events(stack: &Stack) -> Vec<MediaEvent> {
                     | MediaEvent::VideoEnded
                     | MediaEvent::VideoRefused
                     | MediaEvent::VideoOffered
+                    | MediaEvent::VideoKeyframeRequested
                     | MediaEvent::VideoFailed(_)
             )
         })
@@ -672,10 +673,13 @@ fn a_far_end_with_no_rtcp_to_ask_with_is_asked_for_a_keyframe_by_info() {
             .engine
             .video(ends.0)
             .expect("video")
-            .with(|stream| stream.request_keyframe(now))
+            .with(|stream| {
+                stream.request_keyframe(now);
+                assert!(stream.take_engine_call(), "the engine is wanted");
+                assert!(!stream.take_engine_call(), "and said so once");
+                assert_eq!(stream.poll_event(), None, "the engine asks");
+            })
             .expect("a running stream");
-        let (_, said) = heard(&call.pair.caller, ends.0);
-        assert_eq!(said, [], "the engine asks, not the application");
         let due = call.pair.caller.engine.poll_timeout();
         assert!(due.is_some_and(|at| at <= now), "the loop is woken for it");
         call.settle();
@@ -684,24 +688,121 @@ fn a_far_end_with_no_rtcp_to_ask_with_is_asked_for_a_keyframe_by_info() {
     assert_eq!(infos(&call), 1);
     let (_, said) = heard(&call.pair.callee, ends.1);
     assert_eq!(said, [VideoEvent::KeyframeRequested]);
+    assert_eq!(
+        video_events(&call.pair.callee).last(),
+        Some(&MediaEvent::VideoKeyframeRequested),
+        "for whoever drives the video, which got no datagram"
+    );
 
-    // a second picture lost at once waits for its second
+    // a second picture lost at once waits for its second; nobody read the stream's events
     let now = call.pair.now;
     call.pair
         .caller
         .engine
         .video(ends.0)
         .expect("video")
-        .with(|stream| {
-            stream.request_keyframe(now);
-            assert_eq!(stream.poll_event(), None);
-        })
+        .with(|stream| stream.request_keyframe(now))
         .expect("a running stream");
     call.settle();
     assert_eq!(infos(&call), 1);
     call.pair.now += Duration::from_secs(1);
     call.settle();
     assert_eq!(infos(&call), 2);
+}
+
+#[test]
+fn a_call_that_ends_gives_the_port_of_its_video_back() {
+    let mut call = Call::new(pcmu(), Some(callers()), Some(callees()));
+    let ports = [caller_media().port(), caller_video().port()];
+    let range = crate::RtpPorts::new(ports[0], ports[1] + 1).expect("a range");
+    let engine = &mut call.pair.caller.engine;
+    engine.set_rtp_ports(Some(range));
+    while let Some(Ok(port)) = engine.reserve_rtp_port() {
+        if port == ports[1] {
+            break;
+        }
+    }
+    let (caller, _) = call.connect();
+    // what the application lets go of once the call has it is not handed out again
+    let engine = &mut call.pair.caller.engine;
+    engine.release_rtp_port(ports[1]);
+    assert!(!matches!(engine.reserve_rtp_port(), Some(Ok(port)) if port == ports[1]));
+
+    let now = call.pair.now;
+    call.pair.caller.agent.hangup(caller, now).expect("the BYE");
+    call.settle();
+    let engine = &mut call.pair.caller.engine;
+    let mut free = Vec::new();
+    while let Some(Ok(port)) = engine.reserve_rtp_port() {
+        free.push(port);
+    }
+    assert!(free.contains(&ports[1]), "{free:?}");
+}
+
+#[test]
+fn a_call_rung_without_video_is_not_answered_with_it() {
+    let mut call = Call::new(pcmu(), Some(callers()), None);
+    let caller = &mut call.pair.caller;
+    let account = caller.account("alice", callee_sip());
+    let _ = call.pair.callee.account("bob", caller_sip());
+    let given = media(&call.pair.caller, call.placing.take());
+    let now = call.pair.now;
+    let caller = &mut call.pair.caller;
+    caller
+        .engine
+        .place_with(
+            &mut caller.agent,
+            account,
+            OutgoingCall::new(uri("sip:bob@example.com")).to_address(UDP, callee_sip()),
+            caller_media(),
+            given,
+            now,
+        )
+        .expect("the INVITE goes");
+    caller.drain(now, false);
+    for invite in caller.outbound() {
+        call.pair.callee.deliver(&invite, caller_sip(), now);
+    }
+    call.pair.callee.drain(now, false);
+    let ringing = call.pair.callee.call().expect("a call");
+    let [plain, again] = [(); 2].map(|()| media(&call.pair.callee, None));
+    let filmed = media(&call.pair.callee, Some(callees()));
+    let (engine, agent) = halves(&mut call.pair.callee);
+    engine
+        .ring_with(agent, ringing, callee_media(), plain, now)
+        .expect("the 183 goes");
+    let refused = engine.answer_with(agent, ringing, callee_media(), filmed, now);
+    assert!(
+        matches!(refused, Err(MediaError::Signalling(_))),
+        "{refused:?}"
+    );
+    engine
+        .answer_with(agent, ringing, callee_media(), again, now)
+        .expect("the call still rings");
+}
+
+#[test]
+fn a_picture_is_shown_as_long_after_it_arrived_as_audio_is_heard() {
+    let mut call = Call::new(pcmu(), Some(callers()), Some(callees()));
+    let ends = call.connect();
+    let shown_after = |call: &Call| {
+        let now = call.pair.now;
+        let share = call.pair.callee.engine.video(ends.1).expect("video");
+        let shown = share.with(|stream| stream.shown_at(0, now));
+        shown.expect("a running stream") - now
+    };
+    assert_eq!(shown_after(&call), Duration::ZERO, "nothing is heard yet");
+    for _ in 0..25 {
+        call.pair.exchange(ends.0, ends.1, &[0_i16; 160]);
+        call.pair.advance();
+    }
+    let session = call.pair.callee.engine.session(ends.1);
+    let audio = session.expect("audio").statistics(call.pair.now);
+    let waits = audio.quality.delay;
+    let after = shown_after(&call);
+    assert!(after > Duration::ZERO, "audio waits {waits:?}");
+    let off = after.abs_diff(waits);
+    assert!(off <= Duration::from_millis(20), "{after:?}, {waits:?}");
 }
 
 #[test]

@@ -233,6 +233,11 @@ pub enum VideoSendError {
     Packetize(PacketizeError),
     /// A length-prefixed H.264 access unit whose lengths run past its end.
     Malformed,
+    /// An H.264 keyframe without its sequence and picture parameter sets, and
+    /// none sent before on this stream: no decoder could begin at it. An
+    /// encoder that hands them over apart gives them in front of the first
+    /// keyframe, or by themselves before it.
+    NoParameterSets,
     /// A packet the RTP header cannot express: a payload type past 127.
     Build(BuildError),
     /// The stream agreed to be secured and its keys have not arrived:
@@ -242,7 +247,9 @@ pub enum VideoSendError {
     /// it had ([`VideoSession::set_suspended`](super::VideoSession::set_suspended)).
     NoPath,
     /// The pacer has more waiting than [`VideoStreamConfig::max_queue_delay`]
-    /// carries: nothing of the frame was queued.
+    /// carries: nothing of the frame was queued. The next has to be a
+    /// keyframe, since what follows this one refers to a picture never sent;
+    /// the stream asks for it.
     QueueFull {
         /// Octets already waiting.
         queued: usize,
@@ -258,6 +265,9 @@ impl fmt::Display for VideoSendError {
         match *self {
             Self::Packetize(error) => write!(f, "the frame could not be packetized: {error}"),
             Self::Malformed => f.write_str("a length-prefixed access unit runs past its end"),
+            Self::NoParameterSets => f.write_str(
+                "an H.264 keyframe came without its parameter sets, and none were sent before it",
+            ),
             Self::Build(error) => write!(f, "a packet could not be written: {error}"),
             Self::NotKeyed => f.write_str("the stream has no keys yet"),
             Self::NoPath => f.write_str("the stream has no path to the far end"),
@@ -378,4 +388,7 @@ pub enum VideoEvent {
     /// The far end asked for a keyframe, by PLI or by a new FIR: the
     /// encoder's next frame should be one.
     KeyframeRequested,
+    /// The encoder is to aim for this many bits a second from now on, under
+    /// [`VideoSession::adapt_bit_rate`](super::VideoSession::adapt_bit_rate).
+    BitRate(u32),
 }

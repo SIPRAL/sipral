@@ -52,8 +52,8 @@ use sipral_rtp::avpf::{
 use sipral_rtp::is_rtcp;
 use sipral_rtp::srtp::Suite;
 use sipral_rtp::video::{
-    H264Input, VideoEvent, VideoReceived, VideoRtcp, VideoRtcpReceived, VideoSendError,
-    VideoSession, VideoStreamConfig, VideoTransmit,
+    H264Input, Heard, VideoEvent, VideoReceived, VideoRtcp, VideoRtcpReceived, VideoSendError,
+    VideoSession, VideoStreamConfig, VideoTransmit, shown_at,
 };
 
 use crate::clock::WallClock;
@@ -66,9 +66,9 @@ use crate::share::SessionUnavailable;
 #[cfg(any(feature = "dtls", feature = "ice"))]
 mod transport;
 
-/// How much faster than the picture's own bit rate its packets leave, as a fraction: a frame is out
-/// well before the next one, and a keyframe still does not leave as one burst.
-const PACING: (u32, u32) = (5, 2);
+/// Where the audio session says what is heard when, for the picture to follow without either thread
+/// waiting for the other's stream.
+pub(crate) type HeardSlot = Arc<Mutex<Option<Heard>>>;
 
 /// The least between two keyframes asked for by SIP INFO.
 const ASK_SPACING: Duration = Duration::from_secs(1);
@@ -505,6 +505,8 @@ pub struct VideoDatagram {
     /// The socket it leaves from: the call's video socket, or the port after it for RTCP where the
     /// descriptions did not multiplex the two.
     pub local: SocketAddr,
+    /// Whether that is the port after the video socket's.
+    pub from_next_port: bool,
     /// Where it goes.
     pub destination: SocketAddr,
     /// What is sent.
@@ -547,6 +549,7 @@ pub struct VideoStream {
     /// sends it, no sooner than `ask_after`.
     ask_by_info: bool,
     ask_after: Instant,
+    heard: HeardSlot,
     /// The agent that finds the stream's path; without one it goes where the descriptions say, or
     /// where the far end is heard from.
     #[cfg(feature = "ice")]
@@ -557,6 +560,8 @@ pub struct VideoStream {
     suite: Option<Suite>,
     /// Why the stream cannot go on, and since when, for the engine to report.
     failed: Option<(MediaError, Instant)>,
+    /// Whether [`VideoStream::take_engine_call`] has said so.
+    failure_told: bool,
 }
 
 /// What a stream opens with beside what it was given and what was settled.
@@ -630,12 +635,14 @@ impl VideoStream {
             draws,
             ask_by_info: false,
             ask_after: now,
+            heard: HeardSlot::default(),
             #[cfg(feature = "ice")]
             ice: opening.ice,
             #[cfg(feature = "dtls")]
             dtls: opening.handshake.map(crate::dtls::Association::new),
             suite: None,
             failed: None,
+            failure_told: false,
         };
         // an encoder that already runs, for another call or before, is mid-stream
         stream.ask_encoder(now);
@@ -834,6 +841,7 @@ impl VideoStream {
         captured: Instant,
     ) -> Result<usize, VideoFrameRefused> {
         if !self.is_sending() {
+            self.session.pass_over(frame);
             return Err(VideoFrameRefused::NotSending);
         }
         self.session
@@ -841,12 +849,32 @@ impl VideoStream {
             .map_err(VideoFrameRefused::Stream)
     }
 
-    /// The bit rate the encoder was set to, in bits per second. Packets leave at two and a half
-    /// times it.
+    /// The bit rate the encoder was set to, in bits per second, whatever the way to the far end
+    /// carries. Packets leave at two and a half times it.
     pub fn set_bit_rate(&mut self, bits_per_second: u32, now: Instant) {
-        let (faster, over) = PACING;
-        self.session
-            .set_pacing_rate(bits_per_second.saturating_mul(faster) / over, now);
+        self.session.set_bit_rate(bits_per_second, now);
+    }
+
+    /// Let the far end's reports settle the encoder's bit rate, up to `most`:
+    /// [`VideoEvent::BitRate`] says what to aim for, now and whenever it moves. It starts at
+    /// 300 kbit/s, or at `most` if that is less, and stays there for a far end that sends no
+    /// reports.
+    pub fn adapt_bit_rate(&mut self, most: u32, now: Instant) {
+        self.session.adapt_bit_rate(most, now);
+    }
+
+    /// When to show the frame at `timestamp`, which arrived at `arrived`: with the audio of the
+    /// same moment, as the far end's reports on both streams tie them together, or as long after
+    /// it arrived as audio waits to be heard. The audio is never held back for the picture.
+    #[must_use]
+    pub fn shown_at(&self, timestamp: u32, arrived: Instant) -> Instant {
+        let heard = *self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        shown_at(timestamp, arrived, self.session.sender_clock(), heard)
+    }
+
+    /// Follow what the audio session beside this stream says is heard.
+    pub(crate) fn listen_beside(&mut self, heard: HeardSlot) {
+        self.heard = heard;
     }
 
     /// Take a datagram that arrived on the video socket, or on the RTCP port after it. `false` when
@@ -891,6 +919,7 @@ impl VideoStream {
         if let Some(packet) = self.session.poll_transmit(now) {
             let packet = VideoDatagram {
                 local: self.local,
+                from_next_port: false,
                 destination: packet.to,
                 payload: packet.datagram,
             };
@@ -911,9 +940,9 @@ impl VideoStream {
         ice.top_up();
         let (destination, _, payload) = ice.send(&datagram.payload, now).ok()?;
         Some(VideoDatagram {
-            local: self.local,
             destination,
             payload: payload.to_vec(),
+            ..datagram
         })
     }
 
@@ -944,18 +973,17 @@ impl VideoStream {
 
     /// Why the stream cannot go on, once.
     pub(crate) fn take_failure(&mut self) -> Option<MediaError> {
+        self.failure_told = false;
         self.failed.take().map(|(error, _)| error)
     }
 
     fn control(&self, packet: VideoTransmit) -> VideoDatagram {
-        let local = match self.settled.plan.rtcp {
-            RtcpPlan::SeparatePort { .. } => {
-                SocketAddr::new(self.local.ip(), self.local.port().saturating_add(1))
-            }
-            RtcpPlan::Muxed | RtcpPlan::Off => self.local,
-        };
+        let from_next_port = matches!(self.settled.plan.rtcp, RtcpPlan::SeparatePort { .. });
+        let port = self.local.port();
+        let port = port.saturating_add(u16::from(from_next_port));
         VideoDatagram {
-            local,
+            local: SocketAddr::new(self.local.ip(), port),
+            from_next_port,
             destination: packet.to,
             payload: packet.datagram,
         }
@@ -974,14 +1002,37 @@ impl VideoStream {
         }
     }
 
+    /// Give back what [`VideoStream::poll_event`] just gave, for it to give again first.
+    pub fn put_back(&mut self, event: VideoEvent) {
+        self.session.put_back(event);
+    }
+
+    /// Whether [`VideoStream::poll_event`] has something to give: not all of it comes with a
+    /// datagram, so whoever drives the stream's timers asks here.
+    #[must_use]
+    pub fn has_events(&self) -> bool {
+        self.session.has_events()
+    }
+
+    /// Whether the engine has something new to do for this stream, a keyframe to ask for by SIP
+    /// INFO or a failure to report: said once, for the thread that drives the stream to wake the
+    /// one that polls the engine.
+    pub fn take_engine_call(&mut self) -> bool {
+        let fresh = self.session.take_keyframe_needed();
+        self.ask_by_info |= fresh;
+        let failed = self.failed.is_some() && !std::mem::replace(&mut self.failure_told, true);
+        fresh || failed
+    }
+
     /// When the engine is to ask for a keyframe by SIP INFO, if it is.
     fn picture_deadline(&self) -> Option<Instant> {
-        self.ask_by_info.then_some(self.ask_after)
+        (self.ask_by_info || self.session.needs_keyframe()).then_some(self.ask_after)
     }
 
     /// Whether to ask now. The next is held back a second, since the far end's answer takes a
     /// round trip and the pictures until then are all missing it.
     pub(crate) fn take_picture_request(&mut self, now: Instant) -> bool {
+        self.ask_by_info |= self.session.take_keyframe_needed();
         let due = self.picture_deadline().is_some_and(|at| at <= now);
         if due {
             self.ask_by_info = false;

@@ -987,6 +987,8 @@ pub(crate) fn media_failed(error: &MediaError) -> Fail {
         | MediaError::AlreadyJoined
         | MediaError::NotJoined
         | MediaError::JoinIncompatible => SipralStatus::WrongState,
+        #[cfg(feature = "video")]
+        MediaError::NoVideo | MediaError::VideoRunning => SipralStatus::WrongState,
         MediaError::PacketTooLong { .. } => SipralStatus::BufferTooSmall,
         MediaError::SrtpRequired => SipralStatus::SecurityPolicy,
         MediaError::NoText => SipralStatus::NotNegotiated,

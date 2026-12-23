@@ -5,7 +5,9 @@
 //!
 //! `cargo run -p sipral-abi-gen` writes them; `--check` prints them into
 //! memory and says which committed file no longer matches, which is what
-//! `scripts/check.sh` runs. Nothing here reads Rust source: the surface is a
+//! `scripts/check.sh` runs. `--out DIR` writes the same tree under `DIR`
+//! instead, which is the only way a build with the unpublished `video`
+//! feature prints anything. Nothing here reads Rust source: the surface is a
 //! `const` the compiler built out of the declarations themselves, so a `cfg`
 //! that changed what is declared changes what is printed.
 
@@ -36,9 +38,9 @@ fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
 }
 
-/// Everything printed from the surface, and where it belongs.
-fn outputs() -> Result<Vec<(PathBuf, String)>, Refused> {
-    let here = root();
+/// Everything printed from the surface, and where in the tree at `here` it
+/// belongs.
+fn outputs(here: &Path) -> Result<Vec<(PathBuf, String)>, Refused> {
     layout::no_tail_padding(&SURFACE)?;
     Ok(vec![
         (
@@ -117,9 +119,32 @@ fn check(files: &[(PathBuf, String)]) -> Vec<String> {
     stale
 }
 
+/// The directory after `--out`, or `None` without the option.
+fn elsewhere(mut arguments: impl Iterator<Item = String>) -> Result<Option<PathBuf>, &'static str> {
+    if !arguments.any(|argument| argument == "--out") {
+        return Ok(None);
+    }
+    arguments
+        .next()
+        .map(|dir| Some(PathBuf::from(dir)))
+        .ok_or("--out takes the directory to write under")
+}
+
 fn main() -> ExitCode {
     let checking = std::env::args().any(|argument| argument == "--check");
-    let files = match outputs() {
+    let here = match elsewhere(std::env::args()) {
+        Ok(Some(dir)) => dir,
+        Ok(None) if cfg!(feature = "video") => {
+            eprintln!("video is not published: --out DIR says where to write what has it");
+            return ExitCode::FAILURE;
+        }
+        Ok(None) => root(),
+        Err(why) => {
+            eprintln!("{why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let files = match outputs(&here) {
         Ok(files) => files,
         Err(why) => {
             eprintln!("the surface cannot be printed: {why}");

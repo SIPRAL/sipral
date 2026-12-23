@@ -271,7 +271,9 @@ pub use sipral_core::sdp::video::{
 #[cfg(feature = "video")]
 pub use sipral_rtp::{
     avpf::PictureFeedbackSupport,
-    video::{EncodedFrame, H264Input, Incomplete, PacketizeError, VideoEvent, VideoSendError},
+    video::{
+        EncodedFrame, FrameInfo, H264Input, Incomplete, PacketizeError, VideoEvent, VideoSendError,
+    },
 };
 
 /// The negotiation's input and output types, re-exported so applications need not depend on

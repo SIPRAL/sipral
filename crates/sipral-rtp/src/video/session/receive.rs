@@ -429,6 +429,36 @@ impl VideoSession {
         self.inbound.restart_frames();
     }
 
+    /// Give back what [`VideoSession::poll_event`] just gave, for it to give
+    /// again first.
+    pub fn put_back(&mut self, event: VideoEvent) {
+        if let VideoEvent::Frame { frame, .. } = &event {
+            self.inbound.waiting = self.inbound.waiting.saturating_add(frame.data.len());
+        }
+        self.events.push_front(event);
+    }
+
+    /// Whether [`VideoSession::poll_event`] has something to give.
+    #[must_use]
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    /// Whether [`VideoEvent::KeyframeNeeded`] is among them.
+    #[must_use]
+    pub fn needs_keyframe(&self) -> bool {
+        self.events.contains(&VideoEvent::KeyframeNeeded)
+    }
+
+    /// Take [`VideoEvent::KeyframeNeeded`] out of its turn, for a caller that
+    /// asks from elsewhere than where it reads the frames.
+    pub fn take_keyframe_needed(&mut self) -> bool {
+        let needed = self.needs_keyframe();
+        self.events
+            .retain(|event| !matches!(event, VideoEvent::KeyframeNeeded));
+        needed
+    }
+
     /// The next thing the stream has to say, oldest first.
     pub fn poll_event(&mut self) -> Option<VideoEvent> {
         let event = self.events.pop_front();

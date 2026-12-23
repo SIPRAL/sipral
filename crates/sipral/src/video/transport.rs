@@ -88,6 +88,7 @@ impl VideoStream {
             .unwrap_or_else(|| self.session.destination());
         let record = VideoDatagram {
             local: self.local,
+            from_next_port: false,
             destination,
             payload,
         };
@@ -164,14 +165,14 @@ impl VideoStream {
         };
         while let Some(news) = ice.poll_news() {
             match news {
-                #[cfg(feature = "dtls")]
+                #[cfg_attr(not(feature = "dtls"), allow(unused_variables))]
                 PathNews::Selected(pair) => {
+                    #[cfg(feature = "dtls")]
                     if let Some(dtls) = self.dtls.as_mut() {
                         dtls.follow(pair.remote);
                     }
+                    self.session.path_changed();
                 }
-                #[cfg(not(feature = "dtls"))]
-                PathNews::Selected(_) => {}
                 // the agent stays: a restart brings the path back, and without an agent the stream
                 // would send where nobody agreed to be sent to (RFC 7675 §5.1)
                 PathNews::Lost => {
@@ -197,6 +198,7 @@ impl VideoStream {
         let (destination, _) = ice.take_probe()?;
         Some(VideoDatagram {
             local: self.local,
+            from_next_port: false,
             destination,
             payload: ice.probe().to_vec(),
         })

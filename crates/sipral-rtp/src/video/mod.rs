@@ -23,16 +23,20 @@
 mod assembler;
 mod framer;
 pub mod h264;
+mod rate;
 mod session;
+mod sync;
 pub mod vp8;
 
 pub use assembler::{AssemblerConfig, AssemblerEvent, FrameAssembler};
 pub use h264::{H264Depacketizer, H264FrameInfo, H264Packetizer};
+pub use rate::RateControl;
 pub use session::{
     H264Input, VIDEO_CLOCK_RATE, VideoDiscard, VideoEvent, VideoFormat, VideoReceived, VideoRtcp,
     VideoRtcpDiscard, VideoRtcpReceived, VideoSendError, VideoSession, VideoStreamConfig,
     VideoTransmit,
 };
+pub use sync::{Heard, SenderClock, shown_at};
 pub use vp8::{PictureId, Vp8Depacketizer, Vp8Descriptor, Vp8FrameOptions, Vp8Packetizer};
 
 use core::fmt;

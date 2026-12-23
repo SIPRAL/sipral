@@ -31,6 +31,8 @@ use sipral_media::g711::Law;
 use sipral_media::processor::Processor;
 use sipral_media::vad::{self, Vad};
 use sipral_rtp::srtp::{Master, Policy, Rekeyed, Suite};
+#[cfg(feature = "video")]
+use sipral_rtp::video::Heard;
 use sipral_rtp::{
     Activity, BufferConfig, BuildError, Discard, Due as RtcpDue, EVENT_LEN, EventReceiver, Frame,
     Outcome, PayloadTypes, Pull, Received, Reported, RtcpReceived, RtpPacket, RtpSession,
@@ -312,6 +314,9 @@ pub struct MediaSession {
     /// Echo cancellation, gain control and noise suppression, if attached. `None` costs nothing.
     echo: Option<Echo>,
     render_delay: Duration,
+    /// What is heard when, for the call's video.
+    #[cfg(feature = "video")]
+    heard_at: crate::video::HeardSlot,
     /// The digits this end still owes the far end, and the one going out.
     dialling: Dialling,
     /// Incoming digits, if a telephone event type was negotiated.
@@ -467,6 +472,8 @@ impl MediaSession {
             hush: Vec::new(),
             echo: None,
             render_delay: config.render_delay,
+            #[cfg(feature = "video")]
+            heard_at: crate::video::HeardSlot::default(),
             dialling: Dialling::new(ticks_of(DIGIT_GAP, plan.codec.clock_rate())),
             heard: plan.dtmf_in.map(EventReceiver::new),
             events: Outbox::default(),
@@ -932,7 +939,10 @@ impl MediaSession {
                 if let Some(tap) = self.tap.as_mut() {
                     tap.received(plain);
                 }
-                self.hear_event(plain, self.rtp.quality().delay);
+                let delay = self.rtp.quality().delay;
+                #[cfg(feature = "video")]
+                self.note_heard(plain, delay + self.render_delay, now);
+                self.hear_event(plain, delay);
                 Arrival::Queued
             }
             // a key pressed is a key pressed however late its packet came:
@@ -945,6 +955,39 @@ impl MediaSession {
             Received::Dropped(Discard::NotKeyed) => Arrival::NotKeyed,
             Received::Dropped(why) => Arrival::Dropped(why),
         }
+    }
+
+    /// Say when what just arrived is heard, `delay` from now, for the call's video to follow. The
+    /// video's thread reads it without this session's lock.
+    #[cfg(feature = "video")]
+    fn note_heard(&self, plain: &[u8], delay: Duration, now: Instant) {
+        let Ok(packet) = RtpPacket::parse(plain) else {
+            return;
+        };
+        let timestamp = packet.header().timestamp;
+        let mut slot = self
+            .heard_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // the delay is the newest packet's: one overtaken on the way was already spoken for
+        let overtaken = slot.is_some_and(|last| {
+            let behind = last.timestamp.wrapping_sub(timestamp);
+            behind > 0 && behind < self.rtp.ticks(Duration::from_secs(1))
+        });
+        if !overtaken {
+            *slot = Some(Heard {
+                timestamp,
+                at: now + delay,
+                clock: self.rtp.sender_clock(),
+                delay,
+            });
+        }
+    }
+
+    /// Where this session says what is heard when.
+    #[cfg(feature = "video")]
+    pub(crate) fn heard_slot(&self) -> crate::video::HeardSlot {
+        Arc::clone(&self.heard_at)
     }
 
     /// Report a named-event key (RFC 4733) as its packet arrives, not when it plays: the jitter

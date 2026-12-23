@@ -38,6 +38,12 @@ const FIR_REPEATED: Duration = Duration::from_millis(1500);
 /// before it arrived, unless the round trip is longer.
 const KEYFRAME_IN_FLIGHT: Duration = Duration::from_millis(500);
 
+/// `T_rr_interval` (RFC 4585 §3.4): the time between two reports that carry no
+/// feedback. Without one, a video's share of the bandwidth has them leave every
+/// few tens of milliseconds, all through the call. Feedback is not held back by
+/// it.
+const REPORTS_APART: Duration = Duration::from_secs(1);
+
 /// The least time between two keyframes the far end has the encoder write.
 const KEYFRAME_SPACING: Duration = Duration::from_millis(300);
 
@@ -191,7 +197,7 @@ impl Rtcp {
             let first = self.timer.use_feedback_minimum(unit_interval);
             self.avpf = Some(AvpfTimer::new(
                 AvpfConfig {
-                    trr_interval: Duration::ZERO,
+                    trr_interval: REPORTS_APART,
                     // a call is two members
                     point_to_point: true,
                 },
@@ -385,9 +391,15 @@ impl VideoSession {
             return None;
         }
         let at = match self.rtcp.avpf.as_ref() {
-            Some(avpf) => avpf
-                .next_early()
-                .map_or(avpf.next_regular(), |early| early.min(avpf.next_regular())),
+            Some(avpf) => {
+                let waiting = &self.rtcp.pending;
+                let next = if waiting.keyframe || !waiting.nacks.is_empty() {
+                    avpf.next_regular()
+                } else {
+                    avpf.next_unprompted()
+                };
+                avpf.next_early().map_or(next, |early| early.min(next))
+            }
             None => self.rtcp.timer.next_deadline(),
         };
         self.epoch.checked_add(at)
@@ -664,24 +676,27 @@ impl VideoSession {
             }
             Protection::Clear => datagram,
         };
-        let received = match ReceivedRtcp::parse(plain, &ReducedSize::new(false)) {
+        // this end sends compound packets only, but a request for a keyframe that
+        // comes by itself is not worth a frozen picture (RFC 5506 §3.4.2)
+        let received = match ReceivedRtcp::parse(plain, &ReducedSize::new(true)) {
             Ok(received) => received,
             Err(error) => return VideoRtcpReceived::Dropped(VideoRtcpDiscard::Malformed(error)),
         };
         // §6.3.3 counts the packet as it arrived
         self.rtcp.timer.observe(datagram.len());
         self.rtcp.heard_from(from);
-        self.read_reports(&received, arrival_ntp);
+        self.read_reports(&received, now, arrival_ntp);
         if self.asks_for_keyframe(&received, now) {
             self.keyframe_requested(now);
         }
         VideoRtcpReceived::Read
     }
 
-    fn read_reports(&mut self, received: &ReceivedRtcp<'_>, arrival_ntp: u64) {
+    fn read_reports(&mut self, received: &ReceivedRtcp<'_>, now: Instant, arrival_ntp: u64) {
         let Some(compound) = received.compound() else {
             return;
         };
+        let mut moved = false;
         let remote = self.inbound.ssrc;
         for packet in compound.packets() {
             let blocks = match packet {
@@ -689,7 +704,7 @@ impl VideoSession {
                     if Some(report.ssrc()) == remote {
                         self.rtcp
                             .reception
-                            .on_sender_report(report.info().ntp, arrival_ntp);
+                            .on_sender_report(report.info(), arrival_ntp);
                     }
                     report.reports()
                 }
@@ -703,10 +718,16 @@ impl VideoSession {
                 _ => continue,
             };
             for block in blocks.filter(|block| block.ssrc == self.ssrc) {
-                if let Some(round_trip) = round_trip_time(&block, arrival_ntp) {
-                    self.rtcp.round_trip = Some(round_trip);
-                }
+                let round_trip = round_trip_time(&block, arrival_ntp);
+                self.rtcp.round_trip = round_trip.or(self.rtcp.round_trip);
+                let highest = block.extended_highest_sequence;
+                moved |= self.rate.as_mut().is_some_and(|rate| {
+                    rate.on_report(highest, block.cumulative_lost, round_trip, now)
+                });
             }
+        }
+        if moved {
+            self.follow_rate(now);
         }
     }
 
