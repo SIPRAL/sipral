@@ -61,6 +61,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A second phone of a forked call that only rings opens no early media.** Its call began with the first phone's description, so a bare 180 from it opened a second stream towards the first phone; with ICE the answer that followed was then checked under the first phone's credentials and found no path, and a first phone that refused the call's encryption had the second one hung up. Each phone's call now waits for that phone's own description.
 
+- **A call changed while it still rings keeps the change.** After an ICE restart or other codecs agreed by UPDATE, a 200 that repeated the 183's description put that one back in force, and the far end's next offer then passed for an ICE restart and took the call's path away. A later response's repeat is now ignored (RFC 3261 §13.2.1). A second phone of a forked call that began to ring after such a change was given its credentials and codecs instead of the INVITE's, found no path and had no audio; it now gets what it was offered.
+
+- **An answer that moves a call's audio to another address draws a new SDES key.** After a refused change of address, the answer to the far end's next offer gave the new address under the key in use at the old one; RFC 4568 §7.1.4 asks for another.
+
 - **A plain call with a far end that also names a certificate has its audio.** An `a=fingerprint` beside a stream on `RTP/AVP`, for the whole session or on the stream, was read as an agreement to DTLS-SRTP though this end had answered plainly, and the call waited for a handshake that nobody would start. On a plain stream both ends now have to name a certificate.
 
 - **`DtlsOrSdes` answers an offer whose certificate stands for the whole session.** Only a fingerprint on the stream itself was looked for, so an offer with it at session level, as Firefox writes it, had its audio refused. It is now answered with a handshake, as RFC 8122 §5 allows either place.

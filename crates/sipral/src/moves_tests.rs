@@ -21,10 +21,12 @@ use crate::tests::{
     uri, with_body, xor_v4,
 };
 use crate::{
-    CallHandle, CallMedia, CodecCatalog, Event, IcePolicy, IceTrickle, MediaConfig, MediaEngine,
-    MediaError, MediaEvent, OutgoingCall, Relay, Relays, SrtpPolicy, TransportId, UaError, UaEvent,
-    UserAgent,
+    CallHandle, CallMedia, CodecCatalog, Event, ForkPolicy, IcePolicy, IceTrickle, MediaConfig,
+    MediaEngine, MediaError, MediaEvent, OutgoingCall, Relay, Relays, SrtpPolicy, TransportId,
+    UaError, UaEvent, UserAgent,
 };
+
+mod early;
 
 fn at(text: &str) -> SocketAddr {
     text.parse().expect("an address")
@@ -88,22 +90,24 @@ const CALLER: usize = 0;
 const CALLEE: usize = 1;
 
 impl Net {
-    /// A call under these two catalogues, answered, its path not looked for yet; each end that
-    /// `relayed` names has a relay for its first socket.
-    fn connected(placing: &CodecCatalog, answering: &CodecCatalog, relayed: [bool; 2]) -> Self {
-        let pair = Pair::asymmetric(placing.clone(), answering.clone());
-        let now = pair.now;
-        let mut net = Self {
+    fn between(pair: Pair) -> Self {
+        Self {
+            now: pair.now,
             ends: [
                 End::new(pair.caller, caller_media()),
                 End::new(pair.callee, callee_media()),
             ],
-            now,
             dead: Vec::new(),
             direct: true,
             allocations: Vec::new(),
             sent: Vec::new(),
-        };
+        }
+    }
+
+    /// A call under these two catalogues, answered, its path not looked for yet; each end that
+    /// `relayed` names has a relay for its first socket.
+    fn connected(placing: &CodecCatalog, answering: &CodecCatalog, relayed: [bool; 2]) -> Self {
+        let mut net = Self::between(Pair::asymmetric(placing.clone(), answering.clone()));
         let relays = [CALLER, CALLEE].map(|end| {
             let socket = net.ends[end].socket;
             relayed[end].then(|| net.allocate(end, socket))
@@ -115,10 +119,15 @@ impl Net {
     }
 
     fn place(&mut self, relay: Option<Relay>) {
+        self.place_with(relay, ForkPolicy::default());
+    }
+
+    fn place_with(&mut self, relay: Option<Relay>, forks: ForkPolicy) {
         let caller = &mut self.ends[CALLER];
         let account = caller.stack.account("alice", callee_sip());
-        let to =
-            OutgoingCall::new(uri("sip:bob@example.com")).to_address(TransportId(1), callee_sip());
+        let to = OutgoingCall::new(uri("sip:bob@example.com"))
+            .to_address(TransportId(1), callee_sip())
+            .forks(forks);
         let media = caller.media(relay);
         let Stack { engine, agent, .. } = &mut caller.stack;
         let placed = engine.place_with(agent, account, to, caller_media(), media, self.now);
@@ -1006,6 +1015,32 @@ fn a_move_answered_without_ice_goes_by_the_descriptions_unless_ice_is_required()
             net.assert_heard();
         }
     }
+}
+
+/// The move was refused, so the far end sent to the first socket until it restarted: the answer
+/// is the first description to name the second one, and has a master key of its own (RFC 4568
+/// §7.1.4).
+#[test]
+fn an_answer_that_first_names_the_new_socket_has_a_new_key() {
+    let mut net = on_its_path(&catalog().with_srtp(SrtpPolicy::Required));
+    let key = |described: &SessionDescription| value(described, "crypto");
+    let first = net.first_offer();
+    net.change(CALLER, second(), None, None)
+        .expect("the offer goes");
+    net.refuse(CALLER);
+    net.restart(CALLEE);
+    net.signal();
+    let (moved, _) = net.described(CALLER);
+    assert_eq!(address(&moved), second());
+    assert_ne!(key(&moved), key(&first));
+    net.assert_heard();
+
+    // and keeps it while it stays there
+    net.restart(CALLEE);
+    net.signal();
+    let (stayed, _) = net.described(CALLER);
+    assert_eq!(key(&stayed), key(&moved));
+    net.assert_heard();
 }
 
 #[test]
