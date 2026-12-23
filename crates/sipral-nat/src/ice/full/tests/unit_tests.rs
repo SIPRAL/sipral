@@ -2213,6 +2213,101 @@ fn checks_answered(
     sent
 }
 
+/// Run a controlling agent until its nomination is queued with a second,
+/// plain check on the same pair still out: the peer's own check crossed the
+/// first one on the wire. Returns the pair's second check.
+fn nomination_queued_behind_a_check(
+    agent: &mut IceAgent,
+    ids: &mut Ids,
+    now: &mut Instant,
+) -> Transmit {
+    let first = checks_answered(agent, ids, now, &[], |agent| !agent.checks.is_empty())
+        .pop()
+        .expect("the first check")
+        .1;
+    let crossing = check_from_peer(7, Some(PEER_PRIORITY), false);
+    agent.handle_datagram(address(LOCAL), address(PEER), &crossing, *now);
+    let second = checks_answered(agent, ids, now, &[], |agent| {
+        agent.checks.iter().any(|check| !check.cancelled)
+    })
+    .pop()
+    .expect("the triggered check")
+    .1;
+    answer(agent, &first, Class::Success, *now);
+    agent.handle_timeout(*now);
+    assert!(agent.checks.iter().all(|check| !check.use_candidate));
+    assert!(
+        agent.pairs.iter().any(|pair| pair.nominate),
+        "the nomination is queued"
+    );
+    second
+}
+
+/// The peer's response to `request`, signed as it signs.
+fn answer(agent: &mut IceAgent, request: &Transmit, class: Class, now: Instant) {
+    let id = Message::parse(&request.data)
+        .expect("a check")
+        .transaction_id();
+    let reply = response(id, class, |builder| {
+        if class == Class::Success {
+            builder
+                .add_xor_address(AttributeType::XOR_MAPPED_ADDRESS, address(LOCAL))
+                .expect("mapped");
+        } else {
+            builder.add_error_code(500, b"no").expect("the error");
+        }
+    });
+    agent.handle_datagram(address(LOCAL), request.destination, &reply, now);
+}
+
+/// A plain check answered between the nomination's queueing and its turn
+/// takes nothing from it, whatever the answer is.
+#[test]
+fn a_queued_nomination_outlives_the_answer_to_an_earlier_check() {
+    for class in [Class::Success, Class::Error] {
+        let (mut agent, stream, mut ids, mut now) =
+            gathered(Role::Controlling, config(false, false));
+        agent
+            .set_remote(
+                stream,
+                &from_peer(vec![host(PEER, PEER_PRIORITY, "1")]),
+                now,
+            )
+            .expect("the answer");
+        let second = nomination_queued_behind_a_check(&mut agent, &mut ids, &mut now);
+        answer(&mut agent, &second, class, now);
+        checks_answered(&mut agent, &mut ids, &mut now, &[address(PEER)], |agent| {
+            agent.state() == IceState::Completed
+        });
+        assert_eq!(agent.state(), IceState::Completed, "{class:?}");
+    }
+}
+
+/// A nomination queued before a role switch goes with the role: this agent
+/// chooses afresh if the role comes back.
+#[test]
+fn a_role_switched_and_switched_back_still_nominates() {
+    let (mut agent, stream, mut ids, mut now) = gathered(Role::Controlling, config(false, false));
+    agent
+        .set_remote(
+            stream,
+            &from_peer(vec![host(PEER, PEER_PRIORITY, "1")]),
+            now,
+        )
+        .expect("the answer");
+    let second = nomination_queued_behind_a_check(&mut agent, &mut ids, &mut now);
+    agent.switch_role(Role::Controlled);
+    answer(&mut agent, &second, Class::Success, now);
+    checks_answered(&mut agent, &mut ids, &mut now, &[address(PEER)], |agent| {
+        agent.checks.is_empty()
+    });
+    agent.switch_role(Role::Controlling);
+    checks_answered(&mut agent, &mut ids, &mut now, &[address(PEER)], |agent| {
+        agent.state() == IceState::Completed
+    });
+    assert_eq!(agent.state(), IceState::Completed);
+}
+
 /// The pair works and the peer, whose choice it is, never makes it: the wait
 /// ends in a failure, and every deadline on the way is one to sleep until.
 #[test]

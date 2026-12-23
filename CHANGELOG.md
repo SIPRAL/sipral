@@ -29,6 +29,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
+- **A call that runs ICE always gets its path when the two ends' checks cross.** When the far end's check arrived while this end's first one was still out, the answer to the check sent in return could take back the choice of path in the moment before it was sent, and the call stayed without audio. The choice now stands until its own check is answered, and is made afresh if the ICE role changes hands and comes back (RFC 8445 §7.2.5.3.4, §8.1.1). Every release from 1.0.0 to 1.4.1 is affected on calls that run full ICE.
+
 - **An application with the .NET package starts after `dotnet add package`, with nothing to set.** The binding's own search threw before the runtime looked in the package's `runtimes/<rid>/native`, so an application without a runtime identifier stopped at the first call with `DllNotFoundException`. `scripts/package/nuget.sh` now installs the package it made in a new application and runs it. With 1.4.1, `<UseCurrentRuntimeIdentifier>true</UseCurrentRuntimeIdentifier>` in the project does it.
 
 - **The JVM package's sources jar holds sources only.** It carried the native libraries as well, a second copy of what the jar itself has.

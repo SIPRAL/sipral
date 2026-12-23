@@ -1944,6 +1944,18 @@ impl IceAgent {
             return;
         }
         self.role = role;
+        // a nomination not concluded goes with the role that made it: the
+        // choice is the peer's now, and is made afresh if the role comes back
+        for pair in &mut self.pairs {
+            pair.nominate = false;
+        }
+        for slot in self
+            .streams
+            .iter_mut()
+            .flat_map(|entry| &mut entry.components)
+        {
+            slot.nominating = None;
+        }
         self.reprioritise();
         self.events.push_back(IceEvent::RoleChanged(role));
     }
