@@ -30,7 +30,8 @@ impl VideoStream {
         from: SocketAddr,
         now: Instant,
     ) -> bool {
-        // the far end may shake hands on any pair that proved itself, not only the signalled host
+        // the far end may shake hands on any pair that proved itself, not only the signalled host,
+        // and a record from anywhere else has been dropped already (`Ice::handle_datagram`)
         #[cfg(feature = "ice")]
         let anywhere = self.ice.is_some();
         #[cfg(not(feature = "ice"))]

@@ -170,7 +170,10 @@ is the poor version of the same question — leaving either armed on the old
 address would cut the audio, or the handshake, for good the first time a
 mid-call re-selection moved the pair. Before the first selection RTP's latch
 does not hold at all, for the reason under [ICE, full role](#ice-full-role):
-the far end may send on any pair it has proved.
+the far end may send on any pair it has proved. A handshake record is taken
+from a proved address only: until a signed check has come from an address, or
+been answered there, a record from it is dropped, and the far end sends its
+flight again.
 
 The handshake's latch still does its own work on every call that is not using
 ICE, which is most of them. A DTLS-SRTP handshake is authenticated by a

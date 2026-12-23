@@ -503,9 +503,10 @@ pub(crate) struct Association {
     /// closes only on a handshake record, never an alert, and without ICE only from the signalled
     /// host. An attacker then has to spoof the far end's address and beat its first flight.
     ///
-    /// This narrows the race but does not close it; only ICE does (`docs/06-nat.md`). With ICE the
-    /// selected pair moves the latch, and a renegotiation that moves the far end's address reopens
-    /// it. Until RTP has a latch, this end's flights also go here; see
+    /// This narrows the race but does not close it; only ICE does (`docs/06-nat.md`). With ICE a
+    /// record gets here only from an address a signed check proved, the selected pair moves the
+    /// latch, and a renegotiation that moves the far end's address reopens it. Until RTP has a
+    /// latch, this end's flights also go here; see
     /// [`MediaSession::poll_transmit`](crate::MediaSession::poll_transmit).
     peer: Option<SocketAddr>,
 }
@@ -552,8 +553,8 @@ impl Association {
     /// one forged byte (22) from anyone who read the SDP would block the real handshake. So without
     /// ICE only the signalled host may close it, any port (for NATs that move ports), as
     /// `rtcp_origin_possible` in `sipral-rtp` does. Spoofing the far end's own address remains
-    /// possible; only ICE closes that: its agent already drops unchecked sources and the chosen
-    /// pair moves the latch.
+    /// possible; only ICE closes that: a record from an address that signed no check has been
+    /// dropped before it comes here (`Ice::handle_datagram`), and the chosen pair moves the latch.
     pub(crate) fn receive(
         &mut self,
         datagram: &[u8],

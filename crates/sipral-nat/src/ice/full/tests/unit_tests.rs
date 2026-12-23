@@ -271,6 +271,53 @@ fn a_check_for_another_branch_of_the_fork_is_neither_answered_nor_claimed() {
 }
 
 #[test]
+fn the_agent_vouches_for_an_address_once_a_signed_check_came_from_it_or_was_answered_there() {
+    let record = [22, 254, 253];
+    let mapped = |builder: &mut MessageBuilder| {
+        builder
+            .add_xor_address(AttributeType::XOR_MAPPED_ADDRESS, address(LOCAL))
+            .expect("address");
+    };
+    for theirs_first in [true, false] {
+        let (mut agent, stream, mut ids, now) = gathered(Role::Controlling, config(false, false));
+        agent
+            .set_remote(
+                stream,
+                &from_peer(vec![host(PEER, PEER_PRIORITY, "1")]),
+                now,
+            )
+            .expect("the answer");
+        ids.feed(&mut agent);
+        agent.handle_timeout(now);
+        let sent = requests(&drain(&mut agent));
+        let vouches = |agent: &IceAgent, from| agent.vouches_for(address(LOCAL), from, &record);
+        assert!(!vouches(&agent, address(PEER)), "only named so far");
+        let proof = if theirs_first {
+            check_named(41, b"Afrag:Bfrag", &credentials("A"))
+        } else {
+            let (_, id) = *sent.first().expect("a check of this agent's");
+            response(id, Class::Success, mapped)
+        };
+        agent.handle_datagram(address(LOCAL), address(PEER), &proof, now);
+        assert!(vouches(&agent, address(PEER)), "{theirs_first}");
+
+        // an unsigned request, and a check signed for nobody here
+        let stranger = address("198.51.100.30:7000");
+        for other in [
+            unsigned_request(1),
+            check_named(42, b"Afrag:Bfrag", &credentials("C")),
+        ] {
+            agent.handle_datagram(address(LOCAL), stranger, &other, now);
+            assert!(!vouches(&agent, stranger));
+        }
+
+        // the old session's path carries data until the new one has its own
+        agent.restart(credentials("Anew")).expect("a restart");
+        assert!(vouches(&agent, address(PEER)));
+    }
+}
+
+#[test]
 fn checks_signed_for_a_restart_this_end_offered_wait_for_it_rather_than_being_refused() {
     let (mut agent, stream, mut ids, now) = gathered(Role::Controlling, config(false, false));
     agent

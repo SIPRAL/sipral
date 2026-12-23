@@ -116,6 +116,10 @@ const MAX_SERVERS: usize = 8;
 /// remembers for later (RFC 8445 §7.3).
 const MAX_EARLY: usize = 32;
 
+/// How many addresses the peer proved to be at the agent remembers
+/// ([`IceAgent::vouches_for`]).
+const MAX_PROVEN: usize = 32;
+
 /// The most datagrams an agent holds for [`IceAgent::poll_transmit`], and the
 /// most answers the facade's lite end holds for the same.
 ///
@@ -793,6 +797,9 @@ pub struct IceAgent {
     valid: Vec<Valid>,
     checks: Vec<Check>,
     early: Vec<Early>,
+    /// Where the peer proved to be, latest last, across restarts: its old
+    /// pair carries data until the new session selects one (RFC 8445 §9).
+    proven: Vec<(usize, ComponentId, SocketAddr)>,
     /// The credentials of a restart offered and not yet taken up.
     pending: Option<Credentials>,
     /// Checks signed with them, kept until the restart is taken up.
@@ -856,6 +863,7 @@ impl IceAgent {
             valid: Vec::new(),
             checks: Vec::new(),
             early: Vec::new(),
+            proven: Vec::new(),
             pending: None,
             awaiting: Vec::new(),
             previous: Vec::new(),
@@ -1357,6 +1365,45 @@ impl IceAgent {
             Class::Indication => known(),
         };
         if mine { Claim::Mine } else { Claim::Not }
+    }
+
+    /// Whether a datagram that arrived on one of the host sockets comes from
+    /// an address where the peer proved to be: it signed a check from there,
+    /// or answered one of this agent's there. A candidate the peer only named
+    /// proves nothing. What a TURN server relays is asked about the peer it
+    /// came from.
+    ///
+    /// [`IceAgent::handle_datagram`] hands on [`Received::Data`] from any
+    /// source (RFC 8445 §12.2). For data that is not authenticated in itself,
+    /// a DTLS handshake above all, this says whether the source is.
+    #[must_use]
+    pub fn vouches_for(&self, local: SocketAddr, from: SocketAddr, data: &[u8]) -> bool {
+        let Some(at) = self.bases.iter().position(|entry| entry.address == local) else {
+            return false;
+        };
+        let relayed = self
+            .relays
+            .iter()
+            .filter(|entry| entry.base == at && entry.server == from)
+            .find_map(|entry| entry.client.relay().peek(data));
+        let peer = relayed.map_or(from, |(peer, _)| peer);
+        self.bases
+            .get(at)
+            .is_some_and(|base| self.proven.contains(&(base.stream, base.component, peer)))
+    }
+
+    /// The peer is at `address`: a check signed with a session's password
+    /// said so, one of its or the answer to one of this agent's.
+    fn prove(&mut self, stream: usize, component: ComponentId, address: SocketAddr) {
+        let proof = (stream, component, address);
+        if self.proven.last() == Some(&proof) {
+            return;
+        }
+        self.proven.retain(|known| *known != proof);
+        if self.proven.len() >= MAX_PROVEN {
+            self.proven.remove(0);
+        }
+        self.proven.push(proof);
     }
 
     /// Take the passing of time. Harmless to call early.

@@ -615,6 +615,9 @@ impl IceAgent {
         let check = self.checks.swap_remove(index);
         // §7.2.5.2.1
         let symmetric = local == check.via && from == check.destination;
+        if symmetric {
+            self.prove(check.stream, check.component, from);
+        }
         match check.purpose {
             Purpose::Consent { previous } => {
                 self.on_consent_response(&check, previous, symmetric, message, code, now);

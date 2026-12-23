@@ -2156,6 +2156,98 @@ fn a_forged_alert_from_a_stranger_does_not_end_a_call_that_is_being_keyed() {
     assert_eq!(refused, Arrival::Dropped(crate::Discard::ForeignAddress));
 }
 
+/// A handshake record with one octet in it, and the alert of the test above.
+#[cfg(all(feature = "ice", feature = "dtls"))]
+pub(crate) fn forged_records() -> [Vec<u8>; 2] {
+    [
+        vec![22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 9, 0, 1, 0],
+        vec![21, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 2, 40],
+    ]
+}
+
+/// With ICE the far end may shake hands from any address, and says which by a signed check. The
+/// records of an address that did not are nobody's.
+#[cfg(all(feature = "ice", feature = "dtls"))]
+#[test]
+fn a_stranger_does_not_end_a_handshake_before_ice_has_chosen_a_path() {
+    let policies = [
+        crate::IcePolicy::Offered,
+        #[cfg(any(feature = "ice-lite", feature = "headless"))]
+        crate::IcePolicy::Lite,
+    ];
+    for answering in policies {
+        let catalog = |ice| {
+            CodecCatalog::with_order(&["PCMU"])
+                .expect("an order")
+                .with_srtp(SrtpPolicy::DtlsRequired)
+                .with_ice(ice)
+        };
+        let mut pair = Pair::asymmetric(catalog(crate::IcePolicy::Offered), catalog(answering));
+        let call = pair.connect();
+        let remote = pair.callee.call().expect("the callee's side of the call");
+        let stranger: SocketAddr = "203.0.113.9:40000".parse().expect("an address");
+        for (stack, call) in [(&mut pair.caller, call), (&mut pair.callee, remote)] {
+            let mut session = stack.engine.session(call).expect("media");
+            assert_eq!(session.ice_path(), None);
+            for mut record in forged_records() {
+                assert_eq!(
+                    session.receive(&mut record, stranger, pair.now),
+                    Arrival::Dropped(crate::Discard::ForeignAddress),
+                    "{answering:?}"
+                );
+            }
+        }
+        pair.check_paths(call, remote);
+        pair.shake_hands(call, remote);
+        assert_eq!(failures(&pair), [], "{answering:?}");
+        let heard = tone_after(&mut pair, call, remote);
+        assert!(heard > 4_000, "{answering:?}: the callee heard {heard}");
+    }
+}
+
+/// The far end checks, is answered and shakes hands at once: its check is what this end has of it
+/// then, its own being on the way and no pair chosen.
+#[cfg(all(feature = "ice", feature = "dtls"))]
+#[test]
+fn a_handshake_record_is_taken_from_where_the_far_end_checked_from_and_not_before() {
+    let catalog = CodecCatalog::with_order(&["PCMU"])
+        .expect("an order")
+        .with_srtp(SrtpPolicy::DtlsRequired)
+        .with_ice(crate::IcePolicy::Offered);
+    let mut pair = Pair::new(catalog);
+    let call = pair.connect();
+    let remote = pair.callee.call().expect("the callee's side of the call");
+    let [record, _] = forged_records();
+    let now = pair.now;
+    pair.caller.engine.handle_timeout(now);
+    let mut checks = Vec::new();
+    while let Some((_, _, check)) = pair.caller.engine.poll_transmit(now) {
+        checks.push(check);
+    }
+    assert!(!checks.is_empty());
+    assert_eq!(
+        pair.caller.engine.session(call).expect("media").ice_path(),
+        None
+    );
+    let mut session = pair.callee.engine.session(remote).expect("media");
+    assert_eq!(
+        session.receive(&mut record.clone(), caller_media(), now),
+        Arrival::Dropped(crate::Discard::ForeignAddress),
+        "a candidate of the far end's that has proved nothing"
+    );
+    for mut check in checks {
+        assert_eq!(
+            session.receive(&mut check, caller_media(), now),
+            Arrival::Check
+        );
+    }
+    assert_eq!(session.ice_path(), None);
+    assert_eq!(
+        session.receive(&mut record.clone(), caller_media(), now),
+        Arrival::Handshake
+    );
+}
+
 #[cfg(feature = "dtls")]
 #[test]
 fn a_re_negotiation_that_names_a_different_certificate_is_refused_by_name() {

@@ -65,6 +65,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A hold keeps all that a call's ICE said.** The answers the user agent writes by itself, to a hold, a resume or a session refresh, left out `a=end-of-candidates` and `a=mid`, so a far end that trickles was told to expect more candidates and could not tie one of its own to the stream (RFC 8840 §4), and `a=ice-lite` and `a=ice-pacing`, so a lite end read as a full one.
 
+- **With ICE, only the far end can take part in a DTLS-SRTP handshake.** Until the checks had chosen a path, a handshake record was taken from any address, so somebody else who could reach the call's port could make the handshake fail. A record is now taken only from an address that proved itself with a signed ICE check, and dropped otherwise (`IceAgent::vouches_for` in `sipral-nat`).
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

@@ -1180,7 +1180,8 @@ impl MediaSession {
     }
 
     /// Whether a handshake record from `from` may close the DTLS latch
-    /// ([`crate::dtls::Association::receive`]).
+    /// ([`crate::dtls::Association::receive`]). With ICE, one that is not from an address the far
+    /// end proved has been dropped already (`Ice::handle_datagram`).
     #[cfg(feature = "dtls")]
     fn handshake_source_possible(&self, from: SocketAddr) -> bool {
         #[cfg(feature = "ice")]
