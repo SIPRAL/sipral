@@ -287,8 +287,16 @@ mod tests {
         let outgoing = OutgoingCall::new(target).to_address(endpoint.transport, there);
         let call = place_call(&mut endpoint, account, outgoing, media, there, start).unwrap();
 
-        // an IDR slice, in enough octets for three packets
-        let picture = |at: u8| [&[0, 0, 0, 1, 0x65][..], &[at | 0x80; 3000]].concat();
+        // parameter sets, and an IDR slice in enough octets for three packets
+        let picture = |at: u8| {
+            [
+                &[0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f][..],
+                &[0, 0, 0, 1, 0x68, 0xce, 0x06],
+                &[0, 0, 0, 1, 0x65],
+                &[at | 0x80; 3000],
+            ]
+            .concat()
+        };
         let (mut sent, mut back) = (0, Vec::new());
         while back.len() < 5 {
             let now = Instant::now();

@@ -5,6 +5,8 @@
 //! address, another format or key, losses in the asking itself, and a caller
 //! that comes back late.
 
+use std::collections::VecDeque;
+
 use super::*;
 use crate::srtp::Rekeyed;
 use crate::video::{RateControl, VideoRtcp};
@@ -802,6 +804,154 @@ fn the_encoder_is_told_a_rate_the_way_to_the_far_end_carries() {
     assert_eq!(alice_end.target_bit_rate(), None);
     let after = film((&mut alice_end, &mut bob_end), start, (65, 10), 5);
     assert!(after.is_empty(), "{after:?}");
+}
+
+/// A way that carries `rate` bits a second behind a queue of `deep` milliseconds, and takes
+/// `trip` milliseconds besides.
+struct Narrow {
+    rate: u64,
+    deep: u64,
+    trip: u64,
+    /// When the queue is empty, in microseconds.
+    free: u64,
+    flying: VecDeque<(u64, Vec<u8>, bool)>,
+    dropped: u32,
+}
+
+impl Narrow {
+    fn take(&mut self, now: u64, datagram: Vec<u8>, control: bool) {
+        let wait = self.free.saturating_sub(now);
+        if wait > self.deep * 1000 {
+            self.dropped += 1;
+            return;
+        }
+        // with its IP and UDP headers
+        let bits = (datagram.len() as u64 + 28) * 8;
+        self.free = now + wait + bits * 1_000_000 / self.rate;
+        let there = self.free + self.trip * 1000;
+        self.flying.push_back((there, datagram, control));
+    }
+
+    fn arrived(&mut self, now: u64) -> Option<(Vec<u8>, bool)> {
+        if self.flying.front()?.0 > now {
+            return None;
+        }
+        self.flying
+            .pop_front()
+            .map(|(_, datagram, control)| (datagram, control))
+    }
+}
+
+/// What a film over a narrow way was like.
+#[derive(Debug, Default)]
+struct Watched {
+    /// The target at the end of each second.
+    targets: Vec<u32>,
+    /// The longest a viewer looked at one picture, in milliseconds, once ten seconds had passed.
+    frozen: u64,
+    dropped: u32,
+    worst_queue: u64,
+}
+
+/// `seconds` of film over `way`, its encoder following the target and making a keyframe four
+/// times the size of a picture whenever one is asked for.
+fn narrowed(mut way: Narrow, seconds: u64) -> Watched {
+    let start = Instant::now();
+    let mut alice_end = session(
+        &config(0x1111_1111, 96, 1000, 5000, bob(), VideoFormat::Vp8).with_feedback(PLI),
+        start,
+    );
+    let mut bob_end = session(&vp8_bob(PLI), start);
+    alice_end.adapt_bit_rate(1_500_000, start);
+    let mut watched = Watched::default();
+    let (mut target, mut wanted, mut watching, mut seen) = (0, true, false, 0);
+    let mut back: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+    for at in 0..seconds * 1000 {
+        let now = start + Duration::from_millis(at);
+        while let Some(event) = alice_end.poll_event() {
+            match event {
+                VideoEvent::BitRate(rate) => target = rate,
+                VideoEvent::KeyframeRequested => wanted = true,
+                _ => {}
+            }
+        }
+        if at % 40 == 0 {
+            let octets = usize::try_from(target / 200).unwrap();
+            let frame = if wanted {
+                vp8_keyframe(octets * 4)
+            } else {
+                vp8_interframe(octets)
+            };
+            wanted = alice_end.send_frame(&frame, now).is_err();
+        }
+        while let Some(packet) = alice_end.poll_transmit(now) {
+            way.take(at * 1000, packet.datagram, false);
+        }
+        if let Some(report) = alice_end.poll_rtcp(now, ntp(start, now), 0.5) {
+            way.take(at * 1000, report.datagram, true);
+        }
+        while let Some((datagram, control)) = way.arrived(at * 1000) {
+            if control {
+                bob_end.receive_rtcp(&datagram, alice(), now, ntp(start, now));
+            } else {
+                bob_end.receive(&datagram, alice(), now);
+            }
+        }
+        bob_end.handle_timeout(now);
+        while let Some(event) = bob_end.poll_event() {
+            if let VideoEvent::Frame { frame, .. } = event {
+                watching = frame.keyframe || (watching && !frame.after_loss);
+                if watching {
+                    if at > 10_000 {
+                        watched.frozen = watched.frozen.max(at - seen);
+                    }
+                    seen = at;
+                }
+            }
+        }
+        if let Some(report) = bob_end.poll_rtcp(now, ntp(start, now), 0.5) {
+            back.push_back((at + way.trip, report.datagram));
+        }
+        while back.front().is_some_and(|(due, _)| *due <= at) {
+            let (_, report) = back.pop_front().unwrap();
+            alice_end.receive_rtcp(&report, bob(), now, ntp(start, now));
+        }
+        watched.worst_queue = watched
+            .worst_queue
+            .max(way.free.saturating_sub(at * 1000) / 1000);
+        if at % 1000 == 999 {
+            watched.targets.push(target);
+        }
+    }
+    watched.dropped = way.dropped;
+    watched
+}
+
+#[test]
+fn a_narrow_way_is_filled_and_not_flooded() {
+    for (rate, deep) in [
+        (400_000, 300),
+        (400_000, 2_000),
+        (800_000, 100),
+        (120_000, 500),
+    ] {
+        let way = Narrow {
+            rate,
+            deep,
+            trip: 40,
+            free: 0,
+            flying: VecDeque::new(),
+            dropped: 0,
+        };
+        let watched = narrowed(way, 70);
+        let settled = &watched.targets[20..];
+        let mean = settled.iter().copied().map(u64::from).sum::<u64>() / settled.len() as u64;
+        assert!(mean > rate * 65 / 100, "{rate} {deep}: {mean}");
+        assert!(mean < rate, "{rate} {deep}: {mean}");
+        assert!(watched.frozen < 2_000, "{rate} {deep}: {watched:?}");
+        assert!(watched.dropped < 400, "{rate} {deep}: {watched:?}");
+        assert!(watched.worst_queue < 1_500, "{rate} {deep}: {watched:?}");
+    }
 }
 
 #[test]

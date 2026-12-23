@@ -22,9 +22,14 @@ const HURRY_OVER: Duration = Duration::from_millis(250);
 const HURRY_PACKETS: u32 = 30;
 
 /// A round trip this much over the shortest seen lately is a queue filling
-/// up somewhere, which delays the call's audio as well.
+/// up somewhere, which delays the call's audio as well: no more is sent into
+/// it past the first, and less past the second.
+const QUEUE_BEGINS: Duration = Duration::from_millis(100);
 const QUEUE: Duration = Duration::from_millis(250);
+/// The share kept of the target, and of what came out of the queue at the far
+/// end if that is less, though never under half the target in one step.
 const QUEUE_KEEPS: f64 = 0.85;
+const LEAST_KEPT: f64 = 0.5;
 
 /// How long the shortest round trip counts, so that a path that became longer
 /// is not taken for a queue for ever.
@@ -33,6 +38,11 @@ const SHORTEST_KEPT: Duration = Duration::from_secs(10);
 /// Growth a report: quick until something first goes wrong, slow afterwards.
 const FIRST_GROWTH: f64 = 1.25;
 const GROWTH: f64 = 1.05;
+
+/// Within this share of where it last went wrong, up to as much past it,
+/// growth feels its way.
+const NEAR_TROUBLE: f64 = 0.15;
+const NEAR_GROWTH: f64 = 1.01;
 
 /// How much of the target has to have been used for the lack of loss to say
 /// anything about a higher one.
@@ -45,6 +55,8 @@ pub struct RateControl {
     target: u32,
     /// Nothing has gone wrong yet.
     fresh: bool,
+    /// What the way carried when it last went wrong, until that is passed.
+    trouble: Option<u32>,
     since: Option<Baseline>,
     shortest: Shortest,
 }
@@ -55,8 +67,19 @@ struct Baseline {
     at: Instant,
     highest: u32,
     lost: i32,
-    /// Octets sent since.
+    /// Octets sent since, and in how many packets.
     octets: u64,
+    packets: u32,
+}
+
+impl Baseline {
+    /// The bits a second that came out at the far end since, `arrived` packets
+    /// of them.
+    fn through(&self, arrived: u32, elapsed: Duration) -> u32 {
+        let bits = u128::from(self.octets) * 8 * u128::from(arrived);
+        let over = u128::from(self.packets.max(1)) * elapsed.as_millis().max(1);
+        u32::try_from(bits * 1000 / over).unwrap_or(u32::MAX)
+    }
 }
 
 /// The shortest round trip of the last one to two windows.
@@ -94,6 +117,7 @@ impl RateControl {
             ceiling,
             target: Self::START.min(ceiling),
             fresh: true,
+            trouble: None,
             since: None,
             shortest: Shortest::default(),
         }
@@ -111,10 +135,11 @@ impl RateControl {
         self.target = self.target.min(self.ceiling);
     }
 
-    /// This many octets left.
+    /// A packet of this many octets left.
     pub const fn sent(&mut self, octets: usize) {
         if let Some(since) = &mut self.since {
             since.octets = since.octets.saturating_add(octets as u64);
+            since.packets = since.packets.saturating_add(1);
         }
     }
 
@@ -122,6 +147,7 @@ impl RateControl {
     /// not to be judged against the last ones.
     pub fn start_again(&mut self) {
         self.since = None;
+        self.trouble = None;
         self.shortest = Shortest::default();
     }
 
@@ -140,9 +166,12 @@ impl RateControl {
             highest,
             lost,
             octets: 0,
+            packets: 0,
         };
-        let queued = round_trip
-            .is_some_and(|trip| trip.saturating_sub(self.shortest.note(trip, now)) > QUEUE);
+        let queue = round_trip.map_or(Duration::ZERO, |trip| {
+            trip.saturating_sub(self.shortest.note(trip, now))
+        });
+        let queued = queue > QUEUE;
         let Some(since) = self.since else {
             self.since = Some(reported);
             return false;
@@ -163,20 +192,52 @@ impl RateControl {
             return false;
         }
         self.since = Some(reported);
-        let factor = if share > HEAVY_LOSS {
+        let arrived = expected.saturating_sub(gone.unsigned_abs());
+        let heavy = share > HEAVY_LOSS;
+        let factor = if heavy {
             share.mul_add(-0.5, 1.0)
-        } else if queued {
-            QUEUE_KEEPS
-        } else if share < QUIET_LOSS && self.used(&since, elapsed) {
-            if self.fresh { FIRST_GROWTH } else { GROWTH }
+        } else if share < QUIET_LOSS && queue <= QUEUE_BEGINS && self.used(&since, elapsed) {
+            self.growth()
+        } else if queue > QUEUE_BEGINS {
+            // as much less as did not come out of it, which stops it growing
+            (f64::from(arrived) / f64::from(since.packets.max(1))).clamp(QUEUE_KEEPS, 1.0)
         } else {
             1.0
         };
-        if share >= QUIET_LOSS || queued {
+        let mut moved = scaled(self.target, factor);
+        let through = since.through(arrived, elapsed).min(self.target);
+        if queued {
+            // a full queue drains at what the way carries, and no guess is needed
+            let kept = scaled(through, QUEUE_KEEPS);
+            moved = moved.min(kept).max(scaled(self.target, LEAST_KEPT));
+        }
+        if share >= QUIET_LOSS || queue > QUEUE_BEGINS {
             self.fresh = false;
         }
-        let moved = scaled(self.target, factor).clamp(Self::FLOOR, self.ceiling);
+        if queued || heavy {
+            self.trouble = Some(through);
+        }
+        let moved = moved.clamp(Self::FLOOR, self.ceiling);
         core::mem::replace(&mut self.target, moved) != moved
+    }
+
+    /// How much more to try after a report with nothing wrong in it.
+    fn growth(&mut self) -> f64 {
+        if self.fresh {
+            return FIRST_GROWTH;
+        }
+        let Some(trouble) = self.trouble else {
+            return GROWTH;
+        };
+        let of_it = f64::from(self.target) / f64::from(trouble.max(1));
+        if of_it > 1.0 + NEAR_TROUBLE {
+            self.trouble = None;
+            GROWTH
+        } else if of_it > 1.0 - NEAR_TROUBLE {
+            NEAR_GROWTH
+        } else {
+            GROWTH
+        }
     }
 
     fn used(&self, since: &Baseline, elapsed: Duration) -> bool {
@@ -273,6 +334,27 @@ mod tests {
         let settled = link.rate.target();
         assert!(link.second(0, 700, 100));
         assert!(link.rate.target() > settled);
+    }
+
+    #[test]
+    fn a_queue_that_begins_is_not_fed_and_the_place_is_remembered() {
+        let mut link = Link::new(1_500_000);
+        while link.rate.target() < 1_000_000 {
+            assert!(link.second(0, 40, 100));
+        }
+        assert!(!link.second(0, 160, 100));
+        let held = link.rate.target();
+        assert!(link.second(0, 700, 100));
+        assert_eq!(link.rate.target(), scaled(held, QUEUE_KEEPS));
+        // slowly past where it went wrong, and no longer once it is wider
+        assert!(link.second(0, 40, 100));
+        assert!(link.rate.target() < held);
+        let mut seconds = 0;
+        while link.rate.target() < 1_500_000 {
+            link.second(0, 40, 100);
+            seconds += 1;
+        }
+        assert!((20..60).contains(&seconds), "{seconds}");
     }
 
     #[test]
