@@ -168,6 +168,12 @@ public final class SipralStack: @unchecked Sendable {
 
     private let callsQueue = DispatchQueue(label: "org.sipral.stack.calls")
     private var calls: [SipralHandle: Call] = [:]
+    /// Every call's video sockets, and the poll round they were given back
+    /// in: a goodbye leaves from them up to the round after. `videoQueue`.
+    private var videoSockets: [(call: SipralHandle, sockets: VideoSockets, retired: UInt64?)] = []
+    private var pollRound: UInt64 = 0
+    private var pollingOver = false
+    private let videoQueue = DispatchQueue(label: "org.sipral.stack.video")
     private let box: StackBox
     private let closedSemaphore = DispatchSemaphore(value: 0)
     private let stateQueue = DispatchQueue(label: "org.sipral.stack.state")
@@ -1317,9 +1323,16 @@ public final class SipralStack: @unchecked Sendable {
         (DispatchTime.now().uptimeNanoseconds &- origin.uptimeNanoseconds) / 1_000_000
     }
 
+    /// `nowMs()` as it was at `uptimeNs` on `DispatchTime`'s clock; `nil` is
+    /// now.
+    func milliseconds(atUptime uptimeNs: UInt64?) -> UInt64 {
+        guard let uptimeNs else { return nowMs() }
+        return uptimeNs <= origin.uptimeNanoseconds ? 0 : (uptimeNs - origin.uptimeNanoseconds) / 1_000_000
+    }
+
     // MARK: - accounts and calls
 
-    /// `sipral_account_add`.
+    ///`sipral_account_add`.
     ///
     /// `sessionTimer` (RFC 4028) defaults to thirty minutes. `privacy`
     /// places calls anonymously (RFC 3323): `[.id]` withholds the number,
@@ -1675,6 +1688,11 @@ public final class SipralStack: @unchecked Sendable {
     /// `[]` shows it from an account that withholds it, `nil` keeps the
     /// account's. Write `[]`, not `.none`: on this optional parameter Swift
     /// reads a bare `.none` as `nil`, which keeps a withheld number withheld.
+    ///
+    /// `video` offers video beside the audio, on a socket of its own;
+    /// `Call.videoEvents()` says what became of it. A far end without video
+    /// takes the call without it. A call that runs ICE or DTLS-SRTP offers
+    /// none, and says nothing of it.
     public func placeCall(
         account: Account,
         target: String,
@@ -1691,12 +1709,13 @@ public final class SipralStack: @unchecked Sendable {
         followRedirects: Bool = false,
         iceTrickle: SipralIceTrickle? = nil,
         caller: String? = nil,
-        privacy: Privacy? = nil
+        privacy: Privacy? = nil,
+        video: VideoOptions? = nil
     ) throws -> Call {
         try place(
             account: account, target: target, mediaHost: mediaHost, mediaPort: mediaPort, destination: destination,
             srtp: srtp, ice: ice, headers: headers, codecs: codecs, text: text, feedback: feedback, focus: focus,
-            followRedirects: followRedirects, iceTrickle: iceTrickle, caller: caller, privacy: privacy,
+            followRedirects: followRedirects, iceTrickle: iceTrickle, caller: caller, privacy: privacy, video: video,
             consulting: nil
         )
     }
@@ -1720,15 +1739,24 @@ public final class SipralStack: @unchecked Sendable {
         iceTrickle: SipralIceTrickle?,
         caller: String? = nil,
         privacy: Privacy? = nil,
+        video: VideoOptions? = nil,
         consulting: SipralHandle?
     ) throws -> Call {
         let mediaHost = self.mediaHost(mediaHost, account: account, destination: destination)
         let mediaSocket = try openMediaSocket(host: mediaHost, port: mediaPort)
         let textSocket: UDPSocket?
+        let videoSockets: VideoSockets?
+        do {
+            videoSockets = try video.map { try openVideoSockets(host: $0.host ?? mediaHost, port: $0.port) }
+        } catch {
+            giveBackMediaSocket(mediaSocket)
+            throw error
+        }
         do {
             textSocket = text ? try UDPSocket(host: mediaHost, port: 0) : nil
         } catch {
             giveBackMediaSocket(mediaSocket)
+            if let videoSockets { retireVideoSockets(videoSockets) }
             throw error
         }
         let stackHandle = handle
@@ -1768,6 +1796,14 @@ public final class SipralStack: @unchecked Sendable {
                             stack: stackHandle, call: consulting, config: config, configHeaders: headers, nowMs: now
                         )
                     }
+                    if let video, let videoSockets {
+                        return try video.withConfig(at: videoSockets.localAddress) { videoConfig in
+                            try Sipral.callPlaceWithVideo(
+                                stack: stackHandle, account: account.handle, config: config, configHeaders: headers,
+                                video: videoConfig, nowMs: now
+                            )
+                        }
+                    }
                     return try Sipral.callPlace(
                         stack: stackHandle, account: account.handle, config: config, configHeaders: headers, nowMs: now
                     )
@@ -1775,6 +1811,7 @@ public final class SipralStack: @unchecked Sendable {
             }
         } catch {
             giveBackMediaSocket(mediaSocket)
+            if let videoSockets { retireVideoSockets(videoSockets) }
             textSocket?.close()
             throw error
         }
@@ -1782,6 +1819,10 @@ public final class SipralStack: @unchecked Sendable {
         let call = Call(
             stack: self, handle: callHandle, mediaSocket: mediaSocket, textSocket: textSocket, account: account
         )
+        if let videoSockets {
+            videoSocketsGiven(videoSockets, to: callHandle)
+            _ = call.exchangeVideoSockets(videoSockets)
+        }
         registerCall(call)
         return call
     }
@@ -1791,7 +1832,8 @@ public final class SipralStack: @unchecked Sendable {
     /// take `Call.events()`, then `Call.answer()`.
     ///
     /// `text` accepts offered real-time text on its own socket; `codecs`,
-    /// `focus` and `feedback` are as in `Call.answer(codecs:focus:feedback:)`.
+    /// `focus`, `feedback` and `video` are as in
+    /// `Call.answer(codecs:focus:feedback:video:)`.
     public func answerCall(
         _ event: SipralEvent,
         mediaHost: String? = nil,
@@ -1799,11 +1841,17 @@ public final class SipralStack: @unchecked Sendable {
         text: Bool = false,
         codecs: String? = nil,
         focus: Bool = false,
-        feedback: Bool = false
+        feedback: Bool = false,
+        video: VideoOptions? = nil
     ) throws -> Call {
         let call = try takeIncomingCall(event, mediaHost: mediaHost, mediaPort: mediaPort, text: text)
-        try call.answer(codecs: codecs, focus: focus, feedback: feedback)
+        try call.answer(codecs: codecs, focus: focus, feedback: feedback, video: video)
         return call
+    }
+
+    /// `Call.offersVideo()` for `event`'s incoming call, before it is taken.
+    public func offersVideo(_ event: SipralEvent) throws -> Bool {
+        try retryingBusy { try Sipral.callOffersVideo(stack: handle, call: event.call) != 0 }
     }
 
     /// A `Call` for an incoming call that is left ringing: its media socket
@@ -1967,6 +2015,122 @@ public final class SipralStack: @unchecked Sendable {
     var callsUp: Int {
         callsQueue.sync { Array(calls.values) }.filter { !$0.ended }.count
     }
+
+    // MARK: - video sockets
+
+    /// A video socket at `host` and the one after it, mapped where there is a
+    /// STUN server: at `port` if named, else from the RTP range or wherever
+    /// the OS has two in a row.
+    func openVideoSockets(host: String, port: UInt16) throws -> VideoSockets {
+        let (rtp, rtcp) = try videoPair(host: host, port: port)
+        do {
+            return VideoSockets(rtp: rtp, rtcp: rtcp, publicAddress: try mapMediaSocket(rtp))
+        } catch {
+            rtcp.close()
+            giveBackMediaSocket(rtp)
+            throw error
+        }
+    }
+
+    private func videoPair(host: String, port: UInt16) throws -> (UDPSocket, UDPSocket) {
+        var failure: Error?
+        for _ in 0..<(port == 0 ? 64 : 1) {
+            let rtp = try openMediaSocket(host: host, port: port)
+            let bound = UDPSocket.parse(rtp.localAddress).port
+            do {
+                // RFC 3550 §11: the even port, and RTCP on the odd one after it
+                guard bound != .max, port != 0 || bound % 2 == 0 else {
+                    throw SipralBindingError.socket("port \(bound) has no RTCP port after it")
+                }
+                return (rtp, try UDPSocket(host: host, port: bound + 1))
+            } catch {
+                rtp.close()
+                giveBackPort(bound)
+                failure = error
+            }
+        }
+        throw failure ?? SipralError(status: .exhausted, message: "no two ports in a row could be bound")
+    }
+
+    /// `call`'s goodbyes leave from `sockets` until they are given back.
+    func videoSocketsGiven(_ sockets: VideoSockets, to call: SipralHandle) {
+        videoQueue.sync { videoSockets.append((call, sockets, nil)) }
+    }
+
+    /// Close `sockets` once a goodbye that is still to come has left.
+    func retireVideoSockets(_ sockets: VideoSockets) {
+        let local = sockets.localAddress
+        forgetMapping(local)
+        drainStun()
+        mediaSocketTaken(local)
+        giveBackPort(UDPSocket.parse(local).port)
+        let now = videoQueue.sync { () -> Bool in
+            guard !pollingOver, let index = videoSockets.firstIndex(where: { $0.sockets === sockets }) else {
+                videoSockets.removeAll { $0.sockets === sockets }
+                return true
+            }
+            videoSockets[index].retired = pollRound
+            return false
+        }
+        if now { sockets.close() }
+    }
+
+    /// Tell each call what became of its video, the video already in place.
+    private func drainVideoEvents() {
+        var told: [SipralHandle: Call] = [:]
+        while let event = try? retryingBusy({ try Sipral.stackPollVideoEvent(stack: handle) }),
+              let change = SipralVideoChange(rawValue: event.change), change != .none {
+            guard let call = callFor(event.call) else { continue }
+            told[event.call] = call
+            call.deliver(CallVideoEvent(change: change, fault: SipralMediaFault(rawValue: event.fault) ?? .other))
+        }
+        told.values.forEach { $0.videoSettled() }
+    }
+
+    /// Send the RTCP goodbyes of the videos that ended, and close the sockets
+    /// that had a whole round for theirs.
+    private func drainVideoFarewells() {
+        var destination = [CChar](repeating: 0, count: Sipral.addressBytes)
+        while true {
+            var packet = sipral_video_packet_t.sized()
+            packet.data = farewellData
+            packet.capacity = 1500
+            let call = destination.withUnsafeMutableBufferPointer { buffer -> SipralHandle? in
+                packet.destination = buffer.baseAddress
+                packet.destination_capacity = buffer.count
+                return try? retryingBusy { try Sipral.stackPollVideoFarewell(stack: handle, packet: &packet) }
+            }
+            guard let call, packet.len > 0 else { break }
+            // a call given another socket since then says it from the first
+            videoQueue.sync { videoSockets.first { $0.call == call }?.sockets }?.send(
+                Array(UnsafeBufferPointer(start: farewellData, count: packet.len)),
+                to: String(
+                    decoding: destination.prefix(packet.destination_len).map(UInt8.init(bitPattern:)), as: UTF8.self
+                ),
+                control: packet.control != 0
+            )
+        }
+        let done = videoQueue.sync { () -> [VideoSockets] in
+            let round = pollRound
+            defer { videoSockets.removeAll { ($0.retired ?? .max) < round } }
+            return videoSockets.filter { ($0.retired ?? .max) < round }.map(\.sockets)
+        }
+        done.forEach { $0.close() }
+    }
+
+    /// The poll thread is gone, and with it every goodbye.
+    private func closeVideoSockets() {
+        let left = videoQueue.sync { () -> [VideoSockets] in
+            pollingOver = true
+            defer { videoSockets.removeAll() }
+            return videoSockets.map(\.sockets)
+        }
+        left.forEach { $0.close() }
+    }
+
+    /// Video sockets still open; `internal` for tests.
+    var debugVideoSockets: Int { videoQueue.sync { videoSockets.count } }
+    var debugVideoDescriptors: [Int32] { videoQueue.sync { videoSockets.flatMap(\.sockets.debugDescriptors) } }
 
     // MARK: - media sockets behind a NAT
 
@@ -2530,10 +2694,13 @@ public final class SipralStack: @unchecked Sendable {
                     )
                 }
             }
+            videoQueue.sync { pollRound += 1 }
             guard (try? Sipral.stackPoll(stack: handle, nowMs: nowMs())) != nil else { continue }
             drainTransmit()
             drainStun()
             drainFarewells()
+            drainVideoEvents()
+            drainVideoFarewells()
             actOnTurnStreams()
             // where a server was located before any connection to it is
             // opened: the connection finds its account's pin and name by it
@@ -2631,6 +2798,7 @@ public final class SipralStack: @unchecked Sendable {
         }
 
         _ = closedSemaphore.wait(timeout: .now() + 5)
+        closeVideoSockets()
         // Remaining TURN connections: releases were sent above.
         let connections = natQueue.sync { () -> [TurnConnection] in
             defer { turnConnections = [:] }

@@ -100,6 +100,15 @@ public final class CallKitAdapter: NSObject, CallKitProviding, @unchecked Sendab
         provider.reportCall(with: uuid, updated: update)
     }
 
+    /// Whether the call has video, as it is offered, starts and ends: a video
+    /// call answered on the lock screen opens the application. The
+    /// configuration's `supportsVideo` is the application's to set.
+    public func reportVideo(uuid: UUID, _ hasVideo: Bool) {
+        let update = CXCallUpdate()
+        update.hasVideo = hasVideo
+        provider.reportCall(with: uuid, updated: update)
+    }
+
     /// An outgoing call's progress is the system's to show
     /// (`reportOutgoingCall(with:startedConnectingAt:)`); an incoming
     /// call's needs no report, since fulfilling `CXAnswerCallAction` says it.
