@@ -691,6 +691,20 @@ fn a_hold_keeps_the_path_and_repeats_the_credentials() {
     assert_pictures_cross(&mut call, ends);
 }
 
+/// An answer that refuses the audio leaves nothing for the video to run beside, whatever it says of
+/// that one.
+#[test]
+fn a_video_whose_audio_is_refused_is_refused_with_it() {
+    let (call, ends) = answered_with(&offered(), |body| {
+        let port = format!("m=audio {} ", callee_media().port());
+        assert!(body.contains(&port), "{body}");
+        body.replace(&port, "m=audio 0 ")
+    });
+    let events = video_events(&call.pair.caller);
+    assert_eq!(events, [MediaEvent::VideoRefused]);
+    assert!(call.pair.caller.engine.video(ends.0).is_none());
+}
+
 /// The far end describes both streams at a new address and without ICE, as a B2BUA that puts
 /// somebody else on the call does: the pictures go there, found or lost as their path was, and a
 /// call that requires ICE goes on without its video.

@@ -605,6 +605,7 @@ impl MediaEngine {
     /// has been settled first, and without it there is no video.
     pub(super) fn settle_video(&mut self, call: CallHandle, now: Instant) {
         let Some(audio) = self.sessions.get(&call) else {
+            self.video_without_audio(call, now);
             return;
         };
         let (audio, heard) = {
@@ -656,6 +657,27 @@ impl MediaEngine {
                 }
             }
             Err(error) => self.fail_video(call, error, now),
+        }
+    }
+
+    /// Both ends have described the call and its audio could not start: a video offered beside it
+    /// does not start either, and whoever waits for it is told.
+    #[cfg_attr(not(feature = "ice"), allow(unused_variables))]
+    fn video_without_audio(&mut self, call: CallHandle, now: Instant) {
+        let mut waited = false;
+        if let Some(managed) = self.calls.get_mut(&call)
+            && managed.remote.is_some()
+            && managed
+                .local
+                .as_ref()
+                .is_some_and(|local| video::position(local).is_some())
+        {
+            waited = core::mem::take(&mut managed.video.offered);
+        }
+        if waited {
+            #[cfg(feature = "ice")]
+            self.let_go_video(call, now);
+            self.events.push_back((call, MediaEvent::VideoRefused));
         }
     }
 
