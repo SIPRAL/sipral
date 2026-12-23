@@ -28,3 +28,9 @@ enable = false
 
 [output.html.search]
 enable = true
+
+# The two ledgers are read from the top, not searched, and without them the
+# index every reader downloads stays under the size mdBook warns about.
+[output.html.search.chapter]
+"CLEANROOM_AUDIT.md" = { enable = false }
+"THIRD-PARTY-NOTICES.md" = { enable = false }
