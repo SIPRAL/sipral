@@ -77,6 +77,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A call outlives the TCP or TLS connection it was set up over.** One that closed within 32 seconds of the call's answer, or of a hold's, ended the call as unreachable, though nothing was left to send on it, and so did one that closed while a change of the call waited for its answer, as when a phone leaves Wi-Fi. The call now stands and goes on over the next connection; a change left unanswered is reported as `SessionChangeFailed` with no status, the session being what it was (RFC 3261 §8.1.3.1, §14.1).
 
+- **A call without ICE that moves leaves no relay behind.** `sipral_call_media_readdress` took the public address `sipral_stack_nat_map` had learned for the new socket and left the rest: the mapping went on being refreshed, and the TURN relay allocated with it was held until the stack ended. Both are now spent as at `sipral_call_place`, and `moveMedia` in Swift and Kotlin sends the relay's end from the socket before the call takes it.
+
+- **The Swift layer keeps a call's socket until its relay is given back.** It closed the socket with the call, so a TURN server whose nonce had gone stale had its 438 answered by nobody and held the allocation for up to ten minutes. The socket now stays open while `sipral_stack_nat_held` says so, as in the other layers.
+
 - **A browser that hides its addresses behind names is heard.** An offer whose ICE candidates were all `.local` names was answered with ICE credentials and candidates while nobody ran the checks, so the call was up without audio. The agent now runs and learns the address from the browser's own checks.
 
 - **ICE is described only to a far end that does it.** The answers to a hold, a resume or a session refresh without ICE, and this end's own later offers to a far end that had answered without it, still carried credentials and candidates, against RFC 8839 §4.3.2 and with nobody here to answer the checks.

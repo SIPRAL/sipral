@@ -228,6 +228,9 @@ public final class SipralStack: @unchecked Sendable {
     private let natQueue = DispatchQueue(label: "org.sipral.stack.nat")
     private var stunSockets: [String: UDPSocket] = [:]
     private var natWaiters: [String: NatWaiter] = [:]
+    /// Those of `stunSockets` no call uses any more, open until the TURN
+    /// server has answered the end of their relay.
+    private var seeingOff: Set<String> = []
 
     /// One media socket's wait for `SipralEventKind.natMapping` and, with a
     /// TURN server, `SipralEventKind.natRelay`.
@@ -2002,10 +2005,52 @@ public final class SipralStack: @unchecked Sendable {
         try mapMediaSocket(socket)
     }
 
-    /// Stop refreshing the old socket's mapping. No-op without STUN.
-    func forgetMapping(_ local: String) {
-        guard stunServer != nil else { return }
-        try? retryingBusy { try Sipral.stackNatUnmap(stack: handle, local: local, nowMs: nowMs()) }
+    /// Whether `local` is still needed for the TURN server's answer to its
+    /// relay's end.
+    private func natHeld(_ local: String) -> Bool {
+        guard turnServer != nil else { return false }
+        return (try? retryingBusy { try Sipral.stackNatHeld(stack: handle, local: local) }) == 1
+    }
+
+    /// Close a media socket no call uses any more, or keep it while the stack
+    /// still gives its relay back: a server whose nonce went stale answers
+    /// that Refresh with a 438, and it goes again under the new nonce
+    /// (RFC 8656 §8.3). The poll thread reads it until then.
+    func closeMediaSocket(_ socket: UDPSocket) {
+        let local = socket.localAddress
+        let held = !isClosed && natHeld(local)
+        natQueue.sync {
+            if held {
+                stunSockets[local] = socket
+                seeingOff.insert(local)
+            } else {
+                stunSockets[local] = nil
+                seeingOff.remove(local)
+                socket.close()
+            }
+        }
+    }
+
+    /// Close the sockets kept for a relay's end once it is answered.
+    private func seeOff() {
+        for local in natQueue.sync(execute: { seeingOff }) where !natHeld(local) {
+            natQueue.sync {
+                guard seeingOff.remove(local) != nil else { return }
+                stunSockets.removeValue(forKey: local)?.close()
+            }
+        }
+    }
+
+    /// Whether the poll thread reads the socket at `local`; for tests.
+    func debugKeepsSocket(_ local: String) -> Bool { natQueue.sync { stunSockets[local] != nil } }
+
+    /// A datagram on the socket of a call that has ended, for the stack: the
+    /// TURN server's answer to the Refresh that gave the call's relay back.
+    func receiveAfterCall(_ data: [UInt8], from: String, to local: String) {
+        guard turnServer != nil else { return }
+        try? retryingBusy {
+            try Sipral.stackReceiveStun(stack: handle, data: data, from: from, to: local, nowMs: nowMs())
+        }
     }
 
     /// The poll thread's half of `mapMediaSocket`'s wait.
@@ -2043,21 +2088,32 @@ public final class SipralStack: @unchecked Sendable {
         if let port = local.split(separator: ":").last.flatMap({ UInt16($0) }) {
             giveBackPort(port)
         }
-        let named = natQueue.sync { stunSockets[local] != nil }
-        if named {
-            try? retryingBusy { try Sipral.stackNatUnmap(stack: handle, local: local, nowMs: nowMs()) }
-            drainStun()
+        if natQueue.sync(execute: { stunSockets[local] != nil }) {
+            unmapAndClose(socket)
+        } else {
+            closeMediaSocket(socket)
         }
-        natQueue.sync {
-            _ = stunSockets.removeValue(forKey: local)
-            socket.close()
-        }
+    }
+
+    /// For the socket a call moved from.
+    func retireMediaSocket(_ socket: UDPSocket) {
+        guard stunServer != nil else { return closeMediaSocket(socket) }
+        natQueue.sync { stunSockets[socket.localAddress] = socket }
+        unmapAndClose(socket)
+    }
+
+    /// The Refresh that ends the relay leaves from the socket itself.
+    private func unmapAndClose(_ socket: UDPSocket) {
+        let local = socket.localAddress
+        try? retryingBusy { try Sipral.stackNatUnmap(stack: handle, local: local, nowMs: nowMs()) }
+        drainStun()
+        closeMediaSocket(socket)
     }
 
     /// Send what the media sockets owe, each from the socket the stack names,
     /// since the source address is what the server observes. Own buffers:
     /// the poll thread and a thread releasing a socket can both be here.
-    private func drainStun() {
+    func drainStun() {
         guard stunServer != nil else { return }
         var data = [UInt8](repeating: 0, count: 1500)
         var destination = [UInt8](repeating: 0, count: 128)
@@ -2536,6 +2592,7 @@ public final class SipralStack: @unchecked Sendable {
             drainTransmit()
             drainStun()
             drainFarewells()
+            seeOff()
             actOnTurnStreams()
             // where a server was located before any connection to it is
             // opened: the connection finds its account's pin and name by it

@@ -1428,9 +1428,12 @@ entry! {
     /// once. A call that runs ICE offers a restart (RFC 8445 §9) with the new socket's
     /// candidates, its TURN relay among them, and is silent until the far end has answered and
     /// `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN` names the new pair; after a refusal it has no path,
-    /// and is moved again or restarted. The old socket's relay is given back in
-    /// `sipral_stack_poll_stun`, from the old socket: keep that open while
-    /// `sipral_stack_nat_held` says so.
+    /// and is moved again or restarted.
+    ///
+    /// The new socket's `sipral_stack_nat_map`, if any, is spent, as at `sipral_call_place`. A
+    /// relay a call without ICE has no use for goes back in `sipral_stack_poll_stun`, to drain
+    /// before the call's media reads the socket. So does the one an ICE call leaves behind, from
+    /// the old socket: keep that open while `sipral_stack_nat_held` says so.
     ///
     /// For a call placed or answered with `media_address`. `SIPRAL_STATUS_WRONG_STATE`: no
     /// stack-written description, no description yet, another change on its way, or a new socket
