@@ -110,6 +110,17 @@ impl AvpfTimer {
         self.tn
     }
 
+    /// The first moment a Regular deadline could give a packet with no
+    /// feedback pending: every one before the shortest
+    /// `T_rr_current_interval` is past would be suppressed, and a caller need
+    /// not wake up for them.
+    #[must_use]
+    pub fn next_unprompted(&self) -> Duration {
+        let shortest = current_interval(self.config.trr_interval, 0.0);
+        self.t_rr_last
+            .map_or(self.tn, |last| self.tn.max(last.saturating_add(shortest)))
+    }
+
     /// When a scheduled Early RTCP packet is due, if one is waiting.
     #[must_use]
     pub const fn next_early(&self) -> Option<Duration> {

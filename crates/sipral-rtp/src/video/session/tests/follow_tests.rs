@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::srtp::Rekeyed;
-use crate::video::VideoRtcp;
+use crate::video::{RateControl, VideoRtcp};
 
 const PLI: PictureFeedbackSupport = PictureFeedbackSupport {
     nack: false,
@@ -447,6 +447,39 @@ fn reports_leave_a_second_apart_and_a_request_does_not_wait_for_one() {
 }
 
 #[test]
+fn a_stream_with_nothing_to_ask_wakes_its_caller_for_little_but_reports() {
+    let start = Instant::now();
+    let mut bob_end = session(&vp8_bob(PLI), start);
+    let (mut now, mut woken, mut sent) = (start, 0_u32, 0_u32);
+    while now < start + Duration::from_mins(1) {
+        now = bob_end.poll_timeout().unwrap().max(now);
+        woken += 1;
+        let unit = f64::from(woken % 7) / 7.0;
+        sent += u32::from(bob_end.poll_rtcp(now, ntp(start, now), unit).is_some());
+    }
+    assert!(sent > 40, "{sent}");
+    assert!(woken < 8 * sent, "{woken} times for {sent}");
+}
+
+#[test]
+fn an_h264_keyframe_needs_its_parameter_sets_once() {
+    let start = Instant::now();
+    let format = VideoFormat::H264(PacketizationMode::NonInterleaved);
+    let (sps, pps, idr): (&[u8], &[u8], &[u8]) = (
+        &[0x67, 0x42, 0xe0, 0x1f],
+        &[0x68, 0xce],
+        &[0x65, 0x88, 0x84],
+    );
+    let mut alice_end = session(&config(1, 96, 0, 0, bob(), format), start);
+    assert_eq!(
+        alice_end.send_frame(&annex_b(&[idr]), start),
+        Err(VideoSendError::NoParameterSets)
+    );
+    alice_end.send_frame(&annex_b(&[sps, pps]), start).unwrap();
+    alice_end.send_frame(&annex_b(&[idr]), start).unwrap();
+}
+
+#[test]
 fn no_rtcp_bandwidth_is_a_slow_schedule_and_not_a_flood() {
     let start = Instant::now();
     // so little that the first report is a day away
@@ -714,4 +747,72 @@ fn a_stream_that_says_goodbye_says_it_once_and_sends_nothing_after() {
     let later = start + Duration::from_secs(60);
     assert_eq!(alice_end.poll_rtcp(later, ntp(start, later), 0.5), None);
     assert_eq!(alice_end.goodbye(later, ntp(start, later)), None);
+}
+
+/// Alice's encoder follows her target for `seconds`, a picture every 40 ms, over a way that drops
+/// every `drops`th packet. Each rate she was told.
+fn film(
+    (alice_end, bob_end): (&mut VideoSession, &mut VideoSession),
+    start: Instant,
+    (from, seconds): (u64, u64),
+    drops: usize,
+) -> Vec<u32> {
+    let (mut told, mut target, mut left) = (Vec::new(), RateControl::START, 0);
+    for at in from * 1000..(from + seconds) * 1000 {
+        let now = start + Duration::from_millis(at);
+        if at % 40 == 0 {
+            let octets = usize::try_from(target / 200).unwrap();
+            alice_end.send_frame(&vp8_keyframe(octets), now).unwrap();
+        }
+        while let Some(packet) = alice_end.poll_transmit(now) {
+            left += 1;
+            if left % drops != 0 {
+                bob_end.receive(&packet.datagram, alice(), now);
+            }
+        }
+        if let Some(report) = bob_end.poll_rtcp(now, ntp(start, now), 0.5) {
+            alice_end.receive_rtcp(&report.datagram, bob(), now, ntp(start, now));
+        }
+        let _ = alice_end.poll_rtcp(now, ntp(start, now), 0.5);
+        while bob_end.poll_event().is_some() {}
+        while let Some(event) = alice_end.poll_event() {
+            if let VideoEvent::BitRate(rate) = event {
+                told.push(rate);
+                target = rate;
+            }
+        }
+    }
+    told
+}
+
+#[test]
+fn the_encoder_is_told_a_rate_the_way_to_the_far_end_carries() {
+    let start = Instant::now();
+    let (mut alice_end, mut bob_end) = pair(VideoFormat::Vp8, start);
+    alice_end.adapt_bit_rate(1_000_000, start);
+    // without feedback agreed a report comes every few seconds
+    let climbed = film((&mut alice_end, &mut bob_end), start, (0, 45), usize::MAX);
+    assert_eq!(climbed.first(), Some(&RateControl::START));
+    assert_eq!(climbed.last(), Some(&1_000_000));
+    // a fifth of it lost
+    let lowered = film((&mut alice_end, &mut bob_end), start, (45, 20), 5);
+    assert!(lowered.last().unwrap() < &800_000, "{lowered:?}");
+    // an encoder with a rate of its own is told nothing
+    alice_end.set_bit_rate(400_000, start + Duration::from_secs(65));
+    assert_eq!(alice_end.target_bit_rate(), None);
+    let after = film((&mut alice_end, &mut bob_end), start, (65, 10), 5);
+    assert!(after.is_empty(), "{after:?}");
+}
+
+#[test]
+fn a_report_of_the_far_end_ties_its_clock_to_a_wall_clock() {
+    let start = Instant::now();
+    let (mut alice_end, mut bob_end) = pair(VideoFormat::Vp8, start);
+    carry(&mut alice_end, &mut bob_end, &vp8_keyframe(3000), start);
+    assert_eq!(bob_end.sender_clock(), None);
+    let (report, sent) = next_rtcp(&mut alice_end, start, start);
+    bob_end.receive_rtcp(&report, alice(), sent, ntp(start, sent));
+    let clock = bob_end.sender_clock().unwrap();
+    assert_eq!(clock.timestamp, alice_end.timestamp_at(sent));
+    assert_eq!(clock.ntp, ntp(start, sent));
 }

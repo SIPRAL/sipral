@@ -1035,6 +1035,8 @@ pub const SURFACE: Surface = Surface {
         #[cfg(feature = "video")]
         crate::video::sipral_call_place_with_video::ABI,
         #[cfg(feature = "video")]
+        crate::video::sipral_call_ring_media_with_video::ABI,
+        #[cfg(feature = "video")]
         crate::video::sipral_call_answer_with_video::ABI,
         #[cfg(feature = "video")]
         crate::video::sipral_call_offers_video::ABI,
@@ -1060,6 +1062,8 @@ pub const SURFACE: Surface = Surface {
         crate::video::sipral_video_parameter_sets::ABI,
         #[cfg(feature = "video")]
         crate::video::sipral_video_send_frame::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_video_adapt_bit_rate::ABI,
         #[cfg(feature = "video")]
         crate::video::sipral_video_set_bit_rate::ABI,
         #[cfg(feature = "video")]

@@ -66,6 +66,11 @@ impl CallsVideo {
         };
     }
 
+    /// The socket the call was given for its video, for as long as it may be used.
+    pub(super) fn address(&self) -> Option<std::net::SocketAddr> {
+        self.given.as_ref().map(|given| given.video.address)
+    }
+
     fn video_mut(&mut self) -> Option<&mut CallVideo> {
         self.given.as_mut().map(|given| &mut given.video)
     }
@@ -260,7 +265,10 @@ impl MediaEngine {
         let Some(audio) = self.sessions.get(&call) else {
             return;
         };
-        let audio_keyed = share::lock(audio).session.plan().keying.is_some();
+        let (audio_keyed, heard) = {
+            let audio = &share::lock(audio).session;
+            (audio.plan().keying.is_some(), audio.heard_slot())
+        };
         let Some(managed) = self.calls.get(&call) else {
             return;
         };
@@ -285,6 +293,9 @@ impl MediaEngine {
                     }
                 });
                 self.follow_video(call, &given, settled, now);
+                if let Some(held) = self.videos.get(&call) {
+                    video::lock(held).stream.listen_beside(heard);
+                }
             }
             Ok(None) => {
                 if self.close_video(call, now) {
@@ -498,9 +509,12 @@ impl MediaEngine {
     }
 
     /// The far end asked for a keyframe by SIP INFO.
-    pub(super) fn picture_requested(&self, call: CallHandle, now: Instant) {
+    pub(super) fn picture_requested(&mut self, call: CallHandle, now: Instant) {
         if let Some(held) = self.videos.get(&call) {
             video::lock(held).stream.keyframe_requested(now);
+            // no datagram of the video's own says so to the thread that drives it
+            self.events
+                .push_back((call, MediaEvent::VideoKeyframeRequested));
         }
     }
 }
@@ -556,8 +570,9 @@ impl MediaEngine {
         self.videos_by_share = true;
     }
 
-    /// Whether the far end's description has video that this end has not refused: for a call that
-    /// came in, whether to give its answer a socket for it ([`CallMedia::video`](crate::CallMedia::video)).
+    /// Whether the far end's last description has video: for a call that came in, whether to give
+    /// its answer a socket for it ([`CallMedia::video`](crate::CallMedia::video)), and for a
+    /// running one without video, whether the far end wanted it.
     #[must_use]
     pub fn far_end_offers_video(&self, call: CallHandle) -> bool {
         self.calls
