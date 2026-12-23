@@ -16,6 +16,7 @@ import java.nio.channels.DatagramChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import org.sipral.Sipral
 import org.sipral.SipralDirection
 import org.sipral.SipralException
@@ -139,6 +140,10 @@ internal class VideoSockets private constructor(val rtp: DatagramChannel, val rt
 
     val port: Int = rtp.socket().localPort
 
+    /** The first as the STUN server saw it, once asked. */
+    @Volatile
+    var publicAddress: String? = null
+
     /** The video that reads them, once there is one. */
     @Volatile
     var running: CallVideo? = null
@@ -256,9 +261,9 @@ class CallVideo internal constructor(
     private val selector: Selector = Selector.open()
     private val closed = AtomicBoolean(false)
 
-    /** The sockets a network change brought, for the thread to take up. */
-    @Volatile
-    private var moved: VideoSockets? = null
+    /** The sockets a network change brought, for the thread to take up, and
+     * what to do once it has let the others go. */
+    private val moved = AtomicReference<Pair<VideoSockets, () -> Unit>?>()
 
     /** The last [statistics], for a video that is over. */
     @Volatile
@@ -399,10 +404,20 @@ class CallVideo internal constructor(
         selector.wakeup()
     }
 
-    /** Carry the video on [fresh] from now on. */
-    internal fun moveTo(fresh: VideoSockets) {
-        moved = fresh
+    /** Carry the video on [fresh] from now on, and run [left] once nothing
+     * here reads the sockets before. */
+    internal fun moveTo(fresh: VideoSockets, left: () -> Unit = {}) {
+        val before = moved.getAndSet(null)
+        moved.set(
+            fresh to {
+                before?.second?.invoke()
+                left()
+            },
+        )
         selector.wakeup()
+        if (!selector.isOpen) {
+            moved.getAndSet(null)?.second?.invoke()
+        }
     }
 
     /** Stop the thread and release the handle, once. The sockets are the
@@ -417,6 +432,7 @@ class CallVideo internal constructor(
         }
         Sipral.videoRelease(handle)
         selector.close()
+        moved.getAndSet(null)?.second?.invoke()
     }
 
     // The pump
@@ -425,12 +441,17 @@ class CallVideo internal constructor(
         take(sockets)
         var picture = ByteBuffer.allocateDirect(FIRST_FRAME_BYTES)
         while (!closed.get()) {
-            moved?.let {
-                moved = null
+            moved.getAndSet(null)?.let { (fresh, left) ->
                 // what still reaches the others is not read, and must not wake this thread
                 selector.keys().forEach { key -> key.cancel() }
-                sockets = it
-                take(it)
+                try {
+                    selector.selectNow()
+                } catch (gone: IOException) {
+                    return
+                }
+                sockets = fresh
+                take(fresh)
+                left()
             }
             receive(sockets.rtp)
             receive(sockets.rtcp)

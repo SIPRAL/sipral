@@ -98,7 +98,8 @@ final class CallSession: ObservableObject, Identifiable {
 /// of the last time.
 struct PathSearch {
     private var at: Date?
-    private var onlyWhileLost = false
+    /// Wanted because the path was lost, and not for a new network.
+    private(set) var onlyWhileLost = false
     /// Asked, and not answered yet.
     private var open = false
     private var refusals = 0

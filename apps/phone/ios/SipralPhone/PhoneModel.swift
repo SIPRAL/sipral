@@ -721,10 +721,12 @@ final class PhoneModel: ObservableObject {
         guard session.path.due(at: Date()) else { return }
         session.path.asking = true
         let call = session.call
+        // the network is the one it was: the sockets stay
+        let sameSockets = session.path.onlyWhileLost
         Task { [weak self, weak session] in
             let refusal = await Task.detached(priority: .userInitiated) { () -> Error? in
                 do {
-                    try call.followNetwork()
+                    try sameSockets ? call.restartIce() : call.moveMedia()
                     return nil
                 } catch {
                     return error

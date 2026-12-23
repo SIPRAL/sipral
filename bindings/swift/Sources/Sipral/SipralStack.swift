@@ -2336,6 +2336,14 @@ public final class SipralStack: @unchecked Sendable {
         }
     }
 
+    /// A call moved away from `sockets`: send what gives back the relays on
+    /// them, or on the new ones if the call has no use for those.
+    func leaveMediaSockets(_ sockets: [UDPSocket]) {
+        guard stunServer != nil else { return }
+        natQueue.sync { sockets.forEach { stunSockets[$0.localAddress] = $0 } }
+        drainStun()
+    }
+
     /// For the socket a call moved from.
     func retireMediaSocket(_ socket: UDPSocket) {
         guard stunServer != nil else { return closeMediaSocket(socket) }

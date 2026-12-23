@@ -846,6 +846,13 @@ impl Relay {
         out
     }
 
+    /// Release the allocation of a call that left its socket. The Refresh stays queued in the
+    /// client for [`Relays::see_off`], which knows the socket it goes from.
+    pub(crate) fn ask_back(&mut self, keys: &mut KeySource, now: Instant) {
+        top_up(keys, &mut self.client);
+        let _unallocated = self.client.delete(now);
+    }
+
     /// Whether its deletion has gone and has no answer yet.
     pub(crate) fn is_releasing(&self) -> bool {
         self.client.is_deleting()

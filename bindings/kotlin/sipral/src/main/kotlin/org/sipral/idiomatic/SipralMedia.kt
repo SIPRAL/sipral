@@ -421,10 +421,15 @@ class SipralMedia internal constructor(
             } catch (_: Exception) {
                 return
             }
-            val from = InetSocketAddress(packet.address, packet.port)
-            remoteAddress = from
             val data = packet.data.copyOfRange(0, packet.length)
             val fromText = "${packet.address.hostAddress}:${packet.port}"
+            if (synchronized(ioLock) { socket } !== current) {
+                // the call moved while this was read: it may be the TURN server's
+                // answer about the relay left behind
+                client.receiveAfterCall(data, fromText, formatAddress(current.localAddress.hostAddress, current.localPort))
+                return
+            }
+            remoteAddress = InetSocketAddress(packet.address, packet.port)
             try {
                 Sipral.mediaReceive(handle, data, fromText, client.nowMs())
             } catch (ended: SipralException) {

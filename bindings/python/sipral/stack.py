@@ -747,6 +747,9 @@ class Stack:
         self._transmit_data = ffi.new(f"uint8_t[{_TRANSMIT_BYTES}]")
         self._transmit_destination = ffi.new(f"char[{_ADDRESS_BYTES}]")
         self._transmit_source = ffi.new(f"char[{_ADDRESS_BYTES}]")
+        #: The four below: the poll thread drains, and a caller giving a
+        #: socket up.
+        self._stun_lock = threading.Lock()
         self._stun_transmit = ffi.new("sipral_transmit_t *")
         self._stun_data = ffi.new(f"uint8_t[{_TRANSMIT_BYTES}]")
         self._stun_destination = ffi.new(f"char[{_ADDRESS_BYTES}]")
@@ -2167,6 +2170,15 @@ class Stack:
         status = lib.sipral_stack_nat_held(self.handle, local, len(local), held)
         return status == lib.SIPRAL_STATUS_OK and held[0] == 1
 
+    def _leave_media_socket(self, sock: socket.socket, address: str) -> None:
+        """A call moved away from ``sock``: send what gives back the relay on
+        it, or on the new socket if the call has no use for that one."""
+        if self._nat != lib.SIPRAL_NAT_STUN:
+            return
+        with self._nat_lock:
+            self._stun_sockets[address] = sock
+        self._drain_stun()
+
     def _close_media_socket(self, sock: socket.socket, address: str) -> None:
         """Close a media socket no call uses any more, or keep it while the
         stack still gives its relay back: a server whose nonce went stale
@@ -2174,6 +2186,7 @@ class Stack:
         nonce (RFC 8656 §8.3), so the poll thread hands what arrives to the
         stack and closes the socket once the server has answered."""
         if self._closed.is_set() or not self._nat_held(address):
+            self._release_stun_socket(address)
             sock.close()
             return
         with self._nat_lock:
@@ -2205,20 +2218,22 @@ class Stack:
         """
         transmit = self._stun_transmit
         while True:
-            transmit.size = ffi.sizeof("sipral_transmit_t")
-            transmit.data = self._stun_data
-            transmit.capacity = _TRANSMIT_BYTES
-            transmit.destination = self._stun_destination
-            transmit.destination_capacity = _ADDRESS_BYTES
-            transmit.source = self._stun_source
-            transmit.source_capacity = _ADDRESS_BYTES
-            status = lib.sipral_stack_poll_stun(self.handle, transmit)
-            if status != lib.SIPRAL_STATUS_OK or transmit.len == 0:
-                return
-            payload = bytes(ffi.buffer(transmit.data, transmit.len))
-            destination = ffi.string(transmit.destination, transmit.destination_len).decode("utf-8")
-            source_text = ffi.string(transmit.source, transmit.source_len).decode("utf-8")
-            if transmit.protocol in (lib.SIPRAL_TRANSPORT_TCP, lib.SIPRAL_TRANSPORT_TLS):
+            with self._stun_lock:
+                transmit.size = ffi.sizeof("sipral_transmit_t")
+                transmit.data = self._stun_data
+                transmit.capacity = _TRANSMIT_BYTES
+                transmit.destination = self._stun_destination
+                transmit.destination_capacity = _ADDRESS_BYTES
+                transmit.source = self._stun_source
+                transmit.source_capacity = _ADDRESS_BYTES
+                status = lib.sipral_stack_poll_stun(self.handle, transmit)
+                if status != lib.SIPRAL_STATUS_OK or transmit.len == 0:
+                    return
+                payload = bytes(ffi.buffer(transmit.data, transmit.len))
+                destination = ffi.string(transmit.destination, transmit.destination_len).decode("utf-8")
+                source_text = ffi.string(transmit.source, transmit.source_len).decode("utf-8")
+                protocol = transmit.protocol
+            if protocol in (lib.SIPRAL_TRANSPORT_TCP, lib.SIPRAL_TRANSPORT_TLS):
                 # Never as a datagram: the network may block UDP.
                 self.write_turn(source_text, payload)
                 continue

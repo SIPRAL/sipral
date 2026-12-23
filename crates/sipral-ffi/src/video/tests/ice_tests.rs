@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::call::sipral_call_answer_with;
-use crate::call::tests::PEER_MEDIA;
+use crate::call::tests::{PEER_MEDIA, readdress};
 use crate::media::SipralIce;
 #[cfg(feature = "dtls")]
 use crate::media::SipralSrtp;
@@ -128,6 +128,12 @@ fn early(stack: SipralHandle, datagram: &[u8], from: &str, now_ms: u64) -> Sipra
     }
 }
 
+/// `sipral_call_move_video` with no public address.
+fn move_video(stack: SipralHandle, call: SipralHandle, local: &str) -> SipralStatus {
+    let (local, len) = as_text(local);
+    unsafe { sipral_call_move_video(stack, call, local, len, ptr::null(), 0) }
+}
+
 /// The frames a handle has, and how often it asked for a keyframe.
 fn read(video: SipralHandle) -> (Vec<Vec<u8>>, usize) {
     let (mut frames, mut asked) = (Vec::new(), 0);
@@ -228,10 +234,18 @@ fn a_video_over_ice_waits_for_its_path_and_its_keys() {
         cross(video, their_video, 6_000, 100);
         assert_eq!(read(their_video).0, [picture]);
 
-        // its candidates name the socket
-        let (elsewhere, len) = as_text("192.0.2.10:40044");
-        let status = unsafe { sipral_call_move_video(stack, call, elsewhere, len, ptr::null(), 0) };
-        assert_eq!(status, SipralStatus::WrongState, "{}", last_error_text());
+        let status = move_video(stack, call, "198.51.100.7:40044");
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let status = readdress(stack, call, "198.51.100.7:42000", 6_200);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let offers = (body(&invite), body(&one(stack)));
+        let offers = [offers.0, offers.1].map(|sdp| String::from_utf8(sdp).expect("UTF-8"));
+        assert!(offers[1].contains("m=audio 42000 "), "{}", offers[1]);
+        let line = &offers[1][offers[1].find("m=video 40044 ").expect("its new port")..];
+        assert!(line.contains(" 198.51.100.7 40044 typ host"), "{line}");
+        for fragment in line.lines().filter(|line| line.starts_with("a=ice-ufrag:")) {
+            assert!(!offers[0].contains(fragment), "the old credentials");
+        }
         for stack in [stack, peer] {
             assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
         }
@@ -244,13 +258,13 @@ mod relay {
     use sipral_nat::turn::{ChannelData, ChannelNumber, StreamFraming, Transport, method};
 
     use super::*;
-    use crate::call::{sipral_call_hangup, sipral_call_place};
+    use crate::call::{sipral_call_hangup, sipral_call_hold, sipral_call_place};
     use crate::nat::tests::{
         RELAYED_AT, SERVER, answer, relaying_over, streams, stun_out_marked, turn_answer,
     };
     use crate::nat::{
-        SipralTurnStream, sipral_stack_nat_held, sipral_stack_nat_map, sipral_stack_turn_connected,
-        sipral_stack_turn_receive,
+        SipralTurnStream, sipral_stack_nat_held, sipral_stack_nat_map, sipral_stack_nat_unmap,
+        sipral_stack_turn_connected, sipral_stack_turn_receive,
     };
     use crate::stack::tests::create;
 
@@ -544,6 +558,171 @@ mod relay {
                 assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
             }
         }
+    }
+
+    /// Where the video goes: its socket, that socket from outside, and its relay.
+    const NEXT: (&str, &str, &str) = (
+        "198.51.100.7:40044",
+        "203.0.113.8:41044",
+        "198.51.100.1:50006",
+    );
+
+    fn needs(stack: SipralHandle, local: &str) -> bool {
+        let ((local, len), mut held) = (as_text(local), u32::MAX);
+        let status = unsafe { sipral_stack_nat_held(stack, local, len, &raw mut held) };
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        held == 1
+    }
+
+    /// The Refresh that gives a relay back, among what the stack asks from `local`.
+    fn deletion(stack: SipralHandle, local: &str) -> Option<Vec<u8>> {
+        stun_out_marked(stack)
+            .into_iter()
+            .filter(|(_, to, from, _)| (to.as_str(), from.as_str()) == (SERVER, local))
+            .map(|(request, ..)| request)
+            .find(|request| {
+                let message = Message::parse(request).expect("STUN");
+                message.find(AttributeType::LIFETIME) == Some(&[0; 4])
+            })
+    }
+
+    #[test]
+    fn a_video_that_moves_takes_the_relay_of_its_new_socket_and_gives_the_old_one_back() {
+        let (mut observed, mut far) = (Observed::default(), Observed::default());
+        let (stack, account) = relaying(&mut observed, UDP);
+        let peer = far_end(&mut far);
+        relay_on(stack, UDP, || ());
+        let (status, call) = place(stack, account, &over_ice(managed_config(), 0), &h264());
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let invite = one(stack);
+        let given = (Some(&at_the_far_end()), 0);
+        let (_, response) = answered((peer, &mut far), &invite, given, 1_100);
+        deliver(stack, &response, 1_100);
+        poll(stack, 1_100);
+        let _ = sent(stack);
+
+        crate::nat::tests::moves::relay_on(stack, NEXT, 2_000, |waits| {
+            assert_eq!(move_video(stack, call, NEXT.0), SipralStatus::WrongState);
+            assert!(last_error_text().contains(waits), "{}", last_error_text());
+        });
+        let status = move_video(stack, call, NEXT.0);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        // the video is on its old relay until the offer has gone
+        assert!(!needs(stack, NEXT.0) && !held(stack));
+        assert_eq!(deletion(stack, VIDEO_ADDRESS), None);
+
+        let status = readdress(stack, call, "198.51.100.7:42000", 2_010);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let offer = String::from_utf8(body(&one(stack))).expect("UTF-8");
+        let line = &offer[offer.find("m=video 41044 ").expect("its public port")..];
+        assert!(line.contains(" 198.51.100.1 50006 typ relay"), "{line}");
+        assert!(held(stack) && !needs(stack, NEXT.0));
+        assert_eq!(farewells(stack), []);
+        let gone = deletion(stack, VIDEO_ADDRESS).expect("from the socket it was made on");
+        from_server(
+            stack,
+            &turn_answer(&gone, RELAYED_AT, VIDEO_PUBLIC),
+            UDP,
+            2_020,
+        );
+        assert!(!held(stack));
+
+        // both sockets are the call's now, and the stack asks nobody about them
+        poll(stack, 40_000);
+        let after = stun_out_marked(stack);
+        assert!(after.iter().all(|(_, _, from, _)| from != NEXT.0));
+        for stack in [stack, peer] {
+            assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
+        }
+    }
+
+    /// The call ends before the offer that would have moved its video: its new socket's relay is
+    /// given back by the unmapping of a socket that carries no call.
+    #[test]
+    fn a_video_that_ends_before_its_move_leaves_the_relay_to_be_unmapped() {
+        let (mut observed, mut far) = (Observed::default(), Observed::default());
+        let (stack, account) = relaying(&mut observed, UDP);
+        let peer = far_end(&mut far);
+        let (status, call) = place(stack, account, &over_ice(managed_config(), 0), &h264());
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let invite = one(stack);
+        let given = (Some(&at_the_far_end()), 0);
+        let (_, response) = answered((peer, &mut far), &invite, given, 1_100);
+        deliver(stack, &response, 1_100);
+        poll(stack, 1_100);
+        crate::nat::tests::moves::relay_on(stack, NEXT, 2_000, |_waits| ());
+        let status = move_video(stack, call, NEXT.0);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let status = unsafe { sipral_call_hangup(stack, call, 2_010) };
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        poll(stack, 2_010);
+
+        let (local, len) = as_text(NEXT.0);
+        let status = unsafe { sipral_stack_nat_unmap(stack, local, len, 2_020) };
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        assert!(needs(stack, NEXT.0));
+        assert!(deletion(stack, NEXT.0).is_some());
+        for stack in [stack, peer] {
+            assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
+        }
+    }
+
+    /// The far end leaves ICE between the two halves of a move, and the relay is of no use.
+    #[test]
+    fn a_video_whose_ice_is_gone_when_it_moves_gives_the_new_relay_back() {
+        let (mut observed, mut far) = (Observed::default(), Observed::default());
+        let (stack, account) = relaying(&mut observed, UDP);
+        let peer = far_end(&mut far);
+        let (status, call) = place(stack, account, &over_ice(managed_config(), 0), &h264());
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let invite = one(stack);
+        let given = (Some(&at_the_far_end()), 0);
+        let (_, response) = answered((peer, &mut far), &invite, given, 1_100);
+        deliver(stack, &response, 1_100);
+        poll(stack, 1_100);
+        let _ = sent(stack);
+        crate::nat::tests::moves::relay_on(stack, NEXT, 2_000, |_waits| ());
+        let status = move_video(stack, call, NEXT.0);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+
+        let status = unsafe { sipral_call_hold(stack, call, 2_010) };
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let answer = description(&h264_line(""));
+        deliver(stack, &accepted(&one(stack), &answer, false), 2_020);
+        poll(stack, 2_020);
+        let _ = sent(stack);
+        let status = readdress(stack, call, "198.51.100.7:42000", 2_030);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let offer = String::from_utf8(body(&one(stack))).expect("UTF-8");
+        assert!(offer.contains("m=video 41044 "), "{offer}");
+        assert!(!offer.contains("a=candidate:"), "{offer}");
+        assert!(needs(stack, NEXT.0), "until the server has answered");
+        assert!(deletion(stack, NEXT.0).is_some());
+        for stack in [stack, peer] {
+            assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn a_video_without_ice_moves_onto_the_mapping_and_the_relay_goes_back() {
+        let mut observed = Observed::default();
+        let (stack, account) = relaying(&mut observed, UDP);
+        let (status, call) = place(stack, account, &managed_config(), &h264());
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let answer = description(&h264_line(""));
+        deliver(stack, &accepted(&one(stack), &answer, true), 1_100);
+        poll(stack, 1_100);
+        let _ = sent(stack);
+        crate::nat::tests::moves::relay_on(stack, NEXT, 2_000, |_waits| ());
+        let status = move_video(stack, call, NEXT.0);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        assert!(needs(stack, NEXT.0), "until the server has answered");
+        assert!(deletion(stack, NEXT.0).is_some());
+        let status = readdress(stack, call, "198.51.100.7:42000", 2_010);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let offer = String::from_utf8(body(&one(stack))).expect("UTF-8");
+        assert!(offer.contains("m=video 41044 "), "{offer}");
+        assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
     }
 
     #[test]

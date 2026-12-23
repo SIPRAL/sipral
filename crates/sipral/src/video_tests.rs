@@ -31,6 +31,8 @@ mod ice_tests;
 #[cfg(all(feature = "dtls", feature = "ice"))]
 mod lifecycle_tests;
 #[cfg(feature = "ice")]
+mod move_tests;
+#[cfg(feature = "ice")]
 mod relay_tests;
 
 const UDP: TransportId = TransportId(1);

@@ -444,22 +444,23 @@ public final class Call: @unchecked Sendable {
     /// it via STUN if configured, and sends a re-INVITE changing only `c=`
     /// and the port (RFC 3264 §8.3.1) with the new `Contact`. The new socket
     /// is used whatever the answer: `.sessionChanged` or
-    /// `.sessionChangeFailed`. Under ICE this throws `.wrongState`; use
-    /// `restartIce()`, or `followNetwork()` for whichever fits.
+    /// `.sessionChangeFailed`. Under ICE the re-INVITE offers a restart from
+    /// the new socket, and audio goes on at `.mediaPathChosen`. A video moves
+    /// with its call, to sockets of its own at `host`.
+    ///
+    /// `.wrongState` with another change of the call still unanswered: ask
+    /// again a little later.
     public func moveMedia(host: String? = nil, port: UInt16 = 0) throws {
         try stack.moving {
             guard let media else {
                 throw SipralError(status: .wrongState, message: "the call has no media to move yet")
             }
-            guard !runsIce else {
-                throw SipralError(status: .wrongState, message: "a call with ICE keeps its sockets; restart its ICE")
-            }
             let host = host ?? stack.currentHost
             let fresh = try stack.openMediaSocket(host: host, port: port)
-            var undoVideo: (() -> Void)?
+            var video: (from: VideoSockets, to: VideoSockets)?
             do {
                 let publicAddress = try stack.mapMovedSocket(fresh)
-                undoVideo = try moveVideo(host: host)
+                video = try offerVideo(at: host)
                 try stack.asking {
                     try Sipral.callMediaReaddress(
                         stack: stack.handle, call: handle, mediaAddress: fresh.localAddress,
@@ -467,69 +468,61 @@ public final class Call: @unchecked Sendable {
                     )
                 }
             } catch {
-                undoVideo?()
+                if let video {
+                    try? tellVideo(at: video.from)
+                    stack.retireVideoSockets(video.to)
+                }
                 stack.giveBackMediaSocket(fresh)
                 throw error
             }
-            // the relay a call without ICE has no use for goes back from it
-            stack.drainStun()
+            // no longer read by the media before the TURN server can answer on it
+            let left = media.replaceSocket(with: fresh)
+            stack.leaveMediaSockets([left] + (video.map { [$0.from.media] } ?? []))
             stack.mediaSocketTaken(fresh.localAddress)
-            stack.retireMediaSocket(media.replaceSocket(with: fresh))
+            stack.retireMediaSocket(left)
             stateQueue.sync { _mediaAddress = fresh.localAddress }
+            if let video { moveVideo(from: video.from, to: video.to) }
         }
     }
 
-    /// Whether the call's audio runs ICE: its agent has tried a path.
-    public var runsIce: Bool {
-        guard let media else { return false }
-        return ((try? Sipral.mediaPathCandidateCount(media: media.handle)) ?? 0) > 0
-    }
-
-    /// What `SipralEventKind.callAddressWanted` asks, audio and video
-    /// together: `restartIce()` for a call that runs ICE, `moveMedia()` for
-    /// any other. `.wrongState` with another change of the call still
-    /// unanswered: ask again a little later.
-    public func followNetwork() throws {
-        if runsIce {
-            try restartIce()
-        } else {
-            try moveMedia()
-        }
-    }
-
-    /// Give the call's video, if it has any, sockets at `host`, for the
-    /// re-INVITE about to describe both; how to put the old ones back when
-    /// that does not leave.
-    private func moveVideo(host: String) throws -> (() -> Void)? {
+    /// Give the call's video, if it has any, sockets at `host` for the
+    /// re-INVITE about to describe both. Under ICE it stays on the old ones
+    /// until that has left.
+    private func offerVideo(at host: String) throws -> (from: VideoSockets, to: VideoSockets)? {
         guard let old = stateQueue.sync(execute: { _videoSockets }) else { return nil }
         let fresh = try stack.openVideoSockets(host: host, port: 0)
-        let move = { [stack, handle] (sockets: VideoSockets) in
-            try retryingBusy {
-                try Sipral.callMoveVideo(
-                    stack: stack.handle, call: handle, address: sockets.localAddress,
-                    publicAddress: sockets.publicAddress ?? ""
-                )
-            }
-        }
         do {
-            try move(fresh)
+            try tellVideo(at: fresh)
+            return (old, fresh)
         } catch {
             // the call has no video to move, and its audio still can
             stack.retireVideoSockets(fresh)
             return nil
         }
-        let use = { [self] (sockets: VideoSockets, unused: VideoSockets) in
-            _ = exchangeVideoSockets(sockets)
-            video?.replaceSockets(with: sockets)
-            stack.retireVideoSockets(unused)
+    }
+
+    private func tellVideo(at sockets: VideoSockets) throws {
+        try retryingBusy {
+            try Sipral.callMoveVideo(
+                stack: stack.handle, call: handle, address: sockets.localAddress,
+                publicAddress: sockets.publicAddress ?? ""
+            )
         }
-        stack.videoSocketsGiven(fresh, to: handle)
-        stack.mediaSocketTaken(fresh.localAddress)
-        use(fresh, old)
-        return {
-            try? move(old)
-            use(old, fresh)
+    }
+
+    /// The video goes on from `new`, unless it ended or was replaced on the
+    /// way.
+    private func moveVideo(from old: VideoSockets, to new: VideoSockets) {
+        stack.videoSocketsGiven(new, to: handle)
+        stack.mediaSocketTaken(new.localAddress)
+        let moved = stateQueue.sync { () -> Bool in
+            guard _videoSockets === old else { return false }
+            _videoSockets = new
+            return true
         }
+        guard moved else { return stack.retireVideoSockets(new) }
+        video?.replaceSockets(with: new)
+        stack.retireVideoSockets(old)
     }
 
     public func hold() throws {
@@ -600,9 +593,9 @@ public final class Call: @unchecked Sendable {
 
     /// `sipral_call_restart_ice`: re-offer with new ICE credentials (RFC 8445
     /// §9), the video's too, and recheck pairs while the current path carries
-    /// audio; for lost consent or a network change. The audio's new path
-    /// arrives as `.mediaPathChosen`; a video that had lost its own is
-    /// sending again (`CallVideoInfo.sending`) once it has another.
+    /// audio; for lost consent (a network change is `moveMedia`'s). The
+    /// audio's new path arrives as `.mediaPathChosen`; a video that had lost
+    /// its own is sending again (`CallVideoInfo.sending`) once it has another.
     public func restartIce() throws {
         try stack.asking {
             try Sipral.callRestartIce(stack: stack.handle, call: handle, nowMs: stack.nowMs())

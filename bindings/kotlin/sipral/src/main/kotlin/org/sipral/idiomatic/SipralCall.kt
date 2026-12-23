@@ -375,10 +375,10 @@ class SipralCall internal constructor(
         }
     }
 
-    /** `sipral_call_move_video`: false for a call that has no video, and for
-     * one under ICE, which then moves with nothing. */
-    private fun tellVideoAt(address: String, public: String?): Boolean = try {
-        retryBusy { Sipral.callMoveVideo(client.handle, handle, address, public ?: "") }
+    /** `sipral_call_move_video`: false for a call that has no video. Under ICE
+     * the video stays where it is until the offer that names [at] has gone. */
+    private fun tellVideoAt(at: VideoSockets): Boolean = try {
+        retryBusy { Sipral.callMoveVideo(client.handle, handle, at.address, at.publicAddress ?: "") }
         true
     } catch (refused: SipralException) {
         if (refused.status != SipralStatus.WRONG_STATE) {
@@ -540,55 +540,65 @@ class SipralCall internal constructor(
      * (RFC 3264 §8.3.1), with the account's new `Contact`. The new socket
      * carries the call whatever the far end answers; the answer arrives as
      * `SIPRAL_EVENT_KIND_SESSION_CHANGED`, a refusal as
-     * `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`. Under ICE this throws
-     * `WRONG_STATE`; use [restartIce].
+     * `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`. Under ICE the re-INVITE
+     * offers a restart from the new socket, and audio goes on at
+     * `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`. A video moves with its call, to
+     * sockets of its own at [host].
+     *
+     * `WRONG_STATE` with another change of the call still unanswered: ask
+     * again a little later.
      */
     fun moveMedia(host: String? = null, port: Int = 0) {
         val bindOn = host ?: client.currentHost
         client.moving {
             val current = synchronized(mediaLock) { media }
                 ?: throw SipralException(SipralStatus.WRONG_STATE, "the call has no media to move yet")
-            // said before a socket is opened and mapped for nothing
-            if (Sipral.mediaPathCandidateCount(current.handle) > 0) {
-                throw SipralException(SipralStatus.WRONG_STATE, "a call under ICE is not moved: restart its ICE")
-            }
             val fresh = client.openMediaSocket(bindOn, port)
             val local = formatAddress(fresh.localAddress.hostAddress, fresh.localPort)
+            val oldVideo = synchronized(mediaLock) { videoSockets }
             var freshVideo: VideoSockets? = null
             var videoMoves = false
-            // the stack describes the video where it was told to, whatever became of the offer
-            fun settleVideo() = freshVideo?.let { if (videoMoves) takeVideoTo(it) else client.giveBackVideo(it) }
             try {
-                freshVideo = synchronized(mediaLock) { videoSockets }?.let { client.openVideo(bindOn, 0) }
-                val (public, publicVideo) = client.mapCallSockets(fresh, local, freshVideo)
-                videoMoves = freshVideo?.let { tellVideoAt(it.address, publicVideo) } == true
+                freshVideo = oldVideo?.let { client.openVideo(bindOn, 0) }
+                val public = client.mapCallSockets(fresh, local, freshVideo)
+                videoMoves = freshVideo?.let { tellVideoAt(it) } == true
                 client.overAnyTransport {
                     Sipral.callMediaReaddress(client.handle, handle, local, public ?: "", client.nowMs())
                 }
             } catch (refused: Exception) {
+                if (videoMoves) {
+                    oldVideo?.let { runCatching { tellVideoAt(it) } }
+                }
+                freshVideo?.let { client.giveBackVideo(it) }
                 client.giveBackMediaSocket(fresh, local)
-                settleVideo()
                 throw refused
             }
             val old = mediaAddress
-            // the relay a call without ICE has no use for goes back from it
-            client.drainStun()
+            // no longer read by the media before the TURN server can answer on it
+            val left = current.replaceSocket(fresh)
+            client.leaveMediaSocket(left, old)
             client.mediaSocketTaken(local)
-            client.retireMediaSocket(current.replaceSocket(fresh), old)
+            client.retireMediaSocket(left, old)
             mediaAddress = local
-            settleVideo()
+            if (freshVideo != null && oldVideo != null) {
+                if (videoMoves) moveVideo(oldVideo, freshVideo) else client.giveBackVideo(freshVideo)
+            }
         }
     }
 
-    private fun takeVideoTo(fresh: VideoSockets) {
-        val (old, running) = synchronized(mediaLock) { (videoSockets to video).also { videoSockets = fresh } }
-        if (running != null) {
-            // unlike placing and adding, a move leaves the mapping to this end
-            client.forgetMapping(fresh.address)
-            client.mediaSocketTaken(fresh.address)
-            running.moveTo(fresh)
+    /** The video goes on from [fresh], unless it ended or was replaced on the
+     * way. */
+    private fun moveVideo(old: VideoSockets, fresh: VideoSockets) {
+        val running = synchronized(mediaLock) {
+            if (videoSockets === old) {
+                videoSockets = fresh
+                video?.also { client.mediaSocketTaken(fresh.address) }
+            } else {
+                client.giveBackVideo(fresh)
+                return
+            }
         }
-        old?.let { client.dropVideo(it) }
+        running?.moveTo(fresh) { client.leaveVideo(old) } ?: client.leaveVideo(old)
     }
 
     /** `sipral_call_hold`. */

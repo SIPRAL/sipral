@@ -23,6 +23,7 @@ import {
   SipralDnsRecordType,
   SipralEndpointStatus,
   SipralEventKind,
+  SipralIce,
   SipralLocateFailure,
   SipralNat,
   SipralNatRelay,
@@ -40,7 +41,20 @@ import {
   type StackOptions,
 } from '../index.js';
 import { config, plain } from '../internal.js';
-import { Peer, StunServer, answer, header, kind, notify, registered, udpRegistrar } from './helpers.js';
+import {
+  Peer,
+  StunServer,
+  TurnServer,
+  answer,
+  header,
+  kind,
+  notify,
+  reachableHost,
+  registered,
+  udpRegistrar,
+  until,
+  up,
+} from './helpers.js';
 
 const ROOM =
   '<?xml version="1.0"?>\r\n' +
@@ -467,6 +481,45 @@ describe('a stack behind a NAT', () => {
     const invite = ((await ringing).message as Buffer).toString('utf8');
     assert.match(invite, /c=IN IP4 203\.0\.113\.7/);
     alice.setStunServers([]);
+  });
+
+  test('a call under ICE moves to a socket with its own relay and gives the old one back', async (t) => {
+    const host = await reachableHost();
+    if (host === null) {
+      t.skip('no address on this machine for ICE to gather a host candidate from');
+      return;
+    }
+    const turn = await TurnServer.open(host, 'alice-turn', 'turn-secret-45');
+    peers.push(turn);
+    // PCMU only: more would pass the 1300 bytes of a datagram (RFC 3261 §18.1.1)
+    const alice = await open({
+      bindHost: host,
+      codecs: 'PCMU',
+      nat: SipralNat.Stun,
+      ice: SipralIce.Required,
+      stunServer: turn.address,
+      turnServer: turn.address,
+      turnUsername: 'alice-turn',
+      turnPassword: 'turn-secret-45',
+    });
+    const bob = await open({ bindHost: host, codecs: 'PCMU', ice: SipralIce.Required });
+    const chosen = kind(alice, SipralEventKind.MediaPathChosen);
+    const [callA, callB] = await up(alice, bob, { mediaHost: host }, { mediaHost: host });
+    calls.push(callA, callB);
+    await chosen;
+
+    const before = callA.mediaAddress;
+    const again = kind(alice, SipralEventKind.MediaPathChosen);
+    await callA.readdress(host);
+    const after = callA.mediaAddress;
+    assert.notEqual(after, before);
+    assert.ok(turn.asked(3, after).length > 0, 'no relay was asked for the new socket');
+    await again;
+    await until(() => turn.asked(4, before).length >= 2);
+    const refresh = turn.asked(4, before).at(-1);
+    assert.equal(refresh?.attributes.get(0x0015)?.toString('utf8'), TurnServer.nextNonce);
+    assert.deepEqual(refresh?.attributes.get(0x000d), Buffer.alloc(4));
+    assert.equal(turn.asked(4, after).length, 0, 'the relay in use was given back');
   });
 
   test('a TURN server over TCP that cannot be reached is no relay, and the call goes on', async () => {

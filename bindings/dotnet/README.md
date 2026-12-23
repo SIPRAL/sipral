@@ -271,7 +271,8 @@ server again, and each account the route toward its own, rather than taking
 each call whose media was described at the old address gets
 `SipralEventKind.CallAddressWanted`, and `call.Readdress(host)` offers it
 again from a socket there — a re-INVITE moving only `c=` and the `m=` port.
-A call running ICE is moved with `call.RestartIce()` instead.
+For a call running ICE that offer is an ICE restart from the new socket, and
+audio goes on once a path from there is found.
 `call.SrtpSuite` is the transform a DTLS-SRTP handshake settled on —
 `SipralSrtpSuite.AeadAes256Gcm` between two ends of this stack.
 

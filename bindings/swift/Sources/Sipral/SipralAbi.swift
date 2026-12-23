@@ -4153,7 +4153,8 @@ public enum Sipral {
     /// selection arrives as `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`. A refusal arrives as
     /// `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED` and leaves ICE as it was.
     ///
-    /// The remedy for lost consent (`SIPRAL_MEDIA_FAULT_ICE`) and a local network change. For a
+    /// The remedy for lost consent (`SIPRAL_MEDIA_FAULT_ICE`) while the call's socket still
+    /// works; a call whose network is gone moves with sipral_call_media_readdress. For a
     /// call placed or answered with `media_address`. `SIPRAL_STATUS_WRONG_STATE`: no
     /// stack-written description, no ICE agent, no description yet, or another change on its
     /// way. `SIPRAL_STATUS_NOT_SUPPORTED` from a build without ICE.
@@ -4171,17 +4172,25 @@ public enum Sipral {
     /// to the far end (RFC 3264 §8.3.1), as `SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED` asks.
     ///
     /// `media_address` is the new socket, `host:port`; `public_address` is where it appears
-    /// from outside, or null with length zero. The re-INVITE moves only `c=` and the `m=` port,
-    /// and carries the account's current `Contact`, so `sipral_account_rebind` goes first. The
-    /// new socket is the call's whatever the answer: `SIPRAL_EVENT_KIND_SESSION_CHANGED` and
+    /// from outside, or null with length zero for what `sipral_stack_nat_map` learned of it. The
+    /// re-INVITE carries the account's current `Contact`, so `sipral_account_rebind` goes first.
+    /// The new socket is the call's whatever the answer: `SIPRAL_EVENT_KIND_SESSION_CHANGED` and
     /// `SIPRAL_EVENT_KIND_MEDIA_CHANGED`, or `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`.
     ///
-    /// Its `sipral_stack_nat_map`, if any, is spent, as at `sipral_call_place`: a TURN relay
-    /// goes back in `sipral_stack_poll_stun`, to drain before the call's media reads the socket.
+    /// Without ICE only `c=` and the `m=` port move, and audio leaves from the new socket at
+    /// once. A call that runs ICE offers a restart (RFC 8445 §9) with the new socket's
+    /// candidates, its TURN relay among them, and is silent until the far end has answered and
+    /// `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN` names the new pair; after a refusal it has no path,
+    /// and is moved again or restarted.
+    ///
+    /// The new socket's `sipral_stack_nat_map`, if any, is spent, as at `sipral_call_place`. A
+    /// relay a call without ICE has no use for goes back in `sipral_stack_poll_stun`, to drain
+    /// before the call's media reads the socket. So does the one an ICE call leaves behind, from
+    /// the old socket: keep that open while `sipral_stack_nat_held` says so.
     ///
     /// For a call placed or answered with `media_address`. `SIPRAL_STATUS_WRONG_STATE`: no
-    /// stack-written description, a session running ICE (moved by a restart instead), no
-    /// description yet, or another change on its way.
+    /// stack-written description, no description yet, another change on its way, or a new socket
+    /// whose mapping, or relay under ICE, is still awaited.
     ///
     /// Safety
     ///
@@ -5446,7 +5455,8 @@ public enum Sipral {
     ///
     /// A call on a relayed socket also sends here until it has a media handle: Binding
     /// indications keeping the NAT open and the allocation refresh. After that they leave via
-    /// `sipral_media_poll_transmit`.
+    /// `sipral_media_poll_transmit`. A call that moved to another socket gives the old one's
+    /// relay back here: loop after `sipral_call_media_readdress` too.
     ///
     /// Safety
     ///
@@ -7757,10 +7767,14 @@ public enum Sipral {
 
     /// Give a call's video another socket, before the
     /// `sipral_call_media_readdress` that tells the far end of both.
-    /// `public_address` is that socket as seen from outside, or empty.
+    /// `public_address` is that socket as seen from outside, or empty for what
+    /// `sipral_stack_nat_map` learned of it.
     ///
-    /// `SIPRAL_STATUS_WRONG_STATE` for a video over ICE, whose candidates name
-    /// the old socket, as for the call's audio.
+    /// A video over ICE takes the socket's TURN relay too, and stays on its old
+    /// socket until that re-INVITE goes. If the video ends before, the new
+    /// socket carried no call: `sipral_stack_nat_unmap` gives its relay back.
+    /// `SIPRAL_STATUS_WRONG_STATE` while its mapping, or its relay under ICE,
+    /// is still awaited.
     ///
     /// Safety
     ///

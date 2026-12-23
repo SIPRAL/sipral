@@ -146,9 +146,8 @@ pub enum MediaError {
     /// (no ICE offered or answered, or no session yet). Nothing is sent.
     #[cfg(feature = "ice")]
     NoIce,
-    /// [`MediaEngine::readdress`](crate::MediaEngine::readdress) on a call running ICE. Nothing is
-    /// sent: moving only `c=` and `m=` would contradict the candidates (RFC 8839 §4.2.5); such a
-    /// call moves by an ICE restart on the new socket.
+    /// No longer returned: [`MediaEngine::readdress`](crate::MediaEngine::readdress) moves a call
+    /// that runs ICE too, by an ICE restart on the new socket.
     #[cfg(feature = "ice")]
     MovesWithIce,
     /// A candidate or an end of candidates handed to a call that does not trickle: its catalogue's

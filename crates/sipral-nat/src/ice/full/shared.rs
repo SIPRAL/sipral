@@ -39,6 +39,15 @@ pub struct SharedRelay {
     pool: Arc<Mutex<Pool>>,
 }
 
+/// Two handles are equal when they are of the same allocation.
+impl PartialEq for SharedRelay {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pool, &other.pool)
+    }
+}
+
+impl Eq for SharedRelay {}
+
 struct Pool {
     server: SocketAddr,
     client: TurnClient,

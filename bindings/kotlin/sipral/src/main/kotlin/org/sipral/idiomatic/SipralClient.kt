@@ -1505,7 +1505,15 @@ class SipralClient private constructor(
     /** Learn where a video socket appears from, and its relay, for the call
      * about to describe it: that address, or null on a client without a STUN
      * server. */
-    internal fun mapVideo(sockets: VideoSockets): String? = mapMediaSocket(sockets.rtp.socket(), sockets.address)
+    internal fun mapVideo(sockets: VideoSockets): String? =
+        mapMediaSocket(sockets.rtp.socket(), sockets.address).also { sockets.publicAddress = it }
+
+    /** For the sockets a video moved from, which nothing reads any more:
+     * what gives their relay back leaves from them. */
+    internal fun leaveVideo(sockets: VideoSockets) {
+        videoPlaces.remove(sockets.address, sockets)
+        retireMediaSocket(sockets.handBack(), sockets.address)
+    }
 
     /** Close the sockets of a video that is over, once what it still owes has
      * left from them: its goodbye, and with TURN the request that gives its
@@ -2369,17 +2377,13 @@ class SipralClient private constructor(
     private fun mapMediaSocket(mediaSocket: DatagramSocket, local: String): String? =
         awaitMapping(local, askMapping(mediaSocket, local))
 
-    /** [mapMediaSocket] for a call's audio and its video, if it has one, both
-     * asked at once: where each appears from. */
-    internal fun mapCallSockets(
-        mediaSocket: DatagramSocket,
-        local: String,
-        video: VideoSockets?,
-    ): Pair<String?, String?> {
+    /** [mapMediaSocket] for a call's audio, and [mapVideo] if it has one, both
+     * asked at once: where the audio appears from. */
+    internal fun mapCallSockets(mediaSocket: DatagramSocket, local: String, video: VideoSockets?): String? {
         val audio = askMapping(mediaSocket, local)
         try {
-            val public = video?.let { mapVideo(it) }
-            return awaitMapping(local, audio) to public
+            video?.let { mapVideo(it) }
+            return awaitMapping(local, audio)
         } finally {
             natWaiters.remove(local)
         }
@@ -2851,26 +2855,27 @@ class SipralClient private constructor(
      * [SipralCall.moveMedia] while it binds and offers. */
     internal fun <T> moving(body: () -> T): T = synchronized(movingLock) { body() }
 
-    /** `sipral_stack_nat_unmap` for a socket a call moved to or from, so the
-     * stack stops refreshing it. */
-    internal fun forgetMapping(local: String) {
-        if (stunServer == null) {
-            return
-        }
-        try {
-            retryBusy { Sipral.stackNatUnmap(handle, local, nowMs()) }
-        } catch (_: SipralException) {
-            // a mapping the stack already let go of
+    /** A call moved away from [mediaSocket]: send what gives back the relay
+     * on it, or on the new socket if the call has no use for that one. */
+    internal fun leaveMediaSocket(mediaSocket: DatagramSocket, local: String) {
+        if (stunServer != null) {
+            mediaSocket.soTimeout = 1
+            synchronized(natLock) { stunSockets[local] = mediaSocket }
+            drainStun()
         }
     }
 
-    /** For the socket a call moved from: [forgetMapping], and
-     * [closeMediaSocket]. */
+    /** For the socket a call moved from: `sipral_stack_nat_unmap`, so the
+     * stack stops refreshing it, and [closeMediaSocket]. */
     internal fun retireMediaSocket(mediaSocket: DatagramSocket, local: String) {
         if (stunServer != null) {
             mediaSocket.soTimeout = 1
             synchronized(natLock) { stunSockets[local] = mediaSocket }
-            forgetMapping(local)
+            try {
+                retryBusy { Sipral.stackNatUnmap(handle, local, nowMs()) }
+            } catch (_: SipralException) {
+                // a mapping the stack already let go of
+            }
             drainStun()
         }
         closeMediaSocket(mediaSocket, local)

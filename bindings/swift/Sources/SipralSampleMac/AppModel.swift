@@ -335,7 +335,7 @@ final class AppModel {
         }
         if event.kind == .callAddressWanted {
             do {
-                try call.followNetwork()
+                try call.moveMedia()
                 append("call offered at its new address")
             } catch {
                 append("the call could not move: \(error)")

@@ -12,7 +12,6 @@ package org.sipral.idiomatic
 
 import java.nio.ByteBuffer
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -20,10 +19,8 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
 import org.sipral.SipralEventKind
-import org.sipral.SipralException
 import org.sipral.SipralIce
 import org.sipral.SipralSrtp
-import org.sipral.SipralStatus
 import org.sipral.SipralTransport
 import org.sipral.SipralVideoChange
 
@@ -150,9 +147,9 @@ private suspend fun aLostPathIsFoundAgain(host: String, meanwhile: suspend () ->
 
 private fun portOf(end: End): Int = parseHostPort(end.video.localAddress).port
 
-/** ICE without DTLS, both behind STUN: a network change moves nothing and
- * takes nothing away, a restart finds the paths again. */
-private suspend fun iceAloneRestartsWhereAnotherCallMoves(host: String): String = coroutineScope {
+/** ICE without DTLS, both behind STUN: a restart finds the paths again from
+ * the same sockets, and a call that moves finds them from new ones. */
+private suspend fun iceAloneRestartsAndMoves(host: String): String = coroutineScope {
     FakeStunServer(host, publicHost = host).use { stun ->
         stun.open = true
         Lines(host, ice = SipralIce.REQUIRED, stun = stun.address).use { line ->
@@ -164,11 +161,15 @@ private suspend fun iceAloneRestartsWhereAnotherCallMoves(host: String): String 
             carries(b, a)
             a.call.waitConfirmed()
             until("the audio runs") { a.call.media != null }
-            val moved = assertFailsWith<SipralException> { a.call.moveMedia(host) }
-            assertEquals(SipralStatus.WRONG_STATE, moved.status)
+            line.alice.events.awaitNext(SipralEventKind.MEDIA_PATH_CHOSEN, timeoutMs = 15_000) { a.call.restartIce() }
             assertEquals(port, portOf(a))
             carries(a, b)
-            line.alice.events.awaitNext(SipralEventKind.MEDIA_PATH_CHOSEN, timeoutMs = 15_000) { a.call.restartIce() }
+            carries(b, a)
+            line.alice.events.awaitNext(SipralEventKind.MEDIA_PATH_CHOSEN, timeoutMs = 15_000) { a.call.moveMedia(host) }
+            until("the video took up its new sockets") { portOf(a) != port }
+            a.expect(SipralVideoChange.CHANGED)
+            b.expect(SipralVideoChange.CHANGED)
+            until("and let go of the old ones") { line.alice.videoAt(port) == null }
             carries(a, b)
             carries(b, a)
             val had = b.video.statistics()
@@ -178,6 +179,7 @@ private suspend fun iceAloneRestartsWhereAnotherCallMoves(host: String): String 
 
             // closed with a picture half sent: the video ends with its call, and the last figures stay
             val over = b.video
+            val last = portOf(a)
             a.video.sendFrame(ByteBuffer.wrap(picture(100_000, 0x91)))
             line.alice.close()
             b.call.waitEnded()
@@ -185,33 +187,42 @@ private suspend fun iceAloneRestartsWhereAnotherCallMoves(host: String): String 
                 over.sendFrame(ByteBuffer.wrap(picture(500, 0x90))) == VideoSent.NOT_SENDING
             }
             assertEquals(had.framesReceived, over.statistics().framesReceived)
-            assertNull(line.alice.videoAt(port))
+            assertNull(line.alice.videoAt(last))
             a.stop()
             b.stop()
         }
     }
-    "under ICE alone, restarted where another call moves"
+    "under ICE alone, restarted and moved"
 }
 
-/** The relay a video's socket holds is asked for before its call is offered
- * and given back when it ends, over UDP and over a connection. */
+/** The relay a video's socket holds is asked for before its call is offered,
+ * given back when the call moves, under the nonce the server asks for then,
+ * and when it ends, over UDP and over a connection. */
 private suspend fun aRelayIsTakenAndGivenBack(host: String): String = coroutineScope {
     val password = "turn-secret-${System.nanoTime() % 1_000_000}"
     val credential = "alice-turn" to password
-    FakeStunServer(host, credential = credential).use { stun ->
+    val fresh = "fedcba9876543210"
+    FakeStunServer(host, credential = credential, nextNonce = fresh).use { stun ->
         stun.open = true
         val turn = SipralTurnServer(stun.address, credential.first, password)
         Lines(host, security = SipralAccountSecurity(webrtc = true), stun = stun.address, turn = turn).use { line ->
             val (a, b) = line.call(this)
-            val from = "$host:${portOf(a)}"
-            assertTrue(stun.requests.toList().any { it.method == 0x0003 && it.from == from }, "no relay for the video")
-            carries(a, b)
-            line.alice.close()
-            until("the video's relay is given back") {
-                stun.requests.toList().any {
-                    it.method == 0x0004 && it.from == from && it.attributes[0x000D].contentEquals(GIVEN_BACK)
-                }
+            fun givenBack(from: String) = stun.asked(0x0004, from).any {
+                it.attributes[0x000D].contentEquals(GIVEN_BACK) && it.attributes[0x0015].contentEquals(fresh.toByteArray())
             }
+            val left = a.video.localAddress
+            assertTrue(stun.asked(0x0003, left).isNotEmpty(), "no relay for the video")
+            carries(a, b)
+            a.call.waitConfirmed()
+            until("the audio runs") { a.call.media != null }
+            line.alice.events.awaitNext(SipralEventKind.MEDIA_PATH_CHOSEN, timeoutMs = 15_000) { a.call.moveMedia(host) }
+            until("the video took up its new sockets") { a.video.localAddress != left }
+            until("the relay it left is given back") { givenBack(left) }
+            carries(a, b)
+            val from = a.video.localAddress
+            assertTrue(stun.asked(0x0003, from).isNotEmpty() && stun.asked(0x0004, from).isEmpty(), "no relay on the new ones")
+            line.alice.close()
+            until("the video's relay is given back") { givenBack(from) }
             a.stop()
             b.stop()
         }
@@ -238,7 +249,7 @@ internal suspend fun videoPathChecks(): String {
     val host = hostAddress() ?: error("no interface but loopback: ICE has no host candidate to check with")
     var others = ""
     val found = aLostPathIsFoundAgain(host) {
-        others = iceAloneRestartsWhereAnotherCallMoves(host) + ", " + aRelayIsTakenAndGivenBack(host)
+        others = iceAloneRestartsAndMoves(host) + ", " + aRelayIsTakenAndGivenBack(host)
     }
     return "video ${keysAloneMoveWithTheCall(host)}, $found, $others"
 }

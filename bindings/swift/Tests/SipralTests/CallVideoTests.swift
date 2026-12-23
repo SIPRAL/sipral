@@ -210,9 +210,10 @@ final class CallVideoTests: XCTestCase {
     }
 
     /// Over ICE a video has a path of its own to find, and keys of its own
-    /// with DTLS-SRTP; a network change looks for another on the same socket,
-    /// and a stack closed during the call says so and leaves nothing open.
-    func testVideoOverIceFollowsItsCallThroughARestartAndAClosedStack() async throws {
+    /// with DTLS-SRTP; a restart looks for another on the same socket, a call
+    /// that moves takes it to new ones, and a stack closed during the call
+    /// says so and leaves nothing open.
+    func testVideoOverIceFollowsItsCallThroughARestartAMoveAndAClosedStack() async throws {
         for srtp in [nil, SipralSrtp.dtlsRequired] {
             let pair = try await call(alice: VideoOptions(), bob: VideoOptions(), .ice(srtp: srtp))
             defer { pair.close() }
@@ -231,16 +232,27 @@ final class CallVideoTests: XCTestCase {
             try await crosses(3_000, from: alice, to: atBob)
             try await crosses(3_000, from: bob, to: atAlice)
 
-            let sockets = pair.alice.debugVideoDescriptors
-            XCTAssertTrue(pair.aliceCall.runsIce)
-            XCTAssertThrowsError(try pair.aliceCall.moveMedia()) {
-                XCTAssertEqual(($0 as? SipralError)?.status, .wrongState)
-            }
+            let first = pair.alice.debugVideoDescriptors
             let events = Recorder(pair.aliceCall.events())
-            try pair.aliceCall.followNetwork()
+            try pair.aliceCall.restartIce()
             let again = await events.first(within: 10) { $0.kind == .mediaPathChosen }
             XCTAssertNotNil(again, "the restart chose no path")
-            XCTAssertEqual(pair.alice.debugVideoDescriptors, sockets)
+            XCTAssertEqual(pair.alice.debugVideoDescriptors, first)
+            XCTAssertTrue(pair.aliceCall.video === alice)
+            try await crosses(3_000, from: alice, to: atBob)
+            try await crosses(3_000, from: bob, to: atAlice)
+
+            let port = try XCTUnwrap(first.first.map(boundPort))
+            let address = pair.aliceCall.mediaAddress
+            let moving = Recorder(pair.aliceCall.events())
+            try pair.aliceCall.moveMedia()
+            let moved = await moving.first(within: 10) { $0.kind == .mediaPathChosen }
+            XCTAssertNotNil(moved, "no path from the new socket")
+            XCTAssertNotEqual(pair.aliceCall.mediaAddress, address)
+            let left = await eventually(within: 10) { pair.alice.debugVideoSockets == 1 }
+            XCTAssertTrue(left, "the video's first sockets stayed open")
+            let sockets = pair.alice.debugVideoDescriptors
+            XCTAssertNotEqual(sockets.first.map(boundPort), port)
             XCTAssertTrue(pair.aliceCall.video === alice)
             try await crosses(3_000, from: alice, to: atBob)
             try await crosses(3_000, from: bob, to: atAlice)
@@ -281,7 +293,7 @@ final class CallVideoTests: XCTestCase {
         XCTAssertThrowsError(try alice.sendFrame(keyframe(10)))
 
         let wanted = atAlice.keyframesWanted
-        try pair.aliceCall.followNetwork()
+        try pair.aliceCall.restartIce()
         let found = await pair.aliceVideo.first(within: 15) { $0.change == .pathFound }
         XCTAssertNotNil(found, "nobody said that the path is back")
         XCTAssertTrue(pair.aliceCall.video === alice)
@@ -324,10 +336,21 @@ final class CallVideoTests: XCTestCase {
         XCTAssertEqual(relayed.count, 2, "one relay for each socket")
         XCTAssertTrue(relayed.contains { UDPSocket.parse($0.from).port == port })
 
+        let audio = UDPSocket.parse(pair.aliceCall.mediaAddress).port
+        let events = Recorder(pair.aliceCall.events())
+        try pair.aliceCall.moveMedia()
+        let path = await events.first(within: 10) { $0.kind == .mediaPathChosen }
+        XCTAssertNotNil(path, "no path from the new sockets")
+        let left = await eventually(within: 10) { pair.alice.debugVideoSockets == 1 && stun.releases.count == 4 }
+        XCTAssertTrue(left, "the relays left behind: \(stun.releases)")
+        XCTAssertEqual(stun.releases.sorted(), [audio, audio, port, port].sorted())
+        try await crosses(3_000, from: alice, to: atBob)
+
+        let next = try XCTUnwrap(pair.alice.debugVideoDescriptors.first.map(boundPort))
         try pair.aliceCall.removeVideo()
         let gone = await eventually(within: 10) { pair.alice.debugVideoSockets == 0 }
         XCTAssertTrue(gone)
-        XCTAssertEqual(stun.releases, [port, port], "refused once, and asked again under the new nonce")
+        XCTAssertEqual(Array(stun.releases.dropFirst(4)), [next, next], "refused once, and asked again under the new nonce")
         #endif
     }
 

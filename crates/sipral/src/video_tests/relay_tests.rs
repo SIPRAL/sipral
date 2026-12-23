@@ -657,6 +657,42 @@ fn branches_of_a_fork_share_the_relay_the_offer_named() {
     }
 }
 
+/// One branch moves to another network while the other phone still talks over the relay both have:
+/// the allocation is the other's until that one ends.
+#[test]
+fn a_branch_that_moves_leaves_the_forks_relay_to_the_other() {
+    let phones = phone_ports().map(|port| Some(CallVideo::new(port, vec![vp8(96)])));
+    let [one, other] = phones;
+    let mut turn = Turn::new(TurnTransport::Udp);
+    let mut call = forked_with(&offered(), [("200", one), ("200", other)], |caller, now| {
+        let relay = relay_for(caller, caller_video(), TurnTransport::Udp, now);
+        media(caller, Some(callers())).video_relay(relay)
+    });
+    let end = call.now + CHECKED;
+    while call.now < end {
+        let mut phones: Vec<&mut Stack> = call.phones.iter_mut().collect();
+        turn.pass(&mut call.caller, &mut phones, call.now);
+        call.now += Duration::from_millis(5);
+    }
+    let [moves, stays] = call.branches;
+    let now = call.now;
+    let (engine, agent) = halves(&mut call.caller);
+    engine
+        .move_video(moves, at("198.51.100.7:43000"), None)
+        .expect("video");
+    engine
+        .readdress(agent, moves, at("198.51.100.7:41000"), None, now)
+        .expect("the offer goes");
+    assert!(engine.poll_releasing_relay().is_none());
+    assert_eq!(path_of(&call.caller, moves), None);
+    assert!(path_of(&call.caller, stays).is_some());
+
+    call.caller.agent.hangup(stays, now).expect("a BYE");
+    call.caller.drain(now, false);
+    let left = call.caller.engine.poll_releasing_relay();
+    assert_eq!(left.map(|relay| relay.local()), Some(caller_video()));
+}
+
 #[test]
 fn a_video_that_joins_a_call_brings_its_relay() {
     let mut call = Call::new(offered(), None, None);

@@ -183,13 +183,14 @@ impl Film {
     }
 
     /// Take out the first picture where it was sent once more to push the last
-    /// one out: at the end of this showing, or at the start of the next.
+    /// one out: at the end of this showing, or what a hold left of it, at the
+    /// start of the next.
     fn without_the_push(&self, got: &mut Vec<Vec<u8>>) {
         let Some(first) = self.pictures.first() else {
             return;
         };
         let is_first = |picture: Option<&Vec<u8>>| picture.is_some_and(|got| self.same(first, got));
-        if is_first(got.first()) && is_first(got.get(1)) {
+        if is_first(got.get(1)) {
             got.remove(0);
         }
         if got.len() > self.pictures.len() && is_first(got.last()) {

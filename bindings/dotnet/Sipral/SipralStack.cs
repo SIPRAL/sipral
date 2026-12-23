@@ -56,6 +56,9 @@ public sealed partial class SipralStack : IDisposable
     private readonly IntPtr _transmitSource = Marshal.AllocHGlobal(AddressBytes);
     private readonly IntPtr _farewellData = Marshal.AllocHGlobal(TransmitBytes);
     private readonly IntPtr _farewellDestination = Marshal.AllocHGlobal(AddressBytes);
+    // Guards the three below: the poll thread drains, and a caller giving a
+    // socket up.
+    private readonly object _stunLock = new();
     private readonly IntPtr _stunData = Marshal.AllocHGlobal(TransmitBytes);
     private readonly IntPtr _stunDestination = Marshal.AllocHGlobal(AddressBytes);
     private readonly IntPtr _stunSource = Marshal.AllocHGlobal(AddressBytes);
@@ -1789,6 +1792,24 @@ public sealed partial class SipralStack : IDisposable
             && held == 1;
     }
 
+    // Where event handlers run: nothing here may wait for an event.
+    internal bool OnPollThread => Thread.CurrentThread == _pollThread;
+
+    // A call moved away from this socket: send what gives back the relay on
+    // it, or on the new socket if the call has no use for that one.
+    internal void LeaveMediaSocket(Socket socket, string address)
+    {
+        if (_nat != SipralNat.Stun)
+        {
+            return;
+        }
+        lock (_natLock)
+        {
+            _stunSockets[address] = socket;
+        }
+        DrainStun();
+    }
+
     // Close a media socket no call uses any more, or keep it while the stack
     // still gives its relay back: a server whose nonce went stale answers
     // that Refresh with a 438, and it goes again under the new nonce (RFC
@@ -1798,6 +1819,7 @@ public sealed partial class SipralStack : IDisposable
     {
         if (_closed.IsSet || !NatHeld(address))
         {
+            ReleaseStunSocket(address);
             socket.Dispose();
             return;
         }
@@ -1868,21 +1890,27 @@ public sealed partial class SipralStack : IDisposable
         while (true)
         {
             var transmit = SipralTransmit.Sized();
-            transmit.Data = _stunData;
-            transmit.Capacity = TransmitBytes;
-            transmit.Destination = _stunDestination;
-            transmit.DestinationCapacity = AddressBytes;
-            transmit.Source = _stunSource;
-            transmit.SourceCapacity = AddressBytes;
-            var status = NativeMethods.sipral_stack_poll_stun(Handle, ref transmit);
-            if (status != SipralStatus.Ok || transmit.Len == 0)
+            byte[] payload;
+            string destination;
+            string sourceText;
+            lock (_stunLock)
             {
-                return;
+                transmit.Data = _stunData;
+                transmit.Capacity = TransmitBytes;
+                transmit.Destination = _stunDestination;
+                transmit.DestinationCapacity = AddressBytes;
+                transmit.Source = _stunSource;
+                transmit.SourceCapacity = AddressBytes;
+                var status = NativeMethods.sipral_stack_poll_stun(Handle, ref transmit);
+                if (status != SipralStatus.Ok || transmit.Len == 0)
+                {
+                    return;
+                }
+                payload = new byte[(int)transmit.Len];
+                Marshal.Copy(_stunData, payload, 0, payload.Length);
+                destination = Marshal.PtrToStringUTF8(_stunDestination, (int)transmit.DestinationLen) ?? string.Empty;
+                sourceText = Marshal.PtrToStringUTF8(_stunSource, (int)transmit.SourceLen) ?? string.Empty;
             }
-            var payload = new byte[(int)transmit.Len];
-            Marshal.Copy(_stunData, payload, 0, payload.Length);
-            var destination = Marshal.PtrToStringUTF8(_stunDestination, (int)transmit.DestinationLen) ?? string.Empty;
-            var sourceText = Marshal.PtrToStringUTF8(_stunSource, (int)transmit.SourceLen) ?? string.Empty;
             if (OverStream(transmit.Protocol))
             {
                 // on the TURN connection, never as a datagram

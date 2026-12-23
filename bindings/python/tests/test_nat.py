@@ -58,6 +58,8 @@ _ALLOCATE_REQUEST = 0x0003
 _ALLOCATE_SUCCESS = 0x0103
 _ALLOCATE_ERROR = 0x0113
 _REFRESH_REQUEST = 0x0004
+_REFRESH_SUCCESS = 0x0104
+_REFRESH_ERROR = 0x0114
 
 
 def _reachable(address: str) -> bool:
@@ -208,10 +210,17 @@ class _FakeStunServer:
         public_port: int,
         credential: tuple[str, str] | None = None,
         host: str = "127.0.0.1",
+        next_nonce: str | None = None,
     ) -> None:
         self.public_host = public_host
         self.public_port = public_port
         self._credential = credential
+        #: The nonce the end of a relay has to carry: one under the Allocate's
+        #: gets a 438 that names it (RFC 8656 Section 8.3). ``None`` answers
+        #: no Refresh.
+        self._next_nonce = next_nonce
+        #: Where each request came from, beside :attr:`requests`.
+        self.sources: list[str] = []
         self._socket = socket_module.socket(socket_module.AF_INET, socket_module.SOCK_DGRAM)
         self._socket.bind((host, 0))
         self._socket.settimeout(0.05)
@@ -235,6 +244,7 @@ class _FakeStunServer:
             transaction_id = data[8:20]
             attributes = _parse_attributes(data)
             method = (msg_type & 0x000F) | ((msg_type & 0x00E0) >> 1) | ((msg_type & 0x3E00) >> 2)
+            self.sources.append(f"{from_address[0]}:{from_address[1]}")
             self.requests.append((method, attributes))
             if msg_type == _BINDING_REQUEST:
                 response = _xor_mapped_address(transaction_id, self.public_host, self.public_port)
@@ -245,8 +255,39 @@ class _FakeStunServer:
                 if answer is not None:
                     self._socket.sendto(answer, from_address)
                 continue
-            # Unanswered: a farewell Refresh neither waits nor retries.
             self.other_requests.append(data)
+            if method == _REFRESH_REQUEST and self._next_nonce is not None and self._credential is not None:
+                answer = self._answer_refresh(transaction_id, attributes)
+                self._socket.sendto(answer, from_address)
+
+    def _answer_refresh(self, transaction_id: bytes, attributes: dict[int, bytes]) -> bytes:
+        nonce = (self._next_nonce or "").encode("utf-8")
+        if attributes.get(_NONCE) != nonce:
+            return _message(
+                _REFRESH_ERROR,
+                transaction_id,
+                [
+                    (_ERROR_CODE, struct.pack("!HBB", 0, 4, 38) + b"Stale Nonce"),
+                    (_REALM, self.REALM.encode("utf-8")),
+                    (_NONCE, nonce),
+                ],
+            )
+        username, password = self._credential or ("", "")
+        return _signed(
+            _REFRESH_SUCCESS,
+            transaction_id,
+            [(_LIFETIME, attributes[_LIFETIME])],
+            _long_term_key(username, self.REALM, password),
+        )
+
+    def asked_from(self, method: int, source: str) -> list[dict[int, bytes]]:
+        """The attributes of every ``method`` request ``source`` sent."""
+        count = len(self.requests)
+        return [
+            attributes
+            for (asked, attributes), came in zip(self.requests[:count], self.sources[:count])
+            if asked == method and came == source
+        ]
 
     def _answer_allocate(
         self, data: bytes, transaction_id: bytes, attributes: dict[int, bytes], from_address: tuple[str, int]
@@ -757,6 +798,93 @@ class TurnAllocationIsGivenBackWhenTheCallIsClosedAtItsEnd(unittest.IsolatedAsyn
             1,
             "the TURN server never saw the Refresh that gives the relay back: the call was "
             "closed before its farewell was sent",
+        )
+
+
+class ACallThatMovesGivesItsOldRelayBack(unittest.IsolatedAsyncioTestCase):
+    """`Call.readdress` behind a TURN server: the new socket has a relay of
+    its own, and the old one is given back although the server's nonce went
+    stale since it was allocated.
+    """
+
+    NEXT_NONCE = "fedcba9876543210"
+
+    async def asyncSetUp(self) -> None:
+        host = _routable_address()
+        if host is None:
+            self.skipTest("no routable address on this machine for ICE to gather a host candidate from")
+        self.host = host
+        self.server = _FakeStunServer(
+            "203.0.113.9", 40006, credential=("alice-turn", "turn-secret-44"), host=host, next_nonce=self.NEXT_NONCE
+        )
+        self.addAsyncCleanup(asyncio.to_thread, self.server.close)
+
+    async def _moved(self, bob_ice: int) -> tuple[Call, str]:
+        """A call placed and moved: it, and the socket it left."""
+        loop = asyncio.get_running_loop()
+        alice = Stack(
+            bind_host=self.host, loop=loop, audio=AudioMode.APPLICATION, nat=Nat.STUN, ice=Ice.OFFERED, codecs="PCMU",
+            stun_server=self.server.address, turn_server=self.server.address,
+            turn_username="alice-turn", turn_password="turn-secret-44",
+        )
+        self.addAsyncCleanup(asyncio.to_thread, alice.close)
+        bob = Stack(bind_host=self.host, loop=loop, audio=AudioMode.APPLICATION, codecs="PCMU", ice=bob_ice)
+        self.addAsyncCleanup(asyncio.to_thread, bob.close)
+        account = alice.add_account("sip:alice@sipral.invalid", registrar_address=bob.bind_address)
+        bob.add_account("sip:bob@sipral.invalid", registrar_address=alice.bind_address)
+        call = await asyncio.to_thread(
+            alice.place_call, account, f"sip:bob@{bob.bind_address}", media_host=self.host
+        )
+        answered = None
+        while answered is None:
+            event = await asyncio.wait_for(bob.events.get(), timeout=8)
+            if event.kind == EventKind.INCOMING_CALL:
+                answered = bob.answer_call(event, media_host=self.host)
+        self.addAsyncCleanup(asyncio.to_thread, answered.close)
+        while call.media is None:
+            await asyncio.wait_for(call.events.get(), timeout=8)
+        if bob_ice != Ice.OFF:
+            await self._path_chosen(call)
+        left = call.media_address
+        old = call.media_socket
+        await asyncio.to_thread(call.readdress, self.host)
+        self.assertNotEqual(call.media_address, left)
+        await self._given_back(left)
+        for _ in range(100):
+            if old.fileno() == -1:
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(old.fileno(), -1, "the socket the call left stayed open")
+        return call, left
+
+    @staticmethod
+    async def _path_chosen(call: Call) -> None:
+        while (await asyncio.wait_for(call.events.get(), timeout=10)).kind != EventKind.MEDIA_PATH_CHOSEN:
+            pass
+
+    async def _given_back(self, local: str) -> None:
+        for _ in range(200):
+            if len(self.server.asked_from(_REFRESH_REQUEST, local)) >= 2:
+                break
+            await asyncio.sleep(0.05)
+        refreshes = self.server.asked_from(_REFRESH_REQUEST, local)
+        self.assertGreaterEqual(len(refreshes), 2, f"the relay of {local} was not given back")
+        self.assertEqual(refreshes[-1][_NONCE], self.NEXT_NONCE.encode("utf-8"))
+        self.assertEqual(refreshes[-1][_LIFETIME], struct.pack("!I", 0))
+
+    async def test_under_ice_it_goes_on_with_the_new_sockets_relay(self) -> None:
+        call, _ = await self._moved(Ice.OFFERED)
+        self.addAsyncCleanup(asyncio.to_thread, call.close)
+        await self._path_chosen(call)
+        moved = call.media_address
+        self.assertTrue(self.server.asked_from(_ALLOCATE_REQUEST, moved), "no relay was asked for the new socket")
+        self.assertEqual(self.server.asked_from(_REFRESH_REQUEST, moved), [], "the relay in use was given back")
+
+    async def test_without_ice_neither_socket_keeps_a_relay(self) -> None:
+        call, _ = await self._moved(Ice.OFF)
+        self.addAsyncCleanup(asyncio.to_thread, call.close)
+        self.assertTrue(
+            self.server.asked_from(_REFRESH_REQUEST, call.media_address), "the relay the call has no use for was kept"
         )
 
 

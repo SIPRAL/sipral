@@ -13,6 +13,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Added
 
+- **A call that runs ICE follows this end to another network.** `MediaEngine::readdress` and `sipral_call_media_readdress` refused it; the re-INVITE now offers an ICE restart whose candidates are the new socket's, its TURN relay among them, over SDES and DTLS-SRTP as well, and the relay left on the old socket is given back (RFC 8445 §9; `docs/16-lifecycle.md`).
+
 - **Post-quantum key exchange in the networking component.** `sipral-net`'s new `aws-lc-rs` feature (`network-aws-lc-rs` in `sipral-ffi`) sets its TLS up with AWS-LC, which offers the hybrid X25519MLKEM768 first, so that a connection recorded today, with the SRTP keys an SDES offer carries, stays unreadable to a quantum computer later; `ring` stays the default, the provider that builds without CMake (`docs/26-network.md`, "Post-quantum key exchange"). rustls 0.23.49.
 
 - **One stream of a call changed by itself.** `UserAgent::change_stream` in `sipral-ua` offers a session again with one stream turned to another direction, or added, and every other direction written from the hold state as `change_formats` does; a stream changed on a held call takes its new direction when the call is resumed. `UserAgent::direct_stream` says what a stream is when nothing is held without offering anything (`docs/04-ua.md`).
@@ -78,6 +80,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 - **A call outlives the TCP or TLS connection it was set up over.** One that closed within 32 seconds of the call's answer, or of a hold's, ended the call as unreachable, though nothing was left to send on it, and so did one that closed while a change of the call waited for its answer, as when a phone leaves Wi-Fi. The call now stands and goes on over the next connection; a change left unanswered is reported as `SessionChangeFailed` with no status, the session being what it was (RFC 3261 §8.1.3.1, §14.1).
 
 - **A call without ICE that moves leaves no relay behind.** `sipral_call_media_readdress` took the public address `sipral_stack_nat_map` had learned for the new socket and left the rest: the mapping went on being refreshed, and the TURN relay allocated with it was held until the stack ended. Both are now spent as at `sipral_call_place`, and `moveMedia` in Swift and Kotlin sends the relay's end from the socket before the call takes it.
+
+- **A Python, .NET or Node.js call that moves asks STUN and TURN about its new socket.** `readdress` described the new socket by its own address, private behind a NAT and without a relay, and closed the old one with its relay's end still to be answered. The move now waits for the mapping and the relay as placing a call does, and the old socket stays open until the server has let its relay go. In Python and .NET, two threads sending STUN at once could also mix each other's datagrams.
+
+- **The relay of a socket that a call without ICE left is followed until the server lets it go.** Its end was asked for once, and a stale nonce then kept the allocation until it lapsed.
 
 - **The Swift layer keeps a call's socket until its relay is given back.** It closed the socket with the call, so a TURN server whose nonce had gone stale had its 438 answered by nobody and held the allocation for up to ten minutes. The socket now stays open while `sipral_stack_nat_held` says so, as in the other layers.
 

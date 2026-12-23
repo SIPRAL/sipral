@@ -746,10 +746,14 @@ entry! {
 entry! {
     /// Give a call's video another socket, before the
     /// `sipral_call_media_readdress` that tells the far end of both.
-    /// `public_address` is that socket as seen from outside, or empty.
+    /// `public_address` is that socket as seen from outside, or empty for what
+    /// `sipral_stack_nat_map` learned of it.
     ///
-    /// `SIPRAL_STATUS_WRONG_STATE` for a video over ICE, whose candidates name
-    /// the old socket, as for the call's audio.
+    /// A video over ICE takes the socket's TURN relay too, and stays on its old
+    /// socket until that re-INVITE goes. If the video ends before, the new
+    /// socket carried no call: `sipral_stack_nat_unmap` gives its relay back.
+    /// `SIPRAL_STATUS_WRONG_STATE` while its mapping, or its relay under ICE,
+    /// is still awaited.
     ///
     /// # Safety
     ///
@@ -773,11 +777,24 @@ entry! {
         };
         with_stack(stack, |state| {
             let id = state.calls.get(call).map_err(handle_failed)?;
-            media_port_allowed(state, local)?;
-            state
-                .engine
-                .move_video(id, local, public)
-                .map_err(|error| media_failed(&error))
+            let (public, relay) = crate::call::outside_next(state, id, (local, public))?;
+            #[cfg(feature = "ice")]
+            let moved = match relay {
+                Some(relay) => state
+                    .engine
+                    .move_video_with_relay(id, (local, public), relay),
+                None => state.engine.move_video(id, local, public),
+            };
+            #[cfg(not(feature = "ice"))]
+            let moved = {
+                let _: crate::nat::HeldRelay = relay;
+                state.engine.move_video(id, local, public)
+            };
+            let now = state.last_instant();
+            crate::nat::Nat::take_back(state, now);
+            moved.map_err(|error| media_failed(&error))?;
+            crate::nat::Nat::spent(state, local, now);
+            Ok(())
         })
     }
 }

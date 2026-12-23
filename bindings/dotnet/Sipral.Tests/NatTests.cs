@@ -48,6 +48,8 @@ public sealed class NatTests
         private const ushort AllocateSuccess = 0x0103;
         private const ushort AllocateError = 0x0113;
         private const ushort RefreshRequest = 0x0004;
+        private const ushort RefreshSuccess = 0x0104;
+        private const ushort RefreshError = 0x0114;
         private const uint MagicCookie = 0x2112A442;
         public const string Realm = "sipral.test";
         public const string Nonce = "0123456789abcdef";
@@ -65,11 +67,20 @@ public sealed class NatTests
         public bool? SignedAllocateVerified { get; private set; }
         private readonly object _lock = new();
 
-        public FakeStunServer(string publicHost, ushort publicPort, (string username, string password)? credential = null)
+        // The nonce the end of a relay has to carry: one under the
+        // Allocate's gets a 438 that names it (RFC 8656 section 8.3). Null
+        // answers no Refresh.
+        private readonly string? _nextNonce;
+        // where each request came from, beside Requests
+        private readonly List<string> _sources = new();
+
+        public FakeStunServer(
+            string publicHost, ushort publicPort, (string username, string password)? credential = null, string? nextNonce = null)
         {
             PublicHost = publicHost;
             PublicPort = publicPort;
             _credential = credential;
+            _nextNonce = nextNonce;
             _socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
             _socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
             _socket.ReceiveTimeout = 50;
@@ -116,6 +127,7 @@ public sealed class NatTests
                 lock (_lock)
                 {
                     Requests.Add((method, attributes));
+                    _sources.Add(from.ToString()!);
                 }
                 if (msgType == BindingRequest)
                 {
@@ -136,6 +148,38 @@ public sealed class NatTests
                 {
                     OtherRequests.Add(data);
                 }
+                if (method == RefreshRequest && _nextNonce is not null && _credential is not null)
+                {
+                    Answer(AnswerRefresh(transactionId, attributes, _nextNonce, _credential.Value), from);
+                }
+            }
+        }
+
+        private static byte[] AnswerRefresh(
+            byte[] transactionId, Dictionary<ushort, byte[]> attributes, string nonce, (string username, string password) credential)
+        {
+            var fresh = Encoding.UTF8.GetBytes(nonce);
+            if (!attributes.TryGetValue(NonceAttr, out var given) || !given.AsSpan().SequenceEqual(fresh))
+            {
+                return BuildMessage(RefreshError, transactionId, new[]
+                {
+                    (ErrorCode, new byte[] { 0, 0, 4, 38 }.Concat(Encoding.UTF8.GetBytes("Stale Nonce")).ToArray()),
+                    (RealmAttr, Encoding.UTF8.GetBytes(Realm)),
+                    (NonceAttr, fresh),
+                });
+            }
+            var key = LongTermKey(credential.username, Realm, credential.password);
+            return Signed(RefreshSuccess, transactionId, new[] { (LifetimeAttr, attributes[LifetimeAttr]) }, key);
+        }
+
+        /// <summary>The attributes of every request of one kind that
+        /// <paramref name="source"/> sent.</summary>
+        public List<Dictionary<ushort, byte[]>> AskedFrom(ushort method, string source)
+        {
+            lock (_lock)
+            {
+                return Requests.Zip(_sources).Where(asked => asked.First.Method == method && asked.Second == source)
+                    .Select(asked => asked.First.Attributes).ToList();
             }
         }
 
@@ -631,6 +675,63 @@ public sealed class NatTests
         finally
         {
             alice.Dispose();
+        }
+    }
+
+    /// <summary>A call under ICE moves to a socket with a relay of its own
+    /// and finds a path from there; the relay of the socket it left goes
+    /// back from that socket, although the server's nonce went stale
+    /// (RFC 8656 §8.3).</summary>
+    [Fact]
+    public async Task ACallUnderIceMovesAndGivesItsOldRelayBack()
+    {
+        var host = RoutableAddress();
+        if (host is null)
+        {
+            return; // no routable address on this machine for ICE to gather a host candidate from
+        }
+        const string password = "turn-secret-46";
+        const string fresh = "fedcba9876543210";
+        using var server = new FakeStunServer("203.0.113.9", 40007, ("alice-turn", password), fresh);
+        using var alice = new SipralStack(
+            audio: SipralAudio.Application, bindHost: host, nat: SipralNat.Stun, ice: SipralIce.Required, codecs: "PCMU",
+            stunServer: server.Address, turnServer: server.Address,
+            turnUsername: "alice-turn", turnPassword: password);
+        using var bob = new SipralStack(audio: SipralAudio.Application, bindHost: host, ice: SipralIce.Required, codecs: "PCMU");
+        var aliceAccount = alice.AddAccount("sip:alice@sipral.invalid", registrarAddress: bob.BindAddress);
+        bob.AddAccount("sip:bob@sipral.invalid", registrarAddress: alice.BindAddress);
+
+        var aliceCall = alice.PlaceCall(aliceAccount, $"sip:bob@{bob.BindAddress}", mediaHost: host);
+        var incoming = await FirstMatchingAsync(bob.Events, e => e.Kind == SipralEventKind.IncomingCall, Timeout);
+        var bobCall = bob.AnswerCall(incoming, mediaHost: host);
+        try
+        {
+            using var cts = new CancellationTokenSource(Timeout);
+            Assert.NotNull(await aliceCall.WaitForMediaAsync(cts.Token));
+            await FirstMatchingAsync(aliceCall.Events, e => e.Kind == SipralEventKind.MediaPathChosen, Timeout);
+
+            var left = aliceCall.MediaAddress;
+            aliceCall.Readdress(host);
+            var moved = aliceCall.MediaAddress;
+            Assert.NotEqual(left, moved);
+            Assert.NotEmpty(server.AskedFrom(0x0003, moved));
+            await FirstMatchingAsync(aliceCall.Events, e => e.Kind == SipralEventKind.MediaPathChosen, Timeout);
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (server.AskedFrom(0x0004, left).Count < 2 && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(50);
+            }
+            var refreshes = server.AskedFrom(0x0004, left);
+            Assert.True(refreshes.Count >= 2, $"the relay of {left} was not given back");
+            Assert.Equal(Encoding.UTF8.GetBytes(fresh), refreshes[^1][0x0015]);
+            Assert.Equal(new byte[] { 0, 0, 0, 0 }, refreshes[^1][0x000D]);
+            Assert.Empty(server.AskedFrom(0x0004, moved));
+        }
+        finally
+        {
+            aliceCall.Close();
+            bobCall.Close();
         }
     }
 
