@@ -2219,7 +2219,7 @@ class SipralClient private constructor(
      * are local because the poll thread and a thread giving a socket back can
      * both be here.
      */
-    private fun drainStun() {
+    internal fun drainStun() {
         if (stunServer == null) {
             return
         }
@@ -2542,17 +2542,20 @@ class SipralClient private constructor(
     internal fun mapMovedSocket(mediaSocket: DatagramSocket, local: String): String? =
         mapMediaSocket(mediaSocket, local)
 
-    /** `sipral_stack_nat_unmap` for a call's old socket, so the stack stops
-     * refreshing it. */
-    internal fun forgetMapping(local: String) {
-        if (stunServer == null) {
-            return
+    /** For the socket a call moved from: `sipral_stack_nat_unmap`, so the
+     * stack stops refreshing it, and [closeMediaSocket]. */
+    internal fun retireMediaSocket(mediaSocket: DatagramSocket, local: String) {
+        if (stunServer != null) {
+            mediaSocket.soTimeout = 1
+            synchronized(natLock) { stunSockets[local] = mediaSocket }
+            try {
+                retryBusy { Sipral.stackNatUnmap(handle, local, nowMs()) }
+            } catch (_: SipralException) {
+                // a mapping the stack already let go of
+            }
+            drainStun()
         }
-        try {
-            retryBusy { Sipral.stackNatUnmap(handle, local, nowMs()) }
-        } catch (_: SipralException) {
-            // a mapping the stack already let go of
-        }
+        closeMediaSocket(mediaSocket, local)
     }
 
     // The library's own audio engine

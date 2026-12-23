@@ -4772,6 +4772,56 @@ pub(crate) mod tests {
         );
     }
 
+    /// A call without ICE moves to a named socket: its mapping is in the offer and spent, and the
+    /// relay, which nothing named, goes back.
+    #[cfg(feature = "ice")]
+    #[test]
+    fn a_call_without_ice_that_moves_gives_the_new_sockets_relay_back() {
+        let mut observed = Observed::default();
+        let _ = mapped();
+        let _ = relayed();
+        let (status, stack) = create(&relaying(&mut observed));
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let account = account_on(stack);
+        let _ = signalling_out(stack);
+        let mut elsewhere = managed_config();
+        (elsewhere.media_address, elsewhere.media_address_len) = as_text("192.168.1.10:40010");
+        let (status, call) = place(stack, account, &elsewhere, 10);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let invite = signalling_out(stack)
+            .into_iter()
+            .find(|(message, _)| message.starts_with(b"INVITE "))
+            .expect("the INVITE")
+            .0;
+        let answer = crate::call::tests::accepted(&invite, crate::call::tests::ANSWER, true);
+        crate::call::tests::deliver(stack, &answer, 20);
+        let _ = poll(stack, 20);
+        let _ = signalling_out(stack);
+
+        relay_on_the_socket(stack, 30);
+        let (local, public) = (as_text(MEDIA), as_text(MEDIA_PUBLIC));
+        let status = unsafe {
+            crate::call::sipral_call_media_readdress(
+                stack, call, local.0, local.1, public.0, public.1, 40,
+            )
+        };
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let out = stun_out(stack);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(refresh_lifetime(&out[0].0), Some(0));
+        assert_eq!((out[0].1.as_str(), out[0].2.as_str()), (SERVER, MEDIA));
+        let deleted = turn_answer(&out[0].0, RELAYED_AT, MEDIA_PUBLIC);
+        assert_eq!(
+            on_media_socket(stack, &deleted, SERVER, 50),
+            SipralStatus::Ok,
+            "{}",
+            last_error_text()
+        );
+        assert_eq!(held(stack, MEDIA), 0);
+        let _ = poll(stack, 60_000);
+        assert!(stun_out(stack).is_empty(), "the mapping is spent");
+    }
+
     /// Unmapped while its Allocate is in flight: the late answer triggers the release.
     #[cfg(feature = "ice")]
     #[test]

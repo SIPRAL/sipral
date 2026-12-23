@@ -383,9 +383,10 @@ class SipralCall internal constructor(
                 throw refused
             }
             val old = mediaAddress
+            // the relay a call without ICE has no use for goes back from it
+            client.drainStun()
             client.mediaSocketTaken(local)
-            client.forgetMapping(old)
-            current.replaceSocket(fresh)
+            client.retireMediaSocket(current.replaceSocket(fresh), old)
             mediaAddress = local
         }
     }

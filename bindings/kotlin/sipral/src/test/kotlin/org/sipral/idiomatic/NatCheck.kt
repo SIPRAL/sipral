@@ -583,6 +583,15 @@ private suspend fun turnAllocationIsGivenBackWhenTheCallEnds(host: String): Stri
                 while (aliceCall.media == null && System.currentTimeMillis() < mediaDeadline) delay(20)
                 assertNotNull(aliceCall.media, "alice's media never started")
 
+                // bob does no ICE, so the socket moved to has no use for its relay either
+                aliceCall.moveMedia(host)
+                val moved = aliceCall.mediaAddress
+                until { stun.requests.toList().any { it.method == 0x0004 && it.from == moved } }
+                assertTrue(
+                    stun.requests.toList().any { it.method == 0x0004 && it.from == moved },
+                    "the relay of the socket the call moved to was never given back",
+                )
+
                 // SipralClient.close, not SipralCall.close: forgetting the call here would
                 // race the poll thread's drain of its farewell. close() hangs up, lets the
                 // poll thread drain while the call is tracked, then forgets it.

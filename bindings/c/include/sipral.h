@@ -9724,6 +9724,9 @@ sipral_status_t sipral_call_restart_ice(sipral_handle_t stack, sipral_handle_t c
  * new socket is the call's whatever the answer: `SIPRAL_EVENT_KIND_SESSION_CHANGED` and
  * `SIPRAL_EVENT_KIND_MEDIA_CHANGED`, or `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`.
  *
+ * Its `sipral_stack_nat_map`, if any, is spent, as at `sipral_call_place`: a TURN relay
+ * goes back in `sipral_stack_poll_stun`, to drain before the call's media reads the socket.
+ *
  * For a call placed or answered with `media_address`. `SIPRAL_STATUS_WRONG_STATE`: no
  * stack-written description, a session running ICE (moved by a restart instead), no
  * description yet, or another change on its way.
@@ -10528,8 +10531,10 @@ sipral_status_t sipral_stack_transport_bind(sipral_handle_t stack, uint32_t tran
  * on the number it would have bound, waiting requests stop waiting (RFC 3261 §18.1.1:
  * trimmed into a datagram if it fits, else ended with 513), and an account waiting for a
  * connection of its own to a server found by RFC 3263 sends its REGISTER to the next
- * address at once (§4.3), asking for a connection there. A never-bound number is
- * `SIPRAL_STATUS_INVALID_ARGUMENT` when nothing waits.
+ * address at once (§4.3), asking for a connection there. A call refused at once for want
+ * of the stream waits nowhere: place it again, and it goes over the datagram where
+ * `datagram_without_stream_bytes` allows. A never-bound number is
+ * `SIPRAL_STATUS_INVALID_ARGUMENT` when no stream was asked for.
  *
  * The next poll raises `SIPRAL_EVENT_KIND_TRANSPORT_FAILED` before the effects.
  * sipral_stack_transport_failed_with adds the TLS reason.

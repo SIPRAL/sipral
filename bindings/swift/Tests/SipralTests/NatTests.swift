@@ -48,13 +48,18 @@ final class FakeStunServer: @unchecked Sendable {
     /// The mapped address; tests that send to it use a local one.
     let publicHost: String
 
+    /// The nonce a Refresh has to carry; one with the Allocate's gets a 438
+    /// that names it (RFC 8656 §8.3). `nil`: no Refresh is answered.
+    private let nextNonce: String?
+
     init(
         host: String = "127.0.0.1", publicHost: String = "203.0.113.7",
-        credential: (username: String, password: String)? = nil
+        credential: (username: String, password: String)? = nil, nextNonce: String? = nil
     ) throws {
         socket = try UDPSocket(host: host, port: 0)
         self.publicHost = publicHost
         self.credential = credential
+        self.nextNonce = nextNonce
         DispatchQueue.global().async { [self] in serve() }
     }
 
@@ -128,6 +133,17 @@ final class FakeStunServer: @unchecked Sendable {
                 (0x0020, Self.xorAddress(Self.mapped(request.from, publicHost: publicHost))),
                 (0x000D, [0, 0, 0x02, 0x58]),
             ], key: key)
+        case 0x0004:
+            guard let nextNonce, let credential,
+                  let key = Self.longTermKey(credential.username, credential.password) else { return nil }
+            guard request.attributes[0x0015] == Array(nextNonce.utf8) else {
+                return Self.message(0x0114, transaction, [
+                    (0x0009, [0, 0, 4, 38] + Array("Stale Nonce".utf8)),
+                    (0x0014, Array(Self.realm.utf8)),
+                    (0x0015, Array(nextNonce.utf8)),
+                ])
+            }
+            return Self.signed(0x0104, transaction, [(0x000D, [0, 0, 0, 0])], key: key)
         default:
             return nil
         }
@@ -637,6 +653,71 @@ final class NatTests: XCTestCase {
         let lifetime = try XCTUnwrap(refresh.attributes[0x000D], "the Refresh carries no LIFETIME")
         XCTAssertEqual(lifetime, [0, 0, 0, 0], "the Refresh does not ask for a lifetime of zero")
         #endif
+    }
+
+    /// The server's nonce went stale: the first Refresh is refused, and the
+    /// socket stays open for the second (RFC 8656 §8.3), of a call that moved
+    /// from it as of one that ended.
+    func testARelayIsGivenBackThoughTheNonceWentStale() async throws {
+        #if !canImport(CryptoKit)
+        throw XCTSkip("the fake TURN server signs its answers with CryptoKit")
+        #else
+        let password = "turn-secret-\(UInt32.random(in: 100_000...999_999))"
+        let host = try hostAddress()
+        let fresh = "fedcba9876543210"
+        let stun = try FakeStunServer(host: host, credential: ("alice-turn", password), nextNonce: fresh)
+        defer { stun.stop() }
+        stun.open = true
+
+        let alice = try SipralStack(
+            audio: .application, bindHost: host, stunServer: stun.address,
+            turn: TurnServer(address: stun.address, username: "alice-turn", password: password)
+        )
+        let bob = try SipralStack(audio: .application, bindHost: host)
+        defer { alice.close(); bob.close() }
+        let bobEvents = bob.events()
+        let aliceAccount = try alice.addAccount(aor: "sip:alice@sipral.invalid", registrarAddress: bob.bindAddress)
+        _ = try bob.addAccount(aor: "sip:bob@sipral.invalid", registrarAddress: alice.bindAddress)
+
+        let aliceCall = try alice.placeCall(account: aliceAccount, target: "sip:bob@\(bob.bindAddress)", mediaHost: host)
+        let incoming = await first(bobEvents) { $0.kind == .incomingCall }
+        let bobCall = try bob.takeIncomingCall(try XCTUnwrap(incoming, "bob never saw the call"), mediaHost: host)
+        try bobCall.answer()
+        let running = DispatchTime.now() + 10
+        while aliceCall.media == nil && DispatchTime.now() < running { usleep(20_000) }
+        let before = try XCTUnwrap(aliceCall.media, "the placed call never got its audio").localAddress
+
+        try aliceCall.moveMedia(host: host)
+        let after = aliceCall.mediaAddress
+        XCTAssertNotEqual(after, before)
+        try assertGivenBack(before, to: stun, under: fresh, by: alice)
+
+        aliceCall.close()
+        bobCall.close()
+        try assertGivenBack(after, to: stun, under: fresh, by: alice)
+        #endif
+    }
+
+    /// The Refresh from `local` came twice, the second under `nonce`, and its
+    /// socket is closed.
+    private func assertGivenBack(
+        _ local: String, to stun: FakeStunServer, under nonce: String, by stack: SipralStack,
+        file: StaticString = #filePath, line: UInt = #line
+    ) throws {
+        func refreshes() -> [FakeStunServer.Request] {
+            stun.requests.filter { $0.method == 0x0004 && $0.from == local }
+        }
+        let deadline = DispatchTime.now() + 10
+        while DispatchTime.now() < deadline, refreshes().count < 2 || stack.debugKeepsSocket(local) {
+            usleep(20_000)
+        }
+        let last = try XCTUnwrap(
+            refreshes().last, "no Refresh came from \(local): \(stun.requests.map { "\($0.method) \($0.from)" })",
+            file: file, line: line
+        )
+        XCTAssertEqual(last.attributes[0x0015], Array(nonce.utf8), file: file, line: line)
+        XCTAssertEqual(last.attributes[0x000D], [0, 0, 0, 0], file: file, line: line)
+        XCTAssertFalse(stack.debugKeepsSocket(local), "its socket is still open", file: file, line: line)
     }
 
     /// The ICE path report, and `restartIce()` choosing a path again.
