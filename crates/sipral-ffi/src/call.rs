@@ -456,11 +456,39 @@ pub(crate) type HeldVideo = Option<std::convert::Infallible>;
 struct Beside {
     text: Option<SocketAddr>,
     video: HeldVideo,
+    /// The relay on the video's socket ([`Beside::relayed`]).
+    #[cfg(all(feature = "video", feature = "stun", feature = "ice"))]
+    relay: crate::nat::HeldRelay,
 }
 
 impl Beside {
+    const fn new(text: Option<SocketAddr>, video: HeldVideo) -> Self {
+        Self {
+            text,
+            video,
+            #[cfg(all(feature = "video", feature = "stun", feature = "ice"))]
+            relay: None,
+        }
+    }
+
     const fn text(text: Option<SocketAddr>) -> Self {
-        Self { text, video: None }
+        Self::new(text, None)
+    }
+
+    /// The same, with the relay allocated for the video's socket. To be asked for last: nothing
+    /// gives it back should the call be refused before the engine has it.
+    #[cfg(all(feature = "video", feature = "stun", feature = "ice"))]
+    fn relayed(self, state: &mut StackState) -> Self {
+        let relay = self
+            .video_socket()
+            .and_then(|socket| crate::nat::Nat::take_relay(state, socket));
+        Self { relay, ..self }
+    }
+
+    #[cfg(not(all(feature = "video", feature = "stun", feature = "ice")))]
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    const fn relayed(self, _state: &mut StackState) -> Self {
+        self
     }
 
     const fn is_empty(&self) -> bool {
@@ -502,6 +530,11 @@ impl Beside {
     fn on(self, media: CallMedia) -> CallMedia {
         let media = match self.text {
             Some(address) => media.text(address),
+            None => media,
+        };
+        #[cfg(all(feature = "video", feature = "stun", feature = "ice"))]
+        let media = match self.relay {
+            Some(relay) => media.video_relay(relay),
             None => media,
         };
         match self.video {
@@ -815,7 +848,7 @@ pub(crate) unsafe fn place(
         }
         let placed = match media {
             Some(local) => {
-                let beside = Beside { text, video };
+                let beside = Beside::new(text, video);
                 let wanted = (local, choices, codecs.as_deref(), beside);
                 place_managed(state, id, outgoing, wanted, now)?
             }
@@ -853,6 +886,7 @@ fn place_managed(
     let beside = beside.outside(state)?;
     let video = beside.video_socket();
     let outside = outside(state, local, trickling)?;
+    let beside = beside.relayed(state);
     let placed = match call_media(state, &base, catalog, outside, beside) {
         // the stack's own catalogue, untouched
         None => state
@@ -981,12 +1015,14 @@ pub(crate) unsafe fn described(
         let trickling = full_trickle(state, catalog.as_ref().unwrap_or(&base), Some(id));
         // a call rung with media keeps its 183's description and mapping
         let rung = reply == Reply::Answer && state.agent.has_described(id);
-        let mut beside = Beside { text, video };
+        let mut beside = Beside::new(text, video);
         let (public, relay) = if rung {
             (None, None)
         } else {
             beside = beside.outside(state)?;
-            outside(state, local, trickling)?
+            let outside = outside(state, local, trickling)?;
+            beside = beside.relayed(state);
+            outside
         };
         let video = beside.video_socket();
         let sent = match (

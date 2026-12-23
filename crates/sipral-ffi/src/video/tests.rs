@@ -24,9 +24,12 @@ use crate::call::{SipralCallConfig, sipral_call_ring_media};
 use crate::error::last_error_text;
 use crate::handle::{SIPRAL_HANDLE_NONE, SipralHandle};
 use crate::media::{SIPRAL_ADDRESS_BYTES, SIPRAL_MEDIA_PACKET_BYTES, SipralDirection};
-use crate::stack::sipral_stack_destroy;
 use crate::stack::tests::{Observed, poll};
+use crate::stack::{SipralTransport, sipral_stack_destroy};
 use crate::status::SipralStatus;
+
+#[cfg(feature = "ice")]
+mod ice_tests;
 
 const VIDEO_ADDRESS: &str = "192.0.2.10:40004";
 const PEER_VIDEO: &str = "203.0.113.5:41004";
@@ -144,6 +147,16 @@ type Sent = (Vec<u8>, String, bool);
 
 /// One packet of `poll`, or how long until the next.
 fn polled(poll: impl FnOnce(*mut SipralVideoPacket) -> SipralStatus) -> Result<Sent, Option<u64>> {
+    polled_marked(poll).map(|(sent, protocol)| {
+        assert_eq!(protocol, SipralTransport::Udp as u32);
+        sent
+    })
+}
+
+/// The same, with the protocol it leaves by.
+fn polled_marked(
+    poll: impl FnOnce(*mut SipralVideoPacket) -> SipralStatus,
+) -> Result<(Sent, u32), Option<u64>> {
     let mut data = vec![0_u8; SIPRAL_MEDIA_PACKET_BYTES];
     let mut destination = [0; SIPRAL_ADDRESS_BYTES];
     let mut packet = SipralVideoPacket {
@@ -159,6 +172,8 @@ fn polled(poll: impl FnOnce(*mut SipralVideoPacket) -> SipralStatus) -> Result<S
         control: 0,
         has_news: 0,
         poll_stack: 0,
+        protocol: u32::MAX,
+        reserved: 0,
     };
     let status = poll(&raw mut packet);
     assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
@@ -170,7 +185,7 @@ fn polled(poll: impl FnOnce(*mut SipralVideoPacket) -> SipralStatus) -> Result<S
         .iter()
         .map(|byte| char::from(byte.to_ne_bytes()[0]))
         .collect();
-    Ok((data, destination, packet.control == 1))
+    Ok(((data, destination, packet.control == 1), packet.protocol))
 }
 
 /// Every packet due from `at` for `span` milliseconds, coming back when told to.
