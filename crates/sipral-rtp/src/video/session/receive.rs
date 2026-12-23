@@ -317,6 +317,7 @@ impl VideoSession {
         self.inbound.departed = false;
         self.inbound.source.reset();
         self.rtcp.reception = ReceptionTracker::new();
+        self.rtcp.clock = None;
         self.rtcp.forget_feedback();
     }
 
@@ -420,6 +421,21 @@ impl VideoSession {
         });
         self.inbound.waiting = 0;
         self.inbound.restart_frames();
+    }
+
+    /// Whether [`VideoSession::poll_event`] has something to give.
+    #[must_use]
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    /// Take [`VideoEvent::KeyframeNeeded`] out of its turn, for a caller that
+    /// asks from elsewhere than where it reads the frames.
+    pub fn take_keyframe_needed(&mut self) -> bool {
+        let before = self.events.len();
+        self.events
+            .retain(|event| !matches!(event, VideoEvent::KeyframeNeeded));
+        self.events.len() != before
     }
 
     /// The next thing the stream has to say, oldest first.

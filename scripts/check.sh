@@ -1485,8 +1485,9 @@ step_without_opus() {
     # off", are configurations nothing above ever compiles. They are also the two
     # a real customer builds: the desk phone that cannot ship libopus still wants
     # encrypted calls, and the carrier deployment behind a TLS SIP transport wants
-    # the codec and has no use for an elliptic curve.
-    for combination in dtls opus; do
+    # the codec and has no use for an elliptic curve. `video` is off by default,
+    # and alone it shows that nothing of it leans on the other two.
+    for combination in dtls opus video; do
         cargo_test "cargo test -p sipral --no-default-features --features $combination" \
             -p sipral --no-default-features --features "$combination"
         cargo clippy -p sipral --no-default-features --features "$combination" --all-targets \

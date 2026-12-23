@@ -12,7 +12,9 @@ use super::{
     VideoStreamConfig, VideoTransmit,
 };
 use crate::video::h264::nal_units;
-use crate::video::{H264Packetizer, PictureId, VideoPayload, Vp8FrameOptions, Vp8Packetizer};
+use crate::video::{
+    H264Packetizer, PictureId, RateControl, VideoPayload, Vp8FrameOptions, Vp8Packetizer,
+};
 use crate::wire::{FIXED_HEADER_LEN, PacketBuilder, RtpHeader, RtpPacket};
 
 /// The H.264 NAL unit types the sender looks for.
@@ -29,6 +31,12 @@ const VP8_INTER_FRAME: u8 = 1;
 /// How long the pacer may be left asleep and still keep its rate: a tick of
 /// a coarse clock, Windows' being 15.6 ms.
 const PACER_SLACK: f64 = 0.02;
+
+/// The pacing rate for an encoder's: a frame is out well before the next one,
+/// and a keyframe still does not leave as one burst.
+const fn paced(bits_per_second: u32) -> u32 {
+    bits_per_second.saturating_mul(5) / 2
+}
 
 /// The sending half's format.
 #[derive(Debug)]
@@ -131,6 +139,10 @@ impl Outbound {
                 let units = access_unit(frame, self.h264_input)?;
                 let keyframe = units.iter().any(|unit| nal_kind(unit) == Some(IDR));
                 let units = with_parameter_sets(units, &mut self.sps, &mut self.pps);
+                let without = |kind| !units.iter().any(|unit| nal_kind(unit) == Some(kind));
+                if keyframe && (without(SPS) || without(PPS)) {
+                    return Err(VideoSendError::NoParameterSets);
+                }
                 Ok((packetizer.packetize(&units, budget)?, keyframe))
             }
         }
@@ -180,6 +192,43 @@ impl VideoSession {
         self.out.pacer.set_rate(bits_per_second, now);
     }
 
+    /// The encoder writes at this rate, whatever the far end reports: packets
+    /// leave at two and a half times it.
+    pub fn set_bit_rate(&mut self, bits_per_second: u32, now: Instant) {
+        self.rate = None;
+        self.events
+            .retain(|event| !matches!(event, VideoEvent::BitRate(_)));
+        self.set_pacing_rate(paced(bits_per_second), now);
+    }
+
+    /// Let the far end's reports settle the encoder's rate, up to `ceiling`
+    /// bits a second: [`VideoEvent::BitRate`] says it, now and whenever it
+    /// moves, and packets leave at two and a half times it.
+    pub fn adapt_bit_rate(&mut self, ceiling: u32, now: Instant) {
+        match &mut self.rate {
+            Some(rate) => rate.set_ceiling(ceiling),
+            None => self.rate = Some(RateControl::new(ceiling)),
+        }
+        self.follow_rate(now);
+    }
+
+    /// What the encoder should aim for, while the reports settle it.
+    #[must_use]
+    pub fn target_bit_rate(&self) -> Option<u32> {
+        self.rate.as_ref().map(RateControl::target)
+    }
+
+    pub(super) fn follow_rate(&mut self, now: Instant) {
+        let Some(target) = self.target_bit_rate() else {
+            return;
+        };
+        self.set_pacing_rate(paced(target), now);
+        // only the last one counts
+        self.events
+            .retain(|event| !matches!(event, VideoEvent::BitRate(_)));
+        self.events.push_back(VideoEvent::BitRate(target));
+    }
+
     /// Forget the packets waiting for the pacer: the descriptions, or the
     /// application, stopped this end's picture.
     pub fn drop_queued(&mut self) {
@@ -208,6 +257,8 @@ impl VideoSession {
             .sum();
         let limit = self.out.limit();
         if self.out.queued.saturating_add(frame_octets) > limit {
+            // the far end sees no gap in the numbers, so it would never ask
+            self.keyframe_requested(captured);
             return Err(VideoSendError::QueueFull {
                 queued: self.out.queued,
                 frame: frame_octets,
@@ -279,6 +330,9 @@ impl VideoSession {
         };
         if ends_keyframe {
             self.out.keyframe_left = Some(now);
+        }
+        if let Some(rate) = &mut self.rate {
+            rate.sent(len);
         }
         self.rtcp.sent_rtp(len.saturating_sub(FIXED_HEADER_LEN));
         Some(VideoTransmit {
