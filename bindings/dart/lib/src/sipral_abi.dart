@@ -21,7 +21,8 @@
 // ignore_for_file: constant_identifier_names, non_constant_identifier_names
 
 import 'dart:ffi' as ffi;
-import 'dart:io' show FileSystemEntity, Platform;
+import 'dart:io' show File, FileSystemEntity, Platform;
+import 'dart:isolate' show Isolate;
 
 /// An opaque reference to something this library owns.
 ///
@@ -7045,7 +7046,8 @@ final class Sipral {
   /// or the directory holding it; without one, `SIPRAL_LIBRARY` does,
   /// and without that it is looked for by name where the platform
   /// looks for libraries, or found in the process itself on iOS, where
-  /// it is linked in.
+  /// it is linked in; then beside the program, and last the one this
+  /// package carries for the machine ([packagedLibrary]).
   static Sipral open({String? path}) {
     final sipral = Sipral._(_openLibrary(path));
     final status = sipral.abiCheck(abiVersionMajor, abiVersionMinor);
@@ -7066,24 +7068,57 @@ final class Sipral {
     return 'libsipral_ffi.so';
   }
 
+  /// The library this package carries for the machine, as a file: null
+  /// where it carries none, and in a compiled program, which has no
+  /// packages. `dart run sipral:library DIR` puts a copy beside one.
+  static String? packagedLibrary() {
+    final inPackage = 'native/${ffi.Abi.current()}/${libraryName()}';
+    try {
+      final uri = Isolate.resolvePackageUriSync(Uri.parse('package:sipral/$inPackage'));
+      if (uri == null || !uri.isScheme('file')) return null;
+      final file = uri.toFilePath();
+      return FileSystemEntity.isFileSync(file) ? file : null;
+    } on UnsupportedError {
+      return null;
+    }
+  }
+
   static ffi.DynamicLibrary _openLibrary(String? path) {
     final named = path ?? Platform.environment['SIPRAL_LIBRARY'];
-    try {
-      if (named != null && named.isNotEmpty) {
-        final file = FileSystemEntity.isDirectorySync(named)
-            ? '$named${Platform.pathSeparator}${libraryName()}'
-            : named;
-        return ffi.DynamicLibrary.open(file);
-      }
-      if (Platform.isIOS) return ffi.DynamicLibrary.process();
-      return ffi.DynamicLibrary.open(libraryName());
-    } on ArgumentError catch (refused) {
-      throw SipralLoadError(
-        'could not open ${named ?? libraryName()} (${refused.message}); build it '
-        'with `cargo build --release -p sipral-ffi`, or set SIPRAL_LIBRARY to '
-        'its path or its directory',
-      );
+    if (Platform.isIOS && (named == null || named.isEmpty)) {
+      return ffi.DynamicLibrary.process();
     }
+    final List<String> candidates;
+    if (named != null && named.isNotEmpty) {
+      candidates = [
+        FileSystemEntity.isDirectorySync(named)
+            ? '$named${Platform.pathSeparator}${libraryName()}'
+            : named,
+      ];
+    } else {
+      final program = File(Platform.resolvedExecutable).parent.path;
+      final beside = '$program${Platform.pathSeparator}${libraryName()}';
+      final packaged = packagedLibrary();
+      candidates = [
+        libraryName(),
+        if (FileSystemEntity.isFileSync(beside)) beside,
+        if (packaged != null) packaged,
+      ];
+    }
+    Object? refusal;
+    for (final candidate in candidates) {
+      try {
+        return ffi.DynamicLibrary.open(candidate);
+      } on ArgumentError catch (refused) {
+        refusal = refused.message;
+      }
+    }
+    throw SipralLoadError(
+      'could not open ${candidates.last} ($refusal); for a compiled program, '
+      '`dart run sipral:library DIR` puts the library in DIR; or build it with '
+      '`cargo build --release -p sipral-ffi`, and set SIPRAL_LIBRARY to its path '
+      'or its directory',
+    );
   }
 
   /// The library every entry point below is looked up in.

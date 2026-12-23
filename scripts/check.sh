@@ -2638,7 +2638,7 @@ step_dart() {
             handwritten=()
             while IFS= read -r one; do
                 handwritten+=("$one")
-            done < <(cd "$ROOT/bindings/dart" && find lib test -name '*.dart' ! -path lib/src/sipral_abi.dart | sort)
+            done < <(cd "$ROOT/bindings/dart" && find bin lib test -name '*.dart' ! -path lib/src/sipral_abi.dart | sort)
             (cd "$ROOT/bindings/dart" && dart format --output=none --set-exit-if-changed "${handwritten[@]}") \
                 >"$work/format" 2>&1 \
                 && pass "dart format, the hand-written layer" \
@@ -2839,7 +2839,7 @@ step_pub() {
 # way, digits and a hang-up, a transfer refused and one taken, and a
 # registration through a simulated registrar's digest challenge.
 # scripts/package/node.sh --dry-run lists what would be published, licences
-# included; nothing is.
+# included, and installs and runs it in a new project; nothing is uploaded.
 step_node() {
     step "the node package"
     local NODE_DIR="$ROOT/bindings/node"
@@ -2877,7 +2877,7 @@ step_node() {
         tail -40 "$PKG_WORK/node-test" | sed 's/^/        /'
     fi
     if scripts/package/node.sh --out "$PKG_WORK/node-pack" --dry-run >"$PKG_WORK/node-pack.log" 2>&1; then
-        pass "node.sh --dry-run: the printed binding and the licences in, the tests out"
+        pass "node.sh --dry-run: the printed binding and the licences in, the tests out, and a new project that installs it runs"
     else
         fail "node.sh --dry-run:"
         grep FAIL "$PKG_WORK/node-pack.log" | sed 's/^/        /'
@@ -3384,6 +3384,10 @@ route() {
             route_to jvm "the server jar's packaging" ;;
         scripts/package/pub.sh)
             route_to dart "the Dart package's packaging" ;;
+        scripts/package/node.sh)
+            route_to node "the Node.js packages' packaging" ;;
+        scripts/package/wheel-natives.sh)
+            route_to "dart node" "where both packages take their native libraries from" ;;
         scripts/package/npm.sh)
             route_to rn "the React Native package's packaging" ;;
         scripts/site.sh|site/*|docs/*)

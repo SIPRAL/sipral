@@ -453,7 +453,8 @@ fn container(out: &mut String, surface: &Surface) -> Result<(), Refused> {
          \x20 /// or the directory holding it; without one, `SIPRAL_LIBRARY` does,\n\
          \x20 /// and without that it is looked for by name where the platform\n\
          \x20 /// looks for libraries, or found in the process itself on iOS, where\n\
-         \x20 /// it is linked in.\n\
+         \x20 /// it is linked in; then beside the program, and last the one this\n\
+         \x20 /// package carries for the machine ([packagedLibrary]).\n\
          \x20 static {CONTAINER} open({{String? path}}) {{\n\
          \x20   final sipral = {CONTAINER}._(_openLibrary(path));\n\
          \x20   final status = sipral.{check_fn}({major}, {minor});\n\
@@ -474,24 +475,57 @@ fn container(out: &mut String, surface: &Surface) -> Result<(), Refused> {
          \x20   return 'libsipral_ffi.so';\n\
          \x20 }}\n\
          \n\
+         \x20 /// The library this package carries for the machine, as a file: null\n\
+         \x20 /// where it carries none, and in a compiled program, which has no\n\
+         \x20 /// packages. `dart run sipral:library DIR` puts a copy beside one.\n\
+         \x20 static String? packagedLibrary() {{\n\
+         \x20   final inPackage = 'native/${{ffi.Abi.current()}}/${{libraryName()}}';\n\
+         \x20   try {{\n\
+         \x20     final uri = Isolate.resolvePackageUriSync(Uri.parse('package:sipral/$inPackage'));\n\
+         \x20     if (uri == null || !uri.isScheme('file')) return null;\n\
+         \x20     final file = uri.toFilePath();\n\
+         \x20     return FileSystemEntity.isFileSync(file) ? file : null;\n\
+         \x20   }} on UnsupportedError {{\n\
+         \x20     return null;\n\
+         \x20   }}\n\
+         \x20 }}\n\
+         \n\
          \x20 static ffi.DynamicLibrary _openLibrary(String? path) {{\n\
          \x20   final named = path ?? Platform.environment['SIPRAL_LIBRARY'];\n\
-         \x20   try {{\n\
-         \x20     if (named != null && named.isNotEmpty) {{\n\
-         \x20       final file = FileSystemEntity.isDirectorySync(named)\n\
-         \x20           ? '$named${{Platform.pathSeparator}}${{libraryName()}}'\n\
-         \x20           : named;\n\
-         \x20       return ffi.DynamicLibrary.open(file);\n\
-         \x20     }}\n\
-         \x20     if (Platform.isIOS) return ffi.DynamicLibrary.process();\n\
-         \x20     return ffi.DynamicLibrary.open(libraryName());\n\
-         \x20   }} on ArgumentError catch (refused) {{\n\
-         \x20     throw {LOAD_ERROR}(\n\
-         \x20       'could not open ${{named ?? libraryName()}} (${{refused.message}}); build it '\n\
-         \x20       'with `cargo build --release -p sipral-ffi`, or set SIPRAL_LIBRARY to '\n\
-         \x20       'its path or its directory',\n\
-         \x20     );\n\
+         \x20   if (Platform.isIOS && (named == null || named.isEmpty)) {{\n\
+         \x20     return ffi.DynamicLibrary.process();\n\
          \x20   }}\n\
+         \x20   final List<String> candidates;\n\
+         \x20   if (named != null && named.isNotEmpty) {{\n\
+         \x20     candidates = [\n\
+         \x20       FileSystemEntity.isDirectorySync(named)\n\
+         \x20           ? '$named${{Platform.pathSeparator}}${{libraryName()}}'\n\
+         \x20           : named,\n\
+         \x20     ];\n\
+         \x20   }} else {{\n\
+         \x20     final program = File(Platform.resolvedExecutable).parent.path;\n\
+         \x20     final beside = '$program${{Platform.pathSeparator}}${{libraryName()}}';\n\
+         \x20     final packaged = packagedLibrary();\n\
+         \x20     candidates = [\n\
+         \x20       libraryName(),\n\
+         \x20       if (FileSystemEntity.isFileSync(beside)) beside,\n\
+         \x20       if (packaged != null) packaged,\n\
+         \x20     ];\n\
+         \x20   }}\n\
+         \x20   Object? refusal;\n\
+         \x20   for (final candidate in candidates) {{\n\
+         \x20     try {{\n\
+         \x20       return ffi.DynamicLibrary.open(candidate);\n\
+         \x20     }} on ArgumentError catch (refused) {{\n\
+         \x20       refusal = refused.message;\n\
+         \x20     }}\n\
+         \x20   }}\n\
+         \x20   throw {LOAD_ERROR}(\n\
+         \x20     'could not open ${{candidates.last}} ($refusal); for a compiled program, '\n\
+         \x20     '`dart run sipral:library DIR` puts the library in DIR; or build it with '\n\
+         \x20     '`cargo build --release -p sipral-ffi`, and set SIPRAL_LIBRARY to its path '\n\
+         \x20     'or its directory',\n\
+         \x20   );\n\
          \x20 }}\n\
          \n\
          \x20 /// The library every entry point below is looked up in.\n\
@@ -597,7 +631,8 @@ pub(crate) fn binding(surface: &Surface) -> Result<String, Refused> {
          // ignore_for_file: constant_identifier_names, non_constant_identifier_names\n\
          \n\
          import 'dart:ffi' as ffi;\n\
-         import 'dart:io' show FileSystemEntity, Platform;\n\n",
+         import 'dart:io' show File, FileSystemEntity, Platform;\n\
+         import 'dart:isolate' show Isolate;\n\n",
     );
     aliases(&mut out, surface)?;
     enumerations(&mut out, surface);

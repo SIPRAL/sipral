@@ -2,25 +2,37 @@
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 # Copyright (c) 2026 Sipral
 #
-# The Node.js artefact: sipral-<version>.tgz for npm, from bindings/node.
+# The Node.js artefacts for npm: sipral-<version>.tgz, from bindings/node,
+# and one package for each platform with the native library in it,
+# sipral-darwin-arm64 and its like.
 #
-#   scripts/package/node.sh --out DIR [--dry-run] [--publish]
+#   scripts/package/node.sh --out DIR --wheels DIR [--publish]
+#   scripts/package/node.sh --out DIR --dry-run
 #
 # Compiles the TypeScript layer with the package's own tsc, then packs a
 # staged copy, DIR/stage: package.json, the README, the compiled dist/ and
 # the licence texts from the repository root. `files` in package.json
 # decides what goes in; the tarball's listing is then held to it: the
-# printed binding and the layer in, the tests and node_modules out. The
-# package carries no native library: it loads the one the application
-# installs (bindings/node/README.md). With --dry-run it is `npm pack
-# --dry-run` and no tarball; without, the tarball lands in DIR. Needs
-# bindings/node/node_modules as package-lock.json names it (`npm ci --prefix
-# bindings/node`), and no network after that. Nothing is uploaded:
-# --publish prints the command the owner runs.
+# printed binding and the layer in, the tests and node_modules out.
+#
+# The staged package.json names the six platform packages as optional
+# dependencies at this exact version, each with the `os`, `cpu` and `libc`
+# it is for, so npm installs the one the machine needs. The checkout's
+# package.json does not name them: they are not on the registry until this
+# version is. Their libraries come out of the wheels under --wheels
+# (wheel-natives.sh). With --dry-run there is one, this machine's, from
+# target/release, and nothing is left in DIR to upload. Either way the
+# packages are then installed in a new project outside the checkout and
+# run, as a developer would.
+#
+# Needs bindings/node/node_modules as package-lock.json names it (`npm ci
+# --prefix bindings/node`). Nothing is uploaded: --publish prints the
+# commands, the platform packages first, since `sipral` names them.
 set -uo pipefail
 
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+. scripts/package/wheel-natives.sh
 NODE_DIR="$ROOT/bindings/node"
 
 FAIL=0
@@ -37,15 +49,18 @@ OUT=""
 DRY_RUN=0
 PUBLISH=0
 TARBALL=""
+WHEELS=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT="$2"; shift 2 ;;
+        --wheels) WHEELS="$2"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         --publish) PUBLISH=1; shift ;;
         *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
-[ -z "$OUT" ] && { printf 'usage: node.sh --out DIR [--dry-run] [--publish]\n' >&2; exit 2; }
+[ -z "$OUT" ] || { [ -z "$WHEELS" ] && [ "$DRY_RUN" -eq 0 ]; } && {
+    printf 'usage: node.sh --out DIR (--wheels DIR [--publish] | --dry-run)\n' >&2; exit 2; }
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 STAGE="$OUT/stage"
@@ -93,6 +108,57 @@ pass "package.json, README.md and dist/ from bindings/node"
 cp LICENSE LICENSE-COMMERCIAL.md THIRD-PARTY-NOTICES.md "$STAGE/"
 pass "LICENSE, LICENSE-COMMERCIAL.md and THIRD-PARTY-NOTICES.md from the repository root"
 
+# macos-arm64 is darwin-arm64 to Node.js, windows-x64 win32-x64
+npm_platform_of() { printf '%s' "$1" | sed -e 's/^macos/darwin/' -e 's/^windows/win32/'; }
+
+step "the platform packages"
+PLATFORMS="$WHEEL_PLATFORMS"
+[ "$DRY_RUN" -eq 1 ] && PLATFORMS="$(wheel_host_platform)"
+[ -n "$PLATFORMS" ] || { fail "no library is built for $(uname -s) on $(uname -m)"; finish; }
+rm -rf "$OUT/platform" "$OUT/packed"
+mkdir -p "$OUT/packed"
+for platform in $PLATFORMS; do
+    name="sipral-$(npm_platform_of "$platform")"
+    dir="$OUT/platform/$name"
+    file="$(wheel_library_of "$platform")"
+    mkdir -p "$dir"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        cp "target/release/$file" "$dir/$file" 2>/dev/null \
+            || { fail "target/release/$file is not there: cargo build --release -p sipral-ffi"; finish; }
+    elif ! why=$(wheel_native "$WHEELS" "$VERSION" "$platform" "$dir" 2>&1); then
+        fail "$name: $why"; continue
+    fi
+    cp LICENSE LICENSE-COMMERCIAL.md THIRD-PARTY-NOTICES.md "$dir/"
+    printf '# %s\n\nThe native library of [Sipral](https://www.npmjs.com/package/sipral), a SIP stack\nfor Node.js, for this platform. `npm install sipral` brings it.\n' \
+        "$name" >"$dir/README.md"
+    node -e '
+const [from, to, name, file, os, cpu] = process.argv.slice(1);
+const p = require(from);
+const out = { name, version: p.version, description: `The native library of Sipral, a SIP stack for Node.js, for ${os} on ${cpu}.`,
+  license: p.license, author: p.author, homepage: p.homepage, repository: p.repository, os: [os], cpu: [cpu] };
+if (os === "linux") out.libc = ["glibc"];
+out.files = [file, "LICENSE-COMMERCIAL.md", "THIRD-PARTY-NOTICES.md", "THIRD-PARTY-LICENSES.txt"];
+out.preferUnplugged = true;
+require("fs").writeFileSync(to, JSON.stringify(out, null, 2) + "\n");
+' "$NODE_DIR/package.json" "$dir/package.json" "$name" "$file" \
+        "$(npm_platform_of "$platform" | cut -d- -f1)" "${platform#*-}"
+    if (cd "$dir" && npm pack --silent --ignore-scripts --pack-destination "$OUT/packed") >"$OUT/pack-$name.log" 2>&1 \
+        && tar -tzf "$OUT/packed/$name-$VERSION.tgz" | grep -x "package/$file" >/dev/null; then
+        pass "$name-$VERSION.tgz carries $file ($(wc -c <"$dir/$file" | tr -d ' ') bytes)"
+    else
+        fail "npm pack, $name:"; tail -20 "$OUT/pack-$name.log" | sed 's/^/        /'
+    fi
+done
+# every one of the six is named, whichever were packed: what is published is
+node -e '
+const [file, ...names] = process.argv.slice(1);
+const p = require(file);
+p.optionalDependencies = Object.fromEntries(names.map((name) => [name, p.version]));
+require("fs").writeFileSync(file, JSON.stringify(p, null, 2) + "\n");
+' "$STAGE/package.json" $(for p in $WHEEL_PLATFORMS; do printf 'sipral-%s ' "$(npm_platform_of "$p")"; done) \
+    && pass "the six named as optional dependencies at $VERSION" \
+    || fail "the optional dependencies were not written into $STAGE/package.json"
+
 if [ "$DRY_RUN" -eq 1 ]; then
     step "npm pack --dry-run"
     PACK_ARGS=(pack --dry-run --json --ignore-scripts)
@@ -125,9 +191,41 @@ count=$(($(wc -l <"$OUT/pack.list") - 1))
 pass "$count files in all, listed in $OUT/pack.list"
 [ "$DRY_RUN" -eq 0 ] && TARBALL="$OUT/$NAME"
 
+# What a developer does: a new project, the package added, run with nothing
+# set. Outside the checkout, whose target/ the loader would search too. The
+# other platforms' packages are not on the registry before this version is,
+# and npm passes over an optional dependency it cannot have.
+HOST="$(wheel_host_platform)"
+HOST_NAME="sipral-$(npm_platform_of "$HOST")"
+if [ -n "$HOST" ] && [ -f "$OUT/packed/$HOST_NAME-$VERSION.tgz" ]; then
+    step "installed and run, $HOST_NAME"
+    APP="$(mktemp -d "${TMPDIR:-/tmp}/sipral-node-app.XXXXXX")"
+    printf '{ "name": "app", "version": "1.0.0", "private": true, "type": "module" }\n' >"$APP/package.json"
+    cat >"$APP/app.mjs" <<'EOF'
+import { abiVersion, features } from 'sipral';
+const { major, minor } = abiVersion();
+console.log(features() !== 0 ? `loaded, ABI ${major}.${minor}` : 'no features');
+EOF
+    if (cd "$STAGE" && npm pack --silent --ignore-scripts --pack-destination "$APP") >"$OUT/install.log" 2>&1 \
+        && (cd "$APP" && npm install --prefer-offline --no-audit --no-fund \
+            "./sipral-$VERSION.tgz" "$OUT/packed/$HOST_NAME-$VERSION.tgz") >>"$OUT/install.log" 2>&1 \
+        && (cd "$APP" && env -u SIPRAL_LIBRARY node app.mjs) >"$OUT/run.log" 2>&1 \
+        && grep '^loaded' "$OUT/run.log" >/dev/null; then
+        pass "npm install in a new project, then node: $(cat "$OUT/run.log")"
+    else
+        fail "a new project with sipral $VERSION does not start:"
+        tail -15 "$OUT/install.log" "$OUT/run.log" 2>/dev/null | sed 's/^/        /'
+    fi
+    rm -rf "$APP"
+fi
+[ "$DRY_RUN" -eq 1 ] && rm -rf "$OUT/platform" "$OUT/packed"
+
 if [ "$PUBLISH" -eq 1 ]; then
     step "publish"
-    printf '  not run: the owner publishes, logged in to npm:\n'
+    printf '  not run: the owner publishes, logged in to npm, the platform packages first:\n'
+    for platform in $PLATFORMS; do
+        printf '    npm publish %s --access public\n' "$OUT/packed/sipral-$(npm_platform_of "$platform")-$VERSION.tgz"
+    done
     printf '    npm publish %s --access public\n' "${TARBALL:-$OUT/sipral-$VERSION.tgz}"
 fi
 

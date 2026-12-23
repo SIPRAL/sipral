@@ -17,6 +17,7 @@
 // and are what an application reaches for.
 
 import { existsSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -9842,8 +9843,10 @@ export function libraryName(): string {
  * Where the library might be, in the order it is looked for:
  * `path` or `SIPRAL_LIBRARY`, whether either names the file or the
  * directory holding it; then beside this package, for one that
- * bundled the library; then the repository's own `target/release` and
- * `target/debug`, for working against a checkout.
+ * bundled the library; then the package npm installs with this one for
+ * the machine's platform, `sipral-linux-x64` and its like; then the
+ * repository's own `target/release` and `target/debug`, for working
+ * against a checkout.
  */
 export function libraryCandidates(path?: string): string[] {
   const name = libraryName();
@@ -9854,6 +9857,14 @@ export function libraryCandidates(path?: string): string[] {
   }
   const here = dirname(fileURLToPath(import.meta.url));
   found.push(join(here, '..', name));
+  const platformPackage = `sipral-${process.platform}-${process.arch}`;
+  try {
+    const manifest = createRequire(import.meta.url).resolve(`${platformPackage}/package.json`);
+    found.push(join(dirname(manifest), name));
+  } catch {
+    // a checkout, or a platform without one: named in the list of what was tried
+    found.push(join(here, '..', '..', platformPackage, name));
+  }
   const repository = join(here, '..', '..', '..');
   found.push(join(repository, 'target', 'release', name));
   found.push(join(repository, 'target', 'debug', name));
@@ -9877,7 +9888,8 @@ export class Sipral {
     if (file === undefined) {
       throw new SipralLoadError(
         `could not find ${libraryName()}. Tried:\n${tried.map((one) => `  ${one}`).join('\n')}\n\n` +
-          'Build it with `cargo build --release -p sipral-ffi`, or set SIPRAL_LIBRARY to its path or its directory.',
+          'npm installs it as an optional dependency: run `npm install` without --omit=optional. ' +
+          'Or build it with `cargo build --release -p sipral-ffi`, and set SIPRAL_LIBRARY to its path or its directory.',
       );
     }
     const sipral = new Sipral(koffi.load(file), file);

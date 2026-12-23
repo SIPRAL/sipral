@@ -37,7 +37,7 @@ implementation is cheaper than the alternative.
 
 | Component | Written from | Implementation consulted |
 |---|---|---|
-| SIP messages, transactions, dialogs, SDP, authentication | RFC 3261 and the RFCs in [`docs/09-rfc-index.md`](docs/09-rfc-index.md), read as text | none |
+| SIP messages, transactions, dialogs, SDP, authentication | RFC 3261 and the RFCs in [`docs/09-rfc-index.md`](docs/09-rfc-index.md), read as text | none; one reading of Asterisk, for a lab fault, is recorded below |
 | Registration, calls, hold, transfer, subscriptions, lifecycle | the same | none |
 | RTP, RTCP, jitter buffer, loss concealment, DTMF | RFC 3550, 3551, 4733 | none |
 | SRTP and its SDES keying | RFC 3711, 4568, with errata 3712 and 6808 | none |
@@ -76,6 +76,15 @@ the INVITE 487 (RFC 3261 §15.1.2), a stateless response's `To` tag kept the
 same for the same request (§8.2.7), RTCP on a port of its own following a far
 end behind a NAT, a peer that announces an MKI and writes none, and the tests
 around them.
+
+Two programs under the GPL were read once each, by a reader who writes none of
+Sipral's code and handed back plain words, with no code, identifier or
+structure in them. On 27 September 2026 it was the application code of
+**MicroSIP**, the SIP stack inside it left unopened, for a list of what a
+desktop softphone asks of its stack. On 15 October 2026 it was **Asterisk**, to
+learn why a lab PBX's message-waiting count stood still after its first NOTIFY;
+the change that followed, requests other than INVITE told apart by their CSeq
+number as well, was written from RFC 3261.
 
 ## The evidence
 
@@ -129,9 +138,8 @@ So the procedure has four lines and no machinery:
 4. **Never open the reference implementation**, and never bcg729.
 
 There is no two-team compartmentalisation here, no reading log, no isolation
-procedure, because none of it has anything to act on. Nobody opens anyone's
-implementation, which is the same rule the rest of this repository already
-follows.
+procedure, because none of it has anything to act on: nobody opens anyone's
+implementation of the codec.
 
 **The test vectors do not enter this repository.** They are ITU material under
 the same reservation, so they are used on a machine and not committed:

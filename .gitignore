@@ -23,6 +23,8 @@ AGENTS.md
 # .NET build output
 bin/
 obj/
+# the Dart package's own command, `dart run sipral:library`
+!/bindings/dart/bin/
 
 # Swift package build output
 .build/
