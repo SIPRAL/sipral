@@ -840,8 +840,10 @@ impl VideoStream {
         self.settled.plan.keying.is_some() && !self.session.is_protected()
     }
 
-    /// The SRTP transform in use, once there is one.
-    pub(crate) fn suite(&self) -> Option<Suite> {
+    /// The SRTP suite the pictures go under: `None` for video in the clear, and until a handshake
+    /// has agreed one.
+    #[must_use]
+    pub fn suite(&self) -> Option<Suite> {
         match self.keying()? {
             Keying::Sdes { local, .. } => Some(keying::transform(local.suite)),
             Keying::Dtls { .. } => self.suite,

@@ -9,7 +9,8 @@
 //! unit delimiter before every picture) and `film.ivf` (VP8).
 //!
 //! [`run_all`] is a call to Asterisk's echo (9008) by an account that allows
-//! video, once per film and once more under SDES. Each plays the whole film at
+//! video, once per film, once more under SDES and once on a WebRTC line, whose
+//! video finds its own path and shakes its own hands. Each plays the whole film at
 //! its own pace, holds and resumes the call, plays it again and hangs up;
 //! every picture has to come back as it was sent, whole and in order, and the
 //! audio with it. What came back is written beside the film for FFmpeg to
@@ -33,9 +34,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sipral::{
-    CallHandle, CallMedia, CallVideo, Event, H264Format, MediaConfig, MediaEvent, OutgoingCall,
-    PacketizationMode, ProfileLevelId, SrtpPolicy, UaEvent, VideoCodec, VideoEvent, VideoFormat,
-    VideoFrameRefused, Vp8Format, WallClock,
+    AccountSrtp, CallHandle, CallMedia, CallVideo, EndpointConfig, Event, H264Format, MediaConfig,
+    MediaEvent, OutgoingCall, PacketizationMode, ProfileLevelId, SrtpPolicy, UaEvent, VideoCodec,
+    VideoEvent, VideoFormat, VideoFrameRefused, Vp8Format, WallClock,
 };
 use sipral_rtp::video::{VideoFormat as Payload, VideoRtcp, VideoSession, VideoStreamConfig};
 
@@ -48,8 +49,8 @@ const ECHO_EXTENSION: &str = "9008";
 
 /// This flow's own endpoint identities, one pair per call
 /// (`main.rs`'s `tests::endpoint_identity_constants_are_distinct`).
-pub(crate) const SEEDS: [u8; 3] = [102, 103, 104];
-pub(crate) const MEDIA_SEEDS: [u8; 3] = [105, 106, 107];
+pub(crate) const SEEDS: [u8; 4] = [102, 103, 104, 112];
+pub(crate) const MEDIA_SEEDS: [u8; 4] = [105, 106, 107, 114];
 
 const PATIENCE: Duration = Duration::from_secs(20);
 /// Between the video starting and the first picture: the echo is an
@@ -60,6 +61,9 @@ const TRAILING: Duration = Duration::from_millis(800);
 const HELD: Duration = Duration::from_secs(1);
 const ENDING: Duration = Duration::from_secs(5);
 const AUDIBLE_WANTED: u32 = 25;
+/// The largest request a WebRTC line sends as one datagram, with two streams
+/// described in it.
+const UDP_ANYWAY: u32 = 4000;
 /// The films are made at 25 pictures a second.
 const PICTURE: Duration = Duration::from_millis(40);
 const BIT_RATE: u32 = 1_500_000;
@@ -331,33 +335,42 @@ pub(crate) struct Lab<'a> {
     pub(crate) pass: &'a str,
 }
 
-/// The three calls. How many failed.
+/// What an account of the lab's asks of the media.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    Plain,
+    Sdes,
+    WebRtc,
+}
+
+/// The four calls. How many failed.
 pub(crate) fn run_all(lab: &Lab<'_>) -> u32 {
     let Some(films) = std::env::var_os("SIPRAL_VIDEO_DIR").map(PathBuf::from) else {
         println!("  FAIL  a film beside a call — SIPRAL_VIDEO_DIR names no directory");
         return 1;
     };
     let mut failures = 0;
-    for (at, (kind, user)) in [
-        (Kind::H264, "labuser-video"),
-        (Kind::Vp8, "labuser-video"),
-        (Kind::H264, "labuser-video-srtp"),
+    for (at, (kind, line)) in [
+        (Kind::H264, Line::Plain),
+        (Kind::Vp8, Line::Plain),
+        (Kind::H264, Line::Sdes),
+        (Kind::H264, Line::WebRtc),
     ]
     .into_iter()
     .enumerate()
     {
-        let keyed = user.ends_with("srtp");
-        let what = format!(
-            "a film beside a call in {}{}",
-            kind.name(),
-            if keyed { ", under SDES" } else { "" }
-        );
+        let (user, how) = match line {
+            Line::Plain => ("labuser-video", ""),
+            Line::Sdes => ("labuser-video-srtp", ", under SDES"),
+            Line::WebRtc => ("labuser-video-webrtc", ", on a WebRTC line"),
+        };
+        let what = format!("a film beside a call in {}{how}", kind.name());
         let seeds = (
             SEEDS.get(at).copied().unwrap_or_default(),
             MEDIA_SEEDS.get(at).copied().unwrap_or_default(),
         );
         match Film::read(&films.join(kind.file()), kind)
-            .and_then(|film| Filming::start(lab, user, keyed, seeds, &film)?.finish(&films))
+            .and_then(|film| Filming::start(lab, (user, line), seeds, &film)?.finish(&films))
         {
             Ok(said) => println!("  pass  {what}{said}"),
             Err(why) => {
@@ -374,6 +387,9 @@ struct Filming<'a> {
     endpoint: Endpoint,
     account: sipral::AccountId,
     sockets: Sockets,
+    line: Line,
+    /// Where the video's own ICE agent found the far end.
+    path: Option<SocketAddr>,
     film: &'a Film,
     call: Option<CallHandle>,
     stage: Stage,
@@ -396,33 +412,48 @@ struct Asked {
 impl<'a> Filming<'a> {
     fn start(
         lab: &Lab<'_>,
-        user: &str,
-        keyed: bool,
+        (user, line): (&str, Line),
         (seed, media_seed): (u8, u8),
         film: &'a Film,
     ) -> Result<Self, String> {
         let now = Instant::now();
         let ip = route_to(lab.remote);
-        let catalog = if keyed {
-            catalog().with_srtp(SrtpPolicy::Required)
-        } else {
-            catalog()
-        };
-        let mut endpoint = Endpoint::bind(
+        let mut config = EndpointConfig::default();
+        if line == Line::WebRtc {
+            // such an offer is past what fits a datagram, and this harness opens no TCP
+            config.datagram_limit.without_stream_bytes = Some(UDP_ANYWAY);
+        }
+        let mut endpoint = Endpoint::bind_with(
+            config,
             run_folded([seed; 32]),
             run_folded([media_seed; 32]),
             SocketAddr::new(ip, 0),
-            catalog.clone(),
+            catalog(),
             now,
         )?;
         let sockets = Sockets::bind(ip)?;
         let account = endpoint.account(user, lab.pass, lab.server, lab.remote)?;
+        let catalog = match line {
+            Line::Plain => catalog(),
+            Line::Sdes => catalog().with_srtp(SrtpPolicy::Required),
+            Line::WebRtc => {
+                let mut terms = AccountSrtp::default();
+                terms.webrtc = Some(true);
+                endpoint
+                    .engine
+                    .set_account_srtp(account, terms)
+                    .map_err(|why| format!("no WebRTC line: {why}"))?;
+                endpoint.engine.account_catalog(account)
+            }
+        };
         let target = uri(&format!("sip:{ECHO_EXTENSION}@{}", lab.server))?;
         let _ = endpoint.agent.register(account, now);
         let mut this = Self {
             endpoint,
             account,
             sockets,
+            line,
+            path: None,
             film,
             call: None,
             stage: Stage::Registering,
@@ -506,6 +537,9 @@ impl<'a> Filming<'a> {
                 return Err(format!("a re-INVITE was refused {status:?}"));
             }
             Event::Signalling(UaEvent::PictureRequested { .. }) => self.asked.by_info += 1,
+            Event::Signalling(UaEvent::TransportWanted { .. }) => {
+                self.endpoint.agent.stream_unavailable(now);
+            }
             Event::Signalling(UaEvent::CallEnded { reason, .. }) => {
                 self.ended = true;
                 if self.stage != Stage::Ending {
@@ -570,6 +604,26 @@ impl<'a> Filming<'a> {
         });
     }
 
+    /// Whether the video has the path and the keys its line asks for.
+    fn ready(&mut self) -> Result<(), String> {
+        if self.line != Line::WebRtc {
+            return Ok(());
+        }
+        let share = self
+            .call
+            .and_then(|call| self.endpoint.engine.video(call))
+            .ok_or("the call has no video")?;
+        let (path, keyed) = share
+            .with(|stream| (stream.ice_path(), stream.suite().is_some()))
+            .map_err(|why| format!("the video is out of reach: {why:?}"))?;
+        self.path = path.map(|(_, remote)| remote);
+        match (path, keyed) {
+            (Some(_), true) => Ok(()),
+            (None, _) => Err("the video's ICE agent found no path".to_owned()),
+            (_, false) => Err("the video's handshake never ended".to_owned()),
+        }
+    }
+
     fn advance(&mut self, now: Instant) -> Result<(), String> {
         let waited = now.saturating_duration_since(self.since);
         match self.stage {
@@ -581,7 +635,11 @@ impl<'a> Filming<'a> {
                     self.stage
                 ));
             }
-            Stage::Settling if waited >= SETTLING => self.enter(Stage::Filming, now),
+            Stage::Settling if waited >= SETTLING => match self.ready() {
+                Ok(()) => self.enter(Stage::Filming, now),
+                Err(why) if waited > PATIENCE => return Err(why),
+                Err(_) => {}
+            },
             Stage::Filming => {
                 let due = PICTURE * u32::try_from(self.shown).unwrap_or(u32::MAX);
                 if waited >= due {
@@ -631,11 +689,13 @@ impl<'a> Filming<'a> {
         crate::join::give_back(&mut self.endpoint, self.account);
         let said = format!(
             "{} pictures each way before a hold and {} after it, {audible} audible frames, \
-             {} keyframes asked for, {} of them by INFO",
+             {} keyframes asked for, {} of them by INFO{}",
             self.showings.first().map_or(0, Vec::len),
             self.showings.get(1).map_or(0, Vec::len),
             self.asked.total,
             self.asked.by_info,
+            self.path
+                .map_or_else(String::new, |path| format!(", its own path to {path}")),
         );
         for (at, showing) in self.showings.iter().enumerate() {
             self.film.write(
