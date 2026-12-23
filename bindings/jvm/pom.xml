@@ -328,6 +328,12 @@ own tests, and the loopback tests then fail at the first native call.
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-source-plugin</artifactId>
                 <version>3.4.0</version>
+                <!-- The natives are resources of the jar, not sources. -->
+                <configuration>
+                    <excludes>
+                        <exclude>org/sipral/jvm/native/**</exclude>
+                    </excludes>
+                </configuration>
                 <executions>
                     <execution>
                         <id>sources</id>

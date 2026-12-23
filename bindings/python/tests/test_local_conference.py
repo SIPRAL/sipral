@@ -156,6 +156,9 @@ class TwoCallsBridged(unittest.IsolatedAsyncioTestCase):
                     break
                 whole += _loudness(frame) > WHOLE_FRAME
             self.assertGreaterEqual(whole, 95, f"Carol heard {whole} of Bob's 100 frames")
+            # Asked now: Bob stops being a talker 400 ms after his last word,
+            # and a slow machine spends that on what follows.
+            self.assertEqual(conference.talkers()[:1], [to_bob.handle])
 
             while not bob_call.media.frames.empty():
                 bob_call.media.frames.get_nowait()
@@ -165,8 +168,6 @@ class TwoCallsBridged(unittest.IsolatedAsyncioTestCase):
                 heard_by_bob = max(heard_by_bob, _loudness(bob_call.media.frames.get_nowait()))
             self.assertLess(heard_by_bob, 500, "Bob heard himself")
 
-            talkers = conference.talkers()
-            self.assertEqual(talkers[:1], [to_bob.handle])
             conference.remove(to_carol)
             self.assertEqual(conference.info()["members"], 1)
         for call in (to_bob, to_carol, bob_call, carol_call):

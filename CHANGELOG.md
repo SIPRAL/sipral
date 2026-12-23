@@ -11,6 +11,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ## [Unreleased]
 
+### Fixed
+
+- **The JVM package's sources jar holds sources only.** It carried the native libraries as well, a second copy of what the jar itself has.
+
 ## [1.4.1] - 2026-12-23
 
 ### Security
