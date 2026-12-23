@@ -27,7 +27,7 @@ use sipral_core::sdp::video::PacketizationMode;
 use sipral_rtp::RtpPacket;
 use sipral_rtp::avpf::{PictureFeedbackSupport, ReceivedRtcp, ReducedSize};
 use sipral_rtp::video::{
-    H264Input, VideoEvent, VideoFormat, VideoRtcp, VideoSession, VideoStreamConfig,
+    H264Input, RateControl, VideoEvent, VideoFormat, VideoRtcp, VideoSession, VideoStreamConfig,
 };
 
 /// Where the far end sends from.
@@ -97,7 +97,9 @@ fn renegotiate(stream: &mut VideoSession, bytes: &[u8], now: Instant) {
             };
             stream.set_rtcp(VideoRtcp::Muxed, feedback, now, 0.5);
         }
+        6 if change & 0x08 != 0 => stream.set_bit_rate(200_000, now),
         6 => stream.drop_queued(),
+        7 if change & 0x08 != 0 => stream.adapt_bit_rate(100_000 << (change >> 4), now),
         _ => stream.keyframe_requested(now),
     }
 }
@@ -123,8 +125,24 @@ fn take(stream: &mut VideoSession, start: Instant, now: Instant) {
         assert!(reports <= 2, "RTCP that never stops at one instant");
     }
     while let Some(event) = stream.poll_event() {
-        if let VideoEvent::Frame { frame, .. } = event {
-            assert!(!frame.data.is_empty(), "a frame with nothing in it");
+        match event {
+            VideoEvent::Frame { frame, arrived } => {
+                assert!(!frame.data.is_empty(), "a frame with nothing in it");
+                // one its reader had no room for is given again
+                if frame.keyframe {
+                    let timestamp = frame.timestamp;
+                    stream.put_back(VideoEvent::Frame { frame, arrived });
+                    assert!(matches!(
+                        stream.poll_event(),
+                        Some(VideoEvent::Frame { frame, .. }) if frame.timestamp == timestamp
+                    ));
+                }
+            }
+            VideoEvent::BitRate(rate) => {
+                assert_eq!(Some(rate), stream.target_bit_rate());
+                assert!(rate >= RateControl::FLOOR, "a rate with no picture in it");
+            }
+            _ => {}
         }
     }
     assert!(
