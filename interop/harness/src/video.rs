@@ -389,11 +389,14 @@ pub(crate) fn run_all(lab: &Lab<'_>) -> u32 {
         return 1;
     };
     let mut failures = 0;
-    let (showings, seeds) = if lab.server == "freeswitch" {
-        (&AT_FREESWITCH[..], AT_ASTERISK.len())
+    // FreeSWITCH keeps its accounts under its own address
+    let address = lab.remote.ip().to_string();
+    let (showings, seeds, server) = if lab.server == "freeswitch" {
+        (&AT_FREESWITCH[..], AT_ASTERISK.len(), address.as_str())
     } else {
-        (&AT_ASTERISK[..], 0)
+        (&AT_ASTERISK[..], 0, lab.server)
     };
+    let lab = &Lab { server, ..*lab };
     for (at, showing) in showings.iter().enumerate() {
         let (kind, _, line, _) = *showing;
         let how = match line {
@@ -570,6 +573,9 @@ impl<'a> Filming<'a> {
                 self.showings.push(Vec::new());
                 self.shown = 0;
                 self.enter(Stage::Settling, now);
+            }
+            Event::Signalling(UaEvent::RegistrationFailed { status, .. }) => {
+                return Err(format!("the registration was refused {status:?}"));
             }
             Event::Signalling(UaEvent::SessionChangeFailed { status, .. }) => {
                 return Err(format!("a re-INVITE was refused {status:?}"));
