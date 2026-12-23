@@ -325,6 +325,11 @@ public sealed class Call : IDisposable
     /// <see cref="SipralEventKind.SessionChangeFailed"/>); the old one is
     /// closed. Under ICE the re-INVITE offers a restart from the new socket,
     /// and audio goes on at <see cref="SipralEventKind.MediaPathChosen"/>.
+    ///
+    /// With <see cref="SipralNat.Stun"/> this blocks like
+    /// <see cref="SipralStack.PlaceCall"/> while the new socket learns its
+    /// public address and its TURN relay. Called from an event handler it
+    /// cannot, and the call is offered without them.
     /// <see cref="SipralStatus.WrongState"/> with a change already pending.
     /// </summary>
     public void Readdress(string mediaHost, int mediaPort = 0, string? publicAddress = null)
@@ -335,6 +340,10 @@ public sealed class Call : IDisposable
         var publicBytes = publicAddress is null ? null : ToSBytes(publicAddress);
         try
         {
+            if (!_stack.OnPollThread)
+            {
+                _stack.MapMediaSocket(socket, address);
+            }
             SipralErrors.Call(
                 () => NativeMethods.sipral_call_media_readdress(
                     _stack.Handle, Handle, addressBytes, (nuint)addressBytes.Length,
@@ -343,28 +352,28 @@ public sealed class Call : IDisposable
         }
         catch
         {
-            var port = ((IPEndPoint)socket.LocalEndPoint!).Port;
-            socket.Dispose();
-            _stack.GiveBackPort(port);
+            _stack.ForgetMediaSocket(address);
+            _stack.CloseMediaSocket(socket, address);
             throw;
         }
         Socket old;
+        string left;
         CallMedia? started;
         lock (_mediaLock)
         {
             old = _mediaSocket;
+            left = _mediaAddress;
             _mediaSocket = socket;
             _mediaAddress = address;
             started = Media;
         }
+        _stack.LeaveMediaSocket(old, left);
         if (started is { } media)
         {
+            _stack.ReleaseStunSocket(address);
             media.Rebind(socket);
         }
-        else
-        {
-            old.Dispose();
-        }
+        _stack.CloseMediaSocket(old, left);
     }
 
     /// <summary><c>sipral_call_send_dtmf</c>. <see cref="SipralDtmf.Rtp"/>

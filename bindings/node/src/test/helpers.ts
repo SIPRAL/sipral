@@ -8,11 +8,11 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { type Socket as DatagramSocket, createSocket } from 'node:dgram';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { type Server, type Socket, connect as connectTcp, createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TLSSocket, type TlsOptions, createServer as createTlsServer } from 'node:tls';
 
@@ -670,6 +670,166 @@ export async function up(
   await Promise.all([callA.confirmed(15000), callB.confirmed(15000)]);
   await Promise.all([callA.mediaStarted(), callB.mediaStarted()]);
   return [callA, callB];
+}
+
+/**
+ * An address of this host that a datagram reaches from itself, or `null`: ICE
+ * has no loopback candidates (RFC 8445 §5.1.1.1), and a VPN's point-to-point
+ * address takes nothing from here.
+ */
+export async function reachableHost(): Promise<string | null> {
+  const own = Object.values(networkInterfaces())
+    .flatMap((addresses) => addresses ?? [])
+    .filter((one) => one.family === 'IPv4' && !one.internal)
+    .map((one) => one.address);
+  for (const host of own) {
+    const probe = createSocket('udp4');
+    const heard = await new Promise<boolean>((resolve) => {
+      const late = setTimeout(() => resolve(false), 500);
+      const end = (reached: boolean): void => {
+        clearTimeout(late);
+        resolve(reached);
+      };
+      probe.on('error', () => end(false));
+      probe.on('message', () => end(true));
+      probe.bind(0, host, () => probe.send('probe', probe.address().port, host));
+    });
+    probe.close();
+    if (heard) {
+      return host;
+    }
+  }
+  return null;
+}
+
+/** One request {@link TurnServer} took. */
+export interface TurnRequest {
+  /** 1 a Binding, 3 an Allocate, 4 a Refresh. */
+  method: number;
+  from: string;
+  attributes: Map<number, Buffer>;
+}
+
+/**
+ * STUN and TURN over UDP (RFC 8489, RFC 8656) for one user: every socket is
+ * mapped to where it is and given a relay, and a Refresh under the nonce of
+ * the Allocate gets a 438 that names {@link TurnServer.nextNonce}. It relays
+ * nothing.
+ */
+export class TurnServer {
+  static readonly realm = 'sipral.test';
+  static readonly nonce = '0123456789abcdef';
+  static readonly nextNonce = 'fedcba9876543210';
+
+  readonly requests: TurnRequest[] = [];
+  address = '';
+
+  private readonly socket: DatagramSocket = createSocket('udp4');
+  private readonly key: Buffer;
+  private relays = 0;
+
+  private constructor(user: string, password: string) {
+    this.key = createHash('md5').update(`${user}:${TurnServer.realm}:${password}`).digest();
+  }
+
+  static async open(host: string, user: string, password: string): Promise<TurnServer> {
+    const made = new TurnServer(user, password);
+    await new Promise<void>((resolve) => made.socket.bind(0, host, resolve));
+    made.address = `${host}:${made.socket.address().port}`;
+    made.socket.on('message', (data, from) => {
+      const reply = made.reply(data, from.address, from.port);
+      if (reply !== null) {
+        made.socket.send(reply, from.port, from.address);
+      }
+    });
+    return made;
+  }
+
+  /** The requests of one kind that came from `address`. */
+  asked(method: number, address: string): TurnRequest[] {
+    return this.requests.filter((request) => request.method === method && request.from === address);
+  }
+
+  close(): void {
+    this.socket.close();
+  }
+
+  private reply(data: Buffer, host: string, port: number): Buffer | null {
+    if (data.length < 20 || data.readUInt32BE(4) !== STUN_COOKIE) {
+      return null;
+    }
+    const method = data.readUInt16BE(0);
+    const attributes = new Map<number, Buffer>();
+    for (let at = 20; at + 4 <= data.length; at += 4 + Math.ceil(data.readUInt16BE(at + 2) / 4) * 4) {
+      attributes.set(data.readUInt16BE(at), data.subarray(at + 4, at + 4 + data.readUInt16BE(at + 2)));
+    }
+    this.requests.push({ method, from: `${host}:${port}`, attributes });
+    const nonce = attributes.get(0x0015)?.toString('utf8');
+    const mapped: [number, Buffer] = [0x0020, xorAddress(host, port)];
+    switch (method) {
+      case 0x0001:
+        return stunMessage(0x0101, data, [mapped]);
+      case 0x0003:
+        if (nonce !== TurnServer.nonce) {
+          return stunMessage(0x0113, data, this.challenge(401, TurnServer.nonce));
+        }
+        this.relays += 1;
+        return this.signed(0x0103, data, [
+          [0x0016, xorAddress('198.51.100.9', 50000 + this.relays)],
+          mapped,
+          [0x000d, Buffer.from([0, 0, 0x02, 0x58])],
+        ]);
+      case 0x0004:
+        if (nonce !== TurnServer.nextNonce) {
+          return stunMessage(0x0114, data, this.challenge(438, TurnServer.nextNonce));
+        }
+        return this.signed(0x0104, data, [[0x000d, attributes.get(0x000d) ?? Buffer.alloc(4)]]);
+      default:
+        return null;
+    }
+  }
+
+  private challenge(code: number, nonce: string): [number, Buffer][] {
+    return [
+      [0x0009, Buffer.from([0, 0, Math.floor(code / 100), code % 100])],
+      [0x0014, Buffer.from(TurnServer.realm)],
+      [0x0015, Buffer.from(nonce)],
+    ];
+  }
+
+  /** With MESSAGE-INTEGRITY over all before it, the length counting it in (RFC 8489 §14.5). */
+  private signed(type: number, request: Buffer, attributes: [number, Buffer][]): Buffer {
+    const unsigned = stunMessage(type, request, attributes);
+    unsigned.writeUInt16BE(unsigned.length - 20 + 24, 2);
+    const integrity = createHmac('sha1', this.key).update(unsigned).digest();
+    return Buffer.concat([unsigned, Buffer.from([0x00, 0x08, 0x00, 0x14]), integrity]);
+  }
+}
+
+const STUN_COOKIE = 0x2112a442;
+
+function stunMessage(type: number, request: Buffer, attributes: [number, Buffer][]): Buffer {
+  const body = attributes.flatMap(([attribute, value]) => {
+    const head = Buffer.alloc(4);
+    head.writeUInt16BE(attribute, 0);
+    head.writeUInt16BE(value.length, 2);
+    return [head, value, Buffer.alloc((4 - (value.length % 4)) % 4)];
+  });
+  const head = Buffer.alloc(20);
+  head.writeUInt16BE(type, 0);
+  request.copy(head, 4, 4, 20);
+  const message = Buffer.concat([head, ...body]);
+  message.writeUInt16BE(message.length - 20, 2);
+  return message;
+}
+
+function xorAddress(host: string, port: number): Buffer {
+  const value = Buffer.alloc(8);
+  value.writeUInt8(1, 1);
+  value.writeUInt16BE(port ^ (STUN_COOKIE >>> 16), 2);
+  const octets = Buffer.from(host.split('.').map(Number));
+  value.writeUInt32BE((octets.readUInt32BE(0) ^ STUN_COOKIE) >>> 0, 4);
+  return value;
 }
 
 /** STUN (RFC 8489): a Binding success answering every request, naming `mapped`. */

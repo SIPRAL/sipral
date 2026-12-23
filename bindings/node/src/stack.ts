@@ -1667,6 +1667,18 @@ export class Stack extends EventEmitter<StackEvents> {
   }
 
   /**
+   * @internal A call moved away from `socket`: send what gives back the relay
+   * on it, or on the new socket if the call has no use for that one.
+   */
+  leaveMediaSocket(socket: DatagramSocket, address: string): void {
+    if (this.natStun) {
+      this.releaseStunSocket(address);
+      this.watchStun(socket, address);
+      this.drainStun();
+    }
+  }
+
+  /**
    * @internal Close a call's media socket, or keep it while the stack still
    * gives its relay back: a server whose nonce went stale answers that
    * Refresh with a 438, and it goes again under the new nonce (RFC 8656
@@ -1675,6 +1687,7 @@ export class Stack extends EventEmitter<StackEvents> {
    */
   closeCallSocket(socket: DatagramSocket, address: string): void {
     if (this.closed || !this.natHeld(address)) {
+      this.releaseStunSocket(address);
       this.closeMediaSocket(socket);
       return;
     }
@@ -2216,11 +2229,13 @@ export class Stack extends EventEmitter<StackEvents> {
   }
 
   /**
+   * @internal
+   *
    * `sipral_stack_nat_map`, and the wait before a call may be described on
    * the socket: its `NatMapping`, and with a TURN server its `NatRelay`. A
    * no-op on a stack that asks no STUN server.
    */
-  private async mapMediaSocket(socket: DatagramSocket, address: string): Promise<void> {
+  async mapMediaSocket(socket: DatagramSocket, address: string): Promise<void> {
     if (!this.natStun) {
       return;
     }

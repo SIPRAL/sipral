@@ -297,12 +297,13 @@ impl MediaEngine {
         let Some((_, agent)) = handed.drawn.take() else {
             return;
         };
+        if let Some(before) = self.videos_gathered.remove(&call) {
+            self.release_video_ice(call, before, now);
+        }
         if let Some(relay) = agent.shared_relay() {
             self.video_fork_relays.insert(call, relay);
         }
-        if let Some(before) = self.videos_gathered.insert(call, agent) {
-            self.release_video_ice(call, before, now);
-        }
+        self.videos_gathered.insert(call, agent);
     }
 
     /// Give `branch` of the call `first` was forked from an agent on the relay its video line

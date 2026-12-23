@@ -476,17 +476,15 @@ public sealed class CallMedia : IDisposable
         _toSend.Enqueue(samples.ToArray());
     }
 
+    // The caller closes the old socket.
     internal void Rebind(Socket socket)
     {
         socket.Blocking = false;
-        Socket old;
         lock (_socketLock)
         {
-            old = _socket;
             _socket = socket;
             _localAddress = SipralStack.FormatAddress((IPEndPoint)socket.LocalEndPoint!);
         }
-        old.Dispose();
     }
 
     // Also called from the poll thread for the farewell RTCP, racing

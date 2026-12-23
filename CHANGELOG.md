@@ -81,6 +81,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A call without ICE that moves leaves no relay behind.** `sipral_call_media_readdress` took the public address `sipral_stack_nat_map` had learned for the new socket and left the rest: the mapping went on being refreshed, and the TURN relay allocated with it was held until the stack ended. Both are now spent as at `sipral_call_place`, and `moveMedia` in Swift and Kotlin sends the relay's end from the socket before the call takes it.
 
+- **A Python, .NET or Node.js call that moves asks STUN and TURN about its new socket.** `readdress` described the new socket by its own address, private behind a NAT and without a relay, and closed the old one with its relay's end still to be answered. The move now waits for the mapping and the relay as placing a call does, and the old socket stays open until the server has let its relay go. In Python and .NET, two threads sending STUN at once could also mix each other's datagrams.
+
+- **The relay of a socket that a call without ICE left is followed until the server lets it go.** Its end was asked for once, and a stale nonce then kept the allocation until it lapsed.
+
 - **The Swift layer keeps a call's socket until its relay is given back.** It closed the socket with the call, so a TURN server whose nonce had gone stale had its 438 answered by nobody and held the allocation for up to ten minutes. The socket now stays open while `sipral_stack_nat_held` says so, as in the other layers.
 
 - **A browser that hides its addresses behind names is heard.** An offer whose ICE candidates were all `.local` names was answered with ICE credentials and candidates while nobody ran the checks, so the call was up without audio. The agent now runs and learns the address from the browser's own checks.

@@ -431,7 +431,7 @@ class Media:
             self._send(packet, sockets[1] if far_end[0] else sockets[0])
 
     def rebind(self, sock: socket_module.socket) -> None:
-        """Switch media to ``sock`` and close the old socket. Thread-safe."""
+        """Switch media to ``sock``; the caller closes the old one. Thread-safe."""
         sock.setblocking(False)
         with self._socket_lock:
             old = self._socket
@@ -442,7 +442,6 @@ class Media:
             self._selector.register(sock, selectors.EVENT_READ)
             self._socket = sock
             self.local_address = _format_address(*sock.getsockname())
-        old.close()
 
     def close(self) -> None:
         """Stop the thread, release the handle, close the sockets. Normally

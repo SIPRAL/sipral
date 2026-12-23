@@ -1034,16 +1034,17 @@ impl MediaEngine {
     fn keep(&mut self, call: CallHandle, handed: &mut Handed, now: Instant) {
         match handed.kept.take() {
             Some(Kept::Agent(ice)) => {
+                // `first_ice` only draws a relayed agent for a call with no candidates yet, so
+                // nothing should be here; if it is, return its allocation
+                if let Some(before) = self.gathered.remove(&call) {
+                    self.release_ice(call, before, now);
+                }
                 // every fork branch gets the same offer, so each branch agent holds the one
                 // allocation
                 if let Some(relay) = ice.shared_relay() {
                     self.fork_relays.insert(call, relay);
                 }
-                // `first_ice` only draws a relayed agent for a call with no candidates yet, so
-                // nothing should be here; if it is, return its allocation
-                if let Some(before) = self.gathered.insert(call, ice) {
-                    self.release_ice(call, before, now);
-                }
+                self.gathered.insert(call, ice);
             }
             Some(Kept::Unused(relay)) => self.relay_farewell(call, *relay, now),
             None => {}
@@ -1225,6 +1226,7 @@ impl MediaEngine {
         let local = ice.local();
         let said = ice.release(now);
         self.farewells_of(call, local, said);
+        self.leave_fork_relay(call);
         self.keep_releasing(ice.into_releasing());
     }
 

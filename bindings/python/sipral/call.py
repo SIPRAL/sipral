@@ -454,13 +454,17 @@ class Call:
         (`SESSION_CHANGED` or `SESSION_CHANGE_FAILED`); the old one closes.
         Under ICE the re-INVITE offers a restart from the new socket, and
         audio goes on at `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`.
+        With ``nat=Nat.STUN`` this blocks like
+        :meth:`sipral.stack.Stack.place_call`.
         ``SIPRAL_STATUS_WRONG_STATE`` with a change already pending.
         """
         sock = self.stack.open_media_socket(media_host, media_port)
         host, port = sock.getsockname()
-        address = f"{host}:{port}".encode("utf-8")
+        moved = f"{host}:{port}"
+        address = moved.encode("utf-8")
         public = (public_address or "").encode("utf-8")
         try:
+            self.stack._map_media_socket(sock, moved)
             _call(
                 lambda: lib.sipral_call_media_readdress(
                     self.stack.handle,
@@ -474,16 +478,17 @@ class Call:
                 "sipral_call_media_readdress",
             )
         except Exception:
-            sock.close()
-            self.stack._give_back_port(port)
+            self.stack._forget_media_socket(moved)
+            self.stack._close_media_socket(sock, moved)
             raise
-        old = self._media_socket
+        old, left = self._media_socket, self._media_address
         self._media_socket = sock
-        self._media_address = address.decode("utf-8")
+        self._media_address = moved
+        self.stack._leave_media_socket(old, left)
         if self.media is not None:
+            self.stack._release_stun_socket(moved)
             self.media.rebind(sock)
-        else:
-            old.close()
+        self.stack._close_media_socket(old, left)
 
     def answer_with(
         self, *, feedback: bool = False, focus: bool = False, codecs: str | None = None

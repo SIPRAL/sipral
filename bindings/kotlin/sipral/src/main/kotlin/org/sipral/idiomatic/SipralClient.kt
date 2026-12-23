@@ -2542,6 +2542,16 @@ class SipralClient private constructor(
     internal fun mapMovedSocket(mediaSocket: DatagramSocket, local: String): String? =
         mapMediaSocket(mediaSocket, local)
 
+    /** A call moved away from [mediaSocket]: send what gives back the relay
+     * on it, or on the new socket if the call has no use for that one. */
+    internal fun leaveMediaSocket(mediaSocket: DatagramSocket, local: String) {
+        if (stunServer != null) {
+            mediaSocket.soTimeout = 1
+            synchronized(natLock) { stunSockets[local] = mediaSocket }
+            drainStun()
+        }
+    }
+
     /** For the socket a call moved from: `sipral_stack_nat_unmap`, so the
      * stack stops refreshing it, and [closeMediaSocket]. */
     internal fun retireMediaSocket(mediaSocket: DatagramSocket, local: String) {

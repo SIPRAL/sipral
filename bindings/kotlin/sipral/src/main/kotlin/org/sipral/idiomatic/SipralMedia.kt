@@ -369,6 +369,10 @@ class SipralMedia internal constructor(
     val localAddress: String
         get() = synchronized(ioLock) { formatAddress(socket.localAddress.hostAddress, socket.localPort) }
 
+    /** The socket [SipralCall.moveMedia] is about to leave. */
+    internal val currentSocket: DatagramSocket
+        get() = synchronized(ioLock) { socket }
+
     /** Swap in [fresh] and hand back the old socket, once
      * [SipralCall.moveMedia] has offered the new one. */
     internal fun replaceSocket(fresh: DatagramSocket): DatagramSocket {

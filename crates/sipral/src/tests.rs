@@ -8549,7 +8549,25 @@ fn a_relay_goes_back_when_the_peer_answers_without_ice() {
             .is_none()
     );
     let server: SocketAddr = SERVER.parse().expect("an address");
-    assert_eq!(relays_given_back(&mut pair.caller), vec![(call, server)]);
+    let deletions: Vec<(CallHandle, SocketAddr, Vec<u8>)> =
+        std::iter::from_fn(|| pair.caller.engine.poll_farewell()).collect();
+    assert_eq!(deletions.len(), 1, "{deletions:?}");
+    assert_eq!((deletions[0].0, deletions[0].1), (call, server));
+
+    // followed outside the call, which goes on: a 438 sends it again under the new nonce
+    let releasing = pair
+        .caller
+        .engine
+        .poll_releasing_relay()
+        .expect("the relay given back");
+    let mut relays = pair.caller.engine.relays(server, "alice", "correct horse");
+    relays.see_off(releasing);
+    crate::relay::tests::answer_stale_then_deleted(
+        &mut relays,
+        caller_media(),
+        &deletions[0].2,
+        pair.now,
+    );
 }
 
 /// Relays on the test's TURN server with an allocation for `media`, already

@@ -61,12 +61,15 @@ import org.sipral.SipralTransport
  * (RFC 8489 §14.2); an unsigned Allocate gets a 401 with REALM and NONCE,
  * and a signed one is checked against the long-term key, MD5 of
  * `username:realm:password` (RFC 8489 §9.2.2), and answered with a signed
- * relay on 198.51.100.9. Silent until [open] is set.
+ * relay on 198.51.100.9. A Refresh has to carry `nextNonce`: one with the
+ * Allocate's gets a 438 that names it (RFC 8656 §8.3), and without a
+ * `nextNonce` none is answered. Silent until [open] is set.
  */
 private class FakeStunServer(
     host: String,
     private val publicHost: String = "203.0.113.7",
     private val credential: Pair<String, String>? = null,
+    private val nextNonce: String? = null,
 ) : AutoCloseable {
     class Request(val method: Int, val from: String, val bytes: ByteArray, val attributes: Map<Int, ByteArray>)
 
@@ -142,9 +145,29 @@ private class FakeStunServer(
                     key,
                 )
             }
+            0x0004 -> {
+                val (username, password) = credential ?: return null
+                val fresh = nextNonce?.toByteArray() ?: return null
+                if (!fresh.contentEquals(request.attributes[0x0015])) {
+                    return message(
+                        0x0114, transaction,
+                        listOf(
+                            0x0009 to byteArrayOf(0, 0, 4, 38) + "Stale Nonce".toByteArray(),
+                            0x0014 to REALM.toByteArray(),
+                            0x0015 to fresh,
+                        ),
+                    )
+                }
+                val key = MessageDigest.getInstance("MD5").digest("$username:$REALM:$password".toByteArray())
+                signed(0x0104, transaction, listOf(0x000D to byteArrayOf(0, 0, 0, 0)), key)
+            }
             else -> null
         }
     }
+
+    /** The requests of one kind that came from [address]. */
+    fun asked(method: Int, address: String): List<Request> =
+        requests.toList().filter { it.method == method && it.from == address }
 
     companion object {
         const val REALM = "sipral.test"
@@ -951,6 +974,58 @@ private suspend fun callThrough(
         }
 }
 
+/** A call under ICE moves to a socket with a relay of its own and finds a
+ * path from there; the relay of the socket it left goes back from that
+ * socket, although the server's nonce went stale (RFC 8656 §8.3). */
+private suspend fun aCallUnderIceMovesAndGivesItsOldRelayBack(host: String): String {
+    val password = "turn-secret-${System.nanoTime() % 1_000_000}"
+    val fresh = "fedcba9876543210"
+    FakeStunServer(host, credential = "alice-turn" to password, nextNonce = fresh).use { stun ->
+        stun.open = true
+        SipralClient.open(
+            audio = SipralAudioMode.Application,
+            bindHost = host,
+            ice = SipralIce.REQUIRED,
+            codecs = "PCMU",
+            stunServer = stun.address,
+            turn = SipralTurnServer(stun.address, "alice-turn", password),
+        ).use { alice ->
+            SipralClient.open(
+                audio = SipralAudioMode.Application, bindHost = host, ice = SipralIce.REQUIRED, codecs = "PCMU",
+            ).use { bob ->
+                val aliceAccount = alice.addAccount(aor = "sip:alice@example.invalid", registrarAddress = bob.bindAddress)
+                bob.addAccount(aor = "sip:bob@example.invalid", registrarAddress = alice.bindAddress)
+                val (aliceCall, incoming) = bob.events.awaitNext(SipralEventKind.INCOMING_CALL, timeoutMs = 15_000) {
+                    alice.placeCall(aliceAccount, target = "sip:bob@${bob.bindAddress}", mediaHost = host)
+                }
+                aliceCall.use {
+                    val (answered, _) = alice.events.awaitNext(SipralEventKind.MEDIA_PATH_CHOSEN, timeoutMs = 15_000) {
+                        bob.answerCall(incoming, mediaHost = host)
+                    }
+                    answered.use {
+                        until { aliceCall.media != null }
+                        val left = aliceCall.mediaAddress
+                        alice.events.awaitNext(SipralEventKind.MEDIA_PATH_CHOSEN, timeoutMs = 15_000) {
+                            aliceCall.moveMedia(host)
+                        }
+                        val moved = aliceCall.mediaAddress
+                        assertTrue(moved != left, "the call did not move from $left")
+                        assertTrue(stun.asked(0x0003, moved).isNotEmpty(), "no relay was asked for at $moved")
+                        until(10_000) { stun.asked(0x0004, left).size >= 2 }
+                        val refreshes = stun.asked(0x0004, left)
+                        assertTrue(refreshes.size >= 2, "the relay of $left was not given back")
+                        val last = refreshes.last().attributes
+                        assertTrue(last[0x0015].contentEquals(fresh.toByteArray()), "under the stale nonce still")
+                        assertTrue(last[0x000D].contentEquals(ByteArray(4)), "the Refresh does not ask for a lifetime of zero")
+                        assertTrue(stun.asked(0x0004, moved).isEmpty(), "the relay in use was given back")
+                        return "a call under ICE moved to a new relay and gave the old one back"
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun until(withinMs: Long = 5_000, done: () -> Boolean) {
     val deadline = System.currentTimeMillis() + withinMs
     while (!done() && System.currentTimeMillis() < deadline) Thread.sleep(20)
@@ -1028,6 +1103,7 @@ internal suspend fun natChecks(): String {
         twoWebRtcLinesCallEachOtherKeyedByAHandshake(host),
         liteAnsweringAFullAgentCarriesAudio(host),
         turnAllocationIsGivenBackWhenTheCallEnds(host),
+        aCallUnderIceMovesAndGivesItsOldRelayBack(host),
         turnOverTcpIsMadeAndGivenBackOnItsConnection(host),
         turnOverTlsTrustsWhatItIsTold(host),
     ).joinToString(", ")

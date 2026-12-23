@@ -593,7 +593,8 @@ export class Call extends EventEmitter<CallEvents> {
    * for once {@link Stack.moveTo} changed the stack's address. A media
    * socket is bound at `mediaHost` and the call offered at it, with
    * `publicAddress` in its place when a NAT the application knows sits in
-   * front of it; the old socket is closed.
+   * front of it; the old socket is closed. Under ICE the re-INVITE offers a
+   * restart from the new socket, and audio goes on at `MediaPathChosen`.
    */
   async readdress(mediaHost: string, options: { mediaPort?: number; publicAddress?: string } = {}): Promise<void> {
     this.stack.ensureOpen();
@@ -603,6 +604,8 @@ export class Call extends EventEmitter<CallEvents> {
     const [local, localLength] = text(address);
     const [published, publishedLength] = text(options.publicAddress);
     try {
+      await this.stack.mapMediaSocket(socket, address);
+      this.stack.ensureOpen();
       checkNow(this.stack.sipral, 'sipral_call_media_readdress', () =>
         this.stack.sipral.sipral_call_media_readdress(
           this.stack.handle,
@@ -615,13 +618,19 @@ export class Call extends EventEmitter<CallEvents> {
         ),
       );
     } catch (error) {
+      this.stack.forgetMediaSocket(address);
       this.stack.closeMediaSocket(socket);
       throw error;
     }
-    const old = this.mediaStream === null ? this.socket : this.mediaStream.rebind(socket);
+    const [old, left] = [this.socket, this.address];
     this.socket = socket;
     this.address = address;
-    this.stack.closeMediaSocket(old);
+    this.stack.leaveMediaSocket(old, left);
+    if (this.mediaStream !== null) {
+      this.stack.releaseStunSocket(address);
+      this.mediaStream.rebind(socket);
+    }
+    this.stack.closeCallSocket(old, left);
     this.stack.poll();
   }
 

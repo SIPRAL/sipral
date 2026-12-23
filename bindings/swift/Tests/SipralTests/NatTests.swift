@@ -698,6 +698,50 @@ final class NatTests: XCTestCase {
         #endif
     }
 
+    /// A call under ICE moves with the relay of its new socket, finds a path
+    /// from there and gives the old socket's relay back.
+    func testACallUnderIceMovesAndGivesItsOldRelayBack() async throws {
+        #if !canImport(CryptoKit)
+        throw XCTSkip("the fake TURN server signs its answers with CryptoKit")
+        #else
+        let password = "turn-secret-\(UInt32.random(in: 100_000...999_999))"
+        let host = try hostAddress()
+        let fresh = "fedcba9876543210"
+        let stun = try FakeStunServer(host: host, credential: ("alice-turn", password), nextNonce: fresh)
+        defer { stun.stop() }
+        stun.open = true
+        let alice = try SipralStack(
+            audio: .application, bindHost: host, codecs: "PCMU", ice: .required, stunServer: stun.address,
+            turn: TurnServer(address: stun.address, username: "alice-turn", password: password)
+        )
+        let bob = try SipralStack(audio: .application, bindHost: host, codecs: "PCMU", ice: .required)
+        defer { alice.close(); bob.close() }
+        try await assertIceCarriesAudio(alice, bob, host: host) { aliceCall, aliceMedia in
+            let before = aliceMedia.localAddress
+            let again = alice.events()
+            try aliceCall.moveMedia(host: host)
+            let after = aliceCall.mediaAddress
+            XCTAssertNotEqual(after, before)
+            XCTAssertTrue(
+                stun.requests.contains { $0.method == 0x0003 && $0.from == after }, "no relay was asked for at \(after)"
+            )
+            let found = await self.first(again, within: 10) { $0.kind == .mediaPathChosen }
+            XCTAssertNotNil(found, "no path from the new socket")
+            try self.assertGivenBack(before, to: stun, under: fresh, by: alice)
+            XCTAssertFalse(
+                stun.requests.contains { $0.method == 0x0004 && $0.from == after }, "the relay the call uses was given back"
+            )
+
+            let heard = try aliceMedia.statistics().packets_received
+            let deadline = DispatchTime.now() + 10
+            while try aliceMedia.statistics().packets_received < heard + 10, DispatchTime.now() < deadline {
+                usleep(20_000)
+            }
+            XCTAssertGreaterThanOrEqual(try aliceMedia.statistics().packets_received, heard + 10)
+        }
+        #endif
+    }
+
     /// The Refresh from `local` came twice, the second under `nonce`, and its
     /// socket is closed.
     private func assertGivenBack(

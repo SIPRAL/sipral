@@ -615,12 +615,10 @@ export class Media extends EventEmitter<{ frame: [Int16Array] }> {
   }
 
   /** @internal Carry the media on `socket` from now on; the old one is the caller's to close. */
-  rebind(socket: Socket): Socket {
-    const old = this.socket;
-    old.off('message', this.onDatagram);
+  rebind(socket: Socket): void {
+    this.socket.off('message', this.onDatagram);
     this.socket = socket;
     socket.on('message', this.onDatagram);
-    return old;
   }
 
   /** @internal Stop the clock and let the library release the stream. */

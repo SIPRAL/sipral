@@ -307,8 +307,7 @@ public final class Call: @unchecked Sendable {
                 stack.giveBackMediaSocket(fresh)
                 throw error
             }
-            // the relay a call without ICE has no use for goes back from it
-            stack.drainStun()
+            stack.leaveMediaSocket(media.currentSocket)
             stack.mediaSocketTaken(fresh.localAddress)
             stack.retireMediaSocket(media.replaceSocket(with: fresh))
             stateQueue.sync { _mediaAddress = fresh.localAddress }
