@@ -41,6 +41,8 @@ use sipral_rtp::video::{VideoFormat as Payload, VideoRtcp, VideoSession, VideoSt
 
 use crate::{Endpoint, catalog, place_call, route_to, run_folded, uri};
 
+pub(crate) mod echo;
+
 /// `interop/asterisk/extensions.conf`'s echo.
 const ECHO_EXTENSION: &str = "9008";
 
