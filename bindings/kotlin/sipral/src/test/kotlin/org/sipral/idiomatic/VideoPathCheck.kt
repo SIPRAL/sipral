@@ -122,6 +122,8 @@ private suspend fun aLostPathIsFoundAgain(host: String, meanwhile: suspend () ->
         a.wanted.set(0)
         b.wanted.set(0)
         a.call.restartIce()
+        a.expect(SipralVideoChange.PATH_FOUND)
+        b.expect(SipralVideoChange.PATH_FOUND)
         until("both are asked for a keyframe on the new path") { a.wanted.get() > 0 && b.wanted.get() > 0 }
         carries(a, b)
         carries(b, a)

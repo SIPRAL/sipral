@@ -172,8 +172,6 @@ class CallPictures(
     private val frames = object : CallVideoListener {
         override fun onFrame(video: CallVideo, frame: VideoFrame) {
             decoder.take(frame)
-            // an end that sends nothing itself is told in no other way that there is a path again
-            if (lost) work { if (asked == SipralDirection.RECV_ONLY) found() }
         }
 
         override fun onKeyframeWanted(video: CallVideo) {
@@ -342,6 +340,7 @@ class CallPictures(
                 follow()
                 show(VideoStage.NONE, "The video could not go on.")
             }
+            SipralVideoChange.PATH_FOUND -> found()
             SipralVideoChange.OFFERED -> if (VideoTest.answer) {
                 main.post { start(withCamera = true) }
             } else {
@@ -467,7 +466,6 @@ class CallPictures(
         } catch (_: SipralException) {
             false
         }
-        if (sending) found()
         if (shown && camera && sending) capture(on) else stopCapture()
     }
 

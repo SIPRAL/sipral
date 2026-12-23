@@ -318,7 +318,7 @@ class SipralCall internal constructor(
             // a lost path: the video stays, for [restartIce] to find it another
             SipralVideoChange.FAILED -> if (fault != SipralMediaFault.ICE || video == null) endVideo() else video?.wake()
             SipralVideoChange.ENDED -> endVideo()
-            SipralVideoChange.CHANGED -> video?.wake()
+            SipralVideoChange.CHANGED, SipralVideoChange.PATH_FOUND -> video?.wake()
             // told by [CallVideoListener.onKeyframeWanted], like one the far end asks for by RTCP
             SipralVideoChange.KEYFRAME_REQUESTED -> {
                 video?.wake()
