@@ -18,10 +18,24 @@
 //!
 //! # Keys
 //!
-//! The video line has SDES keys of its own (RFC 4568 §7.1.2: a master key is one stream's), under
-//! the call's own policy and suites. It is never less protected than the audio beside it: a plain
-//! video line in a call whose audio is keyed is refused. A call that offers DTLS-SRTP or ICE, and an
-//! offered video line that needs either, has its video refused.
+//! The video line has keys of its own, under the call's own policy and suites: an SDES line (RFC
+//! 4568 §7.1.2: a master key is one stream's), or a DTLS association run on its own socket with the
+//! certificate the call's audio names. It is never less protected than the audio beside it
+//! ([`protected_enough`]).
+//!
+//! # A transport of its own
+//!
+//! The video has its socket and, in a call that runs ICE, an agent of its own there, with its own
+//! credentials and candidates and the audio's role and tiebreaker
+//! ([`LocalIce::beside`](crate::ice::LocalIce)). No picture, report or handshake record leaves
+//! before that agent has a path, and losing it stops the video alone. Its TURN relay is its own too
+//! ([`CallMedia::video_relay`](crate::CallMedia)): a server knows an allocation by the socket it
+//! was asked for from.
+//!
+//! Nothing of it is bundled with the audio's: an offer from here never puts it
+//! in a BUNDLE group, and one that does is answered with the video outside the group, which RFC 9143
+//! §7.3.2 lets an answerer do where the line has an address of its own. One that has none
+//! ([`stands_alone`]) is refused.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -34,10 +48,13 @@ use sipral_core::sdp::{
     Attribute, Connection, Crypto, Direction, Keying, MediaDescription, RtcpPlan,
     SessionDescription, SrtpSupport, StreamAnswer,
 };
+#[cfg(feature = "ice")]
+use sipral_nat::ice::Claim;
 use sipral_rtp::avpf::{
     FeedbackPayload, PictureFeedbackSupport, picture_feedback_negotiated, video_answer_attributes,
 };
 use sipral_rtp::is_rtcp;
+use sipral_rtp::srtp::Suite;
 use sipral_rtp::video::{
     H264Input, Heard, VideoEvent, VideoReceived, VideoRtcp, VideoRtcpReceived, VideoSendError,
     VideoSession, VideoStreamConfig, VideoTransmit, shown_at,
@@ -49,6 +66,9 @@ use crate::error::MediaError;
 use crate::keying::{self, Shape};
 use crate::session::{Draws, Rekey, StreamIdentity};
 use crate::share::SessionUnavailable;
+
+#[cfg(any(feature = "dtls", feature = "ice"))]
+mod transport;
 
 /// Where the audio session says what is heard when, for the picture to follow without either thread
 /// waiting for the other's stream.
@@ -63,7 +83,10 @@ const ASK_SPACING: Duration = Duration::from_secs(1);
 pub struct CallVideo {
     /// The socket video arrives at: one of its own, never the audio's.
     pub address: SocketAddr,
-    /// That socket's address as seen from outside, written in the description instead.
+    /// That socket's address as seen from outside, written in the description instead. In a call
+    /// that runs ICE it is the video's server-reflexive candidate as well, or a lite end's one
+    /// host candidate, and has to be known by now: the video's description has every candidate
+    /// there is, even in a call that trickles the audio's.
     pub public: Option<SocketAddr>,
     /// What this end encodes and decodes, most preferred first. Keys and multiplexing are the
     /// call's own and are not read from here.
@@ -134,22 +157,61 @@ pub(crate) struct Given {
     pub(crate) identity: StreamIdentity,
 }
 
-/// Whether a call under `catalog` may have video at all: not beside DTLS-SRTP or ICE.
-pub(crate) fn allowed_under(catalog: &CodecCatalog) -> bool {
-    !catalog.ice().offers() && !catalog.srtp().wants_dtls() && !catalog.webrtc()
+/// Whether video keyed as `video` may stand beside audio keyed as `audio` under the call's policy:
+/// never less protected. Keys in the signalling are less than a handshake's, unless the policy has
+/// the call take either.
+pub(crate) fn protected_enough(catalog: &CodecCatalog, audio: Shape, video: Shape) -> bool {
+    let policy = catalog.srtp();
+    match video {
+        Shape::Clear => audio == Shape::Clear && !policy.requires(),
+        Shape::Sdes => {
+            policy.falls_back()
+                || (audio != Shape::Dtls && !(policy.wants_dtls() && policy.requires()))
+        }
+        Shape::Dtls => policy.wants_dtls(),
+    }
 }
 
-/// The video line of an offer. `mux` says whether the call asks for RTCP on the RTP port, and
-/// `session` is the description's own `c=`.
+/// Whether an offered line has a transport to run on outside its BUNDLE group. RFC 9143 §7.3.2 has
+/// an answerer move one out of the group only where its address is its own: a `bundle-only` line
+/// has none, and one at the address of another in the group runs on that one's. The placeholder of a
+/// description that trickles (RFC 8840 §4.1.1) is no address yet.
+fn stands_alone(offer: &SessionDescription, offered: &MediaDescription) -> bool {
+    const PLACEHOLDER: u16 = 9;
+    if offered.has_flag("bundle-only") {
+        return false;
+    }
+    if offered.port == PLACEHOLDER || !crate::webrtc::bundled(offer, offered) {
+        return true;
+    }
+    let host = |stream| {
+        offer
+            .connection_of(stream)
+            .map(|connection| connection.address.as_str())
+    };
+    !offer.media.iter().any(|other| {
+        !core::ptr::eq(other, offered)
+            && !other.is_rejected()
+            && other.port == offered.port
+            && host(other) == host(offered)
+            && crate::webrtc::bundled(offer, other)
+    })
+}
+
+/// The video line of an offer, in a call under `catalog`. `mux` says whether the call asks for RTCP
+/// on the RTP port, and `session` is the description's own `c=`.
 pub(crate) fn offer(
     video: &CallVideo,
-    srtp: SrtpSupport,
-    mux: bool,
+    catalog: &CodecCatalog,
+    (srtp, mux): (SrtpSupport, bool),
     session: Option<&Connection>,
 ) -> MediaDescription {
+    // a WebRTC endpoint takes the feedback profile and no other
+    let profile = video.capabilities.feedback_profile || catalog.webrtc();
     let mut stream = video
         .capabilities
         .clone()
+        .with_feedback_profile(profile)
         .with_rtcp_mux(mux || video.public.is_some())
         .with_srtp(srtp)
         .offer(video.described().port(), video.direction);
@@ -191,33 +253,71 @@ pub(crate) fn position(description: &SessionDescription) -> Option<usize> {
     description.media.iter().position(is_live)
 }
 
+/// What the answer to a video line keys it with.
+#[derive(Clone, Debug)]
+pub(crate) enum Keys {
+    Plain,
+    Sdes(Crypto),
+    /// The `a=fingerprint` and `a=setup` of the answer.
+    #[cfg(feature = "dtls")]
+    Dtls(String, String),
+}
+
+impl Keys {
+    const fn shape(&self) -> Shape {
+        match self {
+            Self::Plain => Shape::Clear,
+            Self::Sdes(_) => Shape::Sdes,
+            #[cfg(feature = "dtls")]
+            Self::Dtls(..) => Shape::Dtls,
+        }
+    }
+
+    fn lines(&self) -> Vec<Attribute> {
+        match self {
+            Self::Plain => Vec::new(),
+            Self::Sdes(crypto) => vec![crypto.attribute()],
+            #[cfg(feature = "dtls")]
+            Self::Dtls(fingerprint, setup) => vec![
+                Attribute::with_value("fingerprint", fingerprint),
+                Attribute::with_value("setup", setup),
+            ],
+        }
+    }
+}
+
 /// The answer to `offered`, one video stream of `offer`, or `None` to leave it refused: no format
 /// in common, a transport this stream does not run on, or no keys where the call's audio or policy
-/// has them.
-///
-/// `crypto` is what the call's SDES rules make of the line: the answering line, or none for a plain
-/// one.
+/// has them. `audio` is how the answer keys the call's audio, and `ice` whether an agent is to find
+/// the stream's path.
 pub(crate) fn answer(
     video: &CallVideo,
     catalog: &CodecCatalog,
     (offer, offered): (&SessionDescription, &MediaDescription),
-    audio_keyed: bool,
-    crypto: Option<Crypto>,
+    audio: Shape,
+    (keys, ice): (&Keys, bool),
     session: Option<&Connection>,
 ) -> Option<MediaDescription> {
-    let plain = crypto.is_none();
-    if (plain && (audio_keyed || catalog.srtp().requires()))
-        || !allowed_under(catalog)
-        || crate::webrtc::bundled(offer, offered)
-        || offered.has_rtcp_mux_only()
+    let shape = keys.shape();
+    // one association keys RTP and RTCP both (RFC 5764 §4.2), the agent here has the one component,
+    // and an offer that says so leaves no other way (RFC 8858 §4.3)
+    let mux_only = offered.has_rtcp_mux_only();
+    let must_mux = shape == Shape::Dtls || ice || mux_only;
+    if !protected_enough(catalog, audio, shape)
+        || !stands_alone(offer, offered)
+        || (must_mux && !offered.has_rtcp_mux())
     {
         return None;
     }
-    let mut accepted = video
-        .capabilities
-        .clone()
-        .with_rtcp_mux(catalog.capabilities().rtcp_mux || video.public.is_some())
-        .accept(offered, video.described().port(), video.direction)?;
+    let mux = must_mux
+        || catalog.capabilities().rtcp_mux
+        || video.public.is_some()
+        || crate::webrtc::mux_required(offer, offered);
+    let mut accepted = video.capabilities.clone().with_rtcp_mux(mux).accept(
+        offered,
+        video.described().port(),
+        video.direction,
+    )?;
     // one format, so that what arrives and what is sent is the same one: the offerer's first
     // that this end takes (RFC 3264 §6.1)
     accepted.formats.truncate(1);
@@ -238,8 +338,8 @@ pub(crate) fn answer(
     for line in video_answer_attributes(offered, &[payload], video.feedback) {
         accepted = accepted.with_attribute(line);
     }
-    if let Some(crypto) = crypto {
-        accepted = accepted.with_attribute(crypto.attribute());
+    for line in keys.lines() {
+        accepted = accepted.with_attribute(line);
     }
     let mut alone = offer.clone();
     alone.media = vec![offered.clone()];
@@ -252,6 +352,9 @@ pub(crate) fn answer(
         .ok()?
         .media
         .pop()?;
+    if mux_only {
+        crate::webrtc::add_mux_only(&mut stream);
+    }
     connect(&mut stream, video, session);
     Some(stream)
 }
@@ -260,7 +363,13 @@ pub(crate) fn answer(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Settled {
     pub(crate) plan: VideoPlan,
+    /// Where the stream stands in both descriptions.
+    pub(crate) index: usize,
     feedback: PictureFeedbackSupport,
+    /// This end's role in the DTLS association the two agreed; `None` where they agreed none, or
+    /// put it off (`holdconn`).
+    #[cfg(feature = "dtls")]
+    pub(crate) role: Option<sipral_dtls::Role>,
 }
 
 impl Settled {
@@ -312,18 +421,37 @@ fn format_of(codec: &VideoAgreement) -> sipral_rtp::video::VideoFormat {
     }
 }
 
+/// This end's role in the association a stream's two `a=setup` lines agree.
+#[cfg(feature = "dtls")]
+fn role_of(
+    local: &SessionDescription,
+    ours: &MediaDescription,
+    keying: Option<&Keying>,
+) -> Result<Option<sipral_dtls::Role>, MediaError> {
+    use sipral_dtls::setup::Setup;
+    let Some(Keying::Dtls { setup: theirs, .. }) = keying else {
+        return Ok(None);
+    };
+    let read = |written: &str| Setup::parse(written).map_err(|_| MediaError::DtlsRole);
+    let ours = crate::engine::setup_in(local, Some(ours)).ok_or(MediaError::DtlsRole)?;
+    crate::dtls::role_after(read(&ours)?, theirs.as_deref().map(read).transpose()?)
+}
+
 /// What the two descriptions agreed on video, `None` when there is none or one end refused it.
+/// `audio` is how the call's audio is keyed.
 ///
 /// # Errors
 ///
-/// [`MediaError::SrtpRequired`] for a plain stream where the call's policy or its audio's keys ask
-/// for better, [`MediaError::UnusableKeying`] for keys this build will not be held to, and
-/// [`MediaError::Description`] when the streams pair up and the plan still cannot be read.
+/// [`MediaError::SrtpRequired`] for a stream protected less than the call's policy or its audio
+/// ask, [`MediaError::UnusableKeying`] for keys this build will not be held to,
+/// [`MediaError::NoDtlsSrtp`] for a handshake the call has none of, [`MediaError::DtlsNeedsRtcpMux`]
+/// and [`MediaError::DtlsRole`] as for the audio, and [`MediaError::Description`] when the streams
+/// pair up and the plan still cannot be read.
 pub(crate) fn settle(
     catalog: &CodecCatalog,
     local: &SessionDescription,
     remote: &SessionDescription,
-    audio_keyed: bool,
+    audio: Shape,
 ) -> Result<Option<Settled>, MediaError> {
     let Some((index, (ours, theirs))) = local
         .media
@@ -337,8 +465,12 @@ pub(crate) fn settle(
     let Some(plan) = local.video_plan(remote, index)? else {
         return Ok(None);
     };
+    let shape = Shape::of(plan.keying.as_ref());
     match &plan.keying {
-        None if audio_keyed || catalog.srtp().requires() => return Err(MediaError::SrtpRequired),
+        Some(Keying::Dtls { .. }) if !catalog.srtp().wants_dtls() => {
+            return Err(MediaError::NoDtlsSrtp);
+        }
+        _ if !protected_enough(catalog, audio, shape) => return Err(MediaError::SrtpRequired),
         // best effort: both wrote keys and none resulted
         None if keying::wrote_crypto(ours) && keying::wrote_crypto(theirs) => {
             return Err(MediaError::UnusableKeying);
@@ -346,16 +478,28 @@ pub(crate) fn settle(
         Some(Keying::Sdes { remote, .. }) if !keying::peer_line_holds(theirs, remote.tag) => {
             return Err(MediaError::UnusableKeying);
         }
-        Some(Keying::Dtls { .. }) => return Err(MediaError::NoDtlsSrtp),
+        // RFC 5764 §4.2: without it there would be two associations, and this runs one
+        #[cfg(feature = "dtls")]
+        Some(Keying::Dtls { .. }) if matches!(plan.rtcp, RtcpPlan::SeparatePort { .. }) => {
+            return Err(MediaError::DtlsNeedsRtcpMux);
+        }
         _ => {}
     }
+    #[cfg(feature = "dtls")]
+    let role = role_of(local, ours, plan.keying.as_ref())?;
     let feedback = plan
         .formats
         .first()
         .map_or_else(PictureFeedbackSupport::default, |agreed| {
             picture_feedback_negotiated(ours, theirs, (agreed.payload_in, agreed.payload))
         });
-    Ok(Some(Settled { plan, feedback }))
+    Ok(Some(Settled {
+        plan,
+        index,
+        feedback,
+        #[cfg(feature = "dtls")]
+        role,
+    }))
 }
 
 /// A datagram of a call's video on its way out.
@@ -371,6 +515,38 @@ pub struct VideoDatagram {
     pub destination: SocketAddr,
     /// What is sent.
     pub payload: Vec<u8>,
+    /// How it leaves: a datagram from `local`, or, for a relay reached over TCP or TLS
+    /// ([`Relays::over`](crate::Relays::over)), bytes to write in order on `local`'s connection to
+    /// `destination`.
+    #[cfg(feature = "ice")]
+    pub transport: crate::TurnTransport,
+}
+
+impl VideoDatagram {
+    /// One that leaves from the video socket itself.
+    fn new(local: SocketAddr, destination: SocketAddr, payload: Vec<u8>) -> Self {
+        Self {
+            local,
+            from_next_port: false,
+            destination,
+            payload,
+            #[cfg(feature = "ice")]
+            transport: crate::TurnTransport::Udp,
+        }
+    }
+
+    /// One of the stream's agent's, or for its relay.
+    #[cfg(feature = "ice")]
+    pub(crate) fn over(
+        local: SocketAddr,
+        (destination, transport): (SocketAddr, crate::TurnTransport),
+        payload: Vec<u8>,
+    ) -> Self {
+        Self {
+            transport,
+            ..Self::new(local, destination, payload)
+        }
+    }
 }
 
 /// Why a frame was not sent.
@@ -410,6 +586,29 @@ pub struct VideoStream {
     ask_by_info: bool,
     ask_after: Instant,
     heard: HeardSlot,
+    /// The agent that finds the stream's path; without one it goes where the descriptions say, or
+    /// where the far end is heard from.
+    #[cfg(feature = "ice")]
+    ice: Option<crate::ice::Ice>,
+    #[cfg(feature = "dtls")]
+    dtls: Option<crate::dtls::Association>,
+    /// The suite a handshake agreed.
+    suite: Option<Suite>,
+    /// Why the stream cannot go on, and since when, for the engine to report.
+    failed: Option<(MediaError, Instant)>,
+    /// Whether [`VideoStream::take_engine_call`] has said so.
+    failure_told: bool,
+}
+
+/// What a stream opens with beside what it was given and what was settled.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "dtls"), derive(Clone, Copy))]
+pub(crate) struct Opening<'a> {
+    pub(crate) cname: &'a str,
+    pub(crate) clock: WallClock,
+    #[cfg(feature = "dtls")]
+    pub(crate) handshake: Option<crate::dtls::Handshake>,
+    pub(crate) now: Instant,
 }
 
 impl VideoStream {
@@ -421,10 +620,11 @@ impl VideoStream {
     pub(crate) fn open(
         given: &Given,
         settled: Settled,
-        cname: &str,
-        clock: WallClock,
-        now: Instant,
+        opening: Opening<'_>,
     ) -> Result<Self, MediaError> {
+        let Opening {
+            cname, clock, now, ..
+        } = opening;
         let agreed = settled.first().ok_or(MediaError::StreamRefused)?;
         let mut draws = Draws::new(given.identity.seed);
         let config = VideoStreamConfig::new(
@@ -442,14 +642,17 @@ impl VideoStream {
         .with_rtcp(settled.rtcp())
         .with_fir_sequence(draws.word().to_be_bytes()[0]);
         let mut session = VideoSession::new(&config, now, draws.unit());
-        if let Some(Keying::Sdes { local, remote }) = &settled.plan.keying {
-            session = session.with_security(keying::security(local, remote)?);
+        match &settled.plan.keying {
+            None => {}
+            Some(Keying::Sdes { local, remote }) => {
+                session = session.with_security(keying::security(local, remote)?);
+            }
+            #[cfg(feature = "dtls")]
+            Some(Keying::Dtls { .. }) => session = session.awaiting_keys(crate::dtls::MOST),
+            #[cfg(not(feature = "dtls"))]
+            Some(Keying::Dtls { .. }) => return Err(MediaError::NoDtlsSrtp),
         }
         session.set_receiving(settled.receives());
-        if settled.sends() {
-            // an encoder that already runs, for another call or before, is mid-stream
-            session.keyframe_requested(now);
-        }
         Ok(Self {
             session,
             settled,
@@ -460,13 +663,43 @@ impl VideoStream {
             ask_by_info: false,
             ask_after: now,
             heard: HeardSlot::default(),
+            #[cfg(feature = "ice")]
+            ice: None,
+            #[cfg(feature = "dtls")]
+            dtls: opening.handshake.map(crate::dtls::Association::new),
+            suite: None,
+            failed: None,
+            failure_told: false,
         })
     }
 
+    /// The stream is the call's from now on. An encoder that already runs, for another call or
+    /// before, is mid-stream, and is asked for a keyframe.
+    pub(crate) fn start(&mut self, now: Instant) {
+        self.ask_encoder(now);
+    }
+
     /// Whether a re-negotiation that settled on this can be followed, rather than a stream opened
-    /// anew: one cannot move between keyed and plain.
+    /// anew: one cannot move between keyed and plain, nor to another DTLS association, which
+    /// another certificate or the other role asks for (RFC 8842 §3.1).
     pub(crate) fn follows(&self, settled: &Settled) -> bool {
-        Shape::of(self.settled.plan.keying.as_ref()) == Shape::of(settled.plan.keying.as_ref())
+        let (was, now) = (
+            self.settled.plan.keying.as_ref(),
+            settled.plan.keying.as_ref(),
+        );
+        #[cfg(feature = "dtls")]
+        if let (
+            Some(Keying::Dtls {
+                fingerprints: had, ..
+            }),
+            Some(Keying::Dtls { fingerprints, .. }),
+        ) = (was, now)
+        {
+            let running = self.dtls.as_ref().map(crate::dtls::Association::role);
+            return crate::dtls::same_fingerprints(had, fingerprints)
+                && (settled.role.is_none() || settled.role == running);
+        }
+        Shape::of(was) == Shape::of(now)
     }
 
     /// Follow what a re-negotiation settled on, keeping the stream's numbers and keys' history.
@@ -474,7 +707,7 @@ impl VideoStream {
     ///
     /// # Errors
     ///
-    /// [`MediaError::KeyingChanged`] when it would switch between keyed and plain, and
+    /// [`MediaError::KeyingChanged`] when it cannot be followed ([`VideoStream::follows`]), and
     /// [`MediaError::UnusableKeying`]; the stream is then as it was.
     pub(crate) fn adopt(
         &mut self,
@@ -506,8 +739,17 @@ impl VideoStream {
             settled.accepted(),
             now,
         );
-        if was.remote != settled.plan.remote {
+        // where an agent runs, a description's address is its default candidate and no more
+        #[cfg(feature = "ice")]
+        let signalled = self.ice.is_none();
+        #[cfg(not(feature = "ice"))]
+        let signalled = true;
+        if signalled && was.remote != settled.plan.remote {
             self.session.relocate(settled.plan.remote);
+            #[cfg(feature = "dtls")]
+            if let Some(dtls) = self.dtls.as_mut() {
+                dtls.forget_peer();
+            }
         }
         self.session
             .set_rtcp(settled.rtcp(), settled.feedback, now, self.draws.unit());
@@ -546,8 +788,16 @@ impl VideoStream {
         match (sent, self.is_sending()) {
             (true, false) => self.session.drop_queued(),
             // the far end's decoder has seen nothing since: it needs a picture that stands alone
-            (false, true) => self.session.keyframe_requested(now),
+            (false, true) => self.ask_encoder(now),
             _ => {}
+        }
+    }
+
+    /// Ask the encoder for a keyframe, if its frames can leave: one that waits for keys or a path
+    /// is asked when they are there, for a picture that is new then.
+    fn ask_encoder(&mut self, now: Instant) {
+        if self.is_sending() && !self.is_awaiting_keys() && !self.session.is_suspended() {
+            self.session.keyframe_requested(now);
         }
     }
 
@@ -582,6 +832,22 @@ impl VideoStream {
         self.session.is_protected()
     }
 
+    /// Whether the two ends agreed to encryption and the handshake has not ended yet. No picture
+    /// flows meanwhile: [`VideoStream::send_frame`] refuses one, and
+    /// [`VideoEvent::KeyframeRequested`] says when to start.
+    #[must_use]
+    pub const fn is_awaiting_keys(&self) -> bool {
+        self.settled.plan.keying.is_some() && !self.session.is_protected()
+    }
+
+    /// The SRTP transform in use, once there is one.
+    pub(crate) fn suite(&self) -> Option<Suite> {
+        match self.keying()? {
+            Keying::Sdes { local, .. } => Some(keying::transform(local.suite)),
+            Keying::Dtls { .. } => self.suite,
+        }
+    }
+
     /// The round-trip time the far end's last report gave (RFC 3550 §6.4.1).
     #[must_use]
     pub const fn round_trip_time(&self) -> Option<Duration> {
@@ -591,20 +857,21 @@ impl VideoStream {
     /// Send one encoded frame, captured at `captured`: the instant on the same clock every other
     /// call here is given, and what lines the picture up with the audio. How many packets it made.
     ///
-    /// The first frame of a call, and the first after a hold, has to be a keyframe; the stream asks
-    /// for it with [`VideoEvent::KeyframeRequested`].
+    /// The first frame of a call, and the first after a hold or a lost path, has to be a keyframe;
+    /// the stream asks for it with [`VideoEvent::KeyframeRequested`].
     ///
     /// # Errors
     ///
-    /// [`VideoFrameRefused::NotSending`] while held or `recvonly`, and what the stream refuses: a
-    /// full queue says the encoder writes faster than the rate set with
-    /// [`VideoStream::set_bit_rate`].
+    /// [`VideoFrameRefused::NotSending`] while held or `recvonly`, and what the stream refuses:
+    /// everything until it has its keys and ICE has found it a path, and a full queue, which says
+    /// the encoder writes faster than the rate set with [`VideoStream::set_bit_rate`].
     pub fn send_frame(
         &mut self,
         frame: &[u8],
         captured: Instant,
     ) -> Result<usize, VideoFrameRefused> {
         if !self.is_sending() {
+            self.session.pass_over(frame);
             return Err(VideoFrameRefused::NotSending);
         }
         self.session
@@ -643,6 +910,20 @@ impl VideoStream {
     /// Take a datagram that arrived on the video socket, or on the RTCP port after it. `false` when
     /// it was not this stream's.
     pub fn receive(&mut self, datagram: &[u8], from: SocketAddr, now: Instant) -> bool {
+        #[cfg(feature = "ice")]
+        let datagram = match self.receive_check(datagram, from, now) {
+            Ok(payload) => payload,
+            Err(ours) => return ours,
+        };
+        self.receive_payload(datagram, from, now)
+    }
+
+    /// The rest of [`VideoStream::receive`], once the agent has dealt with what is its own.
+    fn receive_payload(&mut self, datagram: &[u8], from: SocketAddr, now: Instant) -> bool {
+        #[cfg(feature = "dtls")]
+        if sipral_nat::classify(datagram) == sipral_nat::Demux::Dtls {
+            return self.receive_record(datagram, from, now);
+        }
         // RFC 5761 §4 tells the two apart whichever socket they came to
         if is_rtcp(datagram) {
             let ntp = self.clock.at(now);
@@ -658,25 +939,73 @@ impl VideoStream {
         }
     }
 
-    /// The next datagram due out: a packet the pacer lets go, or an RTCP report. Loop until `None`.
+    /// The next datagram due out: an ICE check, a handshake record, a packet the pacer lets go, or
+    /// an RTCP report. Loop until `None`, after every [`VideoStream::receive`] too, or the checks
+    /// and the handshake stand still.
     pub fn poll_transmit(&mut self, now: Instant) -> Option<VideoDatagram> {
+        #[cfg(feature = "ice")]
+        if let Some(check) = self.poll_check() {
+            return Some(check);
+        }
+        #[cfg(feature = "dtls")]
+        if let Some(record) = self.poll_record(now) {
+            return Some(record);
+        }
         if let Some(packet) = self.session.poll_transmit(now) {
-            return Some(VideoDatagram {
-                local: self.local,
-                from_next_port: false,
-                destination: packet.to,
-                payload: packet.datagram,
-            });
+            let packet = VideoDatagram::new(self.local, packet.to, packet.datagram);
+            return self.on_path(packet, now);
         }
         let unit = self.draws.unit();
         let report = self.session.poll_rtcp(now, self.clock.at(now), unit)?;
-        Some(self.control(report))
+        self.on_path(self.control(report), now)
     }
 
-    /// The RTCP BYE the stream ends with (RFC 3550 §6.6).
-    pub(crate) fn goodbye(&mut self, now: Instant) -> Option<VideoDatagram> {
-        let bye = self.session.goodbye(now, self.clock.at(now))?;
-        Some(self.control(bye))
+    /// Send a datagram of the stream's own the way ICE chose, where an agent runs, telling it that
+    /// the path is in use.
+    #[cfg(feature = "ice")]
+    fn on_path(&mut self, datagram: VideoDatagram, now: Instant) -> Option<VideoDatagram> {
+        let Some(ice) = self.ice.as_mut() else {
+            return Some(datagram);
+        };
+        ice.top_up();
+        let (destination, transport, payload) = ice.send(&datagram.payload, now).ok()?;
+        Some(VideoDatagram {
+            destination,
+            payload: payload.to_vec(),
+            transport,
+            ..datagram
+        })
+    }
+
+    #[cfg(not(feature = "ice"))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    const fn on_path(&self, datagram: VideoDatagram, _now: Instant) -> Option<VideoDatagram> {
+        Some(datagram)
+    }
+
+    /// What the stream ends with: its RTCP BYE (RFC 3550 §6.6), and the handshake's `close_notify`
+    /// (RFC 6347 §4.2.8).
+    pub(crate) fn goodbye(&mut self, now: Instant) -> Vec<VideoDatagram> {
+        let bye = self
+            .session
+            .goodbye(now, self.clock.at(now))
+            .and_then(|bye| self.on_path(self.control(bye), now));
+        #[cfg_attr(not(feature = "dtls"), allow(unused_mut))]
+        let mut said: Vec<VideoDatagram> = bye.into_iter().collect();
+        #[cfg(feature = "dtls")]
+        {
+            if let Some(dtls) = self.dtls.as_mut() {
+                dtls.close();
+            }
+            said.extend(core::iter::from_fn(|| self.poll_record(now)));
+        }
+        said
+    }
+
+    /// Why the stream cannot go on, once.
+    pub(crate) fn take_failure(&mut self) -> Option<MediaError> {
+        self.failure_told = false;
+        self.failed.take().map(|(error, _)| error)
     }
 
     fn control(&self, packet: VideoTransmit) -> VideoDatagram {
@@ -684,10 +1013,12 @@ impl VideoStream {
         let port = self.local.port();
         let port = port.saturating_add(u16::from(from_next_port));
         VideoDatagram {
-            local: SocketAddr::new(self.local.ip(), port),
             from_next_port,
-            destination: packet.to,
-            payload: packet.datagram,
+            ..VideoDatagram::new(
+                SocketAddr::new(self.local.ip(), port),
+                packet.to,
+                packet.datagram,
+            )
         }
     }
 
@@ -717,16 +1048,17 @@ impl VideoStream {
     }
 
     /// Whether the engine has something new to do for this stream, a keyframe to ask for by SIP
-    /// INFO: said once, for the thread that drives the stream to wake the one that polls the
-    /// engine.
+    /// INFO or a failure to report: said once, for the thread that drives the stream to wake the
+    /// one that polls the engine.
     pub fn take_engine_call(&mut self) -> bool {
         let fresh = self.session.take_keyframe_needed();
         self.ask_by_info |= fresh;
-        fresh
+        let failed = self.failed.is_some() && !std::mem::replace(&mut self.failure_told, true);
+        fresh || failed
     }
 
     /// When the engine is to ask for a keyframe by SIP INFO, if it is.
-    pub(crate) fn picture_deadline(&self) -> Option<Instant> {
+    fn picture_deadline(&self) -> Option<Instant> {
         (self.ask_by_info || self.session.needs_keyframe()).then_some(self.ask_after)
     }
 
@@ -761,29 +1093,67 @@ impl VideoStream {
     /// arrives first.
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Instant> {
-        self.session.poll_timeout()
+        #[cfg(feature = "dtls")]
+        let handshake = self
+            .dtls
+            .as_ref()
+            .and_then(crate::dtls::Association::poll_timeout);
+        #[cfg(not(feature = "dtls"))]
+        let handshake = None;
+        #[cfg(feature = "ice")]
+        let check = self.ice.as_ref().and_then(crate::ice::Ice::deadline);
+        #[cfg(not(feature = "ice"))]
+        let check = None;
+        [self.session.poll_timeout(), handshake, check]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Act on the time.
     pub fn handle_timeout(&mut self, now: Instant) {
+        #[cfg(feature = "ice")]
+        self.check_timeout(now);
+        #[cfg(feature = "dtls")]
+        self.handshake_timeout(now);
         self.session.handle_timeout(now);
     }
 
-    /// How near a datagram from `from` is to this stream, for the streams that share a socket: the
-    /// nearest takes it. The address this one sends to, then its host, on which a stream that has
-    /// heard its far end stands behind one that has not.
-    pub(crate) fn distance_of(&self, from: SocketAddr) -> u8 {
+    /// When the engine has something to do for the stream beside what [`VideoStream::poll_timeout`]
+    /// says: a failure to report, or a keyframe to ask for by SIP INFO.
+    pub(crate) fn engine_deadline(&self) -> Option<Instant> {
+        let failed = self.failed.as_ref().map(|(_, since)| *since);
+        [failed, self.picture_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// How near `datagram` from `from` is to this stream, for the streams that share a socket: the
+    /// nearest takes it, and at zero it is this one's, or an answer from the TURN server that any
+    /// holder of the relay takes for all. Where ICE runs that is the agent's to say; otherwise the address this one sends to, then its host, on which a stream
+    /// that has heard its far end stands behind one that has not.
+    #[cfg_attr(not(feature = "ice"), allow(unused_variables))]
+    pub(crate) fn distance_of(&self, from: SocketAddr, datagram: &[u8]) -> u8 {
+        #[cfg(feature = "ice")]
+        if let Some(claimed) = self.claims(from, datagram) {
+            return if claimed == Claim::Not { 4 } else { 0 };
+        }
         let to = self.session.destination();
         let control = match self.settled.plan.rtcp {
             RtcpPlan::SeparatePort { remote, .. } => Some(remote),
             RtcpPlan::Muxed | RtcpPlan::Off => None,
         };
-        if to == from || control == Some(from) {
+        #[cfg(feature = "dtls")]
+        let shaken = self.dtls.as_ref().and_then(crate::dtls::Association::peer);
+        #[cfg(not(feature = "dtls"))]
+        let shaken = None;
+        if to == from || control == Some(from) || shaken == Some(from) {
             0
         } else if to.ip() != from.ip() {
             3
         } else {
-            1 + u8::from(self.session.has_latched())
+            1 + u8::from(self.session.has_latched() || shaken.is_some())
         }
     }
 
@@ -800,6 +1170,16 @@ impl VideoStream {
     /// What keys the stream, for the answer to a re-offer.
     pub(crate) const fn keying(&self) -> Option<&Keying> {
         self.settled.plan.keying.as_ref()
+    }
+
+    /// The association that keys the stream, for the answer to a re-offer: this end's role, and the
+    /// far end's fingerprints.
+    #[cfg(feature = "dtls")]
+    pub(crate) fn association(&self) -> Option<(sipral_dtls::Role, Vec<String>)> {
+        let Some(Keying::Dtls { fingerprints, .. }) = self.keying() else {
+            return None;
+        };
+        Some((self.dtls.as_ref()?.role(), fingerprints.clone()))
     }
 }
 

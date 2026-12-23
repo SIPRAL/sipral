@@ -67,7 +67,7 @@ use std::time::Instant;
 #[cfg(feature = "ice")]
 use sipral_core::auth::KeySource;
 #[cfg(feature = "ice")]
-use sipral_core::sdp::SessionDescription;
+use sipral_core::sdp::{MediaDescription, SessionDescription};
 #[cfg(feature = "ice")]
 use sipral_nat::ice::{
     Candidate, CandidateType, CheckAnswer, Claim, ComponentId, Credentials, IceAgent, IceConfig,
@@ -699,9 +699,94 @@ impl LocalIce {
         })
     }
 
+    /// The ICE of another stream of the call, on a socket of its own at `address`: an agent of its
+    /// own, with credentials and candidates of its own, in the call's role and under its tiebreaker,
+    /// as one agent for both streams would have had them (RFC 8445 §6.1.1, §7.3.1.1).
+    ///
+    /// The stream's candidates are all known when it is described. In a call that trickles, half or
+    /// full, its line has every one and says no more follow (RFC 8838 §13), and it still takes what
+    /// the far end trickles for it.
+    ///
+    /// With a `relay` the stream can use, the agent that holds it comes back too, and is the one to
+    /// run, as from [`LocalIce::draw_relayed`]. One it cannot, for the lite role or another address
+    /// family, stays in the slot.
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalIce::draw`].
+    #[cfg(feature = "video")]
+    pub(crate) fn beside(
+        &self,
+        keys: &mut KeySource,
+        (address, public): (SocketAddr, Option<SocketAddr>),
+        relay: &mut Option<crate::relay::Relay>,
+        now: Instant,
+    ) -> Result<(Self, Option<Ice>), MediaError> {
+        let credentials = draw_credentials(keys)?;
+        // a lite end's one host candidate is the address peers reach, as in `LocalIce::draw`
+        let own = if self.lite {
+            (public.unwrap_or(address), None)
+        } else {
+            (address, public)
+        };
+        let relayed = relay
+            .as_ref()
+            .and_then(crate::relay::Relay::relayed)
+            .filter(|relayed| !self.lite && relayed.is_ipv4() == address.is_ipv4());
+        let (mut agent, stream) = new_agent(
+            &credentials,
+            self.role,
+            self.tiebreaker,
+            own,
+            relayed.is_some() && self.trickles(),
+            now,
+        )?;
+        let mut candidates = agent.local_candidates(stream);
+        let mut held = None;
+        if relayed.is_some() {
+            agent.end_of_candidates();
+            held = with_relay(agent, stream, address, relay, keys, now)?;
+            candidates = held.as_ref().and_then(Ice::gathered).unwrap_or(candidates);
+        }
+        let local = Self {
+            credentials,
+            role: self.role,
+            tiebreaker: self.tiebreaker,
+            public,
+            candidates,
+            lite: self.lite,
+            trickle: if self.trickles() {
+                IceTrickle::Half
+            } else {
+                IceTrickle::Off
+            },
+            ended: true,
+        };
+        Ok((local, held))
+    }
+
     /// Whether this end is the lite implementation.
     pub(crate) const fn is_lite(&self) -> bool {
         self.lite
+    }
+
+    /// What `stream` of the far end's description `remote` says for these to check against, or
+    /// `None` for a stream that runs on its `c=` and `m=` instead: one without ICE lines, one whose
+    /// default destination an ALG moved away from its candidates (RFC 8839 §4.2.5), one with no
+    /// candidate, and two lite ends, which never check (RFC 8445 §6.1.1). A far end that trickles
+    /// may describe none and send them all later (RFC 8838 §4).
+    pub(crate) fn peer(
+        &self,
+        remote: &SessionDescription,
+        stream: &MediaDescription,
+        rtcp_muxed: bool,
+    ) -> Option<RemoteIce> {
+        let peer = sipral_nat::ice::parse_remote(remote, stream)?;
+        let unusable = (self.lite && peer.lite)
+            || peer.mismatch
+            || (peer.candidates.is_empty() && !(self.trickles() && peer.trickle))
+            || sipral_nat::ice::ice_mismatch(remote, stream, &peer, rtcp_muxed);
+        (!unusable).then_some(peer)
     }
 
     /// Whether `description` carries these credentials on its audio stream.
@@ -802,6 +887,29 @@ impl Heard {
         self.candidates.extend(fresh.iter().cloned());
         self.ended = frag.ended(mid);
         Some(fresh)
+    }
+
+    /// Take what a body says for the stream tagged `mid`, which the far end's description says
+    /// `described` of, if there is one yet: the new candidates, or `None` for a body of another
+    /// generation than that description's, and as [`Heard::take`].
+    pub(crate) fn take_for(
+        &mut self,
+        frag: &sipral_nat::ice::SdpFrag,
+        mid: Option<&str>,
+        described: Option<&RemoteIce>,
+    ) -> Option<Vec<Candidate>> {
+        if let Some(described) = described {
+            let generation = (described.ufrag.as_str(), described.pwd.as_str());
+            if frag.credentials_for(mid) != Some(generation) {
+                return None;
+            }
+            // a restart is a new generation, and what was heard before it is spent
+            if self.generation().is_some_and(|heard| heard != generation) {
+                *self = Self::default();
+            }
+        }
+        let known = described.map_or(&[][..], |remote| &remote.candidates);
+        self.take(frag, mid, known)
     }
 
     /// The generation as the agent compares it.
@@ -1393,6 +1501,18 @@ impl Ice {
             .map_err(MediaError::Ice);
         self.top_up();
         taken
+    }
+
+    /// Take what the far end trickled before there was an agent, if it was of the generation `peer`
+    /// describes; one of another is dropped (RFC 8838 §9).
+    pub(crate) fn take_heard(&mut self, heard: &Heard, peer: &RemoteIce, now: Instant) {
+        if peer.trickle
+            && let Some(generation) = heard.generation()
+            && generation == (peer.ufrag.as_str(), peer.pwd.as_str())
+        {
+            self.trickle_remote(generation, &heard.candidates, heard.ended, now)
+                .ok();
+        }
     }
 
     /// The TURN server the relay reaches over TCP or TLS, if any.

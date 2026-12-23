@@ -924,7 +924,8 @@ entry! {
 /// Why a frame was not taken.
 fn refused(why: &VideoFrameRefused) -> Fail {
     let status = match why {
-        VideoFrameRefused::NotSending | VideoFrameRefused::Stream(VideoSendError::NotKeyed) => {
+        VideoFrameRefused::NotSending
+        | VideoFrameRefused::Stream(VideoSendError::NotKeyed | VideoSendError::NoPath) => {
             SipralStatus::WrongState
         }
         VideoFrameRefused::Stream(VideoSendError::QueueFull { .. }) => SipralStatus::Exhausted,

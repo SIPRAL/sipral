@@ -7535,7 +7535,7 @@ impl TcpTurn {
 
 /// An IPv4 XOR-PEER-ADDRESS (RFC 8489 §14.2).
 #[cfg(feature = "ice")]
-fn xor_v4(value: &[u8]) -> SocketAddr {
+pub(crate) fn xor_v4(value: &[u8]) -> SocketAddr {
     let cookie = sipral_nat::stun::MAGIC_COOKIE.to_be_bytes();
     let port = u16::from_be_bytes([value[2] ^ cookie[0], value[3] ^ cookie[1]]);
     let ip = std::net::Ipv4Addr::new(

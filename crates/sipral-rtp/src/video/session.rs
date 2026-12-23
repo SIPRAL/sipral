@@ -56,7 +56,9 @@
 //! every packet as the pacer lets it out, so that SRTP's index follows the
 //! order sent, and leaves room for the tag in every packet's size. One
 //! secured by DTLS-SRTP ([`VideoSession::awaiting_keys`]) sends nothing, and
-//! takes nothing, until [`VideoSession::keyed`] hands it the keys.
+//! takes nothing, until [`VideoSession::keyed`] hands it the keys. One whose
+//! path ICE finds is suspended while it has none
+//! ([`VideoSession::set_suspended`]).
 //!
 //! Sans-I/O like the rest of the crate: the caller sends the bytes, reads the
 //! socket and gives the time with every call that needs it.
@@ -101,6 +103,8 @@ pub struct VideoSession {
     rate: Option<RateControl>,
     events: VecDeque<VideoEvent>,
     protection: Protection,
+    /// Whether there is nowhere to send.
+    suspended: bool,
 }
 
 /// Whether a stream is secured, and with what.
@@ -141,6 +145,7 @@ impl VideoSession {
             rate: None,
             events: VecDeque::new(),
             protection: Protection::Clear,
+            suspended: false,
         }
     }
 
@@ -209,11 +214,48 @@ impl VideoSession {
     pub fn relocate(&mut self, remote: SocketAddr) {
         self.inbound.relocate(self.signalled, remote);
         self.rtcp.moved();
+        self.path_changed();
+        self.signalled = remote;
+        self.destination = remote;
+    }
+
+    /// The way to the far end is another, an ICE agent's choice among them:
+    /// what the reports said of the last one is not held against this one.
+    pub fn path_changed(&mut self) {
         if let Some(rate) = &mut self.rate {
             rate.start_again();
         }
-        self.signalled = remote;
-        self.destination = remote;
+    }
+
+    /// Say whether there is nowhere to send, for a stream whose path is ICE's
+    /// to find and to lose. A suspended one sends nothing, RTCP included, and
+    /// asks to be woken for none of it; what waits for the pacer is forgotten,
+    /// since it would be stale by the time there is a path, and a frame is
+    /// [`VideoSendError::NoPath`]. It still takes what arrives.
+    pub fn set_suspended(&mut self, suspended: bool) {
+        if suspended {
+            self.out.drop_queued();
+        }
+        self.suspended = suspended;
+    }
+
+    /// Whether the stream has nowhere to send ([`VideoSession::set_suspended`]).
+    #[must_use]
+    pub const fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
+    /// Let the latch follow the source from one address to another, or hold it
+    /// again. For an ICE agent that may send on any proven pair until one is
+    /// selected (RFC 8445 §12.1), behind an agent that tells its datagrams
+    /// from a stranger's. A stream starts out holding.
+    pub const fn set_following(&mut self, following: bool) {
+        self.inbound.following = following;
+    }
+
+    /// Whether nothing may leave now: no path, or no keys.
+    const fn is_mute(&self) -> bool {
+        self.suspended || matches!(self.protection, Protection::Awaited(_))
     }
 
     /// Go on under the format and the payload types a re-negotiation agreed.
@@ -304,7 +346,7 @@ impl VideoSession {
     /// When to call again: the pacer's next packet, the next RTCP packet, the
     /// assembler's next deadline, or a keyframe request held back, whichever
     /// comes first. `None` for a stream with nothing to do until something
-    /// arrives: one without RTCP, waiting for its keys, or gone.
+    /// arrives: one without RTCP, waiting for its keys or a path, or gone.
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Instant> {
         [

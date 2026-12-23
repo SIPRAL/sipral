@@ -148,6 +148,14 @@ impl Outbound {
         }
     }
 
+    fn keep_parameter_sets(&mut self, frame: &[u8]) {
+        if matches!(self.sender, Sender::H264(_))
+            && let Ok(units) = access_unit(frame, self.h264_input)
+        {
+            keep_parameter_sets(&units, &mut self.sps, &mut self.pps);
+        }
+    }
+
     /// Send as `payload_type` in `format` from the next frame on, and say
     /// whether the format is another one.
     pub(super) fn reformat(&mut self, format: VideoFormat, payload_type: u8) -> bool {
@@ -235,16 +243,27 @@ impl VideoSession {
         self.out.drop_queued();
     }
 
+    /// A frame that is not to be sent. Its H.264 parameter sets are kept: an
+    /// encoder may give them once, with its first frame.
+    pub fn pass_over(&mut self, frame: &[u8]) {
+        self.out.keep_parameter_sets(frame);
+    }
+
     /// Cut one encoded frame captured at `captured` into packets and queue
     /// them for [`VideoSession::poll_transmit`]. The number of packets queued.
     ///
     /// # Errors
     /// [`VideoSendError`]: a frame the format cannot carry, a malformed
-    /// length-prefixed access unit, or a queue with no room for it; nothing of
-    /// the frame is queued then.
+    /// length-prefixed access unit, a stream without its keys or a path, or a
+    /// queue with no room for it; nothing of the frame is queued then.
     pub fn send_frame(&mut self, frame: &[u8], captured: Instant) -> Result<usize, VideoSendError> {
-        if matches!(self.protection, Protection::Awaited(_)) {
-            return Err(VideoSendError::NotKeyed);
+        if self.is_mute() {
+            self.pass_over(frame);
+            return Err(if self.suspended {
+                VideoSendError::NoPath
+            } else {
+                VideoSendError::NotKeyed
+            });
         }
         let budget = self
             .out
@@ -436,6 +455,17 @@ fn nal_kind(unit: &[u8]) -> Option<u8> {
     unit.first().map(|header| header & NAL_TYPE)
 }
 
+/// Keep the parameter sets among `units` for the keyframes to come.
+fn keep_parameter_sets(units: &[&[u8]], sps: &mut Option<Vec<u8>>, pps: &mut Option<Vec<u8>>) {
+    for unit in units {
+        match nal_kind(unit) {
+            Some(SPS) => *sps = Some(unit.to_vec()),
+            Some(PPS) => *pps = Some(unit.to_vec()),
+            _ => {}
+        }
+    }
+}
+
 /// `units` with the last parameter sets sent put in front of an IDR slice
 /// that came without them, after an access unit delimiter if it starts with
 /// one; and the parameter sets it does carry kept for the next.
@@ -446,13 +476,7 @@ fn with_parameter_sets<'a>(
 ) -> Vec<&'a [u8]> {
     let carries = |kind: u8| units.iter().any(|unit| nal_kind(unit) == Some(kind));
     let (sequence_set, picture_set, idr) = (carries(SPS), carries(PPS), carries(IDR));
-    for unit in &units {
-        match nal_kind(unit) {
-            Some(SPS) => *sps = Some(unit.to_vec()),
-            Some(PPS) => *pps = Some(unit.to_vec()),
-            _ => {}
-        }
-    }
+    keep_parameter_sets(&units, sps, pps);
     if !idr || (sequence_set && picture_set) {
         return units;
     }

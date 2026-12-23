@@ -1,0 +1,682 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
+// Copyright (c) 2026 Sipral
+
+//! The ICE of a call's video: an agent beside the audio's, described on the video line whenever
+//! the audio line of the same description has its own, and restarted together with it.
+//!
+//! The session-level lines (`a=ice-lite`, `a=ice-pacing`) are the audio's to write
+//! (`describe_ice`); everything here is on the one `m=` line.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use sipral_core::sdp::{Attribute, MediaDescription, RtcpPlan, SessionDescription};
+use sipral_nat::ice::SdpFrag;
+use sipral_ua::CallHandle;
+
+use super::super::{EarlyCheck, Handed, describe_stream_ice, live_stream, restarts_ice};
+use super::{Beside, CallsVideo, Given, LineIce, Managed, MediaEngine, free_tag, managed_video};
+use crate::codec::CodecCatalog;
+use crate::error::MediaError;
+use crate::event::MediaEvent;
+use crate::ice::{Ice, LocalIce};
+use crate::video::{self, CallVideo, Settled, VideoDatagram};
+
+/// The relay a description was handed for its video ([`Handed`]).
+#[derive(Default)]
+pub(in super::super) struct HandedVideo {
+    relay: Option<crate::Relay>,
+    /// The agent that has it once the video line is written, and what the line says of it.
+    drawn: Option<(LocalIce, Ice)>,
+}
+
+impl HandedVideo {
+    /// Take `relay` for `video`, which is described by where the TURN server saw its socket, unless
+    /// it has a public address already.
+    pub(in super::super) fn of(video: Option<&mut CallVideo>, relay: Option<crate::Relay>) -> Self {
+        if let (Some(video), Some(relay)) = (video, relay.as_ref()) {
+            video.public = video.public.or_else(|| relay.mapped());
+        }
+        Self { relay, drawn: None }
+    }
+
+    /// The ICE of a video line beside `audio`, with an agent for it kept where it has a relay to
+    /// hold. Another line of the same description gets the same.
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalIce::beside`].
+    fn draw(
+        &mut self,
+        audio: &LocalIce,
+        keys: &mut sipral_core::auth::KeySource,
+        video: &CallVideo,
+        now: Instant,
+    ) -> Result<LocalIce, MediaError> {
+        if let Some((local, _)) = &self.drawn {
+            return Ok(local.clone());
+        }
+        let at = (video.address, video.public);
+        let (local, agent) = audio.beside(keys, at, &mut self.relay, now)?;
+        self.drawn = agent.map(|agent| (local.clone(), agent));
+        Ok(local)
+    }
+
+    /// No line was written after all.
+    pub(super) fn undraw(&mut self) {
+        if let Some((_, agent)) = self.drawn.take() {
+            self.relay = agent.into_relays().pop();
+        }
+    }
+
+    /// What was not used, live.
+    pub(in super::super) fn into_relays(mut self) -> Option<crate::Relay> {
+        self.undraw();
+        self.relay
+    }
+}
+
+/// Whether the live audio of a description runs ICE, as far as the description says.
+fn audio_describes_ice(description: &SessionDescription) -> bool {
+    live_stream(description).is_some_and(|stream| stream.attribute("ice-ufrag").is_some())
+}
+
+impl CallsVideo {
+    /// The restart this end offered was taken up.
+    pub(in super::super) fn restarted(&mut self) {
+        if let Some(restarted) = self.restarting.take() {
+            self.ice = Some(restarted);
+        }
+    }
+
+    /// The call goes on without ICE.
+    pub(in super::super) fn withdraw_ice(&mut self) {
+        self.ice = None;
+        self.restarting = None;
+    }
+}
+
+impl LineIce {
+    /// Write it on the answer to `offered`.
+    pub(super) fn describe(
+        &self,
+        line: &mut MediaDescription,
+        offer: &SessionDescription,
+        offered: &MediaDescription,
+    ) {
+        if self.mismatched {
+            // RFC 8839 §4.2.5: this end does no ICE on the stream, and says why
+            line.attributes.push(Attribute::flag("ice-mismatch"));
+        } else if let Some(local) = self.local.as_ref().filter(|_| self.said) {
+            // an answer has the offer's tag or none
+            describe_stream_ice(line, local, Some((offer, Some(offered))), "");
+        }
+    }
+}
+
+impl MediaEngine {
+    /// Write the ICE of the video line of an offer.
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalIce::beside`].
+    pub(super) fn offer_video_ice(
+        &mut self,
+        (video, handed): (&CallVideo, &mut Handed),
+        beside: Beside<'_>,
+        offer: &SessionDescription,
+        line: &mut MediaDescription,
+    ) -> Result<Option<LocalIce>, MediaError> {
+        let Some(audio) = beside.ice.filter(|_| audio_describes_ice(offer)) else {
+            return Ok(None);
+        };
+        let local = handed
+            .video
+            .draw(audio, &mut self.keys, video, beside.now)?;
+        describe_stream_ice(line, &local, None, &free_tag(offer));
+        Ok(Some(local))
+    }
+
+    /// What the answer to `offered`, the stream at `index` of `offer`, says of ICE; `answer` has
+    /// its audio already. `None` refuses the line: the call requires ICE, and this has none that
+    /// can be used.
+    ///
+    /// A stream that runs keeps the agent it has, or its lack of one, whatever the offer says;
+    /// only a restart (RFC 8839 §4.4.1.1.1) gives it new credentials.
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalIce::beside`].
+    pub(super) fn answer_video_ice(
+        &mut self,
+        (call, catalog): (CallHandle, &CodecCatalog),
+        (video, handed): (&CallVideo, &mut Handed),
+        beside: Beside<'_>,
+        (offer, offered, index): (&SessionDescription, &MediaDescription, usize),
+        answer: &SessionDescription,
+    ) -> Result<Option<LineIce>, MediaError> {
+        let running = self.videos.get(&call).map(|held| {
+            let slot = video::lock(held);
+            (slot.stream.runs_ice(), slot.stream.ice_candidates())
+        });
+        let managed = self.calls.get(&call);
+        // what an offer said that gave no agent is no stream's, and the next stream has none of it
+        let held = managed
+            .filter(|_| running.as_ref().is_some_and(|(agent, _)| *agent))
+            .and_then(|managed| managed.video.ice.clone());
+        let refused = catalog.ice().requires() && running.is_none();
+        let without = |held, mismatched| {
+            Ok((!refused).then_some(LineIce {
+                local: held,
+                said: false,
+                mismatched,
+            }))
+        };
+        let Some(audio) = beside.ice.filter(|_| audio_describes_ice(answer)) else {
+            return without(held, false);
+        };
+        let Some(peer) = sipral_nat::ice::parse_remote(offer, offered) else {
+            return without(held, false);
+        };
+        if running.as_ref().is_some_and(|(agent, _)| !agent) {
+            return without(held, false);
+        }
+        let muxed = offered.has_rtcp_mux();
+        // two lite ends describe themselves and never check (RFC 8445 §6.1.1)
+        let both_lite = audio.is_lite() && peer.lite;
+        if audio.peer(offer, offered, muxed).is_none() && (refused || !both_lite) {
+            let mismatched = sipral_nat::ice::ice_mismatch(offer, offered, &peer, muxed);
+            return without(held, mismatched);
+        }
+        let local = match (held, running) {
+            (Some(held), Some((_, candidates))) => {
+                let before = managed
+                    .and_then(|managed| managed.remote.as_ref())
+                    .and_then(|remote| Some((remote, remote.media.get(index)?)));
+                if restarts_ice(before, offer, Some(offered)) {
+                    held.restarted(&mut self.keys, candidates)?
+                } else {
+                    held
+                }
+            }
+            _ => handed
+                .video
+                .draw(audio, &mut self.keys, video, beside.now)?,
+        };
+        Ok(Some(LineIce {
+            local: Some(local),
+            said: true,
+            mismatched: false,
+        }))
+    }
+
+    /// The agent the call's video is to run, as `ice_for` for the audio: `None` where one of the
+    /// two lines says nothing of ICE, or nothing that can be used. The one that waited with a relay
+    /// is that agent, or gives its relay back.
+    ///
+    /// # Errors
+    ///
+    /// [`MediaError::IceRequired`] for no agent where the call requires one,
+    /// [`MediaError::IceNeedsRtcpMux`] for a far end that uses ICE and split RTP from RTCP, and
+    /// [`MediaError::Ice`] for credentials the agent refuses.
+    pub(super) fn video_agent(
+        &mut self,
+        call: CallHandle,
+        given: &Given,
+        settled: &Settled,
+        now: Instant,
+    ) -> Result<Option<Ice>, MediaError> {
+        let mut waited = self.videos_gathered.remove(&call);
+        let built = self.build_video_agent(call, given, (settled, &mut waited), now);
+        if let Some(unused) = waited {
+            self.release_video_ice(call, unused, now);
+        }
+        built
+    }
+
+    /// [`MediaEngine::video_agent`], leaving in `waited` an agent it does not return.
+    ///
+    /// # Errors
+    ///
+    /// As [`MediaEngine::video_agent`].
+    fn build_video_agent(
+        &mut self,
+        call: CallHandle,
+        given: &Given,
+        (settled, waited): (&Settled, &mut Option<Ice>),
+        now: Instant,
+    ) -> Result<Option<Ice>, MediaError> {
+        let managed = self.calls.get(&call).ok_or(MediaError::NoSuchCall)?;
+        let Some(local) = managed.video.ice.clone() else {
+            return Ok(None);
+        };
+        let split = matches!(settled.plan.rtcp, RtcpPlan::SeparatePort { .. });
+        let peer = managed
+            .remote
+            .as_ref()
+            .and_then(|remote| local.peer(remote, remote.media.get(settled.index)?, !split));
+        let Some(peer) = peer else {
+            return if managed.catalog.ice().requires() {
+                Err(MediaError::IceRequired)
+            } else {
+                Ok(None)
+            };
+        };
+        if split {
+            return Err(MediaError::IceNeedsRtcpMux);
+        }
+        let mut agent = match waited.take() {
+            Some(agent) => agent,
+            None => local.agent(given.video.address, self.keys.block(), now)?,
+        };
+        if let Err(error) = agent.set_remote(&peer, now) {
+            *waited = Some(agent);
+            return Err(error);
+        }
+        agent.take_heard(&managed.video.heard, &peer, now);
+        Ok(Some(agent))
+    }
+
+    /// Keep the agent of a video line that went out with a relay until the video opens, as
+    /// [`MediaEngine::keep`] the audio's.
+    pub(in super::super) fn keep_video_agent(
+        &mut self,
+        call: CallHandle,
+        handed: &mut HandedVideo,
+        now: Instant,
+    ) {
+        let Some((_, agent)) = handed.drawn.take() else {
+            return;
+        };
+        if let Some(relay) = agent.shared_relay() {
+            self.video_fork_relays.insert(call, relay);
+        }
+        if let Some(before) = self.videos_gathered.insert(call, agent) {
+            self.release_video_ice(call, before, now);
+        }
+    }
+
+    /// Give `branch` of the call `first` was forked from an agent on the relay its video line
+    /// named ([`MediaEngine::branch_agent`] for the audio).
+    pub(in super::super) fn video_branch_agent(
+        &mut self,
+        branch: CallHandle,
+        first: CallHandle,
+        now: Instant,
+    ) {
+        let Some(relay) = self.video_fork_relays.get(&first) else {
+            return;
+        };
+        let line = self
+            .calls
+            .get(&branch)
+            .and_then(|managed| Some((managed.video.ice.as_ref()?, managed.video.given.as_ref()?)));
+        if let Some((local, given)) = line
+            && let Ok(Some(agent)) =
+                local.shared_agent(given.video.address, relay, &mut self.keys, now)
+        {
+            self.videos_gathered.insert(branch, agent);
+        }
+    }
+
+    /// The call's video will not open: its waiting agent gives its relay back.
+    pub(in super::super) fn let_go_video(&mut self, call: CallHandle, now: Instant) {
+        if let Some(agent) = self.videos_gathered.remove(&call) {
+            self.release_video_ice(call, agent, now);
+        }
+    }
+
+    /// Let go of the agent of a stream that ended, unless another stream took it.
+    pub(super) fn release_agent_of(&mut self, call: CallHandle, held: &video::Held, now: Instant) {
+        let agent = video::lock(held).stream.take_agent();
+        if let Some(agent) = agent {
+            self.release_video_ice(call, agent, now);
+        }
+    }
+
+    /// Give back every relay `agent` holds, from the video socket and among the video's farewells.
+    pub(super) fn release_video_ice(&mut self, call: CallHandle, mut agent: Ice, now: Instant) {
+        let local = agent.local();
+        for (destination, transport, payload) in agent.release(now) {
+            let way = (destination, transport);
+            self.video_farewell(call, VideoDatagram::over(local, way, payload));
+        }
+        // with no other branch to share it, the fork's own hold goes first, so that a deletion
+        // still waiting for its answer is handed on whole
+        let root = self.root_of(call);
+        let shared = (root != call && self.calls.contains_key(&root))
+            || self
+                .branches
+                .iter()
+                .any(|(branch, first)| *first == root && *branch != call);
+        if !shared {
+            self.video_fork_relays.remove(&root);
+        }
+        self.keep_releasing(agent.into_releasing());
+    }
+
+    /// The next datagram of an agent that waits for its video, for an application that polls the
+    /// videos here.
+    pub(super) fn poll_waiting_video(&mut self) -> Option<(CallHandle, VideoDatagram)> {
+        self.videos_gathered.iter_mut().find_map(|(call, agent)| {
+            let way = agent.take_probe()?;
+            let probe = agent.probe().to_vec();
+            Some((*call, VideoDatagram::over(agent.local(), way, probe)))
+        })
+    }
+
+    /// The videos running on `local`.
+    fn videos_at(&self, local: SocketAddr) -> impl Iterator<Item = &video::Held> {
+        self.calls
+            .iter()
+            .filter(move |(_, managed)| managed.video.address() == Some(local))
+            .filter_map(|(call, _)| self.videos.get(call))
+    }
+
+    /// Feed bytes off the TCP or TLS connection from a video socket to its call's TURN server, and
+    /// say whether a video's relay runs over it. [`MediaEngine::receive_stream`] has the rest.
+    ///
+    /// # Errors
+    ///
+    /// As [`MediaEngine::receive_stream`].
+    pub(in super::super) fn receive_video_stream(
+        &mut self,
+        local: SocketAddr,
+        bytes: &[u8],
+        now: Instant,
+    ) -> Result<bool, crate::TurnStreamError> {
+        // one of them puts the bytes together, and each message goes to whose it is
+        let waiting = self.videos_gathered.iter_mut().find_map(|(call, agent)| {
+            let server = agent
+                .stream_server()
+                .filter(|_| agent.local() == local && agent.push_stream(bytes))?;
+            Some((*call, server))
+        });
+        let running = waiting.is_none().then(|| {
+            self.videos_at(local).find_map(|held| {
+                let server = video::lock(held).stream.push_stream(bytes)?;
+                Some((Arc::clone(held), server))
+            })
+        });
+        let running = running.flatten();
+        let Some(server) = waiting
+            .map(|(_, server)| server)
+            .or_else(|| running.as_ref().map(|(_, server)| *server))
+        else {
+            return Ok(false);
+        };
+        let mut frame = Vec::new();
+        loop {
+            let whole = match (&running, waiting) {
+                (Some((held, _)), _) => video::lock(held)
+                    .stream
+                    .next_stream_frame(&mut frame, now)?,
+                (None, Some((call, _))) => match self.videos_gathered.get_mut(&call) {
+                    Some(agent) => {
+                        agent.top_up();
+                        agent.next_stream_frame(&mut frame, now)?
+                    }
+                    None => false,
+                },
+                (None, None) => false,
+            };
+            if !whole {
+                return Ok(true);
+            }
+            self.take_video_frame(local, server, &frame, now);
+        }
+    }
+
+    /// Deliver one message off the relay connection of a video socket: to the video it is for, or
+    /// to an agent that waits for its video. The far end's media before that is dropped.
+    fn take_video_frame(
+        &mut self,
+        local: SocketAddr,
+        server: SocketAddr,
+        frame: &[u8],
+        now: Instant,
+    ) {
+        let claiming = self
+            .videos_at(local)
+            .find(|held| video::lock(held).stream.distance_of(server, frame) == 0)
+            .map(Arc::clone);
+        if let Some(held) = claiming {
+            video::lock(&held).stream.take_stream_frame(frame, now);
+            return;
+        }
+        let over = |agent: &Ice| agent.local() == local && agent.stream_server() == Some(server);
+        if let Some(agent) = self.videos_gathered.values_mut().find(|agent| over(agent)) {
+            agent.top_up();
+            let _ = agent.take_stream_frame(frame, now);
+        }
+    }
+
+    /// The connection from a video socket to its TURN server closed.
+    pub(in super::super) fn video_stream_closed(&mut self, local: SocketAddr, now: Instant) {
+        for agent in self.videos_gathered.values_mut() {
+            if agent.local() == local {
+                agent.stream_closed(now);
+            }
+        }
+        for held in self.videos_at(local) {
+            video::lock(held).stream.stream_closed(now);
+        }
+    }
+
+    /// Have the running stream's agent take up a restart the two descriptions agreed.
+    pub(super) fn follow_video_ice(&mut self, call: CallHandle, index: usize, now: Instant) {
+        let (Some(managed), Some(held)) = (self.calls.get(&call), self.videos.get(&call)) else {
+            return;
+        };
+        let Some(local) = managed.video.ice.as_ref() else {
+            return;
+        };
+        let remote = managed
+            .remote
+            .as_ref()
+            .and_then(|remote| sipral_nat::ice::parse_remote(remote, remote.media.get(index)?));
+        let followed = video::lock(held)
+            .stream
+            .follow_ice(local, remote.as_ref(), now);
+        if let Err(error) = followed {
+            self.events
+                .push_back((call, MediaEvent::VideoFailed(error)));
+        }
+    }
+
+    /// Whether the call's video runs an ICE agent.
+    pub(in super::super) fn video_runs_ice(&self, call: CallHandle) -> bool {
+        self.videos
+            .get(&call)
+            .is_some_and(|held| video::lock(held).stream.runs_ice())
+    }
+
+    /// Restart the ICE of the call's video in `offer`, which has lost its ICE lines: `None` for a
+    /// video that runs none.
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalIce::restarted`].
+    pub(in super::super) fn restart_video_ice(
+        &mut self,
+        call: CallHandle,
+        offer: &mut SessionDescription,
+    ) -> Result<Option<LocalIce>, MediaError> {
+        let running = self.videos.get(&call).and_then(|held| {
+            let slot = video::lock(held);
+            slot.stream.runs_ice().then(|| slot.stream.ice_candidates())
+        });
+        let local = self
+            .calls
+            .get(&call)
+            .and_then(|managed| managed.video.ice.clone());
+        let (Some(running), Some(local), Some(index)) = (running, local, video::position(offer))
+        else {
+            return Ok(None);
+        };
+        let restarted = local.restarted(&mut self.keys, running)?;
+        let tag = free_tag(offer);
+        if let Some(line) = offer.media.get_mut(index) {
+            describe_stream_ice(line, &restarted, None, &tag);
+        }
+        Ok(Some(restarted))
+    }
+
+    /// The offer that restarts the video's ICE is on its way: the far end's checks can come before
+    /// its answer.
+    pub(in super::super) fn restarting_video_ice(
+        &mut self,
+        call: CallHandle,
+        restarted: Option<LocalIce>,
+    ) {
+        if let Some(held) = self.videos.get(&call)
+            && restarted.is_some()
+        {
+            video::lock(held)
+                .stream
+                .expect_ice_restart(restarted.as_ref());
+        }
+        managed_video(&mut self.calls, call, |video| video.restarting = restarted);
+    }
+
+    /// The far end refused the restart, which so never happened (RFC 8839 §4.4).
+    pub(super) fn video_restart_refused(&mut self, call: CallHandle) {
+        let mut refused = false;
+        managed_video(&mut self.calls, call, |video| {
+            refused = video.restarting.take().is_some();
+        });
+        if refused && let Some(held) = self.videos.get(&call) {
+            video::lock(held).stream.expect_ice_restart(None);
+        }
+    }
+
+    /// The video's part of what the far end trickled in an INFO, as `trickled_in` for the audio's.
+    /// The section has to name the video line's tag: one without a tag is the audio's.
+    pub(in super::super) fn video_trickled_in(
+        &mut self,
+        call: CallHandle,
+        frag: &SdpFrag,
+        now: Instant,
+    ) {
+        let Some(managed) = self.calls.get_mut(&call) else {
+            return;
+        };
+        let line = |description: &SessionDescription| video::position(description);
+        let Some(index) = managed
+            .local
+            .as_ref()
+            .and_then(line)
+            .or_else(|| managed.remote.as_ref().and_then(line))
+        else {
+            return;
+        };
+        let theirs = managed
+            .remote
+            .as_ref()
+            .and_then(|remote| Some((remote, remote.media.get(index)?)));
+        // the answer repeats the offer's tag, so either description has it
+        let mid = managed
+            .local
+            .as_ref()
+            .and_then(|local| local.media.get(index)?.mid())
+            .or_else(|| theirs.and_then(|(_, stream)| stream.mid()));
+        let named = frag
+            .sections
+            .iter()
+            .any(|section| section.mid.as_deref() == mid);
+        // or the end of all trickling, whichever streams the body names (RFC 8840 §4.4)
+        let all_ended =
+            frag.end_of_candidates && frag.sections.iter().all(|section| section.mid.is_some());
+        if mid.is_none() || !(named || all_ended) {
+            return;
+        }
+        let described =
+            theirs.and_then(|(remote, stream)| sipral_nat::ice::parse_remote(remote, stream));
+        let fresh = managed.video.heard.take_for(frag, mid, described.as_ref());
+        if let (Some(fresh), Some(generation)) = (fresh, managed.video.heard.generation())
+            && let Some(held) = self.videos.get(&call)
+        {
+            video::lock(held).stream.trickle_ice_remote(
+                generation,
+                &fresh,
+                managed.video.heard.ended,
+                now,
+            );
+        }
+    }
+
+    /// Keep a check that came to `local` ahead of the answer that lets a call's video run there.
+    /// `alone` says no stream runs on the socket.
+    ///
+    /// Where another branch's does, the check of a full end names that branch's agent or is for one
+    /// still to come; a lite end cannot tell, and lets the one that runs answer it.
+    pub(super) fn keep_video_check(
+        &mut self,
+        (local, from): (SocketAddr, SocketAddr),
+        alone: bool,
+        datagram: &[u8],
+        now: Instant,
+    ) -> bool {
+        let awaited = self.calls.iter().any(|(call, managed)| {
+            managed.video.is_at(local)
+                && !self.videos.contains_key(call)
+                && managed
+                    .video
+                    .ice
+                    .as_ref()
+                    .is_some_and(|ice| (alone || !ice.is_lite()) && ice.is_check_for(datagram))
+        });
+        if awaited {
+            self.keep_check(local, from, datagram, now);
+        }
+        awaited
+    }
+
+    /// Hand the stream that just opened the checks kept for it.
+    pub(super) fn replay_video_checks(&mut self, call: CallHandle, at: SocketAddr, now: Instant) {
+        let Some(held) = self.videos.get(&call).map(Arc::clone) else {
+            return;
+        };
+        let mut slot = video::lock(&held);
+        if !slot.stream.runs_ice() {
+            return;
+        }
+        let lite = self
+            .calls
+            .get(&call)
+            .and_then(|managed| managed.video.ice.as_ref())
+            .is_some_and(LocalIce::is_lite);
+        // those of a branch still to answer stay for it
+        let (ours, others): (VecDeque<EarlyCheck>, VecDeque<EarlyCheck>) = self
+            .early
+            .remove(&at)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|check| check.live(now))
+            .partition(|check| lite || slot.stream.distance_of(check.from, &check.data) == 0);
+        for check in ours {
+            slot.stream.receive(&check.data, check.from, now);
+        }
+        if !others.is_empty() {
+            self.early.insert(at, others);
+        }
+    }
+
+    /// Forget the checks kept for the video socket of a call that is over, unless another call is
+    /// on it.
+    pub(in super::super) fn forget_video_checks(&mut self, ended: Option<&Managed>) {
+        let Some(given) = ended.and_then(|managed| managed.video.given.as_ref()) else {
+            return;
+        };
+        let socket = given.video.address;
+        if !self
+            .calls
+            .values()
+            .any(|managed| managed.video.is_at(socket))
+        {
+            self.early.remove(&socket);
+        }
+    }
+}

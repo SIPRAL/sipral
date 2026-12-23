@@ -105,6 +105,8 @@ pub(super) struct Inbound {
     pub(super) departed: bool,
     /// The address it is followed from.
     pub(super) latch: Option<SocketAddr>,
+    /// Whether the source is followed to another address at its first packet.
+    pub(super) following: bool,
     /// The address a re-negotiation moved the far end away from, and how many
     /// packets still came from there: until the latch closes somewhere else.
     left: Option<(SocketAddr, u16)>,
@@ -126,6 +128,7 @@ impl Inbound {
             ssrc: None,
             departed: false,
             latch: None,
+            following: false,
             left: None,
             candidates: VecDeque::new(),
             waiting: 0,
@@ -223,7 +226,8 @@ impl VideoSession {
         // once latched, another address is refused before SRTP sees the packet: SRTP
         // records an index as soon as a tag verifies, so a copy checked first would
         // turn the genuine packet into a replay
-        if self.inbound.latch.is_some_and(|latched| latched != from) {
+        let elsewhere = self.inbound.latch.is_some_and(|latched| latched != from);
+        if elsewhere && !self.inbound.following {
             return VideoReceived::Dropped(VideoDiscard::ForeignAddress);
         }
         // RFC 3711 §3.3: verify, then decrypt, then believe
@@ -272,6 +276,9 @@ impl VideoSession {
         }
         let latched = self.inbound.latch.is_some();
         if latched && followed {
+            if elsewhere {
+                self.latch_onto(from);
+            }
             self.inbound.candidates.clear();
             self.inbound.departed = false;
             return self.take(plain, now, now);
