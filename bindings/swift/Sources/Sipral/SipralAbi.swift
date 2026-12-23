@@ -2048,11 +2048,16 @@ public enum SipralVideoChange: UInt32, Sendable {
     /// not touched. With `SIPRAL_MEDIA_FAULT_ICE`, of a video that had
     /// started, its path is lost and its handle stays good:
     /// `sipral_call_restart_ice` looks for another. After any other fault,
-    /// and for one that never started, it is over.
+    /// and for one that never started, it is over: the library takes it out
+    /// of the call with a re-INVITE of its own, nothing is left to remove,
+    /// and sipral_call_add_video offers another once that is answered.
     case failed = 6
     /// The far end asked for a keyframe by SIP: sipral_video_next says
     /// it, and no datagram of the video's came to wake its thread.
     case keyframeRequested = 7
+    /// A video whose path was lost has another, after an ICE restart of
+    /// either end: its pictures go on under the same handle.
+    case pathFound = 8
 }
 
 /// What a call across the boundary answered, when it did not answer
@@ -5225,8 +5230,10 @@ public enum Sipral {
     /// on the number it would have bound, waiting requests stop waiting (RFC 3261 §18.1.1:
     /// trimmed into a datagram if it fits, else ended with 513), and an account waiting for a
     /// connection of its own to a server found by RFC 3263 sends its REGISTER to the next
-    /// address at once (§4.3), asking for a connection there. A never-bound number is
-    /// `SIPRAL_STATUS_INVALID_ARGUMENT` when nothing waits.
+    /// address at once (§4.3), asking for a connection there. A call refused at once for want
+    /// of the stream waits nowhere: place it again, and it goes over the datagram where
+    /// `datagram_without_stream_bytes` allows. A never-bound number is
+    /// `SIPRAL_STATUS_INVALID_ARGUMENT` when no stream was asked for.
     ///
     /// The next poll raises `SIPRAL_EVENT_KIND_TRANSPORT_FAILED` before the effects.
     /// sipral_stack_transport_failed_with adds the TLS reason.
