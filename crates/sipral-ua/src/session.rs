@@ -276,6 +276,8 @@ impl Session {
         self.direct(&mut offer, held);
         for media in &mut offer.media {
             media.offer_roles_again();
+            // an answer's word on the offer before it (RFC 8839 §5.3)
+            media.attributes.retain(|line| line.name != "ice-mismatch");
         }
         Some(offer)
     }

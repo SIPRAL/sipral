@@ -152,7 +152,10 @@ its candidate lines — RFC 8839 §4.2.5's ICE mismatch, which is what an ALG
 rewriting `c=` and the `m=` port without touching `a=candidate` looks like
 from this end. RFC 8445 §2.6 requires the fallback, and without it turning ICE
 on against an Asterisk with `ice_support=no` — its default — would turn a call
-that works into a call with no audio. `IcePolicy::Required` is the setting for
+that works into a call with no audio. An offer in mismatch is answered with
+`a=ice-mismatch` and no ICE lines (RFC 8839 §5.3), so that its sender falls
+back too, and a stream that started without an agent is described without ICE
+in later answers. `IcePolicy::Required` is the setting for
 a deployment that would rather have neither, and it ends the media with
 `MediaError::IceRequired` instead of falling back.
 

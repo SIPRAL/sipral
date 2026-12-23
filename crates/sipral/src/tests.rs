@@ -6910,6 +6910,75 @@ impl Pair {
     }
 }
 
+/// What `description` says of ICE on its audio: its credentials and candidates, and whether it says
+/// that the offer's address was none of its candidates.
+#[cfg(feature = "ice")]
+fn says_of_ice(description: &SessionDescription) -> (usize, bool) {
+    let stream = one_stream(description);
+    let lines = ["ice-ufrag", "ice-pwd", "ice-options", "candidate"];
+    let written = stream
+        .attributes
+        .iter()
+        .filter(|attribute| lines.contains(&attribute.name.as_str()))
+        .count();
+    (written, stream.has_flag("ice-mismatch"))
+}
+
+/// RFC 8839 §4.2.5: something on the way moved the offer's address and left its candidates. This
+/// end runs no ICE then, and unless it says so the far end checks a path nobody answers on and
+/// sends nothing.
+#[cfg(feature = "ice")]
+#[test]
+fn an_offer_that_contradicts_its_candidates_is_answered_without_ice_and_told_why() {
+    for srtp in [SrtpPolicy::NotOffered, SrtpPolicy::Offered] {
+        let catalog = CodecCatalog::with_order(&["PCMU"])
+            .expect("an order")
+            .with_srtp(srtp)
+            .with_ice(crate::IcePolicy::Offered);
+        let mut pair = Pair::new(catalog);
+        let remote = pair.ring_with(|invite| {
+            let text = String::from_utf8(invite.to_vec()).expect("text");
+            text.replace("m=audio 40000 ", "m=audio 40998 ")
+                .into_bytes()
+        });
+        pair.callee
+            .engine
+            .answer(&mut pair.callee.agent, remote, callee_media(), pair.now)
+            .expect("the answer goes");
+        pair.settle();
+        let call = pair.caller.call().expect("the caller's call");
+        let answer = pair.caller.answer_received().expect("the answer");
+        assert_eq!(says_of_ice(&answer), (0, true), "{srtp:?} {answer}");
+
+        // the caller, told so, sends on the addresses of the two descriptions
+        let heard = tone_after(&mut pair, call, remote);
+        assert!(heard > 4_000, "{srtp:?}: the callee heard {heard}");
+
+        // the line is an answer's, not a later offer's
+        pair.callee.agent.hold(remote, pair.now).expect("the hold");
+        pair.callee.drain(pair.now, true);
+        pair.settle();
+        let (_, held) = last_described(&pair.caller).expect("the caller saw the hold");
+        assert_eq!(held.direction_of(&one_stream(&held)), Direction::SendOnly);
+        assert_eq!(says_of_ice(&held), (0, false), "{srtp:?} {held}");
+        pair.callee
+            .agent
+            .resume(remote, pair.now)
+            .expect("the resume");
+        pair.callee.drain(pair.now, true);
+        pair.settle();
+
+        // and a hold is not the start of ICE
+        pair.caller.agent.hold(call, pair.now).expect("the hold");
+        pair.caller.drain(pair.now, false);
+        pair.settle();
+        let (answer, held) = last_described(&pair.callee).expect("the callee saw the hold");
+        assert_eq!(held.direction_of(&one_stream(&held)), Direction::SendOnly);
+        assert_eq!(says_of_ice(&answer).0, 0, "{srtp:?} {answer}");
+        assert_eq!(failures(&pair), []);
+    }
+}
+
 #[cfg(feature = "ice")]
 #[test]
 fn an_offer_that_carries_ice_names_a_candidate_and_asks_to_multiplex() {

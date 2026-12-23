@@ -61,6 +61,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A policy that offers DTLS-SRTP answers a far end that has only SDES.** Under `DtlsOffered` and `DtlsRequired` every offer on `RTP/SAVP` was answered with a certificate, crypto lines or not, and the call was up with no keys and no audio. `DtlsOffered` now takes a crypto line, `DtlsRequired` refuses the INVITE with 488, and so does every policy that asks for encryption where the offer's keys are none it can use.
 
+- **An ICE offer whose addresses were rewritten on the way is told so.** A router that changes the address of an offer and not its candidates makes this end run the call without ICE, but the answer still carried ICE credentials and candidates, so the far end checked paths that nobody answered on and could send no audio. The answer now says `a=ice-mismatch` instead (RFC 8839 §5.3), and a call running without ICE describes none in its later answers.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

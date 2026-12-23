@@ -251,6 +251,10 @@ impl Managed {
     /// [`MediaError::NoDescription`] before this end described anything.
     fn offer_again(&self) -> Result<SessionDescription, MediaError> {
         let mut offer = self.local.clone().ok_or(MediaError::NoDescription)?;
+        for stream in &mut offer.media {
+            // an answer's word on the offer before it (RFC 8839 §5.3)
+            stream.attributes.retain(|line| line.name != "ice-mismatch");
+        }
         if let Some(theirs) = self.remote.as_ref() {
             offer.leave_refused(theirs, |_| true);
         }
@@ -1225,7 +1229,8 @@ impl MediaEngine {
     ///
     /// A restart changes both `ice-ufrag` and `ice-pwd` (RFC 8839 §4.4.1.1.1), and the answer then
     /// carries new credentials too (§4.4.2.1) with the candidates the agent still holds. The agent
-    /// adopts them after the answer has gone ([`crate::ice::Ice::follow`]).
+    /// adopts them after the answer has gone ([`crate::ice::Ice::follow`]). A stream that runs
+    /// without an agent has no lines: nobody here would answer the checks they ask for.
     ///
     /// # Errors
     ///
@@ -1242,11 +1247,23 @@ impl MediaEngine {
         let Some(held) = self.ice_lines(Some(call), catalog, address, public, false, now)? else {
             return Ok(None);
         };
+        let offered = wanted_stream(catalog, offer);
+        // a stream that started without an agent gets none later
+        let without = self
+            .sessions
+            .get(&call)
+            .is_some_and(|slot| !share::lock(slot).session.runs_ice());
+        let lite = offered
+            .and_then(|stream| sipral_nat::ice::parse_remote(offer, stream))
+            .is_some_and(|peer| both_lite(&held, &peer));
+        if without && !lite {
+            return Ok(None);
+        }
         let before = self
             .calls
             .get(&call)
             .and_then(|managed| Some((managed.remote.as_ref()?, managed.peer_stream()?)));
-        if !restarts_ice(before, offer, wanted_stream(catalog, offer)) {
+        if !restarts_ice(before, offer, offered) {
             return Ok(Some(held));
         }
         let running = self
@@ -2304,7 +2321,7 @@ impl MediaEngine {
             text,
         )?;
         refuse_split(agent, call, &catalog, (&description, &offer), now)?;
-        describe_ice(&mut description, ice.as_ref(), Some(&offer));
+        describe_first_ice(&mut description, ice.as_ref(), Some(&offer));
         describe_line(&mut description, &catalog, Some(&offer), &config, ssrc);
         #[cfg(feature = "video")]
         let video = self.answer_video(
@@ -2478,7 +2495,7 @@ impl MediaEngine {
         if let Some(offer) = offered.as_ref() {
             refuse_split(agent, call, &catalog, (&description, offer), now)?;
         }
-        describe_ice(&mut description, ice.as_ref(), offered.as_ref());
+        describe_first_ice(&mut description, ice.as_ref(), offered.as_ref());
         describe_line(&mut description, &catalog, offered.as_ref(), &config, ssrc);
         #[cfg(feature = "video")]
         let video = {
@@ -5239,6 +5256,48 @@ fn fingerprints_in(
 }
 
 // Free functions so the call's own catalogue is passed in, not `self.catalog` by habit.
+
+/// [`describe_ice`] for a call's first description. `answering` is the offer for an answer: one
+/// whose default destination is none of its candidates gets no ICE and is told so (RFC 8839
+/// §4.2.5, §5.3), since the call then runs without an agent ([`MediaEngine::ice_for`]).
+#[cfg(feature = "ice")]
+fn describe_first_ice(
+    description: &mut SessionDescription,
+    local: Option<&crate::ice::LocalIce>,
+    answering: Option<&SessionDescription>,
+) {
+    let offered = answering
+        .and_then(|offer| Some((offer, offer.media.get(audio_index(description, offer))?)))
+        .filter(|(_, offered)| offered.media == AUDIO);
+    if let Some((local, (offer, offered))) = local.zip(offered)
+        && let Some(peer) = sipral_nat::ice::parse_remote(offer, offered)
+        && !both_lite(local, &peer)
+        && sipral_nat::ice::ice_mismatch(offer, offered, &peer, offered.has_rtcp_mux())
+    {
+        let index = audio_index(description, offer);
+        let stream = description.media.get_mut(index);
+        if let Some(stream) = stream.filter(|stream| !stream.is_rejected()) {
+            stream.attributes.push(Attribute::flag("ice-mismatch"));
+        }
+        return;
+    }
+    describe_ice(description, local, answering);
+}
+
+/// Two lite ends describe themselves and never check (RFC 8445 §6.1.1).
+#[cfg(feature = "ice")]
+const fn both_lite(local: &crate::ice::LocalIce, peer: &sipral_nat::ice::RemoteIce) -> bool {
+    local.is_lite() && peer.lite
+}
+
+/// Without the feature there is nothing to write.
+#[cfg(not(feature = "ice"))]
+const fn describe_first_ice(
+    _description: &mut SessionDescription,
+    _local: Option<&crate::ice::LocalIce>,
+    _answering: Option<&SessionDescription>,
+) {
+}
 
 /// Put a call's ICE attributes on a freshly written description.
 ///
