@@ -74,6 +74,7 @@ mod config;
 mod receive;
 mod rtcp;
 mod send;
+mod stats;
 
 pub use config::{
     H264Input, VideoDiscard, VideoEvent, VideoFormat, VideoReceived, VideoRtcp, VideoRtcpDiscard,
@@ -82,6 +83,7 @@ pub use config::{
 use receive::Inbound;
 use rtcp::{Asks, Rtcp};
 use send::Outbound;
+pub use stats::VideoStatistics;
 
 /// The RTP clock of both payload formats (RFC 7741 §6.1, RFC 6184 §8.2.1).
 pub const VIDEO_CLOCK_RATE: u32 = 90_000;
@@ -105,6 +107,9 @@ pub struct VideoSession {
     protection: Protection,
     /// Whether there is nowhere to send.
     suspended: bool,
+    /// The running counts, of losses only those of sources and runs that are
+    /// over.
+    counted: VideoStatistics,
 }
 
 /// Whether a stream is secured, and with what.
@@ -146,6 +151,7 @@ impl VideoSession {
             events: VecDeque::new(),
             protection: Protection::Clear,
             suspended: false,
+            counted: VideoStatistics::default(),
         }
     }
 

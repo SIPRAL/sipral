@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Instant;
 
+use super::stats::missing;
 use super::{
     Protection, VIDEO_CLOCK_RATE, VideoDiscard, VideoEvent, VideoFormat, VideoReceived,
     VideoSession, VideoStreamConfig,
@@ -322,6 +323,10 @@ impl VideoSession {
         }
         self.inbound.ssrc = Some(ssrc);
         self.inbound.departed = false;
+        self.counted.packets_lost = self
+            .counted
+            .packets_lost
+            .saturating_add(missing(&self.inbound.source));
         self.inbound.source.reset();
         self.rtcp.reception = ReceptionTracker::new();
         self.rtcp.forget_feedback();
@@ -339,16 +344,19 @@ impl VideoSession {
         };
         // the first of the run a source is believed on reads as probation here,
         // and is one of its packets all the same
+        let lost = missing(&self.inbound.source);
         let update = self.inbound.source.update(header.sequence);
         match update {
             SeqUpdate::Rejected => return VideoReceived::Dropped(VideoDiscard::BadSequence),
             SeqUpdate::Restarted => {
+                self.counted.packets_lost = self.counted.packets_lost.saturating_add(lost);
                 self.rtcp.reception.restart();
                 self.rtcp.forget_feedback();
             }
             SeqUpdate::Probation | SeqUpdate::InOrder | SeqUpdate::Misordered => {}
         }
         self.rtcp.heard_rtp();
+        self.counted.packets_received = self.counted.packets_received.saturating_add(1);
         if update.is_valid() {
             let at = self.timestamp_at(arrived).wrapping_sub(self.timestamp);
             self.rtcp
@@ -392,10 +400,12 @@ impl VideoSession {
                     if frame.keyframe {
                         self.rtcp.keyframe_came();
                     }
+                    self.counted.frames_received = self.counted.frames_received.saturating_add(1);
                     self.inbound.waiting += frame.data.len();
                     self.events.push_back(VideoEvent::Frame { frame, arrived });
                 }
                 AssemblerEvent::Incomplete { timestamp, reason } => {
+                    self.counted.frames_dropped = self.counted.frames_dropped.saturating_add(1);
                     if reason != Incomplete::NeedsKeyframe {
                         // it may have been the keyframe the last FIR asked for
                         self.rtcp.frame_broke();

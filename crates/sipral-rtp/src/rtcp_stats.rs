@@ -160,6 +160,12 @@ impl ReceptionTracker {
         }
     }
 
+    /// The jitter estimate, in the source's clock units.
+    #[cfg(feature = "video")]
+    pub(crate) const fn jitter(&self) -> u32 {
+        self.jitter.ticks()
+    }
+
     /// What that SR said of the source's clock, which runs at `rate`.
     #[cfg(feature = "video")]
     pub(crate) fn sender_clock(&self, rate: u32) -> Option<crate::video::SenderClock> {

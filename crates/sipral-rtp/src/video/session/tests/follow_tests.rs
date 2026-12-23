@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::srtp::Rekeyed;
-use crate::video::{RateControl, VideoRtcp};
+use crate::video::{RateControl, VideoRtcp, VideoStatistics};
 
 const PLI: PictureFeedbackSupport = PictureFeedbackSupport {
     nack: false,
@@ -1018,6 +1018,46 @@ fn a_narrow_way_is_filled_and_not_flooded() {
         assert!(watched.dropped < 400, "{rate} {deep}: {watched:?}");
         assert!(watched.worst_queue < 1_500, "{rate} {deep}: {watched:?}");
     }
+}
+
+#[test]
+fn a_stream_counts_what_it_sent_took_and_lost_across_its_sources() {
+    let start = Instant::now();
+    let mut bob_end = session(&vp8_bob(PLI), start);
+    assert_eq!(bob_end.statistics(), VideoStatistics::default());
+    for sequence in [1, 2, 3, 6, 7] {
+        bob_end.receive(&one(7, sequence, KEY), alice(), start);
+    }
+    let counted = bob_end.statistics();
+    assert_eq!(counted.packets_received, 5);
+    assert_eq!(counted.packets_lost, 2);
+    // one of the two late
+    bob_end.receive(&one(7, 5, KEY), alice(), start);
+    assert_eq!(bob_end.statistics().packets_lost, 1);
+    // another source starts its own count, and the last one's loss stays
+    for sequence in [200, 201, 202, 204] {
+        bob_end.receive(&one(9, sequence, KEY), alice(), start);
+    }
+    let counted = bob_end.statistics();
+    assert_eq!(counted.packets_received, 10);
+    assert_eq!(counted.packets_lost, 2);
+
+    let (mut alice_end, mut bob_end) = pair(VideoFormat::Vp8, start);
+    carry(&mut alice_end, &mut bob_end, &vp8_keyframe(3000), start);
+    let sent = alice_end.statistics();
+    assert_eq!((sent.frames_sent, sent.keyframes_sent), (1, 1));
+    assert_eq!(sent.packets_sent, bob_end.statistics().packets_received);
+    assert!(sent.octets_sent > 3000, "{sent:?}");
+    assert_eq!(bob_end.statistics().frames_received, 1);
+    // the far end's word on it, once it reports
+    assert_eq!(sent.far_lost, None);
+    let (report, at) = next_rtcp(&mut bob_end, start, start);
+    alice_end.receive_rtcp(&report, bob(), at, ntp(start, at));
+    assert_eq!(alice_end.statistics().far_lost, Some(0));
+    // two asking at once are one keyframe asked of the encoder
+    alice_end.keyframe_requested(at);
+    alice_end.keyframe_requested(at);
+    assert_eq!(alice_end.statistics().keyframes_requested, 1);
 }
 
 #[test]

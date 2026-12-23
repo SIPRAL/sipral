@@ -310,7 +310,9 @@ impl VideoSession {
         self.out.next_sequence = sequence;
         self.out.queued += frame_octets;
         self.out.queue.extend(packets);
+        self.counted.frames_sent = self.counted.frames_sent.saturating_add(1);
         if keyframe {
+            self.counted.keyframes_sent = self.counted.keyframes_sent.saturating_add(1);
             // whatever asked for one has it
             self.asks.waiting = false;
             self.events
@@ -354,6 +356,9 @@ impl VideoSession {
             rate.sent(len);
         }
         self.rtcp.sent_rtp(len.saturating_sub(FIXED_HEADER_LEN));
+        let octets = u64::try_from(len).unwrap_or(u64::MAX);
+        self.counted.packets_sent = self.counted.packets_sent.saturating_add(1);
+        self.counted.octets_sent = self.counted.octets_sent.saturating_add(octets);
         Some(VideoTransmit {
             datagram,
             to: self.destination,

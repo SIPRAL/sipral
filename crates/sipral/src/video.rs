@@ -57,7 +57,7 @@ use sipral_rtp::is_rtcp;
 use sipral_rtp::srtp::Suite;
 use sipral_rtp::video::{
     H264Input, Heard, VideoEvent, VideoReceived, VideoRtcp, VideoRtcpReceived, VideoSendError,
-    VideoSession, VideoStreamConfig, VideoTransmit, shown_at,
+    VideoSession, VideoStatistics, VideoStreamConfig, VideoTransmit, shown_at,
 };
 
 use crate::clock::WallClock;
@@ -848,6 +848,12 @@ impl VideoStream {
             Keying::Sdes { local, .. } => Some(keying::transform(local.suite)),
             Keying::Dtls { .. } => self.suite,
         }
+    }
+
+    /// What the stream has counted since it opened.
+    #[must_use]
+    pub fn statistics(&self) -> VideoStatistics {
+        self.session.statistics()
     }
 
     /// The round-trip time the far end's last report gave (RFC 3550 §6.4.1).

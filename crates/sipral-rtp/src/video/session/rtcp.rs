@@ -212,6 +212,11 @@ impl Rtcp {
         !matches!(self.to, VideoRtcp::Off) && !matches!(self.standing, Standing::Gone)
     }
 
+    /// The jitter of the source being received.
+    pub(super) fn jitter(&self) -> Duration {
+        Duration::from_secs(u64::from(self.reception.jitter())) / super::VIDEO_CLOCK_RATE
+    }
+
     /// The far end's RTP comes from `host` now.
     pub(super) fn moved_to(&mut self, host: IpAddr) {
         self.from = self.from.filter(|from| from.ip() == host);
@@ -311,6 +316,7 @@ impl VideoSession {
     }
 
     pub(super) fn want_keyframe(&mut self, now: Instant) {
+        self.counted.keyframes_needed = self.counted.keyframes_needed.saturating_add(1);
         let feedback = self.rtcp.feedback;
         if !(feedback.pli || feedback.fir) {
             self.say_once(VideoEvent::KeyframeNeeded);
@@ -347,6 +353,7 @@ impl VideoSession {
             last: Some(now),
             waiting: false,
         };
+        self.counted.keyframes_requested = self.counted.keyframes_requested.saturating_add(1);
         self.say_once(VideoEvent::KeyframeRequested);
     }
 
@@ -720,6 +727,8 @@ impl VideoSession {
             for block in blocks.filter(|block| block.ssrc == self.ssrc) {
                 let round_trip = round_trip_time(&block, arrival_ntp);
                 self.rtcp.round_trip = round_trip.or(self.rtcp.round_trip);
+                // more received than expected, from duplicates, counts as none lost
+                self.counted.far_lost = Some(u32::try_from(block.cumulative_lost).unwrap_or(0));
                 let highest = block.extended_highest_sequence;
                 moved |= self.rate.as_mut().is_some_and(|rate| {
                     rate.on_report(highest, block.cumulative_lost, round_trip, now)
