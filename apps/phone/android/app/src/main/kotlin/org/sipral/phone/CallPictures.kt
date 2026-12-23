@@ -88,6 +88,11 @@ class CallPictures(
     var farSize by mutableStateOf<PictureSize?>(null)
         private set
 
+    /** Whether the far end sends one now: its last frame stays on the surface
+     * when it stops. */
+    var farSends by mutableStateOf(true)
+        private set
+
     /** The shape of this end's own. */
     var ownSize by mutableStateOf(PictureSize(9, 16))
         private set
@@ -106,6 +111,7 @@ class CallPictures(
 
     // The worker's own
 
+    @Volatile
     private var video: CallVideo? = null
 
     /** The direction the far end was last asked for. */
@@ -121,16 +127,23 @@ class CallPictures(
     private var tally: Job? = null
     private var retry: Job? = null
 
+    /** Until when an offer the far end refused still stands. */
+    private var standing: Job? = null
+
     /** What the camera and the encoder are set to. */
     private data class Running(val plan: EncoderPlan, val lens: Lens?, val quarterTurns: Int)
 
     @Volatile
     private var encoder: VideoEncoder? = null
-    private val sent = AtomicLong()
+
+    /** What the way to the far end carries, in bits a second. */
+    @Volatile
+    private var rate = FIRST_RATE
     private val tooFast = AtomicLong()
     private val keyframesSent = AtomicLong()
 
     private val decoder = VideoDecoder(
+        nowMs = call.client::nowMs,
         keyframeWanted = { why ->
             val from = video
             if (from != null) {
@@ -149,8 +162,12 @@ class CallPictures(
         override fun onFrame(video: CallVideo, frame: VideoFrame) = decoder.take(frame)
 
         override fun onKeyframeWanted(video: CallVideo) {
-            note("video: the far end asked for a keyframe ($id)")
             encoder?.requestKeyframe()
+        }
+
+        override fun onBitRate(video: CallVideo, bitsPerSecond: Long) {
+            rate = bitsPerSecond.toInt()
+            encoder?.aimFor(rate)
         }
     }
 
@@ -283,16 +300,25 @@ class CallPictures(
 
     private fun said(change: SipralVideoChange, fault: String?) {
         note("video: ${change.name.lowercase()}${fault?.takeIf { it != "NONE" }?.let { ", $it" }.orEmpty()} ($id)")
+        standing?.cancel()
         when (change) {
             SipralVideoChange.STARTED, SipralVideoChange.CHANGED -> {
                 follow()
-                if (video != null) show(VideoStage.ON)
+                video?.let { showOn(it) }
             }
             SipralVideoChange.ENDED -> {
                 follow()
                 show(VideoStage.NONE)
             }
-            SipralVideoChange.REFUSED -> show(VideoStage.NONE, "The other side did not take the video.")
+            SipralVideoChange.REFUSED -> {
+                show(VideoStage.NONE, NOT_YET)
+                // a phone that asks its user refuses first and adds the video at a yes; later
+                // than that, a camera that comes on by itself would be a surprise
+                standing = scope.launch {
+                    delay(STANDS_MS)
+                    takeBack()
+                }
+            }
             SipralVideoChange.FAILED -> {
                 follow()
                 show(VideoStage.NONE, "The video could not go on.")
@@ -305,6 +331,25 @@ class CallPictures(
             else -> Unit
         }
         settle()
+    }
+
+    private fun showOn(running: CallVideo) {
+        val direction = SipralDirection.of(running.info().direction.toInt())
+        main.post {
+            stage = VideoStage.ON
+            farSends = direction == SipralDirection.SEND_RECV || direction == SipralDirection.RECV_ONLY
+            if (message == NOT_YET) message = null
+        }
+    }
+
+    private fun takeBack() {
+        if (video != null) return
+        try {
+            call.removeVideo()
+            note("video: the refused offer taken back ($id)")
+        } catch (over: SipralException) {
+            note("video: the refused offer not taken back: ${over.message} ($id)")
+        }
     }
 
     private fun show(now: VideoStage, text: String? = null) {
@@ -323,6 +368,8 @@ class CallPictures(
         endTally()
         video = now
         if (now != null) {
+            rate = FIRST_RATE
+            for (count in listOf(keyframesSent, tooFast, decoder.decoded)) count.set(0)
             val info = now.info()
             note("video: ${direction(info.direction)}, H.264 level ${info.h264SendLevel}, ${if (info.encrypted != 0L) "encrypted" else "not encrypted"} ($id)")
             now.listener = frames
@@ -434,7 +481,7 @@ class CallPictures(
         drawing.encodeOn(null, plan.size, plan.framesPerSecond)
         encoder?.close()
         encoder = null
-        val made = VideoEncoder(plan, { data, keyframe, drawnNs -> send(on, data, keyframe, drawnNs) }) { why ->
+        val made = VideoEncoder(plan, minOf(rate, plan.bitsPerSecond), { data, keyframe, drawnNs -> send(on, data, keyframe, drawnNs) }) { why ->
             note("video: the encoder failed: $why ($id)")
             work {
                 stopCapture()
@@ -442,24 +489,23 @@ class CallPictures(
             }
         }
         encoder = made
-        on.setBitRate(plan.bitsPerSecond.toLong())
+        on.adaptBitRate(plan.bitsPerSecond.toLong())
         drawing.encodeOn(made.surface, plan.size, plan.framesPerSecond)
-        note("video: encoder ${made.name}, ${plan.size} at ${plan.framesPerSecond} frames and ${plan.bitsPerSecond / 1_000} kbit a second ($id)")
+        note("video: encoder ${made.name}, ${plan.size} at ${plan.framesPerSecond} frames and up to ${plan.bitsPerSecond / 1_000} kbit a second ($id)")
     }
 
     /** On the encoder's thread. */
     private fun send(on: CallVideo, data: ByteBuffer, keyframe: Boolean, drawnNs: Long) {
         val behind = (System.nanoTime() - drawnNs) / 1_000_000
-        when (on.sendFrame(data, call.client.nowMs() - behind.coerceIn(0, 1_000))) {
-            VideoSent.QUEUED -> {
-                sent.incrementAndGet()
-                if (keyframe) keyframesSent.incrementAndGet()
-            }
-            // what follows leans on the frame that was dropped
-            VideoSent.TOO_FAST -> {
-                tooFast.incrementAndGet()
-                encoder?.requestKeyframe()
-            }
+        val became = try {
+            on.sendFrame(data, call.client.nowMs() - behind.coerceIn(0, 1_000))
+        } catch (refused: SipralException) {
+            note("video: a frame was refused: ${refused.message} ($id)")
+            return
+        }
+        when (became) {
+            VideoSent.QUEUED -> if (keyframe) keyframesSent.incrementAndGet()
+            VideoSent.TOO_FAST -> tooFast.incrementAndGet()
             VideoSent.NOT_SENDING -> Unit
         }
     }
@@ -478,10 +524,11 @@ class CallPictures(
     private fun noteTally(on: CallVideo) {
         val carried = on.counters()
         val said = VideoTally(
-            sent = sent.get(), keyframesSent = keyframesSent.get(), tooFast = tooFast.get(),
+            sent = carried.framesSent, keyframesSent = keyframesSent.get(), tooFast = tooFast.get(),
             received = carried.framesReceived, keyframesReceived = carried.keyframesReceived, decoded = decoder.decoded.get(),
             askedByFarEnd = carried.keyframesWanted, askedOfFarEnd = carried.keyframesRequested,
-            datagramsSent = carried.datagramsSent, datagramsReceived = carried.datagramsReceived,
+            datagramsSent = carried.datagramsSent, datagramsReceived = carried.datagramsReceived, bitsPerSecond = rate,
+            heldMs = decoder.heldMs,
         )
         note("${said.text()} ($id)")
     }
@@ -499,9 +546,13 @@ class CallPictures(
 
         /** Said when the camera is not allowed. */
         const val UNSEEN = "Without the camera the other side does not see you, and you still see them."
+        private const val NOT_YET = "The other side has not turned on video."
         private const val TALLY_MS = 5_000L
         private const val RETRY_MS = 700L
-
         private const val ANSWER_WAIT_MS = 3_000L
+        private const val STANDS_MS = 30_000L
+
+        /** Where the library starts, before the first report. */
+        private const val FIRST_RATE = 300_000
     }
 }

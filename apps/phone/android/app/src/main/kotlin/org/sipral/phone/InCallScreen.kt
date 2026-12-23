@@ -93,6 +93,10 @@ fun InCall(phone: Phone, call: TelecomCall) {
     }
     val pictures = phone.pictures[call.id]
     var ordinary by rememberSaveable(call.id) { mutableStateOf(false) }
+    LaunchedEffect(pictures?.stage) {
+        // a video that starts is shown, whatever the last one was left at
+        if (pictures != null && pictures.stage != VideoStage.ON) ordinary = false
+    }
     if (pictures?.stage == VideoStage.ON && !ordinary) {
         VideoCall(phone, call, pictures, status, more = { ordinary = true })
         return

@@ -108,10 +108,14 @@ data class VideoTally(
     val askedOfFarEnd: Long,
     val datagramsSent: Long,
     val datagramsReceived: Long,
+    /** What the encoder aims for. */
+    val bitsPerSecond: Int,
+    /** How long the far end's picture waits for its sound. */
+    val heldMs: Long,
 ) {
     fun text(): String = "video: sent $sent frames, $keyframesSent of them keyframes, in $datagramsSent datagrams" +
-        (if (tooFast > 0) ", $tooFast dropped as too fast" else "") +
-        "; received $received, $keyframesReceived of them keyframes, in $datagramsReceived datagrams, decoded $decoded" +
+        (if (tooFast > 0) ", $tooFast dropped as too fast" else "") + ", now at ${bitsPerSecond / 1_000} kbit/s" +
+        "; received $received, $keyframesReceived of them keyframes, in $datagramsReceived datagrams, decoded $decoded, shown $heldMs ms after they came" +
         "; keyframes asked for by the far end $askedByFarEnd, of the far end $askedOfFarEnd"
 }
 

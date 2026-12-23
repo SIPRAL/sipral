@@ -13,9 +13,8 @@ import android.os.HandlerThread
 import android.os.Process
 import android.view.Surface
 import java.nio.ByteBuffer
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import org.sipral.SipralVideoCodec
 import org.sipral.idiomatic.VideoFrame
 
 /** Without a request for one, a keyframe this often: a net under a far end
@@ -33,6 +32,8 @@ private const val CLOSE_WAIT_MS = 2_000L
  */
 class VideoEncoder(
     val plan: EncoderPlan,
+    /** What to aim for until [aimFor] says otherwise. */
+    private val bitsPerSecond: Int,
     private val frame: (data: ByteBuffer, keyframe: Boolean, drawnNs: Long) -> Unit,
     private val failed: (String) -> Unit,
 ) {
@@ -85,7 +86,7 @@ class VideoEncoder(
     private fun format(profile: Int?): MediaFormat =
         MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, plan.size.width, plan.size.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, plan.bitsPerSecond)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitsPerSecond)
             setInteger(MediaFormat.KEY_FRAME_RATE, plan.framesPerSecond)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, KEYFRAME_SECONDS)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
@@ -101,11 +102,16 @@ class VideoEncoder(
         }
 
     /** Make the next frame a keyframe. */
-    fun requestKeyframe() {
+    fun requestKeyframe() = tell(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+
+    /** Write [bits] a second from now on. */
+    fun aimFor(bits: Int) = tell(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bits)
+
+    private fun tell(key: String, value: Int) {
         synchronized(lock) {
             if (!open) return
             try {
-                codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+                codec.setParameters(Bundle().apply { putInt(key, value) })
             } catch (_: IllegalStateException) {
                 // failed already, which [failed] was told
             }
@@ -177,9 +183,11 @@ class VideoEncoder(
  * The phone's H.264 decoder onto a screen's surface. It starts at a keyframe
  * and again at one whenever the surface, the stream's parameter sets or its
  * own failure asks for a new decoder; [keyframeWanted] is how it asks for one,
- * with the reason. [take] runs on the thread the frames come on.
+ * with the reason. [take] runs on the thread the frames come on. Each is shown
+ * when its sound is heard; [nowMs] is the clock that is told on.
  */
 class VideoDecoder(
+    private val nowMs: () -> Long,
     private val keyframeWanted: (why: String) -> Unit,
     private val started: (name: String, size: PictureSize) -> Unit,
     private val failed: (String) -> Unit,
@@ -188,16 +196,35 @@ class VideoDecoder(
     private val thread = HandlerThread("video-decoder", Process.THREAD_PRIORITY_VIDEO).apply { start() }
     private var surface: Surface? = null
     private var codec: MediaCodec? = null
-    private var inputs = LinkedBlockingQueue<Int>()
+
+    /** The codec's free input buffers, and the frames that found none: one
+     * held for its sound keeps a decoder's output buffer, of which there are
+     * few, and the decoder takes nothing in while it has none. */
+    private val inputs = ArrayDeque<Int>()
+    private val waiting = ArrayDeque<Waiting>()
     private var sets: ParameterSets? = null
     private var closed = false
     private var askedAt = 0L
+
+    /** Whether frames are left out until a keyframe. */
+    private var behind = false
+
+    /** When the last frame given in is shown, in microseconds of
+     * [System.nanoTime]: a codec tells its frames apart by that. */
+    private var lastShownUs = 0L
 
     @Volatile
     private var broken = false
 
     /** Frames shown. */
     val decoded = AtomicLong()
+
+    /** How long the last frame waits for its sound. */
+    @Volatile
+    var heldMs = 0L
+        private set
+
+    private class Waiting(val data: ByteBuffer, val shownUs: Long, val keyframe: Boolean)
 
     /** Show the pictures on [to], or nowhere. Once this returns the surface
      * before is not drawn on. */
@@ -213,7 +240,8 @@ class VideoDecoder(
     fun take(frame: VideoFrame) {
         synchronized(lock) {
             val screen = surface ?: return
-            if (closed) return
+            // nothing else is offered, so nothing else should come
+            if (closed || frame.codec != SipralVideoCodec.H264) return
             if (broken) drop()
             if (frame.keyframe) {
                 val inside = parameterSetsIn(frame.data)
@@ -223,24 +251,39 @@ class VideoDecoder(
                 }
             }
             val running = codec ?: return ask("a frame came with nothing to decode it from")
-            try {
-                val index = inputs.poll(INPUT_WAIT_MS, TimeUnit.MILLISECONDS)
-                if (index == null) {
-                    drop()
-                    return ask("the decoder fell behind")
-                }
-                val room = running.getInputBuffer(index) ?: return
-                room.clear()
-                val length = frame.data.remaining()
-                room.put(frame.data.duplicate())
-                val flags = if (frame.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                running.queueInputBuffer(index, 0, length, System.nanoTime() / 1_000, flags)
-            } catch (refused: RuntimeException) {
-                // a codec that failed, or a frame larger than its buffers
-                failed("the decoder took no frame: $refused")
-                drop()
-                ask("the decoder failed")
+            if (behind && !frame.keyframe) return ask("the decoder fell behind")
+            behind = false
+            if (waiting.size == MOST_WAITING) {
+                // what follows a frame left out leans on it, up to the next keyframe
+                waiting.clear()
+                behind = !frame.keyframe
+                if (behind) return ask("the decoder fell behind")
             }
+            heldMs = frame.showAtMs - frame.arrivedMs
+            val shownUs = System.nanoTime() / 1_000 + (frame.showAtMs - nowMs()) * 1_000
+            lastShownUs = maxOf(shownUs, lastShownUs + 1)
+            val index = if (waiting.isEmpty()) inputs.removeFirstOrNull() else null
+            if (index != null) {
+                feed(running, index, Waiting(frame.data, lastShownUs, frame.keyframe))
+            } else {
+                val copy = ByteBuffer.allocate(frame.data.remaining()).put(frame.data).apply { flip() }
+                waiting.addLast(Waiting(copy, lastShownUs, frame.keyframe))
+            }
+        }
+    }
+
+    private fun feed(to: MediaCodec, index: Int, frame: Waiting) {
+        try {
+            val room = to.getInputBuffer(index) ?: return
+            room.clear()
+            val length = frame.data.remaining()
+            room.put(frame.data)
+            to.queueInputBuffer(index, 0, length, frame.shownUs, if (frame.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+        } catch (refused: RuntimeException) {
+            // a codec that failed, or a frame larger than its buffers
+            failed("the decoder took no frame: $refused")
+            broken = true
+            ask("the decoder failed")
         }
     }
 
@@ -249,12 +292,10 @@ class VideoDecoder(
         var made: MediaCodec? = null
         try {
             made = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            val ready = LinkedBlockingQueue<Int>()
-            made.setCallback(Output(ready), Handler(thread.looper))
+            made.setCallback(Output(), Handler(thread.looper))
             made.configure(formatOf(made, inside, size), screen, null, 0)
             made.start()
             codec = made
-            inputs = ready
             sets = inside
             started(made.name, size)
         } catch (refused: Exception) {
@@ -289,7 +330,10 @@ class VideoDecoder(
 
     private fun drop() {
         broken = false
+        behind = false
         sets = null
+        inputs.clear()
+        waiting.clear()
         val gone = codec ?: return
         codec = null
         try {
@@ -309,15 +353,23 @@ class VideoDecoder(
         thread.quitSafely()
     }
 
-    private inner class Output(private val ready: LinkedBlockingQueue<Int>) : MediaCodec.Callback() {
+    private inner class Output : MediaCodec.Callback() {
         override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
-            ready.add(index)
+            synchronized(lock) {
+                if (codec !== this@VideoDecoder.codec) return
+                val next = waiting.removeFirstOrNull()
+                if (next == null) inputs.addLast(index) else feed(codec, index, next)
+            }
         }
 
         override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
             try {
-                codec.releaseOutputBuffer(index, info.size > 0)
-                if (info.size > 0) decoded.incrementAndGet()
+                if (info.size > 0) {
+                    codec.releaseOutputBuffer(index, info.presentationTimeUs * 1_000)
+                    decoded.incrementAndGet()
+                } else {
+                    codec.releaseOutputBuffer(index, false)
+                }
             } catch (_: IllegalStateException) {
                 // let go while this was on its way
             }
@@ -332,7 +384,8 @@ class VideoDecoder(
     }
 
     private companion object {
-        const val INPUT_WAIT_MS = 40L
+        /** A second of pictures: further behind than that, start afresh. */
+        const val MOST_WAITING = 30
         const val ASK_SPACING_MS = 1_000L
     }
 }
