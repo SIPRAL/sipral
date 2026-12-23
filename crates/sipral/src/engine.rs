@@ -70,6 +70,8 @@ use crate::share::{self, Held, Ready, SessionGuard, SessionShare};
 
 #[cfg(feature = "video")]
 mod video;
+#[cfg(feature = "video")]
+use video::Beside;
 
 /// The media type of the stream this engine plans a call on.
 pub(crate) const AUDIO: &str = "audio";
@@ -295,6 +297,9 @@ pub struct CallMedia {
     /// Where video arrives and what it may be; see [`CallMedia::video`].
     #[cfg(feature = "video")]
     pub video: Option<crate::CallVideo>,
+    /// A TURN relay allocated from the video socket; see [`CallMedia::video_relay`].
+    #[cfg(all(feature = "ice", feature = "video"))]
+    pub video_relay: Option<crate::Relay>,
 }
 
 impl CallMedia {
@@ -310,18 +315,32 @@ impl CallMedia {
             text: None,
             #[cfg(feature = "video")]
             video: None,
+            #[cfg(all(feature = "ice", feature = "video"))]
+            video_relay: None,
         }
     }
 
     /// Give the call video on a socket of its own. An offer carries an `m=video` stream, and an
-    /// offer with one is answered with it, in a format both ends have; `crate::video` has the
-    /// details.
-    ///
-    /// Left out when the catalogue offers ICE or DTLS-SRTP.
+    /// offer with one is answered with it, in a format both ends have, keyed as the call's audio is
+    /// and over ICE where the audio runs it; `crate::video` has the details.
     #[cfg(feature = "video")]
     #[must_use]
     pub fn video(mut self, video: crate::CallVideo) -> Self {
         self.video = Some(video);
+        self
+    }
+
+    /// Give the call's video a TURN relay, allocated from its own socket: what
+    /// [`CallMedia::relay`] is to the audio. Its datagrams come out of [`MediaEngine::poll_video`],
+    /// each saying how it goes ([`VideoDatagram::transport`](crate::VideoDatagram)).
+    ///
+    /// A call whose video cannot use it (no ICE, lite role, other address family, no video in the
+    /// offer answered) gives it back live, through [`MediaEngine::poll_returned_relay`]. One whose
+    /// far end leaves the video out, or answers it without ICE, gives it back to its server.
+    #[cfg(all(feature = "ice", feature = "video"))]
+    #[must_use]
+    pub fn video_relay(mut self, relay: crate::Relay) -> Self {
+        self.video_relay = Some(relay);
         self
     }
 
@@ -359,12 +378,14 @@ impl CallMedia {
         self
     }
 
-    /// Split off the relay so the description can hold it until it can no longer be refused.
+    /// Split off the relays so the description can hold them until it can no longer be refused.
     #[cfg(feature = "ice")]
     fn handing_over(mut self) -> (Self, Handed) {
         let handed = Handed {
             relay: self.relay.take(),
             kept: None,
+            #[cfg(feature = "video")]
+            video: video::HandedVideo::of(self.video.as_mut(), self.video_relay.take()),
         };
         (self, handed)
     }
@@ -483,6 +504,12 @@ pub struct MediaEngine {
     /// ([`crate::ice::LocalIce::shared_agent`]).
     #[cfg(feature = "ice")]
     fork_relays: BTreeMap<CallHandle, sipral_nat::ice::SharedRelay>,
+    /// ICE agents of videos described with a relay and not agreed yet, as [`Self::gathered`].
+    #[cfg(all(feature = "ice", feature = "video"))]
+    videos_gathered: BTreeMap<CallHandle, crate::ice::Ice>,
+    /// The allocations the videos of a fork share, as [`Self::fork_relays`].
+    #[cfg(all(feature = "ice", feature = "video"))]
+    video_fork_relays: BTreeMap<CallHandle, sipral_nat::ice::SharedRelay>,
     /// Bytes for a relay's TCP or TLS connection, waiting for [`MediaEngine::poll_turn_stream`].
     #[cfg(feature = "ice")]
     streamed: VecDeque<(CallHandle, crate::RelayDatagram)>,
@@ -543,10 +570,22 @@ struct Recording {
 struct Handed {
     relay: Option<crate::Relay>,
     kept: Option<Kept>,
+    #[cfg(feature = "video")]
+    video: video::HandedVideo,
 }
 
 #[cfg(feature = "ice")]
 impl Handed {
+    /// For a description that was handed no relay.
+    #[cfg(feature = "video")]
+    fn nothing() -> Self {
+        Self {
+            relay: None,
+            kept: None,
+            video: video::HandedVideo::default(),
+        }
+    }
+
     /// Where the relay's server saw the socket from, when it said.
     fn mapped(&self) -> Option<SocketAddr> {
         self.relay.as_ref().and_then(crate::Relay::mapped)
@@ -566,6 +605,11 @@ struct Handed;
 
 #[cfg(not(feature = "ice"))]
 impl Handed {
+    #[cfg(feature = "video")]
+    const fn nothing() -> Self {
+        Self
+    }
+
     #[allow(clippy::unused_self)]
     const fn mapped(&self) -> Option<SocketAddr> {
         None
@@ -656,6 +700,10 @@ impl MediaEngine {
             branches: BTreeMap::new(),
             #[cfg(feature = "ice")]
             fork_relays: BTreeMap::new(),
+            #[cfg(all(feature = "ice", feature = "video"))]
+            videos_gathered: BTreeMap::new(),
+            #[cfg(all(feature = "ice", feature = "video"))]
+            video_fork_relays: BTreeMap::new(),
             #[cfg(feature = "ice")]
             streamed: VecDeque::new(),
             rtp_ports: None,
@@ -985,6 +1033,8 @@ impl MediaEngine {
             Some(Kept::Unused(relay)) => self.relay_farewell(call, *relay, now),
             None => {}
         }
+        #[cfg(feature = "video")]
+        self.keep_video_agent(call, &mut handed.video, now);
     }
 
     /// Without the feature there is nothing to put away.
@@ -996,8 +1046,15 @@ impl MediaEngine {
     /// was accepted, so the socket can offer it to the next call.
     #[cfg(feature = "ice")]
     fn hand_back(&mut self, handed: Handed) {
-        let Handed { relay, kept } = handed;
+        let Handed {
+            relay,
+            kept,
+            #[cfg(feature = "video")]
+            video,
+        } = handed;
         self.returned.extend(relay);
+        #[cfg(feature = "video")]
+        self.returned.extend(video.into_relays());
         match kept {
             Some(Kept::Agent(ice)) => self.returned.extend(ice.into_relays()),
             Some(Kept::Unused(relay)) => self.returned.push_back(*relay),
@@ -1066,6 +1123,8 @@ impl MediaEngine {
             self.calls.contains_key(&root) || self.branches.values().any(|first| *first == root);
         if !left {
             self.fork_relays.remove(&root);
+            #[cfg(feature = "video")]
+            self.video_fork_relays.remove(&root);
         }
     }
 
@@ -1183,25 +1242,18 @@ impl MediaEngine {
         let Some(held) = self.ice_lines(Some(call), catalog, address, public, false, now)? else {
             return Ok(None);
         };
-        let credentials = |description: &SessionDescription, stream: Option<&MediaDescription>| {
-            stream
-                .and_then(|stream| sipral_nat::ice::parse_remote(description, stream))
-                .map(|remote| (remote.ufrag, remote.pwd))
-        };
         let before = self
             .calls
             .get(&call)
-            .and_then(|managed| credentials(managed.remote.as_ref()?, managed.peer_stream()));
-        match (before, credentials(offer, wanted_stream(catalog, offer))) {
-            (Some(before), Some(offered)) if before.0 != offered.0 && before.1 != offered.1 => {
-                let running = self
-                    .sessions
-                    .get(&call)
-                    .and_then(|held| share::lock(held).session.ice_candidates());
-                held.restarted(&mut self.keys, running).map(Some)
-            }
-            _ => Ok(Some(held)),
+            .and_then(|managed| Some((managed.remote.as_ref()?, managed.peer_stream()?)));
+        if !restarts_ice(before, offer, wanted_stream(catalog, offer)) {
+            return Ok(Some(held));
         }
+        let running = self
+            .sessions
+            .get(&call)
+            .and_then(|held| share::lock(held).session.ice_candidates());
+        held.restarted(&mut self.keys, running).map(Some)
     }
 
     /// Tell the agent about a restart this end just accepted. The far end may check under the new
@@ -1316,22 +1368,11 @@ impl MediaEngine {
         };
         // check for ICE first: a peer without ICE never agreed to rtcp-mux, so complaining about
         // that would hide the real reason
-        let Some(peer) = sipral_nat::ice::parse_remote(remote, stream) else {
+        let muxed = matches!(plan.rtcp, RtcpPlan::Muxed | RtcpPlan::Off);
+        let Some(peer) = local.peer(remote, stream, muxed) else {
             return refuse(());
         };
-        let muxed = matches!(plan.rtcp, RtcpPlan::Muxed | RtcpPlan::Off);
-        // a far end that trickles may describe no candidate at all and send them all later (RFC
-        // 8838 §4); one that does not, and described none, has nothing to check
-        let trickling = local.trickles() && peer.trickle;
         let heard = managed.heard.clone();
-        // two lite ends never check; RFC 8445 §6.1.1 leaves both on the default candidates
-        if (local.is_lite() && peer.lite)
-            || peer.mismatch
-            || (peer.candidates.is_empty() && !trickling)
-            || sipral_nat::ice::ice_mismatch(remote, stream, &peer, muxed)
-        {
-            return refuse(());
-        }
         // a peer that agreed to ICE but dropped rtcp-mux would need a second component, which this
         // facade does not have
         if matches!(plan.rtcp, RtcpPlan::SeparatePort { .. }) {
@@ -1350,15 +1391,7 @@ impl MediaEngine {
             *held = Some(ice);
             return Err(error);
         }
-        // what the far end trickled before there was an agent to take it, if it was of this
-        // generation; one of another is dropped (RFC 8838 §9)
-        if trickling
-            && let Some(generation) = heard.generation()
-            && generation == (peer.ufrag.as_str(), peer.pwd.as_str())
-        {
-            ice.trickle_remote(generation, &heard.candidates, heard.ended, now)
-                .ok();
-        }
+        ice.take_heard(&heard, &peer, now);
         Ok(Some(ice))
     }
 
@@ -1461,14 +1494,20 @@ impl MediaEngine {
     /// connection can close.
     #[must_use]
     pub fn describes(&self, local: SocketAddr) -> bool {
-        self.calls
-            .values()
-            .any(|managed| managed.address == Some(local))
+        self.calls.values().any(|managed| {
+            #[cfg(feature = "video")]
+            let video = managed.video.address();
+            #[cfg(not(feature = "video"))]
+            let video: Option<SocketAddr> = None;
+            managed.address == Some(local) || video == Some(local)
+        })
     }
 
     /// Bytes a call wrote for its relay's TCP or TLS connection ([`crate::Relays::over`]), on the
     /// connection from [`crate::RelayDatagram::local`]. Write them in order. Loop until `None`
     /// after [`MediaEngine::poll_transmit`], [`MediaEngine::poll_rtcp`] and call endings.
+    ///
+    /// A video's come out of `MediaEngine::poll_video` with the rest of its datagrams.
     #[cfg(feature = "ice")]
     #[must_use]
     pub fn poll_turn_stream(&mut self) -> Option<(CallHandle, crate::RelayDatagram)> {
@@ -1496,6 +1535,9 @@ impl MediaEngine {
         now: Instant,
     ) -> Result<bool, crate::TurnStreamError> {
         let Some((reader, server)) = self.push_stream(local, bytes) else {
+            #[cfg(feature = "video")]
+            return self.receive_video_stream(local, bytes, now);
+            #[cfg(not(feature = "video"))]
             return Ok(false);
         };
         let mut frame = Vec::new();
@@ -1599,6 +1641,8 @@ impl MediaEngine {
                 share::lock(held).session.stream_closed(now);
             }
         }
+        #[cfg(feature = "video")]
+        self.video_stream_closed(local, now);
     }
 
     /// The default catalogue. A call may use its own; see [`MediaEngine::call_catalog`].
@@ -1907,7 +1951,11 @@ impl MediaEngine {
         describe_ice(&mut offer, ice.as_ref(), None);
         describe_line(&mut offer, &catalog, None, &config, identity.ssrc);
         #[cfg(feature = "video")]
-        let video = self.offer_video(agent, &catalog, video, &mut offer);
+        let video = {
+            let audio = Beside::of(dtls.as_ref(), ice.as_ref(), now);
+            let video = (video, &mut *handed);
+            self.offer_video(agent, &catalog, video, audio, &mut offer)?
+        };
         let keys_in_clear =
             sdes_in_clear(&catalog, &offer, agent.placing_securely(account, &outgoing))?;
         let dtls = dtls.map(|(_, setup)| (Side::Offering, setup));
@@ -2090,7 +2138,11 @@ impl MediaEngine {
         describe_ice(&mut offer, ice.as_ref(), None);
         describe_line(&mut offer, &catalog, None, &config, identity.ssrc);
         #[cfg(feature = "video")]
-        let video = self.offer_video(agent, &catalog, video, &mut offer);
+        let video = {
+            let audio = Beside::of(dtls.as_ref(), ice.as_ref(), now);
+            let video = (video, &mut *handed);
+            self.offer_video(agent, &catalog, video, audio, &mut offer)?
+        };
         // the new call inherits the transferred call's signalling security
         let keys_in_clear = sdes_in_clear(&catalog, &offer, agent.call_signalling_secure(call))?;
         let dtls = dtls.map(|(_, setup)| (Side::Offering, setup));
@@ -2257,7 +2309,14 @@ impl MediaEngine {
         describe_ice(&mut description, ice.as_ref(), Some(&offer));
         describe_line(&mut description, &catalog, Some(&offer), &config, ssrc);
         #[cfg(feature = "video")]
-        let video = self.answer_video(agent, (call, &catalog), video, &offer, &mut description);
+        let video = self.answer_video(
+            agent,
+            (call, &catalog),
+            (video, &mut *handed),
+            Beside::of(dtls.as_ref(), ice.as_ref(), now),
+            &offer,
+            &mut description,
+        )?;
         let keys_in_clear =
             sdes_in_clear(&catalog, &description, agent.call_signalling_secure(call))?;
         let bytes = description.to_bytes();
@@ -2423,11 +2482,11 @@ impl MediaEngine {
         describe_ice(&mut description, ice.as_ref(), offered.as_ref());
         describe_line(&mut description, &catalog, offered.as_ref(), &config, ssrc);
         #[cfg(feature = "video")]
-        let video = match offered.as_ref() {
-            Some(offer) => {
-                self.answer_video(agent, (call, &catalog), video, offer, &mut description)
-            }
-            None => self.offer_video(agent, &catalog, video, &mut description),
+        let video = {
+            let audio = Beside::of(dtls.as_ref(), ice.as_ref(), now);
+            let (numbered, video) = ((call, &catalog), (video, &mut *handed));
+            let offered = offered.as_ref();
+            self.first_video(agent, numbered, video, audio, offered, &mut description)?
         };
         let keys_in_clear =
             sdes_in_clear(&catalog, &description, agent.call_signalling_secure(call))?;
@@ -2597,6 +2656,8 @@ impl MediaEngine {
     /// Use it when the path is lost ([`MediaError::IcePathLost`]; RFC 7675 §5.1 forbids reusing the
     /// credentials) or after a network change, since only a restart may change destinations (§9).
     ///
+    /// The call's video restarts with it, on its own agent.
+    ///
     /// Everything else is copied from the last description as in [`MediaEngine::change_codecs`].
     /// ICE lines are written as for a first offer (RFC 8839 §4.4.1.1.1) with the agent's current
     /// candidates. The running agent is untouched until the answer; the old pair carries audio
@@ -2632,6 +2693,8 @@ impl MediaEngine {
 
         withdraw_ice(&mut offer);
         describe_ice(&mut offer, Some(&restarted), None);
+        #[cfg(feature = "video")]
+        let video = self.restart_video_ice(call, &mut offer)?;
         for stream in &mut offer.media {
             stream.offer_roles_again();
         }
@@ -2648,6 +2711,8 @@ impl MediaEngine {
         if let Some(managed) = self.calls.get_mut(&call) {
             managed.restarting = Some(restarted);
         }
+        #[cfg(feature = "video")]
+        self.restarting_video_ice(call, video);
         Ok(())
     }
 
@@ -2910,37 +2975,20 @@ impl MediaEngine {
             .as_ref()
             .zip(theirs)
             .and_then(|(remote, stream)| sipral_nat::ice::parse_remote(remote, stream));
-        if let Some(described) = described.as_ref() {
-            let generation = (described.ufrag.as_str(), described.pwd.as_str());
-            if frag.credentials_for(mid.as_deref()) != Some(generation) {
-                return;
-            }
-            // a restart is a new generation, and what was heard before it is spent
-            if managed
-                .heard
-                .generation()
-                .is_some_and(|heard| heard != generation)
-            {
-                managed.heard = crate::ice::Heard::default();
-            }
-        }
-        let known = described
-            .map(|remote| remote.candidates)
-            .unwrap_or_default();
-        let Some(fresh) = managed.heard.take(&frag, mid.as_deref(), &known) else {
-            return;
-        };
-        let ended = managed.heard.ended;
-        let Some((ufrag, pwd)) = managed.heard.generation.clone() else {
-            return;
-        };
-        if let Some(held) = self.sessions.get(&call) {
+        let fresh = managed
+            .heard
+            .take_for(&frag, mid.as_deref(), described.as_ref());
+        if let (Some(fresh), Some((ufrag, pwd))) = (fresh, managed.heard.generation())
+            && let Some(held) = self.sessions.get(&call)
+        {
             // a refusal here is a body of another generation, dropped as RFC 8838 §9 asks
             share::lock(held)
                 .session
-                .trickle_ice_remote((&ufrag, &pwd), &fresh, ended, now)
+                .trickle_ice_remote((ufrag, pwd), &fresh, managed.heard.ended, now)
                 .ok();
         }
+        #[cfg(feature = "video")]
+        self.video_trickled_in(call, &frag, now);
     }
 
     /// Move a call's media to a new socket after a network change and offer that to the far end
@@ -2983,6 +3031,10 @@ impl MediaEngine {
             .get(&call)
             .is_some_and(|held| share::lock(held).session.runs_ice())
         {
+            return Err(MediaError::MovesWithIce);
+        }
+        #[cfg(all(feature = "ice", feature = "video"))]
+        if self.video_runs_ice(call) {
             return Err(MediaError::MovesWithIce);
         }
         let mut offer = managed.offer_again()?;
@@ -3030,6 +3082,8 @@ impl MediaEngine {
             {
                 managed.ice = None;
                 managed.restarting = None;
+                #[cfg(feature = "video")]
+                managed.video.withdraw_ice();
             }
         }
         Ok(())
@@ -3042,6 +3096,8 @@ impl MediaEngine {
     /// Drain until `None`. Media events follow the signalling event that caused them.
     pub fn poll_event(&mut self, agent: &mut UserAgent, now: Instant) -> Option<Event> {
         self.claim_ports();
+        #[cfg(feature = "video")]
+        self.video_failures(now);
         if let Some((call, event)) = self.events.pop_front() {
             self.counters.observe_media(&event);
             #[cfg(feature = "redaction")]
@@ -3082,9 +3138,14 @@ impl MediaEngine {
         self.video_timeout(now);
         // and relayed agents still waiting for a session, whose TURN keepalives run on this clock
         #[cfg(feature = "ice")]
-        for ice in self.gathered.values_mut() {
-            ice.top_up();
-            ice.handle_timeout(now);
+        {
+            let waiting = self.gathered.values_mut();
+            #[cfg(feature = "video")]
+            let waiting = waiting.chain(self.videos_gathered.values_mut());
+            for ice in waiting {
+                ice.top_up();
+                ice.handle_timeout(now);
+            }
         }
     }
 
@@ -3098,11 +3159,12 @@ impl MediaEngine {
             .filter_map(|held| share::lock(held).session.poll_timeout())
             .min();
         #[cfg(feature = "ice")]
-        let waiting = self
-            .gathered
-            .values()
-            .filter_map(crate::ice::Ice::deadline)
-            .min();
+        let waiting = {
+            let waiting = self.gathered.values();
+            #[cfg(feature = "video")]
+            let waiting = waiting.chain(self.videos_gathered.values());
+            waiting.filter_map(crate::ice::Ice::deadline).min()
+        };
         #[cfg(not(feature = "ice"))]
         let waiting = None;
         #[cfg(feature = "video")]
@@ -3132,9 +3194,10 @@ impl MediaEngine {
     /// A relay from a refused description, returned live.
     ///
     /// Nothing that named it was accepted, so [`Relays::put_back`](crate::Relays::put_back) can
-    /// keep it for the next call on [`crate::Relay::local`]. Ask after any `_with` call fails, and
-    /// after [`MediaEngine::answer_with`] on a rung call. A relay nobody collects lapses at its
-    /// server; at most 256 wait here, and past that the oldest is dropped.
+    /// keep it for the next call on [`crate::Relay::local`]. Ask after any `_with` call fails,
+    /// after [`MediaEngine::answer_with`] on a rung call, and after any description a relay was
+    /// given for its video, which may have had no use for it. A relay nobody collects lapses at
+    /// its server; at most 256 wait here, and past that the oldest is dropped.
     #[cfg(feature = "ice")]
     #[must_use]
     pub fn poll_returned_relay(&mut self) -> Option<crate::Relay> {
@@ -3166,7 +3229,10 @@ impl MediaEngine {
     #[cfg(feature = "ice")]
     #[must_use]
     pub fn poll_waiting_transmit(&mut self) -> Option<(CallHandle, crate::RelayDatagram)> {
-        for (call, ice) in &mut self.gathered {
+        let waiting = self.gathered.iter_mut();
+        #[cfg(feature = "video")]
+        let waiting = waiting.chain(self.videos_gathered.iter_mut());
+        for (call, ice) in waiting {
             if let Some((destination, transport)) = ice.take_probe() {
                 return Some((
                     *call,
@@ -3196,7 +3262,10 @@ impl MediaEngine {
         data: &[u8],
         now: Instant,
     ) -> bool {
-        for ice in self.gathered.values_mut() {
+        let waiting = self.gathered.values_mut();
+        #[cfg(feature = "video")]
+        let waiting = waiting.chain(self.videos_gathered.values_mut());
+        for ice in waiting {
             if ice.local() != local {
                 continue;
             }
@@ -3338,9 +3407,15 @@ impl MediaEngine {
                     .as_ref()
                     .is_some_and(|ice| ice.is_check_for(data))
         });
-        if !for_a_call {
-            return false;
+        if for_a_call {
+            self.keep_check(local, from, data, now);
         }
+        for_a_call
+    }
+
+    /// Keep a check that arrived on `local` for a stream to come there, one of each transaction.
+    #[cfg(feature = "ice")]
+    fn keep_check(&mut self, local: SocketAddr, from: SocketAddr, data: &[u8], now: Instant) {
         let check = EarlyCheck {
             from,
             data: data.to_vec(),
@@ -3352,7 +3427,6 @@ impl MediaEngine {
             kept.pop_front();
         }
         kept.push_back(check);
-        true
     }
 
     /// Give a just-opened ICE session the checks kept for its socket that are still fresh. The rest
@@ -3528,7 +3602,7 @@ impl MediaEngine {
                     }
                 }
                 #[cfg(feature = "video")]
-                self.video_change_refused(*call);
+                self.video_change_refused(*call, now);
             }
             UaEvent::CallEnded { call, .. } => self.release(*call, agent, now),
             UaEvent::DtmfReceived {
@@ -3763,6 +3837,8 @@ impl MediaEngine {
             if let Ok(Some(ice)) = self.branch_agent(sibling, now) {
                 self.gathered.insert(sibling, ice);
             }
+            #[cfg(feature = "video")]
+            self.video_branch_agent(sibling, first, now);
         }
         #[cfg(not(feature = "ice"))]
         let _ = now;
@@ -3778,6 +3854,8 @@ impl MediaEngine {
             && let Some(managed) = self.calls.get_mut(&call)
         {
             managed.remote = Some(described);
+            #[cfg(feature = "video")]
+            managed.video.hear();
         }
         self.settle(call, now);
     }
@@ -3817,11 +3895,15 @@ impl MediaEngine {
                 .is_some_and(|restarting| restarting.written_in(&described))
             {
                 managed.ice = managed.restarting.take();
+                #[cfg(feature = "video")]
+                managed.video.restarted();
             }
             managed.local = Some(described);
         }
         if let Some(described) = remote.and_then(|bytes| parse(bytes).ok()) {
             managed.remote = Some(described);
+            #[cfg(feature = "video")]
+            managed.video.hear();
         }
         self.settle(call, now);
     }
@@ -3961,32 +4043,28 @@ impl MediaEngine {
                 .then_some(MediaError::UnusableKeying)
         });
         if let Some(error) = refusal {
-            self.events.push_back((call, MediaEvent::Failed(error)));
-            let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
+            self.refuse_reoffer(call, error, agent, now);
             return;
         }
         // RFC 8842 §5.3: refuse an offer for a new association we will not start, and the session
         // stands (RFC 3261 §14.2)
         #[cfg(feature = "dtls")]
         if let Err(error) = self.keeps_certificate(call, &catalog, &offer) {
-            self.events.push_back((call, MediaEvent::Failed(error)));
-            let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
+            self.refuse_reoffer(call, error, agent, now);
             return;
         }
         let keys = self.reoffer_keys(&catalog, &offer, in_force);
         let dtls = match self.dtls_lines(&catalog, Side::Answering, Some(&offer), Some(call), now) {
             Ok(lines) => lines,
             Err(error) => {
-                self.events.push_back((call, MediaEvent::Failed(error)));
-                let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
+                self.refuse_reoffer(call, error, agent, now);
                 return;
             }
         };
         let ice = match self.reoffer_ice(call, &catalog, (address, public), &offer, now) {
             Ok(ice) => ice,
             Err(error) => {
-                self.events.push_back((call, MediaEvent::Failed(error)));
-                let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
+                self.refuse_reoffer(call, error, agent, now);
                 return;
             }
         };
@@ -4015,15 +4093,19 @@ impl MediaEngine {
                 // a running stream cannot change its kind of keying, so refuse instead of answering
                 // and not following
                 if self.changes_keying(call, &answer, &offer) {
-                    self.events
-                        .push_back((call, MediaEvent::Failed(MediaError::KeyingChanged)));
-                    let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
+                    self.refuse_reoffer(call, MediaError::KeyingChanged, agent, now);
                     return;
                 }
                 #[cfg(feature = "dtls")]
                 let named = self.named(dtls.is_some());
                 #[cfg(feature = "video")]
-                self.answer_video_again(agent, (call, &catalog), &offer, &mut answer);
+                let video_ice = self.answer_video_again(
+                    agent,
+                    (call, &catalog),
+                    Beside::of(dtls.as_ref(), ice.as_ref(), now),
+                    &offer,
+                    &mut answer,
+                );
                 let bytes = answer.to_bytes();
                 if agent.accept_reoffer(call, &bytes, now).is_ok()
                     && let Some(managed) = self.calls.get_mut(&call)
@@ -4036,14 +4118,25 @@ impl MediaEngine {
                     managed.dtls = dtls.map(|(_, setup)| (Side::Answering, setup));
                     #[cfg(feature = "ice")]
                     self.answered_ice(call, ice);
+                    #[cfg(feature = "video")]
+                    self.answered_video_ice(call, video_ice);
                     // the result comes back as UaEvent::SessionChanged, which settles the plan
                 }
             }
-            Err(error) => {
-                self.events.push_back((call, MediaEvent::Failed(error)));
-                let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
-            }
+            Err(error) => self.refuse_reoffer(call, error, agent, now),
         }
+    }
+
+    /// Refuse a re-offer with 488, leaving the session as it stands (RFC 3261 §14.2), and say why.
+    fn refuse_reoffer(
+        &mut self,
+        call: CallHandle,
+        error: MediaError,
+        agent: &mut UserAgent,
+        now: Instant,
+    ) {
+        self.events.push_back((call, MediaEvent::Failed(error)));
+        let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
     }
 
     /// The call is over: release the stream, close any recording, report its cost, and publish the
@@ -4056,7 +4149,12 @@ impl MediaEngine {
         }
         #[cfg(feature = "video")]
         self.close_video(call, now);
-        let address = self.calls.remove(&call).and_then(|managed| managed.address);
+        #[cfg(all(feature = "ice", feature = "video"))]
+        self.let_go_video(call, now);
+        let managed = self.calls.remove(&call);
+        #[cfg(all(feature = "ice", feature = "video"))]
+        self.forget_video_checks(managed.as_ref());
+        let address = managed.and_then(|managed| managed.address);
         // early checks for this socket were for this call or nobody
         #[cfg(feature = "ice")]
         if let Some(address) = address
@@ -5042,7 +5140,10 @@ impl Side {
 
 /// `stream`'s `a=setup`, or the session-level one (RFC 4566 §5.13).
 #[cfg(feature = "dtls")]
-fn setup_in(description: &SessionDescription, stream: Option<&MediaDescription>) -> Option<String> {
+pub(crate) fn setup_in(
+    description: &SessionDescription,
+    stream: Option<&MediaDescription>,
+) -> Option<String> {
     stream
         .and_then(|stream| stream.attribute("setup"))
         .or_else(|| description.attribute("setup"))?
@@ -5130,20 +5231,42 @@ fn describe_ice(
     else {
         return;
     };
-    let offered = answering.and_then(|offer| offer.media.get(index));
-    if let Some((offer, offered)) = answering.zip(offered)
+    let offered = answering.map(|offer| (offer, offer.media.get(index)));
+    if !describe_stream_ice(stream, local, offered, OWN_MID) {
+        return;
+    }
+    if local.is_lite() {
+        sipral_nat::ice::write_session(description);
+    } else {
+        // the Ta `IceConfig::default` uses
+        sipral_nat::ice::write_pacing(description, sipral_nat::ice::DEFAULT_TA);
+    }
+}
+
+/// The same for one of its streams: `answering` is the offer and the stream of it this one answers,
+/// and `tag` the identification-tag an offer that trickles gives it. `false` when the offer has no
+/// ICE on the stream, and nothing is written.
+#[cfg(feature = "ice")]
+fn describe_stream_ice(
+    stream: &mut MediaDescription,
+    local: &crate::ice::LocalIce,
+    answering: Option<(&SessionDescription, Option<&MediaDescription>)>,
+    tag: &str,
+) -> bool {
+    let offered = answering.and_then(|(_, offered)| offered);
+    if let Some((offer, Some(offered))) = answering
         && sipral_nat::ice::parse_remote(offer, offered).is_none()
     {
-        return;
+        return false;
     }
     sipral_nat::ice::write_stream(stream, local.credentials(), local.candidates());
     // RFC 8840 §4.1.1 and §4.1.3: `trickle` among the options and an `a=mid` on the stream, for
     // an offer of a call that trickles and an answer to an offer that did
-    if local.trickles() && answering.is_none_or(|offer| peer_trickles(offer, offered)) {
+    if local.trickles() && answering.is_none_or(|(offer, _)| peer_trickles(offer, offered)) {
         let mid = match answering {
             // RFC 5888 §9.1: the answer's tag is the offer's, and none when it had none
             Some(_) => stream_mid(offered),
-            None => Some(OWN_MID.to_owned()),
+            None => Some(tag.to_owned()),
         };
         if let Some(mid) = mid
             && stream.attribute("mid").is_none()
@@ -5152,12 +5275,7 @@ fn describe_ice(
         }
         sipral_nat::ice::declare_trickle(stream, local.ended());
     }
-    if local.is_lite() {
-        sipral_nat::ice::write_session(description);
-    } else {
-        // the Ta `IceConfig::default` uses
-        sipral_nat::ice::write_pacing(description, sipral_nat::ice::DEFAULT_TA);
-    }
+    true
 }
 
 /// Put the lines `crate::webrtc` writes on a freshly built description, after [`describe_ice`]: an
@@ -5200,6 +5318,21 @@ fn describe_line(
 /// needs one to tie a trickled candidate to its stream (RFC 8840 §4.4).
 #[cfg(feature = "ice")]
 const OWN_MID: &str = "0";
+
+/// Whether `offer` restarts ICE on its stream `offered`, which stood in the far end's description
+/// `before` it: both `ice-ufrag` and `ice-pwd` changed (RFC 8839 §4.4.1.1.1).
+#[cfg(feature = "ice")]
+fn restarts_ice(
+    before: Option<(&SessionDescription, &MediaDescription)>,
+    offer: &SessionDescription,
+    offered: Option<&MediaDescription>,
+) -> bool {
+    let read = |(description, stream)| sipral_nat::ice::parse_remote(description, stream);
+    before
+        .and_then(read)
+        .zip(offered.and_then(|stream| read((offer, stream))))
+        .is_some_and(|(was, now)| was.ufrag != now.ufrag && was.pwd != now.pwd)
+}
 
 /// Whether a description's ICE declares `trickle` on its stream (RFC 8838 §3).
 #[cfg(feature = "ice")]

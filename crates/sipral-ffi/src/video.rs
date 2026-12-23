@@ -102,18 +102,27 @@ codes! {
         /// It was agreed again: a camera on or off, a hold, another format.
         /// [`sipral_video_info`] has what stands now.
         Changed = 2,
-        /// The call goes on without video. Not said for a call that ends.
+        /// The call goes on without video. Not said for a call that ends. A
+        /// [`SipralVideoChange::Started`] right after it is the same video under
+        /// other keys, on the same socket: release the handle, take the new one,
+        /// and keep the socket until both were read.
         Ended = 3,
         /// The far end took the call, or the change, without the video offered.
         /// The offer stands: should the far end add its video later, it is
-        /// answered with this one, at the same socket. An application that
-        /// closes the socket or gives the camera up says so with
-        /// [`sipral_call_remove_video`].
+        /// answered with this one, at the same socket. A phone that asks its
+        /// user first does so within seconds, so give the offer that long before
+        /// taking it back. An application that closes the socket or gives the
+        /// camera up says so with [`sipral_call_remove_video`], which nothing
+        /// answers here.
         Refused = 4,
         /// The far end added video to a call this end gave none.
         /// [`sipral_call_add_video`] offers it back.
         Offered = 5,
-        /// The video could not start or go on; `fault` says why.
+        /// The video could not start or go on; `fault` says why. The audio is
+        /// not touched. With `SIPRAL_MEDIA_FAULT_ICE`, of a video that had
+        /// started, its path is lost and its handle stays good:
+        /// `sipral_call_restart_ice` looks for another. After any other fault,
+        /// and for one that never started, it is over.
         Failed = 6,
         /// The far end asked for a keyframe by SIP: [`sipral_video_next`] says
         /// it, and no datagram of the video's came to wake its thread.
@@ -132,6 +141,12 @@ record! {
         /// The socket video arrives at, as `host:port`: one of its own, never
         /// the audio's. RTCP uses the port after it unless the ends agree to
         /// share one.
+        ///
+        /// With `SIPRAL_NAT_STUN`, name it to `sipral_stack_nat_map` first, as
+        /// the audio's: the video is then described by its public address, and
+        /// in a call with ICE by its TURN relay too. Until both are answered the
+        /// call is `SIPRAL_STATUS_WRONG_STATE`, with full trickle as well: the
+        /// video's candidates all go in its description.
         pub address: *const c_char,
         /// How many bytes of it.
         pub address_len: usize,
@@ -176,7 +191,8 @@ record! {
         /// Which way pictures may flow, as seen from here.
         pub direction: Number<SipralDirection>,
         /// Whether frames are taken for sending. Zero while the call is held or
-        /// the direction does not send.
+        /// the direction does not send, and until the video has its keys (DTLS)
+        /// and its path (ICE): `SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED` says when.
         pub sending: u32,
         /// Whether the stream is encrypted.
         pub encrypted: u32,
@@ -204,6 +220,53 @@ record! {
 unsafe impl Versioned for SipralVideoInfo {
     const NAME: &'static str = "sipral_video_info";
     const PIN: crate::versioned::Pin = pin!(SipralVideoInfo, round_trip_us);
+
+    fn set_declared_size(&mut self, bytes: usize) {
+        self.size = bytes;
+    }
+}
+
+record! {
+    /// What a call's video has counted since it started. Set `size` first.
+    #[derive(Clone, Copy)]
+    pub struct SipralVideoStats {
+        /// How many bytes of this struct the library filled in.
+        pub size: usize,
+        /// RTP packets sent.
+        pub packets_sent: u64,
+        /// Their bytes, headers included and encryption's own left out.
+        pub bytes_sent: u64,
+        /// Frames taken for sending.
+        pub frames_sent: u64,
+        /// Those of them that were keyframes.
+        pub keyframes_sent: u64,
+        /// Times the encoder was asked for a keyframe.
+        pub keyframes_requested: u64,
+        /// RTP packets of the far end's taken.
+        pub packets_received: u64,
+        /// Packets that never came. One that arrives late, or is sent again, is
+        /// taken back out of the count.
+        pub packets_lost: u64,
+        /// Frames of the far end's put together whole.
+        pub frames_received: u64,
+        /// Frames given up on: a packet missing, or a keyframe waited for.
+        pub frames_dropped: u64,
+        /// Times this end needed a keyframe of the far end's.
+        pub keyframes_needed: u64,
+        /// The interarrival jitter of what the far end sends (RFC 3550 §6.4.1).
+        pub jitter_us: u64,
+        /// Packets of this end's the far end counted lost, as of its last
+        /// report.
+        pub far_lost: u32,
+        /// Whether it has reported.
+        pub has_far_lost: u32,
+    }
+}
+
+// Safety: integers, and zero is a valid value of each.
+unsafe impl Versioned for SipralVideoStats {
+    const NAME: &'static str = "sipral_video_stats";
+    const PIN: crate::versioned::Pin = pin!(SipralVideoStats, has_far_lost);
 
     fn set_declared_size(&mut self, bytes: usize) {
         self.size = bytes;
@@ -246,6 +309,13 @@ record! {
         /// says: the far end takes keyframe requests by SIP alone, and there is
         /// one to send. Said once.
         pub poll_stack: u32,
+        /// How the packet leaves: UDP for a datagram, or TCP or TLS for bytes
+        /// to write, in order, on the video socket's connection to the TURN
+        /// server (`SIPRAL_EVENT_KIND_TURN_STREAM`).
+        pub protocol: Number<SipralTransport>,
+        /// The port of the socket it leaves from, `control` counted in: which of
+        /// a call's sockets, once its video moved or came back on another.
+        pub from_port: u32,
     }
 }
 
@@ -253,7 +323,7 @@ record! {
 // refused when read, not undefined.
 unsafe impl Versioned for SipralVideoPacket {
     const NAME: &'static str = "sipral_video_packet";
-    const PIN: crate::versioned::Pin = pin!(SipralVideoPacket, poll_stack);
+    const PIN: crate::versioned::Pin = pin!(SipralVideoPacket, from_port);
 
     fn set_declared_size(&mut self, bytes: usize) {
         self.size = bytes;
@@ -279,7 +349,9 @@ record! {
         /// When to show it for the picture to match the sound, on the same
         /// clock: as long after it arrived as audio takes to be heard, set
         /// right by the far end's reports. Never before `arrived_ms`; the audio
-        /// does not wait for a picture shown later.
+        /// does not wait for a picture shown later. It may be hundreds of
+        /// milliseconds away: keep frames as they came until shortly before,
+        /// since a decoder has room for few decoded ones.
         pub show_at_ms: u64,
         /// What this is. `bit_rate` is [`SipralVideoNews::BitRate`]'s, and the
         /// other members a frame's.
@@ -385,10 +457,13 @@ pub(crate) fn farewells(state: &mut StackState, now: Instant) {
     }
 }
 
-/// `video`, described by the address the stack learned for its socket.
+/// `video`, described by the address the stack learned for its socket. Refused while that, or a
+/// relay for the socket, is still waited for: a video line names all its candidates at once.
 pub(crate) fn outside(state: &StackState, video: CallVideo) -> Result<CallVideo, Fail> {
     media_port_allowed(state, video.address)?;
     let public = crate::nat::Nat::public_for(state, video.address)?;
+    #[cfg(all(feature = "stun", feature = "ice"))]
+    crate::nat::Nat::relay_ready(state, video.address)?;
     Ok(match public {
         Some(public) => video.with_public_address(public),
         None => video,
@@ -597,10 +672,19 @@ entry! {
             let id = state.calls.get(call).map_err(handle_failed)?;
             let video = outside(state, video)?;
             let socket = video.address;
-            state
-                .engine
-                .add_video(&mut state.agent, id, video, now)
-                .map_err(|error| media_failed(&error))?;
+            #[cfg(all(feature = "stun", feature = "ice"))]
+            let relay = crate::nat::Nat::take_relay(state, socket);
+            let (engine, agent) = (&mut state.engine, &mut state.agent);
+            #[cfg(all(feature = "stun", feature = "ice"))]
+            let added = match relay {
+                Some(relay) => engine.add_video_with_relay(agent, id, video, relay, now),
+                None => engine.add_video(agent, id, video, now),
+            };
+            #[cfg(not(all(feature = "stun", feature = "ice")))]
+            let added = engine.add_video(agent, id, video, now);
+            // a refused offer's relay goes back onto its socket
+            crate::nat::Nat::take_back(state, now);
+            added.map_err(|error| media_failed(&error))?;
             crate::nat::Nat::spent(state, socket, now);
             Ok(())
         })
@@ -629,7 +713,9 @@ entry! {
 entry! {
     /// Change which way a call's video may flow, as a `sipral_direction_t`:
     /// `SIPRAL_DIRECTION_RECV_ONLY` turns this end's camera off.
-    /// `SIPRAL_VIDEO_CHANGE_CHANGED` follows once the far end agrees.
+    /// `SIPRAL_VIDEO_CHANGE_CHANGED` follows once the far end agrees. A far end
+    /// that refuses is `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`, as for a hold,
+    /// and the direction stays what [`sipral_video_info`] says.
     ///
     /// # Safety
     ///
@@ -655,6 +741,9 @@ entry! {
     /// Give a call's video another socket, before the
     /// `sipral_call_media_readdress` that tells the far end of both.
     /// `public_address` is that socket as seen from outside, or empty.
+    ///
+    /// `SIPRAL_STATUS_WRONG_STATE` for a video over ICE, whose candidates name
+    /// the old socket, as for the call's audio.
     ///
     /// # Safety
     ///
@@ -711,9 +800,11 @@ entry! {
 }
 
 entry! {
-    /// The RTCP goodbye of a video that ended, from the socket the call named by
-    /// `out_call` gave it. Call after every `sipral_stack_poll` until `packet`
-    /// has `len` zero.
+    /// The last packets of a video that ended, from the socket the call named by
+    /// `out_call` gave it: its RTCP goodbye, and the request that gives its TURN
+    /// relay back. Call after every `sipral_stack_poll` until `packet` has `len`
+    /// zero, and before closing the connection a `SIPRAL_TURN_STREAM_CLOSE`
+    /// names. The socket is still needed while `sipral_stack_nat_held` says so.
     ///
     /// # Safety
     ///
@@ -876,7 +967,9 @@ entry! {
                 _ => {}
             }
             out.direction = direction_of(stream.direction()) as u32;
-            out.sending = u32::from(stream.is_sending());
+            out.sending = u32::from(
+                stream.is_sending() && !stream.is_awaiting_keys() && !stream.is_awaiting_path(),
+            );
             out.encrypted = u32::from(stream.is_encrypted());
             if let Some(trip) = stream.round_trip_time() {
                 out.has_round_trip = 1;
@@ -885,6 +978,38 @@ entry! {
             Ok(())
         })?;
         unsafe { write_versioned(info, out) }
+    }
+}
+
+entry! {
+    /// What the video has counted since it started, whatever holds, moves and
+    /// changes of format came between.
+    ///
+    /// # Safety
+    ///
+    /// `stats` must point at a `sipral_video_stats_t` whose `size` member says
+    /// how long it is.
+    fn sipral_video_statistics(video: SipralHandle, stats: *mut SipralVideoStats) {
+        // size first, so a wrong size is reported before anything about the call
+        unsafe { crate::versioned::declared_size(stats.cast_const()) }?;
+        let counted = with_video(video, |stream, _| Ok(stream.statistics()))?;
+        let out = SipralVideoStats {
+            size: size_of::<SipralVideoStats>(),
+            packets_sent: counted.packets_sent,
+            bytes_sent: counted.octets_sent,
+            frames_sent: counted.frames_sent,
+            keyframes_sent: counted.keyframes_sent,
+            keyframes_requested: counted.keyframes_requested,
+            packets_received: counted.packets_received,
+            packets_lost: counted.packets_lost,
+            frames_received: counted.frames_received,
+            frames_dropped: counted.frames_dropped,
+            keyframes_needed: counted.keyframes_needed,
+            jitter_us: u64::try_from(counted.jitter.as_micros()).unwrap_or(u64::MAX),
+            far_lost: counted.far_lost.unwrap_or(0),
+            has_far_lost: u32::from(counted.far_lost.is_some()),
+        };
+        unsafe { write_versioned(stats, out) }
     }
 }
 
@@ -924,7 +1049,8 @@ entry! {
 /// Why a frame was not taken.
 fn refused(why: &VideoFrameRefused) -> Fail {
     let status = match why {
-        VideoFrameRefused::NotSending | VideoFrameRefused::Stream(VideoSendError::NotKeyed) => {
+        VideoFrameRefused::NotSending
+        | VideoFrameRefused::Stream(VideoSendError::NotKeyed | VideoSendError::NoPath) => {
             SipralStatus::WrongState
         }
         VideoFrameRefused::Stream(VideoSendError::QueueFull { .. }) => SipralStatus::Exhausted,
@@ -942,7 +1068,9 @@ entry! {
     /// form, and of any keyframe they changed at; the ones after it carry them
     /// whether the encoder repeats them or not.
     ///
-    /// `SIPRAL_STATUS_WRONG_STATE` while the video is not sending;
+    /// `SIPRAL_STATUS_WRONG_STATE` while the video is not sending, or has no
+    /// keys or no path yet (`sending` in [`sipral_video_info`]): the frame is
+    /// gone, its parameter sets are kept for the keyframe asked for next.
     /// `SIPRAL_STATUS_EXHAUSTED` when the encoder writes faster than the rate
     /// set, with nothing of the frame queued: the next to send is a keyframe,
     /// since the ones that refer to this one no longer decode, and
@@ -1020,7 +1148,11 @@ entry! {
 
 entry! {
     /// Hand in a datagram that arrived on the video socket, or on the port after
-    /// it. `out_taken`, when not null, is 1 when it was this video's.
+    /// it, whatever it is: ICE checks, the handshake and the TURN server's
+    /// answers come here too. `out_taken`, when not null, is 1 when it was this
+    /// video's. What arrives before there is a handle goes to
+    /// `sipral_stack_receive_stun`, and bytes of a connection to the TURN server
+    /// to `sipral_stack_turn_receive`; poll this video after both.
     ///
     /// # Safety
     ///
@@ -1064,6 +1196,8 @@ fn room_in(packet: &mut SipralVideoPacket) -> Result<SipralMediaPacket, Fail> {
     packet.control = 0;
     packet.has_news = 0;
     packet.poll_stack = 0;
+    packet.protocol = SipralTransport::Udp as u32;
+    packet.from_port = 0;
     let mut room = SipralMediaPacket {
         size: size_of::<SipralMediaPacket>(),
         data: packet.data,
@@ -1089,11 +1223,16 @@ unsafe fn filled(
     room: &mut SipralMediaPacket,
     datagram: &VideoDatagram,
 ) -> Result<(), Fail> {
-    let udp = SipralTransport::Udp as u32;
-    unsafe { put(room, datagram.destination, &datagram.payload, udp) }?;
+    #[cfg(feature = "ice")]
+    let protocol = crate::nat::protocol_of(datagram.transport);
+    #[cfg(not(feature = "ice"))]
+    let protocol = SipralTransport::Udp as u32;
+    unsafe { put(room, datagram.destination, &datagram.payload, protocol) }?;
     packet.len = room.len;
     packet.destination_len = room.destination_len;
+    packet.protocol = room.protocol;
     packet.control = u32::from(datagram.from_next_port);
+    packet.from_port = u32::from(datagram.local.port());
     Ok(())
 }
 
@@ -1106,10 +1245,12 @@ fn whole_millis(until: Duration) -> u64 {
 }
 
 entry! {
-    /// The next datagram the video has to send, from its socket, or from the
-    /// port after it when `control` is one. Loop until `len` is zero, then again
-    /// when `next_poll_in_ms` has passed, a frame or datagram went in, or the
-    /// rate or a keyframe was asked for. Read `has_news` and `poll_stack` every
+    /// The next packet the video has to send, from its socket, or from the port
+    /// after it when `control` is one, the way `protocol` says. Loop until `len`
+    /// is zero, then again when `next_poll_in_ms` has passed, a frame or
+    /// datagram went in, or the rate or a keyframe was asked for. It starts at
+    /// once: the checks and the handshake that come before the first picture
+    /// leave here. Read `has_news` and `poll_stack` every
     /// time. One thread at a time, so that packets leave in order.
     ///
     /// # Safety
@@ -1147,7 +1288,9 @@ entry! {
     /// far end needs, or another bit rate. Loop until `kind` is
     /// `SIPRAL_VIDEO_NEWS_NONE`: once the video starts or changes, after every
     /// datagram taken in, and when `sipral_video_poll_transmit` sets
-    /// `has_news`. H.264 comes as an Annex B stream.
+    /// `has_news`. H.264 comes as an Annex B stream. Until a second packet came
+    /// the source is not believed, so a first picture that fits one packet
+    /// waits for the next.
     ///
     /// `SIPRAL_STATUS_BUFFER_TOO_SMALL` writes `len`, and the frame waits for a
     /// call with room for it, on this handle or another of the same call.

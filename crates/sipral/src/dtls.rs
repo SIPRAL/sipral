@@ -31,6 +31,7 @@
 
 use std::collections::VecDeque;
 use std::mem;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -279,6 +280,23 @@ impl Handshake {
         let Some(role) = dtls_role(party, offer, answer).map_err(|_| MediaError::DtlsRole)? else {
             return Ok(None);
         };
+        Self::in_role(identity, fingerprints, role, profiles, keys, now).map(Some)
+    }
+
+    /// The same in a role already worked out ([`role_after`]), against the certificates the far
+    /// end's `a=fingerprint` values name.
+    ///
+    /// # Errors
+    ///
+    /// As [`Handshake::start`], except for the role.
+    pub(crate) fn in_role(
+        identity: &Arc<Identity>,
+        fingerprints: &[String],
+        role: Role,
+        profiles: Vec<SrtpProtectionProfile>,
+        keys: &mut KeySource,
+        now: Instant,
+    ) -> Result<Self, MediaError> {
         // keep every line that parses and fail only if none does: RFC 8122 §5 has peers write
         // several hashes, and one we know is enough
         let peers: Vec<Fingerprint> = fingerprints
@@ -297,7 +315,6 @@ impl Handshake {
             KeySource::new(*seed),
             now,
         )
-        .map(Some)
     }
 
     /// A handshake in `role`, presenting `identity` and requiring a peer certificate listed in
@@ -465,6 +482,175 @@ impl Handshake {
                 Event::ApplicationData(_) => {}
             }
         }
+    }
+}
+
+/// The DTLS handshake content type (RFC 6347 §4.1). Only this is accepted from an address not heard
+/// from before; alerts are believed only from the latched address.
+const HANDSHAKE_RECORD: u8 = 22;
+
+/// One stream's running handshake and the address its records are believed from.
+#[derive(Debug)]
+pub(crate) struct Association {
+    handshake: Handshake,
+    /// A new association the far end started while the current one keys the stream (RFC 6347
+    /// §4.2.8). Replaces it once keyed; dropped if it fails. See [`Handshake::renewal`].
+    next: Option<Handshake>,
+    /// Where the far end's records come from, once one has arrived.
+    ///
+    /// A separate latch from RTP's, because no RTP arrives during the handshake. Any fatal alert
+    /// ends a DTLS connection, and before keys exist an alert cannot be authenticated. So the latch
+    /// closes only on a handshake record, never an alert, and without ICE only from the signalled
+    /// host. An attacker then has to spoof the far end's address and beat its first flight.
+    ///
+    /// This narrows the race but does not close it; only ICE does (`docs/06-nat.md`). With ICE the
+    /// selected pair moves the latch, and a renegotiation that moves the far end's address reopens
+    /// it. Until RTP has a latch, this end's flights also go here; see
+    /// [`MediaSession::poll_transmit`](crate::MediaSession::poll_transmit).
+    peer: Option<SocketAddr>,
+}
+
+/// What a handshake came to, for the stream to act on, each once.
+#[derive(Debug)]
+pub(crate) enum Outcome {
+    /// Keys for a stream that waits for them.
+    Keyed(Exported),
+    /// A new association's keys, in place of the ones in force.
+    Renewed(Exported),
+    Failed(MediaError),
+}
+
+impl Association {
+    pub(crate) const fn new(handshake: Handshake) -> Self {
+        Self {
+            handshake,
+            next: None,
+            peer: None,
+        }
+    }
+
+    /// Where the far end's records come from, once one has arrived.
+    pub(crate) const fn peer(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+
+    /// Believe records from `peer` alone: the pair ICE selected.
+    #[cfg(feature = "ice")]
+    pub(crate) const fn follow(&mut self, peer: SocketAddr) {
+        self.peer = Some(peer);
+    }
+
+    /// Reopen the latch: the far end's media address moved.
+    pub(crate) const fn forget_peer(&mut self) {
+        self.peer = None;
+    }
+
+    /// Take a record from `from`, unless it is not the far end's. `possible` says whether a first
+    /// one may come from there.
+    ///
+    /// Nothing is authenticated before the fingerprint check. If any source could close the latch,
+    /// one forged byte (22) from anyone who read the SDP would block the real handshake. So without
+    /// ICE only the signalled host may close it, any port (for NATs that move ports), as
+    /// `rtcp_origin_possible` in `sipral-rtp` does. Spoofing the far end's own address remains
+    /// possible; only ICE closes that: its agent already drops unchecked sources and the chosen
+    /// pair moves the latch.
+    pub(crate) fn receive(
+        &mut self,
+        datagram: &[u8],
+        from: SocketAddr,
+        possible: bool,
+        now: Instant,
+    ) -> bool {
+        match self.peer {
+            Some(latched) if latched != from => return false,
+            Some(_) => {}
+            None if possible && datagram.first() == Some(&HANDSHAKE_RECORD) => {
+                self.peer = Some(from);
+            }
+            None => return false,
+        }
+        // RFC 6347 §4.2.8: a fresh ClientHello to an established server starts a new association.
+        // Asterisk does this on hold. One at a time
+        if self.next.is_none()
+            && self.handshake.role() == Role::Server
+            && self.handshake.is_keyed()
+            && begins_an_association(datagram)
+            && let Ok(next) = self.handshake.renewal(now)
+        {
+            self.next = Some(next);
+        }
+        match self.next.as_mut() {
+            Some(next) => next.on_datagram(datagram, now),
+            None => self.handshake.on_datagram(datagram, now),
+        }
+        true
+    }
+
+    /// What there is to act on after a datagram or a timeout. The association is kept after it: a
+    /// peer that lost our last flight retransmits, and must be answered.
+    pub(crate) fn take_outcome(&mut self) -> Option<Outcome> {
+        if let Some(next) = self.next.as_mut() {
+            let outcome = next.take_outcome()?;
+            let next = self.next.take()?;
+            // a failed renewal is dropped and the call stays on its association. Not reported:
+            // anyone able to spoof the far end could trigger it. A real failure stops traffic and
+            // the stall watchdog reports it
+            let exported = outcome.ok()?;
+            // RFC 6347 §4.2.8: after Finished, abandon the old association
+            self.handshake = next;
+            return Some(Outcome::Renewed(exported));
+        }
+        Some(match self.handshake.take_outcome()? {
+            Ok(exported) => Outcome::Keyed(exported),
+            Err(error) => Outcome::Failed(error),
+        })
+    }
+
+    /// The next record to send: a new association's first, since the running one only answers
+    /// retransmissions.
+    pub(crate) fn take_outbound(&mut self) -> Option<Vec<u8>> {
+        self.next
+            .as_mut()
+            .and_then(Handshake::take_outbound)
+            .or_else(|| self.handshake.take_outbound())
+    }
+
+    pub(crate) fn poll_timeout(&self) -> Option<Instant> {
+        let next = self.next.as_ref().and_then(Handshake::poll_timeout);
+        [self.handshake.poll_timeout(), next]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    pub(crate) fn on_timeout(&mut self, now: Instant) {
+        self.handshake.on_timeout(now);
+        if let Some(next) = self.next.as_mut() {
+            next.on_timeout(now);
+        }
+    }
+
+    /// Owe the far end `close_notify`; see [`Handshake::close`].
+    pub(crate) fn close(&mut self) {
+        self.handshake.close();
+        if let Some(next) = self.next.as_mut() {
+            next.close();
+        }
+    }
+
+    /// This end's role, which every renegotiation keeps (RFC 8842 §5.3).
+    pub(crate) const fn role(&self) -> Role {
+        self.handshake.role()
+    }
+
+    /// Start a new association from this end, as a peer does on renegotiation (RFC 6347 §4.2.8), so
+    /// tests can see the answer.
+    #[cfg(test)]
+    pub(crate) fn start_over(&mut self, now: Instant) -> bool {
+        let next = self.handshake.renewal(now).ok();
+        let started = next.is_some();
+        self.next = next.or(self.next.take());
+        started
     }
 }
 

@@ -577,6 +577,8 @@ pub const MIN_SIZES: &[(&str, &str, usize)] = pinned![
     #[cfg(feature = "video")]
     crate::video::SipralVideoInfo,
     #[cfg(feature = "video")]
+    crate::video::SipralVideoStats,
+    #[cfg(feature = "video")]
     crate::video::SipralVideoPacket,
     #[cfg(feature = "video")]
     crate::video::SipralVideoFrame,
@@ -799,6 +801,8 @@ pub const SURFACE: Surface = Surface {
         crate::video::SipralVideoConfig::ABI,
         #[cfg(feature = "video")]
         crate::video::SipralVideoInfo::ABI,
+        #[cfg(feature = "video")]
+        crate::video::SipralVideoStats::ABI,
         #[cfg(feature = "video")]
         crate::video::SipralVideoPacket::ABI,
         #[cfg(feature = "video")]
@@ -1058,6 +1062,8 @@ pub const SURFACE: Surface = Surface {
         crate::video::sipral_video_release::ABI,
         #[cfg(feature = "video")]
         crate::video::sipral_video_info::ABI,
+        #[cfg(feature = "video")]
+        crate::video::sipral_video_statistics::ABI,
         #[cfg(feature = "video")]
         crate::video::sipral_video_parameter_sets::ABI,
         #[cfg(feature = "video")]

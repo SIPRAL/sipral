@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Instant;
 
+use super::stats::missing;
 use super::{
     Protection, VIDEO_CLOCK_RATE, VideoDiscard, VideoEvent, VideoFormat, VideoReceived,
     VideoSession, VideoStreamConfig,
@@ -105,6 +106,8 @@ pub(super) struct Inbound {
     pub(super) departed: bool,
     /// The address it is followed from.
     pub(super) latch: Option<SocketAddr>,
+    /// Whether the source is followed to another address at its first packet.
+    pub(super) following: bool,
     /// The address a re-negotiation moved the far end away from, and how many
     /// packets still came from there: until the latch closes somewhere else.
     left: Option<(SocketAddr, u16)>,
@@ -126,6 +129,7 @@ impl Inbound {
             ssrc: None,
             departed: false,
             latch: None,
+            following: false,
             left: None,
             candidates: VecDeque::new(),
             waiting: 0,
@@ -223,7 +227,8 @@ impl VideoSession {
         // once latched, another address is refused before SRTP sees the packet: SRTP
         // records an index as soon as a tag verifies, so a copy checked first would
         // turn the genuine packet into a replay
-        if self.inbound.latch.is_some_and(|latched| latched != from) {
+        let elsewhere = self.inbound.latch.is_some_and(|latched| latched != from);
+        if elsewhere && !self.inbound.following {
             return VideoReceived::Dropped(VideoDiscard::ForeignAddress);
         }
         // RFC 3711 §3.3: verify, then decrypt, then believe
@@ -272,6 +277,9 @@ impl VideoSession {
         }
         let latched = self.inbound.latch.is_some();
         if latched && followed {
+            if elsewhere {
+                self.latch_onto(from);
+            }
             self.inbound.candidates.clear();
             self.inbound.departed = false;
             return self.take(plain, now, now);
@@ -315,6 +323,10 @@ impl VideoSession {
         }
         self.inbound.ssrc = Some(ssrc);
         self.inbound.departed = false;
+        self.counted.packets_lost = self
+            .counted
+            .packets_lost
+            .saturating_add(missing(&self.inbound.source));
         self.inbound.source.reset();
         self.rtcp.reception = ReceptionTracker::new();
         self.rtcp.forget_feedback();
@@ -332,16 +344,19 @@ impl VideoSession {
         };
         // the first of the run a source is believed on reads as probation here,
         // and is one of its packets all the same
+        let lost = missing(&self.inbound.source);
         let update = self.inbound.source.update(header.sequence);
         match update {
             SeqUpdate::Rejected => return VideoReceived::Dropped(VideoDiscard::BadSequence),
             SeqUpdate::Restarted => {
+                self.counted.packets_lost = self.counted.packets_lost.saturating_add(lost);
                 self.rtcp.reception.restart();
                 self.rtcp.forget_feedback();
             }
             SeqUpdate::Probation | SeqUpdate::InOrder | SeqUpdate::Misordered => {}
         }
         self.rtcp.heard_rtp();
+        self.counted.packets_received = self.counted.packets_received.saturating_add(1);
         if update.is_valid() {
             let at = self.timestamp_at(arrived).wrapping_sub(self.timestamp);
             self.rtcp
@@ -385,10 +400,12 @@ impl VideoSession {
                     if frame.keyframe {
                         self.rtcp.keyframe_came();
                     }
+                    self.counted.frames_received = self.counted.frames_received.saturating_add(1);
                     self.inbound.waiting += frame.data.len();
                     self.events.push_back(VideoEvent::Frame { frame, arrived });
                 }
                 AssemblerEvent::Incomplete { timestamp, reason } => {
+                    self.counted.frames_dropped = self.counted.frames_dropped.saturating_add(1);
                     if reason != Incomplete::NeedsKeyframe {
                         // it may have been the keyframe the last FIR asked for
                         self.rtcp.frame_broke();

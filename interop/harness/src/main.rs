@@ -3757,8 +3757,8 @@ mod tests {
             video::echo::MEDIA_SEED => crate::video::echo::MEDIA_SEED,
         ]);
         #[cfg(feature = "video")]
-        for at in 0..3 {
-            all.push((format!("video::SEEDS[{at}]"), crate::video::SEEDS[at]));
+        for (at, seed) in crate::video::SEEDS.into_iter().enumerate() {
+            all.push((format!("video::SEEDS[{at}]"), seed));
             all.push((
                 format!("video::MEDIA_SEEDS[{at}]"),
                 crate::video::MEDIA_SEEDS[at],

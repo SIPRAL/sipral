@@ -273,6 +273,7 @@ pub use sipral_rtp::{
     avpf::PictureFeedbackSupport,
     video::{
         EncodedFrame, FrameInfo, H264Input, Incomplete, PacketizeError, VideoEvent, VideoSendError,
+        VideoStatistics,
     },
 };
 

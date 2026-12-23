@@ -7,6 +7,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use sipral_core::endpoint::EndpointConfig;
 use sipral_core::sdp::{MediaDescription, SessionDescription, parse};
 use sipral_rtp::avpf::PictureFeedbackSupport;
 use sipral_rtp::srtp::Suite;
@@ -22,6 +23,13 @@ use crate::{
     OutgoingCall, PacketizationMode, ProfileLevelId, TransportId, UaEvent, UserAgent, VideoCodec,
     VideoDatagram, VideoEvent, VideoFormat, VideoFrameRefused, Vp8Format,
 };
+
+#[cfg(feature = "dtls")]
+mod dtls_tests;
+#[cfg(feature = "ice")]
+mod ice_tests;
+#[cfg(feature = "ice")]
+mod relay_tests;
 
 const UDP: TransportId = TransportId(1);
 
@@ -77,6 +85,29 @@ struct Call {
     wire: Vec<Vec<u8>>,
 }
 
+/// A stack on a path that carries an INVITE with every key and candidate in one datagram.
+fn stack(
+    seed: u8,
+    local: SocketAddr,
+    media: SocketAddr,
+    catalog: CodecCatalog,
+    now: Instant,
+) -> Stack {
+    let mut config = EndpointConfig::default();
+    config.datagram_limit.path_mtu = Some(9_000);
+    config.datagram_limit.max_datagram_bytes = 8_000;
+    Stack::configured(seed, local, media, catalog, config, now)
+}
+
+fn between(placing: CodecCatalog, answering: CodecCatalog) -> Pair {
+    let now = Instant::now();
+    Pair {
+        caller: stack(11, caller_sip(), caller_media(), placing, now),
+        callee: stack(22, callee_sip(), callee_media(), answering, now),
+        now,
+    }
+}
+
 fn media(stack: &Stack, video: Option<CallVideo>) -> CallMedia {
     let media = CallMedia::new(stack.engine.catalog().clone(), MediaConfig::default());
     match video {
@@ -92,7 +123,7 @@ impl Call {
         answering: Option<CallVideo>,
     ) -> Self {
         Self {
-            pair: Pair::new(catalog),
+            pair: between(catalog.clone(), catalog),
             placing,
             answering,
             wire: Vec::new(),
@@ -272,6 +303,56 @@ fn assert_pictures_cross(call: &mut Call, ends: (CallHandle, CallHandle)) {
     let (here, _) = heard(&call.pair.caller, ends.0);
     assert_eq!(there.last(), Some(&one), "the caller's picture");
     assert_eq!(here.last(), Some(&other), "the callee's picture");
+}
+
+/// A call under `placing` and `answering`, connected, with nothing of its video crossed yet.
+#[cfg(any(feature = "dtls", feature = "ice"))]
+fn connected(placing: CodecCatalog, answering: CodecCatalog) -> (Call, (CallHandle, CallHandle)) {
+    let mut call = Call::new(placing.clone(), Some(callers()), Some(callees()));
+    call.pair = between(placing, answering);
+    let ends = call.connect();
+    (call, ends)
+}
+
+/// The answer the callee gives an INVITE whose body `change` rewrote on its way.
+#[cfg(any(feature = "dtls", feature = "ice"))]
+fn answer_to(
+    catalog: &CodecCatalog,
+    change: impl FnOnce(&str) -> String,
+) -> (Call, SessionDescription) {
+    let mut call = Call::new(catalog.clone(), Some(callers()), Some(callees()));
+    let account = call.pair.caller.account("alice", callee_sip());
+    let _ = call.pair.callee.account("bob", caller_sip());
+    let given = media(&call.pair.caller, call.placing.take());
+    let now = call.pair.now;
+    let (engine, agent) = halves(&mut call.pair.caller);
+    let to = OutgoingCall::new(uri("sip:bob@example.com")).to_address(UDP, callee_sip());
+    engine
+        .place_with(agent, account, to, caller_media(), given, now)
+        .expect("the INVITE goes");
+    call.pair.caller.drain(now, false);
+    let invite = call.pair.caller.outbound().pop().expect("an INVITE");
+    let changed = rewritten(&invite, change);
+    call.pair.callee.deliver(&changed, caller_sip(), now);
+    call.settle();
+    let answer = described(&call.wire).next().expect("an answer");
+    (call, answer)
+}
+
+/// `body` with only the video line's own lines through `change`.
+#[cfg(any(feature = "dtls", feature = "ice"))]
+fn on_the_video(body: &str, change: impl Fn(&str) -> Option<String>) -> String {
+    let (audio, video) = body.split_once("m=video").expect("a video line");
+    let video: String = format!("m=video{video}")
+        .split_inclusive("\r\n")
+        .filter_map(change)
+        .collect();
+    format!("{audio}{video}")
+}
+
+#[cfg(any(feature = "dtls", feature = "ice"))]
+fn value(stream: &MediaDescription, name: &str) -> Option<String> {
+    stream.attribute(name).and_then(|line| line.value.clone())
 }
 
 /// The two halves of a stack, for a call that wants both.
@@ -522,7 +603,7 @@ fn video_joins_a_running_call_when_the_other_side_says_yes() {
 fn video_added_to_a_call_keyed_by_the_far_ends_offer_is_keyed_too() {
     // the callee offers no keys of its own and answers with them
     let mut call = Call::new(pcmu(), None, None);
-    call.pair = Pair::asymmetric(pcmu().with_srtp(SrtpPolicy::Required), pcmu());
+    call.pair = between(pcmu().with_srtp(SrtpPolicy::Required), pcmu());
     let ends = call.connect();
     let now = call.pair.now;
     let (engine, agent) = halves(&mut call.pair.callee);
@@ -1149,15 +1230,25 @@ fn a_stream_replaced_by_a_keyed_one_ends_and_another_starts() {
 /// answers with the status and the video it is given.
 struct Forked {
     caller: Stack,
+    phones: Vec<Stack>,
     branches: [CallHandle; 2],
     now: Instant,
 }
 
 fn forked(catalog: &CodecCatalog, phones: [(&str, Option<CallVideo>); 2]) -> Forked {
+    forked_with(catalog, phones, |caller, _| media(caller, Some(callers())))
+}
+
+/// The same, for a caller that gives its call what `given` says.
+fn forked_with(
+    catalog: &CodecCatalog,
+    phones: [(&str, Option<CallVideo>); 2],
+    given: impl FnOnce(&mut Stack, Instant) -> CallMedia,
+) -> Forked {
     let now = Instant::now();
-    let mut caller = Stack::new(11, caller_sip(), caller_media(), catalog.clone(), now);
+    let mut caller = stack(11, caller_sip(), caller_media(), catalog.clone(), now);
     let account = caller.account("alice", callee_sip());
-    let given = media(&caller, Some(callers()));
+    let given = given(&mut caller, now);
     let to = OutgoingCall::new(uri("sip:bob@example.com"))
         .to_address(UDP, callee_sip())
         .forks(crate::ForkPolicy::KeepAll);
@@ -1167,18 +1258,20 @@ fn forked(catalog: &CodecCatalog, phones: [(&str, Option<CallVideo>); 2]) -> For
         .expect("the INVITE goes");
     caller.drain(now, false);
     let invite = caller.outbound().pop().expect("an INVITE");
+    let mut ringing = Vec::new();
     for (seed, (status, video)) in (22..).zip(phones) {
-        let mut phone = Stack::new(seed, callee_sip(), callee_media(), catalog.clone(), now);
+        let mut phone = stack(seed, callee_sip(), callee_media(), catalog.clone(), now);
         let _ = phone.account("bob", caller_sip());
         phone.deliver(&invite, caller_sip(), now);
         phone.drain(now, false);
         let call = phone.call().expect("the INVITE");
         let given = media(&phone, video);
         let (engine, agent) = halves(&mut phone);
-        if status == "183" {
-            engine.ring_with(agent, call, callee_media(), given, now)
-        } else {
-            engine.answer_with(agent, call, callee_media(), given, now)
+        match status {
+            // it only rings, and has still to answer
+            "180" => agent.ring(call, None, now).map_err(MediaError::Signalling),
+            "183" => engine.ring_with(agent, call, callee_media(), given, now),
+            _ => engine.answer_with(agent, call, callee_media(), given, now),
         }
         .expect("the answer goes");
         for answer in phone.outbound() {
@@ -1187,6 +1280,11 @@ fn forked(catalog: &CodecCatalog, phones: [(&str, Option<CallVideo>); 2]) -> For
             }
         }
         caller.drain(now, false);
+        for acknowledgement in caller.outbound() {
+            phone.deliver(&acknowledgement, caller_sip(), now);
+        }
+        phone.drain(now, false);
+        ringing.push(phone);
     }
     let sibling = caller.heard.iter().find_map(|event| match event {
         Event::Signalling(UaEvent::CallForked { sibling, .. }) => Some(*sibling),
@@ -1195,11 +1293,57 @@ fn forked(catalog: &CodecCatalog, phones: [(&str, Option<CallVideo>); 2]) -> For
     Forked {
         branches: [root, sibling.expect("a second branch")],
         caller,
+        phones: ringing,
         now,
     }
 }
 
+/// Where each of two phones behind one address sends its picture from.
+fn phone_ports() -> [SocketAddr; 2] {
+    [callee_video(), "192.0.2.2:42012".parse().expect("one")]
+}
+
+/// A forked call to two such phones, each with video.
+fn forked_to_two(catalog: &CodecCatalog) -> Forked {
+    let [one, other] = phone_ports().map(|port| Some(CallVideo::new(port, vec![vp8(96)])));
+    forked(catalog, [("200", one), ("200", other)])
+}
+
 impl Forked {
+    /// Carry every end's video for `span`.
+    fn carry(&mut self, span: Duration) {
+        let end = self.now + span;
+        while self.now < end {
+            let now = self.now;
+            self.caller.engine.handle_timeout(now);
+            while let Some((_, sent)) = self.caller.engine.poll_video(now) {
+                let to = phone_ports().iter().position(|at| *at == sent.destination);
+                let phone = &mut self.phones[to.expect("one of the phones")].engine;
+                phone.receive_video(sent.destination, sent.local, &sent.payload, now);
+            }
+            for phone in &mut self.phones {
+                phone.engine.handle_timeout(now);
+                while let Some((_, sent)) = phone.engine.poll_video(now) {
+                    let engine = &mut self.caller.engine;
+                    engine.receive_video(caller_video(), sent.local, &sent.payload, now);
+                }
+            }
+            self.now += Duration::from_millis(5);
+        }
+    }
+
+    /// Send a picture from each phone and check that each reaches its own branch.
+    fn assert_each_branch_has_its_picture(&mut self) {
+        let frames = [picture(3000, true), picture(5000, true)];
+        for (phone, frame) in self.phones.iter().zip(&frames) {
+            send(phone, phone.call().expect("a call"), frame, self.now);
+        }
+        self.carry(Duration::from_millis(400));
+        for (branch, frame) in self.branches.into_iter().zip(&frames) {
+            assert_eq!(&heard(&self.caller, branch).0, std::slice::from_ref(frame));
+        }
+    }
+
     fn heard_on(&self, branch: usize) -> Vec<&MediaEvent> {
         let call = self.branches[branch];
         self.caller
@@ -1241,10 +1385,11 @@ fn each_branch_of_a_forked_call_settles_the_video_the_invite_offered() {
 /// named: each picture goes to its own branch, whichever is heard first.
 #[test]
 fn two_branches_behind_one_address_each_get_their_own_picture() {
+    forked_to_two(&pcmu()).assert_each_branch_has_its_picture();
     for order in [[0, 1], [1, 0]] {
-        let ports = [callee_video(), "192.0.2.2:42012".parse().expect("one")];
+        let ports = phone_ports();
         let phone = |at: usize| Some(CallVideo::new(ports[at], vec![vp8(96)]));
-        let mut fork = forked(&pcmu(), [("200", phone(0)), ("200", phone(1))]);
+        let mut fork = forked_to_two(&pcmu());
         let frames = [picture(3000, true), picture(5000, true)];
         for at in order {
             let mut sending = Call::new(pcmu(), Some(callers()), phone(at));
@@ -1260,28 +1405,5 @@ fn two_branches_behind_one_address_each_get_their_own_picture() {
         for (branch, frame) in fork.branches.into_iter().zip(&frames) {
             assert_eq!(&heard(&fork.caller, branch).0, std::slice::from_ref(frame));
         }
-    }
-}
-
-#[test]
-fn a_catalogue_with_ice_or_dtls_leaves_the_video_out() {
-    #[cfg(feature = "dtls")]
-    {
-        let mut call = Call::new(
-            pcmu().with_srtp(SrtpPolicy::DtlsRequired),
-            Some(callers()),
-            Some(callees()),
-        );
-        let ends = call.connect();
-        let (offer, _) = call.last_exchange();
-        assert_eq!(offer.media.len(), 1);
-        let now = call.pair.now;
-        let caller = &mut call.pair.caller;
-        assert!(matches!(
-            caller
-                .engine
-                .add_video(&mut caller.agent, ends.0, callers(), now),
-            Err(MediaError::NoVideo)
-        ));
     }
 }

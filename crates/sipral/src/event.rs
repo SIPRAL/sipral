@@ -216,6 +216,10 @@ pub enum MediaEvent {
     #[cfg(feature = "video")]
     VideoKeyframeRequested,
     /// The call's video could not start or go on. Its audio is as it was.
+    ///
+    /// The stream is over, but for an error of its ICE (`IcePathLost`, `Ice`): it is then left
+    /// standing, sending nothing without a path, and an ICE restart brings it back
+    /// ([`VideoEvent::KeyframeRequested`](crate::VideoEvent::KeyframeRequested) says when).
     #[cfg(feature = "video")]
     VideoFailed(MediaError),
 }

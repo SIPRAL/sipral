@@ -5,9 +5,11 @@
 //! address, another format or key, losses in the asking itself, and a caller
 //! that comes back late.
 
+use std::collections::VecDeque;
+
 use super::*;
 use crate::srtp::Rekeyed;
-use crate::video::{RateControl, VideoRtcp};
+use crate::video::{RateControl, VideoRtcp, VideoStatistics};
 
 const PLI: PictureFeedbackSupport = PictureFeedbackSupport {
     nack: false,
@@ -477,6 +479,16 @@ fn an_h264_keyframe_needs_its_parameter_sets_once() {
     );
     alice_end.send_frame(&annex_b(&[sps, pps]), start).unwrap();
     alice_end.send_frame(&annex_b(&[idr]), start).unwrap();
+
+    // the encoder that gave them with its first frame does not repeat them for a path found later
+    let mut alice_end = session(&config(1, 96, 0, 0, bob(), format), start);
+    alice_end.set_suspended(true);
+    assert_eq!(
+        alice_end.send_frame(&annex_b(&[sps, pps, idr]), start),
+        Err(VideoSendError::NoPath)
+    );
+    alice_end.set_suspended(false);
+    alice_end.send_frame(&annex_b(&[idr]), start).unwrap();
 }
 
 #[test]
@@ -508,6 +520,62 @@ fn while_its_keys_are_awaited_a_stream_asks_to_be_woken_for_nothing() {
         assert!(bob_end.poll_timeout().is_some());
         assert_eq!(reports(&mut bob_end, start, later, 5).len(), 1);
     }
+}
+
+/// ICE found no path yet, or lost it: nothing leaves, nothing is owed, and what waited is not sent
+/// late.
+#[test]
+fn a_suspended_stream_sends_nothing_and_still_listens() {
+    let start = Instant::now();
+    let later = start + Duration::from_secs(10);
+    let (mut alice_end, _) = pair(VideoFormat::Vp8, start);
+    alice_end.send_frame(&vp8_keyframe(5000), start).unwrap();
+    alice_end.poll_transmit(start).unwrap();
+    alice_end.set_suspended(true);
+    assert_eq!(alice_end.queued(), 0);
+    assert_eq!(alice_end.poll_transmit(later), None);
+    assert_eq!(
+        alice_end.send_frame(&vp8_keyframe(100), later),
+        Err(VideoSendError::NoPath)
+    );
+    assert_eq!(alice_end.poll_timeout(), None);
+    assert!(reports(&mut alice_end, start, later, 5).is_empty());
+    for sequence in 1..=2 {
+        alice_end.receive(&one(7, sequence, KEY), bob(), later);
+    }
+    assert_eq!(numbers(&mut alice_end), [1, 2]);
+
+    alice_end.set_suspended(false);
+    assert_eq!(reports(&mut alice_end, start, later, 5).len(), 1);
+    alice_end.send_frame(&vp8_keyframe(100), later).unwrap();
+    assert!(alice_end.poll_transmit(later).is_some());
+    alice_end.set_suspended(true);
+    assert_eq!(alice_end.goodbye(later, ntp(start, later)), None);
+}
+
+/// RFC 8445 §12.1: before a pair is selected the far end sends on whichever is valid.
+#[test]
+fn a_stream_that_follows_takes_its_source_from_one_address_to_the_next() {
+    let start = Instant::now();
+    let mut bob_end = session(&vp8_bob(PLI), start);
+    bob_end.set_following(true);
+    let other: SocketAddr = "203.0.113.7:6000".parse().unwrap();
+    for (sequence, from) in [
+        (1, alice()),
+        (2, alice()),
+        (3, other),
+        (4, alice()),
+        (5, other),
+    ] {
+        bob_end.receive(&one(7, sequence, KEY), from, start);
+    }
+    assert_eq!(numbers(&mut bob_end), [1, 2, 3, 4, 5]);
+    assert_eq!(bob_end.destination(), other);
+    bob_end.set_following(false);
+    assert_eq!(
+        bob_end.receive(&one(7, 6, KEY), alice(), start),
+        VideoReceived::Dropped(VideoDiscard::ForeignAddress)
+    );
 }
 
 #[test]
@@ -802,6 +870,194 @@ fn the_encoder_is_told_a_rate_the_way_to_the_far_end_carries() {
     assert_eq!(alice_end.target_bit_rate(), None);
     let after = film((&mut alice_end, &mut bob_end), start, (65, 10), 5);
     assert!(after.is_empty(), "{after:?}");
+}
+
+/// A way that carries `rate` bits a second behind a queue of `deep` milliseconds, and takes
+/// `trip` milliseconds besides.
+struct Narrow {
+    rate: u64,
+    deep: u64,
+    trip: u64,
+    /// When the queue is empty, in microseconds.
+    free: u64,
+    flying: VecDeque<(u64, Vec<u8>, bool)>,
+    dropped: u32,
+}
+
+impl Narrow {
+    fn take(&mut self, now: u64, datagram: Vec<u8>, control: bool) {
+        let wait = self.free.saturating_sub(now);
+        if wait > self.deep * 1000 {
+            self.dropped += 1;
+            return;
+        }
+        // with its IP and UDP headers
+        let bits = (datagram.len() as u64 + 28) * 8;
+        self.free = now + wait + bits * 1_000_000 / self.rate;
+        let there = self.free + self.trip * 1000;
+        self.flying.push_back((there, datagram, control));
+    }
+
+    fn arrived(&mut self, now: u64) -> Option<(Vec<u8>, bool)> {
+        if self.flying.front()?.0 > now {
+            return None;
+        }
+        self.flying
+            .pop_front()
+            .map(|(_, datagram, control)| (datagram, control))
+    }
+}
+
+/// What a film over a narrow way was like.
+#[derive(Debug, Default)]
+struct Watched {
+    /// The target at the end of each second.
+    targets: Vec<u32>,
+    /// The longest a viewer looked at one picture, in milliseconds, once ten seconds had passed.
+    frozen: u64,
+    dropped: u32,
+    worst_queue: u64,
+}
+
+/// `seconds` of film over `way`, its encoder following the target and making a keyframe four
+/// times the size of a picture whenever one is asked for.
+fn narrowed(mut way: Narrow, seconds: u64) -> Watched {
+    let start = Instant::now();
+    let mut alice_end = session(
+        &config(0x1111_1111, 96, 1000, 5000, bob(), VideoFormat::Vp8).with_feedback(PLI),
+        start,
+    );
+    let mut bob_end = session(&vp8_bob(PLI), start);
+    alice_end.adapt_bit_rate(1_500_000, start);
+    let mut watched = Watched::default();
+    let (mut target, mut wanted, mut watching, mut seen) = (0, true, false, 0);
+    let mut back: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+    for at in 0..seconds * 1000 {
+        let now = start + Duration::from_millis(at);
+        while let Some(event) = alice_end.poll_event() {
+            match event {
+                VideoEvent::BitRate(rate) => target = rate,
+                VideoEvent::KeyframeRequested => wanted = true,
+                _ => {}
+            }
+        }
+        if at % 40 == 0 {
+            let octets = usize::try_from(target / 200).unwrap();
+            let frame = if wanted {
+                vp8_keyframe(octets * 4)
+            } else {
+                vp8_interframe(octets)
+            };
+            wanted = alice_end.send_frame(&frame, now).is_err();
+        }
+        while let Some(packet) = alice_end.poll_transmit(now) {
+            way.take(at * 1000, packet.datagram, false);
+        }
+        if let Some(report) = alice_end.poll_rtcp(now, ntp(start, now), 0.5) {
+            way.take(at * 1000, report.datagram, true);
+        }
+        while let Some((datagram, control)) = way.arrived(at * 1000) {
+            if control {
+                bob_end.receive_rtcp(&datagram, alice(), now, ntp(start, now));
+            } else {
+                bob_end.receive(&datagram, alice(), now);
+            }
+        }
+        bob_end.handle_timeout(now);
+        while let Some(event) = bob_end.poll_event() {
+            if let VideoEvent::Frame { frame, .. } = event {
+                watching = frame.keyframe || (watching && !frame.after_loss);
+                if watching {
+                    if at > 10_000 {
+                        watched.frozen = watched.frozen.max(at - seen);
+                    }
+                    seen = at;
+                }
+            }
+        }
+        if let Some(report) = bob_end.poll_rtcp(now, ntp(start, now), 0.5) {
+            back.push_back((at + way.trip, report.datagram));
+        }
+        while back.front().is_some_and(|(due, _)| *due <= at) {
+            let (_, report) = back.pop_front().unwrap();
+            alice_end.receive_rtcp(&report, bob(), now, ntp(start, now));
+        }
+        watched.worst_queue = watched
+            .worst_queue
+            .max(way.free.saturating_sub(at * 1000) / 1000);
+        if at % 1000 == 999 {
+            watched.targets.push(target);
+        }
+    }
+    watched.dropped = way.dropped;
+    watched
+}
+
+#[test]
+fn a_narrow_way_is_filled_and_not_flooded() {
+    for (rate, deep) in [
+        (400_000, 300),
+        (400_000, 2_000),
+        (800_000, 100),
+        (120_000, 500),
+    ] {
+        let way = Narrow {
+            rate,
+            deep,
+            trip: 40,
+            free: 0,
+            flying: VecDeque::new(),
+            dropped: 0,
+        };
+        let watched = narrowed(way, 70);
+        let settled = &watched.targets[20..];
+        let mean = settled.iter().copied().map(u64::from).sum::<u64>() / settled.len() as u64;
+        assert!(mean > rate * 65 / 100, "{rate} {deep}: {mean}");
+        assert!(mean < rate, "{rate} {deep}: {mean}");
+        assert!(watched.frozen < 2_000, "{rate} {deep}: {watched:?}");
+        assert!(watched.dropped < 400, "{rate} {deep}: {watched:?}");
+        assert!(watched.worst_queue < 1_500, "{rate} {deep}: {watched:?}");
+    }
+}
+
+#[test]
+fn a_stream_counts_what_it_sent_took_and_lost_across_its_sources() {
+    let start = Instant::now();
+    let mut bob_end = session(&vp8_bob(PLI), start);
+    assert_eq!(bob_end.statistics(), VideoStatistics::default());
+    for sequence in [1, 2, 3, 6, 7] {
+        bob_end.receive(&one(7, sequence, KEY), alice(), start);
+    }
+    let counted = bob_end.statistics();
+    assert_eq!(counted.packets_received, 5);
+    assert_eq!(counted.packets_lost, 2);
+    // one of the two late
+    bob_end.receive(&one(7, 5, KEY), alice(), start);
+    assert_eq!(bob_end.statistics().packets_lost, 1);
+    // another source starts its own count, and the last one's loss stays
+    for sequence in [200, 201, 202, 204] {
+        bob_end.receive(&one(9, sequence, KEY), alice(), start);
+    }
+    let counted = bob_end.statistics();
+    assert_eq!(counted.packets_received, 10);
+    assert_eq!(counted.packets_lost, 2);
+
+    let (mut alice_end, mut bob_end) = pair(VideoFormat::Vp8, start);
+    carry(&mut alice_end, &mut bob_end, &vp8_keyframe(3000), start);
+    let sent = alice_end.statistics();
+    assert_eq!((sent.frames_sent, sent.keyframes_sent), (1, 1));
+    assert_eq!(sent.packets_sent, bob_end.statistics().packets_received);
+    assert!(sent.octets_sent > 3000, "{sent:?}");
+    assert_eq!(bob_end.statistics().frames_received, 1);
+    // the far end's word on it, once it reports
+    assert_eq!(sent.far_lost, None);
+    let (report, at) = next_rtcp(&mut bob_end, start, start);
+    alice_end.receive_rtcp(&report, bob(), at, ntp(start, at));
+    assert_eq!(alice_end.statistics().far_lost, Some(0));
+    // two asking at once are one keyframe asked of the encoder
+    alice_end.keyframe_requested(at);
+    alice_end.keyframe_requested(at);
+    assert_eq!(alice_end.statistics().keyframes_requested, 1);
 }
 
 #[test]
