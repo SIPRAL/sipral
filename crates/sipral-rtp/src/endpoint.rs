@@ -1084,6 +1084,14 @@ impl RtpSession {
         self.inbound.buffer.quality()
     }
 
+    /// What the source's last sender report said of its clock, for
+    /// [`shown_at`](crate::video::shown_at).
+    #[cfg(feature = "video")]
+    #[must_use]
+    pub fn sender_clock(&self) -> Option<crate::video::SenderClock> {
+        self.inbound.rtcp.sender_clock(self.outbound.clock_rate)
+    }
+
     /// How many timestamp ticks `span` is at the negotiated clock rate.
     ///
     /// Saturates rather than wrapping, so a span no audio packet would ever
@@ -1653,7 +1661,7 @@ impl RtpSession {
             match packet {
                 RtcpPacket::SenderReport(sr) => {
                     if Some(sr.ssrc()) == self.inbound.source {
-                        self.inbound.rtcp.on_sender_report(sr.info().ntp, ntp);
+                        self.inbound.rtcp.on_sender_report(sr.info(), ntp);
                     }
                     self.note_report(sr.reports(), ntp);
                 }

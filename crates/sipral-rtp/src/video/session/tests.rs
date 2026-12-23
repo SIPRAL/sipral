@@ -153,9 +153,12 @@ fn the_rtp_timestamp_counts_the_90_khz_clock_from_the_start() {
         alice_end.timestamp_at(start + Duration::from_secs(1)),
         5000 + 90_000
     );
-    // a capture time before the start is the start
+    // an encoder that ran before the stream did
     let before = start.checked_sub(Duration::from_secs(1)).unwrap();
-    assert_eq!(alice_end.timestamp_at(before), 5000);
+    assert_eq!(
+        alice_end.timestamp_at(before),
+        5000_u32.wrapping_sub(90_000)
+    );
 }
 
 #[test]
@@ -205,6 +208,8 @@ fn a_frame_past_what_the_queue_carries_is_refused_whole() {
         before,
         "nothing of the refused frame queued"
     );
+    // what follows refers to a picture the far end will never see
+    assert_eq!(alice_end.poll_event(), Some(VideoEvent::KeyframeRequested));
 }
 
 /// An H.264 access unit as Annex B: each NAL unit behind a four-octet start code.

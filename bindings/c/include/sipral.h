@@ -3993,7 +3993,8 @@ enum {
     SIPRAL_H264_INPUT_ANNEX_B = 1,
     /**
      * Each NAL unit behind its length in four bytes, big-endian, as
-     * VideoToolbox writes them.
+     * VideoToolbox writes them. It leaves the parameter sets in the format
+     * description: put them in front of the keyframes, in the same form.
      */
     SIPRAL_H264_INPUT_LENGTH_PREFIXED = 2,
 };
@@ -4015,6 +4016,11 @@ enum {
      * The far end needs a keyframe: the encoder's next frame should be one.
      */
     SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED = 2,
+    /**
+     * The encoder is to aim for `bit_rate` from now on
+     * (sipral_video_adapt_bit_rate).
+     */
+    SIPRAL_VIDEO_NEWS_BIT_RATE = 3,
 };
 
 /**
@@ -4041,6 +4047,10 @@ enum {
     SIPRAL_VIDEO_CHANGE_ENDED = 3,
     /**
      * The far end took the call, or the change, without the video offered.
+     * The offer stands: should the far end add its video later, it is
+     * answered with this one, at the same socket. An application that
+     * closes the socket or gives the camera up says so with
+     * sipral_call_remove_video.
      */
     SIPRAL_VIDEO_CHANGE_REFUSED = 4,
     /**
@@ -4052,6 +4062,11 @@ enum {
      * The video could not start or go on; `fault` says why.
      */
     SIPRAL_VIDEO_CHANGE_FAILED = 6,
+    /**
+     * The far end asked for a keyframe by SIP: sipral_video_next says
+     * it, and no datagram of the video's came to wake its thread.
+     */
+    SIPRAL_VIDEO_CHANGE_KEYFRAME_REQUESTED = 7,
 };
 
 /**
@@ -9063,7 +9078,8 @@ struct sipral_video_info {
      */
     size_t size;
     /**
-     * The codec both ways.
+     * The codec to send. The far end may send any other the two agreed:
+     * each frame of its says which.
      */
     sipral_video_codec_t codec;
     /**
@@ -9161,6 +9177,17 @@ struct sipral_video_packet {
      * RTCP, where the ends did not agree to share the port.
      */
     uint32_t control;
+    /**
+     * One when sipral_video_next has something to say. Not all of it
+     * comes with a datagram.
+     */
+    uint32_t has_news;
+    /**
+     * One when the stack is to be polled at once, whatever its own time
+     * says: the far end takes keyframe requests by SIP alone, and there is
+     * one to send. Said once.
+     */
+    uint32_t poll_stack;
 };
 
 /**
@@ -9190,9 +9217,22 @@ struct sipral_video_frame {
      */
     uint64_t arrived_ms;
     /**
-     * What this is. The members below are a frame's.
+     * When to show it for the picture to match the sound, on the same
+     * clock: as long after it arrived as audio takes to be heard, set
+     * right by the far end's reports. Never before `arrived_ms`; the audio
+     * does not wait for a picture shown later.
+     */
+    uint64_t show_at_ms;
+    /**
+     * What this is. `bit_rate` is SIPRAL_VIDEO_NEWS_BIT_RATE's, and the
+     * other members a frame's.
      */
     sipral_video_news_t kind;
+    /**
+     * The codec it is in, which may change from one to the next where the
+     * ends agreed several.
+     */
+    sipral_video_codec_t codec;
     /**
      * Whether it decodes on its own.
      */
@@ -9206,6 +9246,10 @@ struct sipral_video_frame {
      * what this one depends on may never have arrived.
      */
     uint32_t after_loss;
+    /**
+     * What the encoder is to aim for, in bits a second.
+     */
+    uint32_t bit_rate;
 };
 
 /**
@@ -12638,7 +12682,8 @@ sipral_status_t sipral_network_media_close(sipral_handle_t stack, const char *ad
  * `sipral_call_place` with video offered beside the audio.
  *
  * `config.media_address` is required. A far end without video takes the
- * call without it (`SIPRAL_VIDEO_CHANGE_REFUSED`).
+ * call without it (`SIPRAL_VIDEO_CHANGE_REFUSED`), and the call keeps the
+ * offer until `sipral_call_remove_video` or its end.
  *
  * Safety
  *
@@ -12649,10 +12694,26 @@ sipral_status_t sipral_network_media_close(sipral_handle_t stack, const char *ad
 sipral_status_t sipral_call_place_with_video(sipral_handle_t stack, sipral_handle_t account, const sipral_call_config_t *config, const sipral_video_config_t *video, sipral_handle_t *out_call, uint64_t now_ms);
 
 /**
+ * `sipral_call_ring_media`, describing the video too, for a call answered
+ * with `sipral_call_answer_with_video` afterwards.
+ *
+ * Safety
+ *
+ * `config` as for `sipral_call_ring_media`, and `video` as for
+ * `sipral_call_place_with_video`.
+ */
+sipral_status_t sipral_call_ring_media_with_video(sipral_handle_t stack, sipral_handle_t call, const sipral_call_config_t *config, const sipral_video_config_t *video, uint64_t now_ms);
+
+/**
  * `sipral_call_answer_with`, answering the video the far end offers too.
  *
  * A call without video in its offer is answered without, and video the far
  * end adds later is then answered with `video`.
+ *
+ * `SIPRAL_STATUS_WRONG_STATE`, with nothing sent, for a call rung with
+ * media and no video: what it was told stands, so answer without and call
+ * `sipral_call_add_video`. One rung with video keeps the video it rang
+ * with.
  *
  * Safety
  *
@@ -12662,7 +12723,9 @@ sipral_status_t sipral_call_place_with_video(sipral_handle_t stack, sipral_handl
 sipral_status_t sipral_call_answer_with_video(sipral_handle_t stack, sipral_handle_t call, const sipral_call_config_t *config, const sipral_video_config_t *video, uint64_t now_ms);
 
 /**
- * Whether the far end's description has video this end has not refused.
+ * Whether the far end's last description has video: for a call that came
+ * in, whether to answer it with some, and for a running one without video,
+ * whether the far end wanted it.
  *
  * Safety
  *
@@ -12683,7 +12746,9 @@ sipral_status_t sipral_call_offers_video(sipral_handle_t stack, sipral_handle_t 
 sipral_status_t sipral_call_add_video(sipral_handle_t stack, sipral_handle_t call, const sipral_video_config_t *video, uint64_t now_ms);
 
 /**
- * Take the video out of a call and leave its audio.
+ * Take the video out of a call and leave its audio. For a call whose video
+ * the far end refused, take back what it was offered: video the far end
+ * adds later is then `SIPRAL_VIDEO_CHANGE_OFFERED`.
  *
  * Safety
  *
@@ -12743,7 +12808,9 @@ sipral_status_t sipral_stack_poll_video_farewell(sipral_handle_t stack, sipral_h
  * `SIPRAL_VIDEO_CHANGE_STARTED` says when there is one. Any thread may use
  * it: no `sipral_video_` entry point takes the stack's lock or the audio's.
  * Holds and changes keep it valid; once the video ends they answer
- * `SIPRAL_STATUS_WRONG_STATE`. Release each with `sipral_video_release`.
+ * `SIPRAL_STATUS_WRONG_STATE`. Several handles on one call are the same
+ * video, and what one reads the others do not. Release each with
+ * `sipral_video_release`.
  *
  * `SIPRAL_STATUS_WRONG_STATE` for a call without video.
  *
@@ -12799,8 +12866,10 @@ sipral_status_t sipral_video_parameter_sets(sipral_handle_t video, uint8_t *buff
  * `SIPRAL_STATUS_WRONG_STATE` while the video is not sending;
  * `SIPRAL_STATUS_EXHAUSTED` when the encoder writes faster than the rate
  * set, with nothing of the frame queued: the next to send is a keyframe,
- * since the ones that refer to this one no longer decode;
- * `SIPRAL_STATUS_INVALID_ARGUMENT` for bytes that are no frame.
+ * since the ones that refer to this one no longer decode, and
+ * `SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED` asks for it;
+ * `SIPRAL_STATUS_INVALID_ARGUMENT` for bytes that are no frame, and for a
+ * keyframe with no parameter sets in it or before it on this video.
  *
  * Safety
  *
@@ -12810,7 +12879,21 @@ sipral_status_t sipral_video_parameter_sets(sipral_handle_t video, uint8_t *buff
 sipral_status_t sipral_video_send_frame(sipral_handle_t video, const uint8_t *data, size_t len, uint64_t captured_ms, uint32_t *out_packets);
 
 /**
- * The bit rate the encoder was set to, which paces the packets.
+ * Have the far end's reports settle the encoder's bit rate, up to `most`:
+ * `SIPRAL_VIDEO_NEWS_BIT_RATE` says what to aim for, now and whenever it
+ * moves. It starts at 300 kbit/s, or at `most` if that is less, falls when
+ * packets are lost or pile up on the way, and rises again after; for a far
+ * end that sends no reports it stays where it starts.
+ *
+ * Safety
+ *
+ * Safe to call with any handle value.
+ */
+sipral_status_t sipral_video_adapt_bit_rate(sipral_handle_t video, uint32_t most, uint64_t now_ms);
+
+/**
+ * The bit rate the encoder was set to, which paces the packets, whatever
+ * the way to the far end carries.
  *
  * Safety
  *
@@ -12832,8 +12915,9 @@ sipral_status_t sipral_video_receive(sipral_handle_t video, const uint8_t *data,
 /**
  * The next datagram the video has to send, from its socket, or from the
  * port after it when `control` is one. Loop until `len` is zero, then again
- * when `next_poll_in_ms` has passed or a frame or datagram went in. One
- * thread at a time, so that packets leave in order.
+ * when `next_poll_in_ms` has passed, a frame or datagram went in, or the
+ * rate or a keyframe was asked for. Read `has_news` and `poll_stack` every
+ * time. One thread at a time, so that packets leave in order.
  *
  * Safety
  *
@@ -12844,12 +12928,14 @@ sipral_status_t sipral_video_receive(sipral_handle_t video, const uint8_t *data,
 sipral_status_t sipral_video_poll_transmit(sipral_handle_t video, uint64_t now_ms, sipral_video_packet_t *packet);
 
 /**
- * The next frame for the decoder, or word that the far end needs a
- * keyframe. Loop until `kind` is `SIPRAL_VIDEO_NEWS_NONE`, after every
- * datagram taken in. H.264 comes as an Annex B stream.
+ * The next frame for the decoder, or word for the encoder: a keyframe the
+ * far end needs, or another bit rate. Loop until `kind` is
+ * `SIPRAL_VIDEO_NEWS_NONE`: once the video starts or changes, after every
+ * datagram taken in, and when `sipral_video_poll_transmit` sets
+ * `has_news`. H.264 comes as an Annex B stream.
  *
  * `SIPRAL_STATUS_BUFFER_TOO_SMALL` writes `len`, and the frame waits for a
- * call with room for it.
+ * call with room for it, on this handle or another of the same call.
  *
  * Safety
  *
@@ -12861,6 +12947,8 @@ sipral_status_t sipral_video_next(sipral_handle_t video, sipral_video_frame_t *f
 
 /**
  * The decoder cannot go on without a keyframe: ask the far end for one.
+ * `sipral_video_poll_transmit` has the packet that does, or says that the
+ * stack does it.
  *
  * Safety
  *

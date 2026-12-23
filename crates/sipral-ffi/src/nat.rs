@@ -1500,6 +1500,8 @@ pub(crate) const fn protocol_of(transport: TurnTransport) -> u32 {
 /// for a stack that asks nobody.
 #[cfg(not(feature = "stun"))]
 impl Nat {
+    pub(crate) fn spent(_state: &mut StackState, _local: SocketAddr, _now: Instant) {}
+
     pub(crate) fn start(
         _state: &mut StackState,
         _servers: Option<StunServers>,

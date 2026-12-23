@@ -210,6 +210,11 @@ pub enum MediaEvent {
     /// [`MediaEngine::add_video`](crate::MediaEngine::add_video) offers it back.
     #[cfg(feature = "video")]
     VideoOffered,
+    /// The far end asked for a keyframe by SIP INFO: the call's video has a
+    /// [`VideoEvent::KeyframeRequested`](crate::VideoEvent::KeyframeRequested) to give, if the
+    /// last one was not a moment ago, and no datagram came to say so to the thread that reads it.
+    #[cfg(feature = "video")]
+    VideoKeyframeRequested,
     /// The call's video could not start or go on. Its audio is as it was.
     #[cfg(feature = "video")]
     VideoFailed(MediaError),

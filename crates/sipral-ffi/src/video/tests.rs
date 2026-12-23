@@ -10,16 +10,17 @@ use super::{
     SipralVideoInfo, SipralVideoNews, SipralVideoPacket, sipral_call_add_video,
     sipral_call_answer_with_video, sipral_call_direct_video, sipral_call_move_video,
     sipral_call_offers_video, sipral_call_place_with_video, sipral_call_remove_video,
-    sipral_call_video, sipral_stack_poll_video_event, sipral_stack_poll_video_farewell,
-    sipral_video_info, sipral_video_next, sipral_video_parameter_sets, sipral_video_poll_transmit,
+    sipral_call_ring_media_with_video, sipral_call_video, sipral_stack_poll_video_event,
+    sipral_stack_poll_video_farewell, sipral_video_adapt_bit_rate, sipral_video_info,
+    sipral_video_next, sipral_video_parameter_sets, sipral_video_poll_transmit,
     sipral_video_receive, sipral_video_release, sipral_video_request_keyframe,
     sipral_video_send_frame, sipral_video_set_bit_rate,
 };
-use crate::call::SipralCallConfig;
 use crate::call::tests::{
     accepted, acknowledged, as_text, body, call_config, called, deliver, invitation,
     managed_config, media_call, media_line, one, ring_media_config, sent, start_line,
 };
+use crate::call::{SipralCallConfig, sipral_call_ring_media};
 use crate::error::last_error_text;
 use crate::handle::{SIPRAL_HANDLE_NONE, SipralHandle};
 use crate::media::{SIPRAL_ADDRESS_BYTES, SIPRAL_MEDIA_PACKET_BYTES, SipralDirection};
@@ -156,6 +157,8 @@ fn polled(poll: impl FnOnce(*mut SipralVideoPacket) -> SipralStatus) -> Result<S
         next_poll_in_ms: 0,
         has_deadline: 0,
         control: 0,
+        has_news: 0,
+        poll_stack: 0,
     };
     let status = poll(&raw mut packet);
     assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
@@ -217,10 +220,13 @@ fn next(video: SipralHandle, room: usize) -> (SipralStatus, SipralVideoFrame, Ve
         capacity: room,
         len: usize::MAX,
         arrived_ms: 0,
+        show_at_ms: 0,
         kind: u32::MAX,
+        codec: 0,
         keyframe: 0,
         timestamp: 0,
         after_loss: 0,
+        bit_rate: 0,
     };
     let status = unsafe { sipral_video_next(video, &raw mut out) };
     data.truncate(out.len);
@@ -576,6 +582,156 @@ fn holds(mut compound: &[u8], wanted: u8) -> bool {
     false
 }
 
+/// An RTP packet of the far end's, a picture whole.
+fn picture(payload_type: u8, sequence: u16, timestamp: u32, payload: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0x80, 0x80 | payload_type];
+    packet.extend_from_slice(&sequence.to_be_bytes());
+    packet.extend_from_slice(&timestamp.to_be_bytes());
+    packet.extend_from_slice(&[1, 2, 3, 4]);
+    packet.extend_from_slice(payload);
+    packet
+}
+
+const H264_PICTURE: &[u8] = &[0x65, 0x88, 1, 2, 3];
+/// The descriptor of a frame's first packet, and a key frame.
+const VP8_PICTURE: &[u8] = &[0x10, 0x10, 0, 0, 0x9d, 0x01, 0x2a, 64, 0, 64, 0];
+
+/// A far end that agreed to both codecs may send either, with no word of it in the signalling.
+#[test]
+fn each_frame_says_which_codec_it_is_in() {
+    let mut observed = Observed::default();
+    let both = "m=video 41004 RTP/AVP 97 96\r\n\
+                a=rtpmap:97 H264/90000\r\n\
+                a=fmtp:97 profile-level-id=42e01f;packetization-mode=1\r\n\
+                a=rtpmap:96 VP8/90000\r\n";
+    let (handle, call, _) = video_call(&mut observed, &video_config(), both);
+    let video = video_of(handle, call);
+    let _ = next(video, 0);
+    for packet in [
+        picture(97, 1, 0, H264_PICTURE),
+        picture(97, 2, 3_000, H264_PICTURE),
+        picture(96, 3, 6_000, VP8_PICTURE),
+        picture(96, 4, 9_000, VP8_PICTURE),
+    ] {
+        assert_eq!(
+            receive(video, &packet, PEER_VIDEO, 1_200).0,
+            SipralStatus::Ok
+        );
+    }
+    let mut codecs = Vec::new();
+    loop {
+        let (status, frame, _) = next(video, 4_096);
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        if frame.kind != SipralVideoNews::Frame as u32 {
+            break;
+        }
+        assert!(frame.show_at_ms >= frame.arrived_ms);
+        codecs.push(frame.codec);
+    }
+    let (h264, vp8) = (SipralVideoCodec::H264 as u32, SipralVideoCodec::Vp8 as u32);
+    assert_eq!(codecs.first(), Some(&h264));
+    assert_eq!(codecs.last(), Some(&vp8));
+    assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+}
+
+#[test]
+fn a_frame_one_handle_had_no_room_for_is_there_for_another() {
+    let mut observed = Observed::default();
+    let (handle, call, _) = video_call(&mut observed, &video_config(), &h264_line(""));
+    let (first, second) = (video_of(handle, call), video_of(handle, call));
+    let _ = next(first, 0);
+    for sequence in 1..=2 {
+        let packet = picture(97, sequence, u32::from(sequence) * 3_000, H264_PICTURE);
+        receive(first, &packet, PEER_VIDEO, 1_200);
+    }
+    let (status, frame, _) = next(first, 0);
+    assert_eq!(status, SipralStatus::BufferTooSmall);
+    assert_eq!(unsafe { sipral_video_release(first) }, SipralStatus::Ok);
+    let (status, again, _) = next(second, 4_096);
+    assert_eq!(status, SipralStatus::Ok);
+    assert_eq!((again.timestamp, again.len), (frame.timestamp, frame.len));
+    assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+}
+
+/// A far end that agreed no RTCP message to be asked with: the stack asks, and the thread that
+/// drives the video is told to wake it.
+#[test]
+fn a_keyframe_asked_for_by_sip_needs_the_stack_and_says_so_once() {
+    let mut observed = Observed::default();
+    let plain = "m=video 41004 RTP/AVP 97\r\n\
+                 a=rtpmap:97 H264/90000\r\n\
+                 a=fmtp:97 profile-level-id=42e01f;packetization-mode=1\r\n";
+    let (handle, call, _) = video_call(&mut observed, &video_config(), plain);
+    let video = video_of(handle, call);
+    let told = |at| {
+        let mut flags = (0, 0);
+        let _ = polled(|packet| unsafe {
+            let status = sipral_video_poll_transmit(video, at, packet);
+            flags = ((*packet).has_news, (*packet).poll_stack);
+            status
+        });
+        flags
+    };
+    assert_eq!(told(1_200), (1, 0), "the encoder's first keyframe");
+    let _ = next(video, 0);
+    assert_eq!(told(1_205), (0, 0));
+    assert_eq!(
+        unsafe { sipral_video_request_keyframe(video, 1_210) },
+        SipralStatus::Ok
+    );
+    assert_eq!(told(1_210), (0, 1));
+    assert_eq!(told(1_211), (0, 0));
+    poll(handle, 1_212);
+    let info = one(handle);
+    assert!(start_line(&info).starts_with("INFO "));
+    assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+}
+
+#[test]
+fn an_encoder_that_adapts_is_told_what_to_aim_for() {
+    let mut observed = Observed::default();
+    let (handle, call, _) = video_call(&mut observed, &video_config(), &h264_line(""));
+    let video = video_of(handle, call);
+    let _ = next(video, 0);
+    let adapt = |most| unsafe { sipral_video_adapt_bit_rate(video, most, 1_200) };
+    assert_eq!(adapt(0), SipralStatus::InvalidArgument);
+    for (most, aim) in [(2_000_000, 300_000), (200_000, 200_000)] {
+        assert_eq!(adapt(most), SipralStatus::Ok);
+        let (_, news, _) = next(video, 0);
+        assert_eq!(news.kind, SipralVideoNews::BitRate as u32);
+        assert_eq!(news.bit_rate, aim);
+        assert_eq!(next(video, 0).1.kind, SipralVideoNews::None as u32);
+    }
+    assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+}
+
+#[test]
+fn a_call_that_rang_without_video_is_not_answered_with_it() {
+    for filmed in [false, true] {
+        let mut observed = Observed::default();
+        let (handle, call, _) = offered(&mut observed, &description(&h264_line("")));
+        let (config, video) = (ring_media_config(), video_config());
+        let (config, video) = (&raw const config, &raw const video);
+        let status = if filmed {
+            unsafe { sipral_call_ring_media_with_video(handle, call, config, video, 1_050) }
+        } else {
+            unsafe { sipral_call_ring_media(handle, call, config, 1_050) }
+        };
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let _ = sent(handle);
+        let status = unsafe { sipral_call_answer_with_video(handle, call, config, video, 1_100) };
+        if filmed {
+            assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+            let answer = String::from_utf8(body(&one(handle))).expect("UTF-8");
+            assert!(answer.contains("m=video 40004 "), "{answer}");
+        } else {
+            assert_eq!(status, SipralStatus::WrongState);
+            assert!(sent(handle).is_empty(), "nothing went out");
+        }
+        assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+    }
+}
+
 #[test]
 fn a_configuration_that_says_nothing_usable_is_refused_before_anything_goes_out() {
     let mut observed = Observed::default();
@@ -624,12 +780,27 @@ fn a_frame_that_is_none_and_one_too_many_are_told_apart() {
     let mut frame = 40_000_u32.to_be_bytes().to_vec();
     frame.push(0x65);
     frame.resize(40_004, 7);
+    assert_eq!(send(video, &frame, 1_200).0, SipralStatus::InvalidArgument);
+    assert!(last_error_text().contains("parameter sets"));
+    let sets = [
+        &[0, 0, 0, 4, 0x67, 0x42, 0xe0, 0x1f][..],
+        &[0, 0, 0, 2, 0x68, 0xce],
+    ]
+    .concat();
+    assert_eq!(send(video, &sets, 1_200).0, SipralStatus::Ok);
     let status = unsafe { sipral_video_set_bit_rate(video, 100_000, 1_200) };
     assert_eq!(status, SipralStatus::Ok);
     let last = (0..64)
         .map(|_| send(video, &frame, 1_200).0)
         .find(|status| *status != SipralStatus::Ok);
     assert_eq!(last, Some(SipralStatus::Exhausted));
+    // no sooner than a moment after the one the start asked for
+    let _ = polled(|packet| unsafe { sipral_video_poll_transmit(video, 1_500, packet) });
+    assert_eq!(
+        next(video, 0).1.kind,
+        SipralVideoNews::KeyframeRequested as u32,
+        "what follows a frame never sent shows nothing"
+    );
     assert_eq!(
         unsafe { sipral_video_set_bit_rate(video, 0, 1_200) },
         SipralStatus::InvalidArgument

@@ -2001,7 +2001,8 @@ public enum SipralH264Input: UInt32, Sendable {
     /// NAL units behind start codes, as Android's MediaCodec writes them.
     case annexB = 1
     /// Each NAL unit behind its length in four bytes, big-endian, as
-    /// VideoToolbox writes them.
+    /// VideoToolbox writes them. It leaves the parameter sets in the format
+    /// description: put them in front of the keyframes, in the same form.
     case lengthPrefixed = 2
 }
 
@@ -2013,6 +2014,9 @@ public enum SipralVideoNews: UInt32, Sendable {
     case frame = 1
     /// The far end needs a keyframe: the encoder's next frame should be one.
     case keyframeRequested = 2
+    /// The encoder is to aim for `bit_rate` from now on
+    /// (sipral_video_adapt_bit_rate).
+    case bitRate = 3
 }
 
 /// What became of a call's video (sipral_stack_poll_video_event).
@@ -2027,12 +2031,19 @@ public enum SipralVideoChange: UInt32, Sendable {
     /// The call goes on without video. Not said for a call that ends.
     case ended = 3
     /// The far end took the call, or the change, without the video offered.
+    /// The offer stands: should the far end add its video later, it is
+    /// answered with this one, at the same socket. An application that
+    /// closes the socket or gives the camera up says so with
+    /// sipral_call_remove_video.
     case refused = 4
     /// The far end added video to a call this end gave none.
     /// sipral_call_add_video offers it back.
     case offered = 5
     /// The video could not start or go on; `fault` says why.
     case failed = 6
+    /// The far end asked for a keyframe by SIP: sipral_video_next says
+    /// it, and no datagram of the video's came to wake its thread.
+    case keyframeRequested = 7
 }
 
 /// What a call across the boundary answered, when it did not answer
@@ -3077,8 +3088,8 @@ public enum Sipral {
         ("sipral_network_config_t", MemoryLayout<sipral_network_config_t>.size, 216, 124, 124),
         ("sipral_video_config_t", MemoryLayout<sipral_video_config_t>.size, 56, 36, 36),
         ("sipral_video_info_t", MemoryLayout<sipral_video_info_t>.size, 56, 52, 56),
-        ("sipral_video_packet_t", MemoryLayout<sipral_video_packet_t>.size, 72, 44, 48),
-        ("sipral_video_frame_t", MemoryLayout<sipral_video_frame_t>.size, 56, 40, 40),
+        ("sipral_video_packet_t", MemoryLayout<sipral_video_packet_t>.size, 80, 52, 56),
+        ("sipral_video_frame_t", MemoryLayout<sipral_video_frame_t>.size, 72, 56, 56),
         ("sipral_video_event_t", MemoryLayout<sipral_video_event_t>.size, 24, 20, 24),
     ]
 
@@ -7586,7 +7597,8 @@ public enum Sipral {
     /// `sipral_call_place` with video offered beside the audio.
     ///
     /// `config.media_address` is required. A far end without video takes the
-    /// call without it (`SIPRAL_VIDEO_CHANGE_REFUSED`).
+    /// call without it (`SIPRAL_VIDEO_CHANGE_REFUSED`), and the call keeps the
+    /// offer until `sipral_call_remove_video` or its end.
     ///
     /// Safety
     ///
@@ -7608,10 +7620,35 @@ public enum Sipral {
         return call
     }
 
+    /// `sipral_call_ring_media`, describing the video too, for a call answered
+    /// with `sipral_call_answer_with_video` afterwards.
+    ///
+    /// Safety
+    ///
+    /// `config` as for `sipral_call_ring_media`, and `video` as for
+    /// `sipral_call_place_with_video`.
+    public static func callRingMediaWithVideo(stack: SipralHandle, call: SipralHandle, config: sipral_call_config_t, configHeaders: [SipralHeader], video: sipral_video_config_t, nowMs: UInt64) throws {
+        try ensureAbi()
+        var config = config
+        var video = video
+        let status =
+            SipralHeader.withUnsafeArray(configHeaders) { p2Headers -> sipral_status_t in
+                config.headers = p2Headers.baseAddress
+                config.headers_len = p2Headers.count
+                return sipral_call_ring_media_with_video(stack, call, &config, &video, nowMs)
+            }
+        try check(status)
+    }
+
     /// `sipral_call_answer_with`, answering the video the far end offers too.
     ///
     /// A call without video in its offer is answered without, and video the far
     /// end adds later is then answered with `video`.
+    ///
+    /// `SIPRAL_STATUS_WRONG_STATE`, with nothing sent, for a call rung with
+    /// media and no video: what it was told stands, so answer without and call
+    /// `sipral_call_add_video`. One rung with video keeps the video it rang
+    /// with.
     ///
     /// Safety
     ///
@@ -7630,7 +7667,9 @@ public enum Sipral {
         try check(status)
     }
 
-    /// Whether the far end's description has video this end has not refused.
+    /// Whether the far end's last description has video: for a call that came
+    /// in, whether to answer it with some, and for a running one without video,
+    /// whether the far end wanted it.
     ///
     /// Safety
     ///
@@ -7658,7 +7697,9 @@ public enum Sipral {
         try check(status)
     }
 
-    /// Take the video out of a call and leave its audio.
+    /// Take the video out of a call and leave its audio. For a call whose video
+    /// the far end refused, take back what it was offered: video the far end
+    /// adds later is then `SIPRAL_VIDEO_CHANGE_OFFERED`.
     ///
     /// Safety
     ///
@@ -7741,7 +7782,9 @@ public enum Sipral {
     /// `SIPRAL_VIDEO_CHANGE_STARTED` says when there is one. Any thread may use
     /// it: no `sipral_video_` entry point takes the stack's lock or the audio's.
     /// Holds and changes keep it valid; once the video ends they answer
-    /// `SIPRAL_STATUS_WRONG_STATE`. Release each with `sipral_video_release`.
+    /// `SIPRAL_STATUS_WRONG_STATE`. Several handles on one call are the same
+    /// video, and what one reads the others do not. Release each with
+    /// `sipral_video_release`.
     ///
     /// `SIPRAL_STATUS_WRONG_STATE` for a call without video.
     ///
@@ -7814,8 +7857,10 @@ public enum Sipral {
     /// `SIPRAL_STATUS_WRONG_STATE` while the video is not sending;
     /// `SIPRAL_STATUS_EXHAUSTED` when the encoder writes faster than the rate
     /// set, with nothing of the frame queued: the next to send is a keyframe,
-    /// since the ones that refer to this one no longer decode;
-    /// `SIPRAL_STATUS_INVALID_ARGUMENT` for bytes that are no frame.
+    /// since the ones that refer to this one no longer decode, and
+    /// `SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED` asks for it;
+    /// `SIPRAL_STATUS_INVALID_ARGUMENT` for bytes that are no frame, and for a
+    /// keyframe with no parameter sets in it or before it on this video.
     ///
     /// Safety
     ///
@@ -7832,7 +7877,23 @@ public enum Sipral {
         return packets
     }
 
-    /// The bit rate the encoder was set to, which paces the packets.
+    /// Have the far end's reports settle the encoder's bit rate, up to `most`:
+    /// `SIPRAL_VIDEO_NEWS_BIT_RATE` says what to aim for, now and whenever it
+    /// moves. It starts at 300 kbit/s, or at `most` if that is less, falls when
+    /// packets are lost or pile up on the way, and rises again after; for a far
+    /// end that sends no reports it stays where it starts.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle value.
+    public static func videoAdaptBitRate(video: SipralHandle, most: UInt32, nowMs: UInt64) throws {
+        try ensureAbi()
+        let status = sipral_video_adapt_bit_rate(video, most, nowMs)
+        try check(status)
+    }
+
+    /// The bit rate the encoder was set to, which paces the packets, whatever
+    /// the way to the far end carries.
     ///
     /// Safety
     ///
@@ -7867,8 +7928,9 @@ public enum Sipral {
 
     /// The next datagram the video has to send, from its socket, or from the
     /// port after it when `control` is one. Loop until `len` is zero, then again
-    /// when `next_poll_in_ms` has passed or a frame or datagram went in. One
-    /// thread at a time, so that packets leave in order.
+    /// when `next_poll_in_ms` has passed, a frame or datagram went in, or the
+    /// rate or a keyframe was asked for. Read `has_news` and `poll_stack` every
+    /// time. One thread at a time, so that packets leave in order.
     ///
     /// Safety
     ///
@@ -7881,12 +7943,14 @@ public enum Sipral {
         try check(status)
     }
 
-    /// The next frame for the decoder, or word that the far end needs a
-    /// keyframe. Loop until `kind` is `SIPRAL_VIDEO_NEWS_NONE`, after every
-    /// datagram taken in. H.264 comes as an Annex B stream.
+    /// The next frame for the decoder, or word for the encoder: a keyframe the
+    /// far end needs, or another bit rate. Loop until `kind` is
+    /// `SIPRAL_VIDEO_NEWS_NONE`: once the video starts or changes, after every
+    /// datagram taken in, and when `sipral_video_poll_transmit` sets
+    /// `has_news`. H.264 comes as an Annex B stream.
     ///
     /// `SIPRAL_STATUS_BUFFER_TOO_SMALL` writes `len`, and the frame waits for a
-    /// call with room for it.
+    /// call with room for it, on this handle or another of the same call.
     ///
     /// Safety
     ///
@@ -7900,6 +7964,8 @@ public enum Sipral {
     }
 
     /// The decoder cannot go on without a keyframe: ask the far end for one.
+    /// `sipral_video_poll_transmit` has the packet that does, or says that the
+    /// stack does it.
     ///
     /// Safety
     ///
