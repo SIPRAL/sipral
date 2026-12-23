@@ -2603,21 +2603,30 @@ abstract final class SipralVideoChange {
   /// sipral_video_info has what stands now.
   static const int changed = 2;
 
-  /// The call goes on without video. Not said for a call that ends.
+  /// The call goes on without video. Not said for a call that ends. A
+  /// SipralVideoChange.started right after it is the same video under
+  /// other keys, on the same socket: release the handle, take the new one,
+  /// and keep the socket until both were read.
   static const int ended = 3;
 
   /// The far end took the call, or the change, without the video offered.
   /// The offer stands: should the far end add its video later, it is
-  /// answered with this one, at the same socket. An application that
-  /// closes the socket or gives the camera up says so with
-  /// sipral_call_remove_video.
+  /// answered with this one, at the same socket. A phone that asks its
+  /// user first does so within seconds, so give the offer that long before
+  /// taking it back. An application that closes the socket or gives the
+  /// camera up says so with sipral_call_remove_video, which nothing
+  /// answers here.
   static const int refused = 4;
 
   /// The far end added video to a call this end gave none.
   /// sipral_call_add_video offers it back.
   static const int offered = 5;
 
-  /// The video could not start or go on; `fault` says why.
+  /// The video could not start or go on; `fault` says why. The audio is
+  /// not touched. With `SIPRAL_MEDIA_FAULT_ICE`, of a video that had
+  /// started, its path is lost and its handle stays good:
+  /// `sipral_call_restart_ice` looks for another. After any other fault,
+  /// and for one that never started, it is over.
   static const int failed = 6;
 
   /// The far end asked for a keyframe by SIP: sipral_video_next says
@@ -7106,6 +7115,12 @@ final class SipralVideoConfig extends ffi.Struct {
   /// The socket video arrives at, as `host:port`: one of its own, never
   /// the audio's. RTCP uses the port after it unless the ends agree to
   /// share one.
+  ///
+  /// With `SIPRAL_NAT_STUN`, name it to `sipral_stack_nat_map` first, as
+  /// the audio's: the video is then described by its public address, and
+  /// in a call with ICE by its TURN relay too. Until both are answered the
+  /// call is `SIPRAL_STATUS_WRONG_STATE`, with full trickle as well: the
+  /// video's candidates all go in its description.
   external ffi.Pointer<ffi.Char> address;
 
   /// How many bytes of it.
@@ -7156,7 +7171,8 @@ final class SipralVideoInfo extends ffi.Struct {
   external int direction;
 
   /// Whether frames are taken for sending. Zero while the call is held or
-  /// the direction does not send.
+  /// the direction does not send, and until the video has its keys (DTLS)
+  /// and its path (ICE): `SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED` says when.
   @ffi.Uint32()
   external int sending;
 
@@ -7194,6 +7210,67 @@ final class SipralVideoInfo extends ffi.Struct {
   /// The round trip to the far end, from its last report.
   @ffi.Uint64()
   external int roundTripUs;
+}
+
+/// What a call's video has counted since it started. Set `size` first.
+final class SipralVideoStats extends ffi.Struct {
+  /// How many bytes of this struct the library filled in.
+  @ffi.Size()
+  external int size;
+
+  /// RTP packets sent.
+  @ffi.Uint64()
+  external int packetsSent;
+
+  /// Their bytes, headers included and encryption's own left out.
+  @ffi.Uint64()
+  external int bytesSent;
+
+  /// Frames taken for sending.
+  @ffi.Uint64()
+  external int framesSent;
+
+  /// Those of them that were keyframes.
+  @ffi.Uint64()
+  external int keyframesSent;
+
+  /// Times the encoder was asked for a keyframe.
+  @ffi.Uint64()
+  external int keyframesRequested;
+
+  /// RTP packets of the far end's taken.
+  @ffi.Uint64()
+  external int packetsReceived;
+
+  /// Packets that never came. One that arrives late, or is sent again, is
+  /// taken back out of the count.
+  @ffi.Uint64()
+  external int packetsLost;
+
+  /// Frames of the far end's put together whole.
+  @ffi.Uint64()
+  external int framesReceived;
+
+  /// Frames given up on: a packet missing, or a keyframe waited for.
+  @ffi.Uint64()
+  external int framesDropped;
+
+  /// Times this end needed a keyframe of the far end's.
+  @ffi.Uint64()
+  external int keyframesNeeded;
+
+  /// The interarrival jitter of what the far end sends (RFC 3550 §6.4.1).
+  @ffi.Uint64()
+  external int jitterUs;
+
+  /// Packets of this end's the far end counted lost, as of its last
+  /// report.
+  @ffi.Uint32()
+  external int farLost;
+
+  /// Whether it has reported.
+  @ffi.Uint32()
+  external int hasFarLost;
 }
 
 /// One datagram of a call's video on its way out.
@@ -7251,6 +7328,17 @@ final class SipralVideoPacket extends ffi.Struct {
   /// one to send. Said once.
   @ffi.Uint32()
   external int pollStack;
+
+  /// How the packet leaves: UDP for a datagram, or TCP or TLS for bytes
+  /// to write, in order, on the video socket's connection to the TURN
+  /// server (`SIPRAL_EVENT_KIND_TURN_STREAM`).
+  @ffi.Uint32()
+  external int protocol;
+
+  /// The port of the socket it leaves from, `control` counted in: which of
+  /// a call's sockets, once its video moved or came back on another.
+  @ffi.Uint32()
+  external int fromPort;
 }
 
 /// What sipral_video_next hands over: a frame, or word of the far end.
@@ -7279,7 +7367,9 @@ final class SipralVideoFrame extends ffi.Struct {
   /// When to show it for the picture to match the sound, on the same
   /// clock: as long after it arrived as audio takes to be heard, set
   /// right by the far end's reports. Never before `arrived_ms`; the audio
-  /// does not wait for a picture shown later.
+  /// does not wait for a picture shown later. It may be hundreds of
+  /// milliseconds away: keep frames as they came until shortly before,
+  /// since a decoder has room for few decoded ones.
   @ffi.Uint64()
   external int showAtMs;
 
@@ -7765,7 +7855,8 @@ final class Sipral {
         'sipral_network_config_t': [ffi.sizeOf<SipralNetworkConfig>(), 216, 124, 124],
         'sipral_video_config_t': [ffi.sizeOf<SipralVideoConfig>(), 56, 36, 36],
         'sipral_video_info_t': [ffi.sizeOf<SipralVideoInfo>(), 56, 52, 56],
-        'sipral_video_packet_t': [ffi.sizeOf<SipralVideoPacket>(), 80, 52, 56],
+        'sipral_video_stats_t': [ffi.sizeOf<SipralVideoStats>(), 104, 100, 104],
+        'sipral_video_packet_t': [ffi.sizeOf<SipralVideoPacket>(), 88, 60, 64],
         'sipral_video_frame_t': [ffi.sizeOf<SipralVideoFrame>(), 72, 56, 56],
         'sipral_video_event_t': [ffi.sizeOf<SipralVideoEvent>(), 24, 20, 24],
       };
@@ -11254,7 +11345,9 @@ final class Sipral {
 
   /// Change which way a call's video may flow, as a `sipral_direction_t`:
   /// `SIPRAL_DIRECTION_RECV_ONLY` turns this end's camera off.
-  /// `SIPRAL_VIDEO_CHANGE_CHANGED` follows once the far end agrees.
+  /// `SIPRAL_VIDEO_CHANGE_CHANGED` follows once the far end agrees. A far end
+  /// that refuses is `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`, as for a hold,
+  /// and the direction stays what sipral_video_info says.
   ///
   /// Safety
   ///
@@ -11266,6 +11359,9 @@ final class Sipral {
   /// Give a call's video another socket, before the
   /// `sipral_call_media_readdress` that tells the far end of both.
   /// `public_address` is that socket as seen from outside, or empty.
+  ///
+  /// `SIPRAL_STATUS_WRONG_STATE` for a video over ICE, whose candidates name
+  /// the old socket, as for the call's audio.
   ///
   /// Safety
   ///
@@ -11286,9 +11382,11 @@ final class Sipral {
       ffi.Int32 Function(SipralHandle stack, ffi.Pointer<SipralVideoEvent> event),
       int Function(int stack, ffi.Pointer<SipralVideoEvent> event)>('sipral_stack_poll_video_event');
 
-  /// The RTCP goodbye of a video that ended, from the socket the call named by
-  /// `out_call` gave it. Call after every `sipral_stack_poll` until `packet`
-  /// has `len` zero.
+  /// The last packets of a video that ended, from the socket the call named by
+  /// `out_call` gave it: its RTCP goodbye, and the request that gives its TURN
+  /// relay back. Call after every `sipral_stack_poll` until `packet` has `len`
+  /// zero, and before closing the connection a `SIPRAL_TURN_STREAM_CLOSE`
+  /// names. The socket is still needed while `sipral_stack_nat_held` says so.
   ///
   /// Safety
   ///
@@ -11335,6 +11433,17 @@ final class Sipral {
       ffi.Int32 Function(SipralHandle video, ffi.Pointer<SipralVideoInfo> info),
       int Function(int video, ffi.Pointer<SipralVideoInfo> info)>('sipral_video_info');
 
+  /// What the video has counted since it started, whatever holds, moves and
+  /// changes of format came between.
+  ///
+  /// Safety
+  ///
+  /// `stats` must point at a `sipral_video_stats_t` whose `size` member says
+  /// how long it is.
+  late final int Function(int video, ffi.Pointer<SipralVideoStats> stats) videoStatistics = library.lookupFunction<
+      ffi.Int32 Function(SipralHandle video, ffi.Pointer<SipralVideoStats> stats),
+      int Function(int video, ffi.Pointer<SipralVideoStats> stats)>('sipral_video_statistics');
+
   /// The H.264 parameter sets the far end described, as an Annex B stream to
   /// give the decoder before its first frame. `out_len` zero: it described
   /// none, and sends them in its stream.
@@ -11358,7 +11467,9 @@ final class Sipral {
   /// form, and of any keyframe they changed at; the ones after it carry them
   /// whether the encoder repeats them or not.
   ///
-  /// `SIPRAL_STATUS_WRONG_STATE` while the video is not sending;
+  /// `SIPRAL_STATUS_WRONG_STATE` while the video is not sending, or has no
+  /// keys or no path yet (`sending` in sipral_video_info): the frame is
+  /// gone, its parameter sets are kept for the keyframe asked for next.
   /// `SIPRAL_STATUS_EXHAUSTED` when the encoder writes faster than the rate
   /// set, with nothing of the frame queued: the next to send is a keyframe,
   /// since the ones that refer to this one no longer decode, and
@@ -11398,7 +11509,11 @@ final class Sipral {
       int Function(int video, int bitsPerSecond, int nowMs)>('sipral_video_set_bit_rate');
 
   /// Hand in a datagram that arrived on the video socket, or on the port after
-  /// it. `out_taken`, when not null, is 1 when it was this video's.
+  /// it, whatever it is: ICE checks, the handshake and the TURN server's
+  /// answers come here too. `out_taken`, when not null, is 1 when it was this
+  /// video's. What arrives before there is a handle goes to
+  /// `sipral_stack_receive_stun`, and bytes of a connection to the TURN server
+  /// to `sipral_stack_turn_receive`; poll this video after both.
   ///
   /// Safety
   ///
@@ -11408,10 +11523,12 @@ final class Sipral {
       ffi.Int32 Function(SipralHandle video, ffi.Pointer<ffi.Uint8> data, ffi.Size len, ffi.Pointer<ffi.Char> from, ffi.Size fromLen, ffi.Uint64 nowMs, ffi.Pointer<ffi.Uint32> outTaken),
       int Function(int video, ffi.Pointer<ffi.Uint8> data, int len, ffi.Pointer<ffi.Char> from, int fromLen, int nowMs, ffi.Pointer<ffi.Uint32> outTaken)>('sipral_video_receive');
 
-  /// The next datagram the video has to send, from its socket, or from the
-  /// port after it when `control` is one. Loop until `len` is zero, then again
-  /// when `next_poll_in_ms` has passed, a frame or datagram went in, or the
-  /// rate or a keyframe was asked for. Read `has_news` and `poll_stack` every
+  /// The next packet the video has to send, from its socket, or from the port
+  /// after it when `control` is one, the way `protocol` says. Loop until `len`
+  /// is zero, then again when `next_poll_in_ms` has passed, a frame or
+  /// datagram went in, or the rate or a keyframe was asked for. It starts at
+  /// once: the checks and the handshake that come before the first picture
+  /// leave here. Read `has_news` and `poll_stack` every
   /// time. One thread at a time, so that packets leave in order.
   ///
   /// Safety
@@ -11427,7 +11544,9 @@ final class Sipral {
   /// far end needs, or another bit rate. Loop until `kind` is
   /// `SIPRAL_VIDEO_NEWS_NONE`: once the video starts or changes, after every
   /// datagram taken in, and when `sipral_video_poll_transmit` sets
-  /// `has_news`. H.264 comes as an Annex B stream.
+  /// `has_news`. H.264 comes as an Annex B stream. Until a second packet came
+  /// the source is not believed, so a first picture that fits one packet
+  /// waits for the next.
   ///
   /// `SIPRAL_STATUS_BUFFER_TOO_SMALL` writes `len`, and the frame waits for a
   /// call with room for it, on this handle or another of the same call.

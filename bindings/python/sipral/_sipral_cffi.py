@@ -514,6 +514,7 @@ typedef struct sipral_isup sipral_isup_t;
 typedef struct sipral_network_config sipral_network_config_t;
 typedef struct sipral_video_config sipral_video_config_t;
 typedef struct sipral_video_info sipral_video_info_t;
+typedef struct sipral_video_stats sipral_video_stats_t;
 typedef struct sipral_video_packet sipral_video_packet_t;
 typedef struct sipral_video_frame sipral_video_frame_t;
 typedef struct sipral_video_event sipral_video_event_t;
@@ -3964,15 +3965,20 @@ enum {
      */
     SIPRAL_VIDEO_CHANGE_CHANGED = 2,
     /**
-     * The call goes on without video. Not said for a call that ends.
+     * The call goes on without video. Not said for a call that ends. A
+     * SIPRAL_VIDEO_CHANGE_STARTED right after it is the same video under
+     * other keys, on the same socket: release the handle, take the new one,
+     * and keep the socket until both were read.
      */
     SIPRAL_VIDEO_CHANGE_ENDED = 3,
     /**
      * The far end took the call, or the change, without the video offered.
      * The offer stands: should the far end add its video later, it is
-     * answered with this one, at the same socket. An application that
-     * closes the socket or gives the camera up says so with
-     * sipral_call_remove_video.
+     * answered with this one, at the same socket. A phone that asks its
+     * user first does so within seconds, so give the offer that long before
+     * taking it back. An application that closes the socket or gives the
+     * camera up says so with sipral_call_remove_video, which nothing
+     * answers here.
      */
     SIPRAL_VIDEO_CHANGE_REFUSED = 4,
     /**
@@ -3981,7 +3987,11 @@ enum {
      */
     SIPRAL_VIDEO_CHANGE_OFFERED = 5,
     /**
-     * The video could not start or go on; `fault` says why.
+     * The video could not start or go on; `fault` says why. The audio is
+     * not touched. With `SIPRAL_MEDIA_FAULT_ICE`, of a video that had
+     * started, its path is lost and its handle stays good:
+     * `sipral_call_restart_ice` looks for another. After any other fault,
+     * and for one that never started, it is over.
      */
     SIPRAL_VIDEO_CHANGE_FAILED = 6,
     /**
@@ -8955,6 +8965,12 @@ struct sipral_video_config {
      * The socket video arrives at, as `host:port`: one of its own, never
      * the audio's. RTCP uses the port after it unless the ends agree to
      * share one.
+     *
+     * With `SIPRAL_NAT_STUN`, name it to `sipral_stack_nat_map` first, as
+     * the audio's: the video is then described by its public address, and
+     * in a call with ICE by its TURN relay too. Until both are answered the
+     * call is `SIPRAL_STATUS_WRONG_STATE`, with full trickle as well: the
+     * video's candidates all go in its description.
      */
     const char *address;
     /**
@@ -9010,7 +9026,8 @@ struct sipral_video_info {
     sipral_direction_t direction;
     /**
      * Whether frames are taken for sending. Zero while the call is held or
-     * the direction does not send.
+     * the direction does not send, and until the video has its keys (DTLS)
+     * and its path (ICE): `SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED` says when.
      */
     uint32_t sending;
     /**
@@ -9048,6 +9065,70 @@ struct sipral_video_info {
      * The round trip to the far end, from its last report.
      */
     uint64_t round_trip_us;
+};
+
+/**
+ * What a call's video has counted since it started. Set `size` first.
+ */
+struct sipral_video_stats {
+    /**
+     * How many bytes of this struct the library filled in.
+     */
+    size_t size;
+    /**
+     * RTP packets sent.
+     */
+    uint64_t packets_sent;
+    /**
+     * Their bytes, headers included and encryption's own left out.
+     */
+    uint64_t bytes_sent;
+    /**
+     * Frames taken for sending.
+     */
+    uint64_t frames_sent;
+    /**
+     * Those of them that were keyframes.
+     */
+    uint64_t keyframes_sent;
+    /**
+     * Times the encoder was asked for a keyframe.
+     */
+    uint64_t keyframes_requested;
+    /**
+     * RTP packets of the far end's taken.
+     */
+    uint64_t packets_received;
+    /**
+     * Packets that never came. One that arrives late, or is sent again, is
+     * taken back out of the count.
+     */
+    uint64_t packets_lost;
+    /**
+     * Frames of the far end's put together whole.
+     */
+    uint64_t frames_received;
+    /**
+     * Frames given up on: a packet missing, or a keyframe waited for.
+     */
+    uint64_t frames_dropped;
+    /**
+     * Times this end needed a keyframe of the far end's.
+     */
+    uint64_t keyframes_needed;
+    /**
+     * The interarrival jitter of what the far end sends (RFC 3550 §6.4.1).
+     */
+    uint64_t jitter_us;
+    /**
+     * Packets of this end's the far end counted lost, as of its last
+     * report.
+     */
+    uint32_t far_lost;
+    /**
+     * Whether it has reported.
+     */
+    uint32_t has_far_lost;
 };
 
 /**
@@ -9110,6 +9191,17 @@ struct sipral_video_packet {
      * one to send. Said once.
      */
     uint32_t poll_stack;
+    /**
+     * How the packet leaves: UDP for a datagram, or TCP or TLS for bytes
+     * to write, in order, on the video socket's connection to the TURN
+     * server (`SIPRAL_EVENT_KIND_TURN_STREAM`).
+     */
+    sipral_transport_t protocol;
+    /**
+     * The port of the socket it leaves from, `control` counted in: which of
+     * a call's sockets, once its video moved or came back on another.
+     */
+    uint32_t from_port;
 };
 
 /**
@@ -9142,7 +9234,9 @@ struct sipral_video_frame {
      * When to show it for the picture to match the sound, on the same
      * clock: as long after it arrived as audio takes to be heard, set
      * right by the far end's reports. Never before `arrived_ms`; the audio
-     * does not wait for a picture shown later.
+     * does not wait for a picture shown later. It may be hundreds of
+     * milliseconds away: keep frames as they came until shortly before,
+     * since a decoder has room for few decoded ones.
      */
     uint64_t show_at_ms;
     /**
@@ -12681,7 +12775,9 @@ sipral_status_t sipral_call_remove_video(sipral_handle_t stack, sipral_handle_t 
 /**
  * Change which way a call's video may flow, as a `sipral_direction_t`:
  * `SIPRAL_DIRECTION_RECV_ONLY` turns this end's camera off.
- * `SIPRAL_VIDEO_CHANGE_CHANGED` follows once the far end agrees.
+ * `SIPRAL_VIDEO_CHANGE_CHANGED` follows once the far end agrees. A far end
+ * that refuses is `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`, as for a hold,
+ * and the direction stays what sipral_video_info says.
  *
  * Safety
  *
@@ -12693,6 +12789,9 @@ sipral_status_t sipral_call_direct_video(sipral_handle_t stack, sipral_handle_t 
  * Give a call's video another socket, before the
  * `sipral_call_media_readdress` that tells the far end of both.
  * `public_address` is that socket as seen from outside, or empty.
+ *
+ * `SIPRAL_STATUS_WRONG_STATE` for a video over ICE, whose candidates name
+ * the old socket, as for the call's audio.
  *
  * Safety
  *
@@ -12713,9 +12812,11 @@ sipral_status_t sipral_call_move_video(sipral_handle_t stack, sipral_handle_t ca
 sipral_status_t sipral_stack_poll_video_event(sipral_handle_t stack, sipral_video_event_t *event);
 
 /**
- * The RTCP goodbye of a video that ended, from the socket the call named by
- * `out_call` gave it. Call after every `sipral_stack_poll` until `packet`
- * has `len` zero.
+ * The last packets of a video that ended, from the socket the call named by
+ * `out_call` gave it: its RTCP goodbye, and the request that gives its TURN
+ * relay back. Call after every `sipral_stack_poll` until `packet` has `len`
+ * zero, and before closing the connection a `SIPRAL_TURN_STREAM_CLOSE`
+ * names. The socket is still needed while `sipral_stack_nat_held` says so.
  *
  * Safety
  *
@@ -12762,6 +12863,17 @@ sipral_status_t sipral_video_release(sipral_handle_t video);
 sipral_status_t sipral_video_info(sipral_handle_t video, sipral_video_info_t *info);
 
 /**
+ * What the video has counted since it started, whatever holds, moves and
+ * changes of format came between.
+ *
+ * Safety
+ *
+ * `stats` must point at a `sipral_video_stats_t` whose `size` member says
+ * how long it is.
+ */
+sipral_status_t sipral_video_statistics(sipral_handle_t video, sipral_video_stats_t *stats);
+
+/**
  * The H.264 parameter sets the far end described, as an Annex B stream to
  * give the decoder before its first frame. `out_len` zero: it described
  * none, and sends them in its stream.
@@ -12785,7 +12897,9 @@ sipral_status_t sipral_video_parameter_sets(sipral_handle_t video, uint8_t *buff
  * form, and of any keyframe they changed at; the ones after it carry them
  * whether the encoder repeats them or not.
  *
- * `SIPRAL_STATUS_WRONG_STATE` while the video is not sending;
+ * `SIPRAL_STATUS_WRONG_STATE` while the video is not sending, or has no
+ * keys or no path yet (`sending` in sipral_video_info): the frame is
+ * gone, its parameter sets are kept for the keyframe asked for next.
  * `SIPRAL_STATUS_EXHAUSTED` when the encoder writes faster than the rate
  * set, with nothing of the frame queued: the next to send is a keyframe,
  * since the ones that refer to this one no longer decode, and
@@ -12825,7 +12939,11 @@ sipral_status_t sipral_video_set_bit_rate(sipral_handle_t video, uint32_t bits_p
 
 /**
  * Hand in a datagram that arrived on the video socket, or on the port after
- * it. `out_taken`, when not null, is 1 when it was this video's.
+ * it, whatever it is: ICE checks, the handshake and the TURN server's
+ * answers come here too. `out_taken`, when not null, is 1 when it was this
+ * video's. What arrives before there is a handle goes to
+ * `sipral_stack_receive_stun`, and bytes of a connection to the TURN server
+ * to `sipral_stack_turn_receive`; poll this video after both.
  *
  * Safety
  *
@@ -12835,10 +12953,12 @@ sipral_status_t sipral_video_set_bit_rate(sipral_handle_t video, uint32_t bits_p
 sipral_status_t sipral_video_receive(sipral_handle_t video, const uint8_t *data, size_t len, const char *from, size_t from_len, uint64_t now_ms, uint32_t *out_taken);
 
 /**
- * The next datagram the video has to send, from its socket, or from the
- * port after it when `control` is one. Loop until `len` is zero, then again
- * when `next_poll_in_ms` has passed, a frame or datagram went in, or the
- * rate or a keyframe was asked for. Read `has_news` and `poll_stack` every
+ * The next packet the video has to send, from its socket, or from the port
+ * after it when `control` is one, the way `protocol` says. Loop until `len`
+ * is zero, then again when `next_poll_in_ms` has passed, a frame or
+ * datagram went in, or the rate or a keyframe was asked for. It starts at
+ * once: the checks and the handshake that come before the first picture
+ * leave here. Read `has_news` and `poll_stack` every
  * time. One thread at a time, so that packets leave in order.
  *
  * Safety
@@ -12854,7 +12974,9 @@ sipral_status_t sipral_video_poll_transmit(sipral_handle_t video, uint64_t now_m
  * far end needs, or another bit rate. Loop until `kind` is
  * `SIPRAL_VIDEO_NEWS_NONE`: once the video starts or changes, after every
  * datagram taken in, and when `sipral_video_poll_transmit` sets
- * `has_news`. H.264 comes as an Annex B stream.
+ * `has_news`. H.264 comes as an Annex B stream. Until a second packet came
+ * the source is not believed, so a first picture that fits one packet
+ * waits for the next.
  *
  * `SIPRAL_STATUS_BUFFER_TOO_SMALL` writes `len`, and the frame waits for a
  * call with room for it, on this handle or another of the same call.
@@ -13033,7 +13155,8 @@ RECORD_LAYOUTS: dict[str, tuple[int, int, int]] = {
     "sipral_network_config_t": (216, 124, 124),
     "sipral_video_config_t": (56, 36, 36),
     "sipral_video_info_t": (56, 52, 56),
-    "sipral_video_packet_t": (80, 52, 56),
+    "sipral_video_stats_t": (104, 100, 104),
+    "sipral_video_packet_t": (88, 60, 64),
     "sipral_video_frame_t": (72, 56, 56),
     "sipral_video_event_t": (24, 20, 24),
 }

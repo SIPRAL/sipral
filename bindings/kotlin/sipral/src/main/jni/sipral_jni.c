@@ -6915,6 +6915,36 @@ Java_org_sipral_SipralNative_sipral_1video_1info(JNIEnv *env, jobject self, jlon
 }
 
 JNIEXPORT jint JNICALL
+Java_org_sipral_SipralNative_sipral_1video_1statistics(JNIEnv *env, jobject self, jlong video, jlongArray stats)
+{
+    (void)env;
+    (void)self;
+    sipral_video_stats_t stats_value;
+    memset(&stats_value, 0, sizeof stats_value);
+    stats_value.size = sizeof stats_value;
+    sipral_status_t status = sipral_video_statistics((sipral_handle_t)video, &stats_value);
+    {
+        jlong slots[14];
+        slots[0] = (jlong)stats_value.size;
+        slots[1] = (jlong)stats_value.packets_sent;
+        slots[2] = (jlong)stats_value.bytes_sent;
+        slots[3] = (jlong)stats_value.frames_sent;
+        slots[4] = (jlong)stats_value.keyframes_sent;
+        slots[5] = (jlong)stats_value.keyframes_requested;
+        slots[6] = (jlong)stats_value.packets_received;
+        slots[7] = (jlong)stats_value.packets_lost;
+        slots[8] = (jlong)stats_value.frames_received;
+        slots[9] = (jlong)stats_value.frames_dropped;
+        slots[10] = (jlong)stats_value.keyframes_needed;
+        slots[11] = (jlong)stats_value.jitter_us;
+        slots[12] = (jlong)stats_value.far_lost;
+        slots[13] = (jlong)stats_value.has_far_lost;
+        (*env)->SetLongArrayRegion(env, stats, 0, 14, slots);
+    }
+    return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
 Java_org_sipral_SipralNative_sipral_1video_1parameter_1sets(JNIEnv *env, jobject self, jlong video, jbyteArray buffer, jlongArray len)
 {
     (void)env;

@@ -1175,7 +1175,24 @@ _Static_assert(offsetof(sipral_video_info_t, reserved) == SIPRAL_LAYOUT(44, 40, 
 _Static_assert(offsetof(sipral_video_info_t, round_trip_us) == SIPRAL_LAYOUT(48, 44, 48), "sipral_video_info_t::round_trip_us");
 _Static_assert(offsetof(sipral_video_info_t, round_trip_us) + sizeof(((sipral_video_info_t *)0)->round_trip_us) == SIPRAL_LAYOUT(56, 52, 56), "sipral_video_info_t is pinned through round_trip_us");
 
-_Static_assert(sizeof(sipral_video_packet_t) == SIPRAL_LAYOUT(80, 52, 56), "sipral_video_packet_t");
+_Static_assert(sizeof(sipral_video_stats_t) == SIPRAL_LAYOUT(104, 100, 104), "sipral_video_stats_t");
+_Static_assert(offsetof(sipral_video_stats_t, size) == SIPRAL_LAYOUT(0, 0, 0), "sipral_video_stats_t::size");
+_Static_assert(offsetof(sipral_video_stats_t, packets_sent) == SIPRAL_LAYOUT(8, 4, 8), "sipral_video_stats_t::packets_sent");
+_Static_assert(offsetof(sipral_video_stats_t, bytes_sent) == SIPRAL_LAYOUT(16, 12, 16), "sipral_video_stats_t::bytes_sent");
+_Static_assert(offsetof(sipral_video_stats_t, frames_sent) == SIPRAL_LAYOUT(24, 20, 24), "sipral_video_stats_t::frames_sent");
+_Static_assert(offsetof(sipral_video_stats_t, keyframes_sent) == SIPRAL_LAYOUT(32, 28, 32), "sipral_video_stats_t::keyframes_sent");
+_Static_assert(offsetof(sipral_video_stats_t, keyframes_requested) == SIPRAL_LAYOUT(40, 36, 40), "sipral_video_stats_t::keyframes_requested");
+_Static_assert(offsetof(sipral_video_stats_t, packets_received) == SIPRAL_LAYOUT(48, 44, 48), "sipral_video_stats_t::packets_received");
+_Static_assert(offsetof(sipral_video_stats_t, packets_lost) == SIPRAL_LAYOUT(56, 52, 56), "sipral_video_stats_t::packets_lost");
+_Static_assert(offsetof(sipral_video_stats_t, frames_received) == SIPRAL_LAYOUT(64, 60, 64), "sipral_video_stats_t::frames_received");
+_Static_assert(offsetof(sipral_video_stats_t, frames_dropped) == SIPRAL_LAYOUT(72, 68, 72), "sipral_video_stats_t::frames_dropped");
+_Static_assert(offsetof(sipral_video_stats_t, keyframes_needed) == SIPRAL_LAYOUT(80, 76, 80), "sipral_video_stats_t::keyframes_needed");
+_Static_assert(offsetof(sipral_video_stats_t, jitter_us) == SIPRAL_LAYOUT(88, 84, 88), "sipral_video_stats_t::jitter_us");
+_Static_assert(offsetof(sipral_video_stats_t, far_lost) == SIPRAL_LAYOUT(96, 92, 96), "sipral_video_stats_t::far_lost");
+_Static_assert(offsetof(sipral_video_stats_t, has_far_lost) == SIPRAL_LAYOUT(100, 96, 100), "sipral_video_stats_t::has_far_lost");
+_Static_assert(offsetof(sipral_video_stats_t, has_far_lost) + sizeof(((sipral_video_stats_t *)0)->has_far_lost) == SIPRAL_LAYOUT(104, 100, 104), "sipral_video_stats_t is pinned through has_far_lost");
+
+_Static_assert(sizeof(sipral_video_packet_t) == SIPRAL_LAYOUT(88, 60, 64), "sipral_video_packet_t");
 _Static_assert(offsetof(sipral_video_packet_t, size) == SIPRAL_LAYOUT(0, 0, 0), "sipral_video_packet_t::size");
 _Static_assert(offsetof(sipral_video_packet_t, data) == SIPRAL_LAYOUT(8, 4, 4), "sipral_video_packet_t::data");
 _Static_assert(offsetof(sipral_video_packet_t, capacity) == SIPRAL_LAYOUT(16, 8, 8), "sipral_video_packet_t::capacity");
@@ -1188,7 +1205,9 @@ _Static_assert(offsetof(sipral_video_packet_t, has_deadline) == SIPRAL_LAYOUT(64
 _Static_assert(offsetof(sipral_video_packet_t, control) == SIPRAL_LAYOUT(68, 40, 44), "sipral_video_packet_t::control");
 _Static_assert(offsetof(sipral_video_packet_t, has_news) == SIPRAL_LAYOUT(72, 44, 48), "sipral_video_packet_t::has_news");
 _Static_assert(offsetof(sipral_video_packet_t, poll_stack) == SIPRAL_LAYOUT(76, 48, 52), "sipral_video_packet_t::poll_stack");
-_Static_assert(offsetof(sipral_video_packet_t, poll_stack) + sizeof(((sipral_video_packet_t *)0)->poll_stack) == SIPRAL_LAYOUT(80, 52, 56), "sipral_video_packet_t is pinned through poll_stack");
+_Static_assert(offsetof(sipral_video_packet_t, protocol) == SIPRAL_LAYOUT(80, 52, 56), "sipral_video_packet_t::protocol");
+_Static_assert(offsetof(sipral_video_packet_t, from_port) == SIPRAL_LAYOUT(84, 56, 60), "sipral_video_packet_t::from_port");
+_Static_assert(offsetof(sipral_video_packet_t, from_port) + sizeof(((sipral_video_packet_t *)0)->from_port) == SIPRAL_LAYOUT(88, 60, 64), "sipral_video_packet_t is pinned through from_port");
 
 _Static_assert(sizeof(sipral_video_frame_t) == SIPRAL_LAYOUT(72, 56, 56), "sipral_video_frame_t");
 _Static_assert(offsetof(sipral_video_frame_t, size) == SIPRAL_LAYOUT(0, 0, 0), "sipral_video_frame_t::size");
