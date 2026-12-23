@@ -55,6 +55,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A second phone of a forked call that only rings opens no early media.** Its call began with the first phone's description, so a bare 180 from it opened a second stream towards the first phone; with ICE the answer that followed was then checked under the first phone's credentials and found no path, and a first phone that refused the call's encryption had the second one hung up. Each phone's call now waits for that phone's own description.
 
+- **A plain call with a far end that also names a certificate has its audio.** An `a=fingerprint` beside a stream on `RTP/AVP`, for the whole session or on the stream, was read as an agreement to DTLS-SRTP though this end had answered plainly, and the call waited for a handshake that nobody would start. On a plain stream both ends now have to name a certificate.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

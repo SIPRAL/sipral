@@ -1087,6 +1087,13 @@ agree with the call it stands in for.
 | `DtlsRequired` | `UDP/TLS/RTP/SAVP`, `a=fingerprint` | **refused, 488** | answered with our fingerprint |
 | `DtlsOrSdes` | `RTP/SAVP`, `a=fingerprint` **and** the `a=crypto` lines | **refused, 488** | answered the way it was keyed: a fingerprint with ours, crypto lines alone with SDES |
 
+A plain offer is one on `RTP/AVP`, whatever certificate it names. A
+session-level `a=fingerprint` is there for the streams on a DTLS profile (RFC
+8122 §5, RFC 8866 §5.13), and one on the stream itself says the far end would
+encrypt if the answer took it up, which no policy here does: the answer names
+no certificate and the call is plain, or refused where the policy requires
+keys.
+
 **Why the default is off.** `a=crypto` carries the master key in the SDP body,
 so over plain UDP or TCP it travels in the clear and anyone on the path can
 decrypt the media — RFC 4568 §7 makes the mechanism depend on the signalling
