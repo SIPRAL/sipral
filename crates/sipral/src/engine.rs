@@ -257,6 +257,7 @@ impl Managed {
         }
         if let Some(theirs) = self.remote.as_ref() {
             offer.leave_refused(theirs, |_| true);
+            offer.leave_ice_out(theirs);
         }
         // a video that failed, or was taken back before it started, stands in no later offer
         #[cfg(feature = "video")]
@@ -1239,7 +1240,8 @@ impl MediaEngine {
     ///
     /// # Errors
     ///
-    /// As [`MediaEngine::ice_lines`].
+    /// As [`MediaEngine::ice_lines`], and [`MediaError::IceRequired`] for an offer without ICE where
+    /// the call requires it.
     #[cfg(feature = "ice")]
     fn reoffer_ice(
         &mut self,
@@ -1258,11 +1260,13 @@ impl MediaEngine {
             .sessions
             .get(&call)
             .is_some_and(|slot| !share::lock(slot).session.runs_ice());
-        let lite = offered
-            .and_then(|stream| sipral_nat::ice::parse_remote(offer, stream))
-            .is_some_and(|peer| both_lite(&held, &peer));
+        let peer = offered.map(|stream| sipral_nat::ice::parse_remote(offer, stream));
+        let lite = matches!(&peer, Some(Some(peer)) if both_lite(&held, peer));
         if without && !lite {
             return Ok(None);
+        }
+        if matches!(peer, Some(None)) && catalog.ice().requires() {
+            return Err(MediaError::IceRequired);
         }
         let before = self
             .calls
@@ -1328,7 +1332,7 @@ impl MediaEngine {
     /// The ICE agent a settled plan calls for, or `None` if the call does not use ICE.
     ///
     /// Three peers end up with `None` and run on `c=`/`m=` with symmetric RTP: one that wrote no
-    /// ICE lines (Asterisk's default), one whose candidates are all unusable, and one whose default
+    /// ICE lines (Asterisk's default), one that listed no candidate at all, and one whose default
     /// destination is missing from its candidates (the ICE mismatch of RFC 8839 §4.2.5, typical of
     /// an ALG). Under [`IcePolicy::Required`] each is [`MediaError::IceRequired`].
     ///
@@ -3149,6 +3153,10 @@ impl MediaEngine {
         if matches!(signalling, UaEvent::DtmfReceived { .. }) {
             return self.poll_event(agent, now);
         }
+        #[cfg(feature = "video")]
+        if self.about_withdrawal(&signalling) {
+            return self.poll_event(agent, now);
+        }
         Some(Event::Signalling(signalling))
     }
 
@@ -4352,6 +4360,10 @@ impl MediaEngine {
         let settled_ice = managed.ice.clone();
         #[cfg(feature = "ice")]
         let peer_ice = theirs.and_then(|stream| sipral_nat::ice::parse_remote(remote, stream));
+        #[cfg(feature = "ice")]
+        if peer_ice.is_none() {
+            self.leave_ice(call, now);
+        }
         let running = self.sessions.get(&call).map(Arc::clone);
         if let Some(held) = running {
             let mut slot = share::lock(&held);
@@ -4407,6 +4419,33 @@ impl MediaEngine {
             candidates,
             now,
         );
+    }
+
+    /// The far end's description says nothing of ICE any more: a B2BUA put a party without it on the
+    /// call, or music on hold. The call goes on as one that never had it, unless it requires ICE:
+    /// then its stream stays on the pair it has, and the call is told.
+    #[cfg(feature = "ice")]
+    fn leave_ice(&mut self, call: CallHandle, now: Instant) {
+        let (Some(managed), Some(held)) = (self.calls.get_mut(&call), self.sessions.get(&call))
+        else {
+            return;
+        };
+        let mut slot = share::lock(held);
+        if !slot.session.runs_ice() {
+            return;
+        }
+        if managed.catalog.ice().requires() {
+            drop(slot);
+            self.fail(call, MediaError::IceRequired);
+            return;
+        }
+        let agent = slot.session.leave_ice(now);
+        drop(slot);
+        managed.ice = None;
+        managed.restarting = None;
+        if let Some(agent) = agent {
+            self.release_ice(call, agent, now);
+        }
     }
 
     /// Open the stream for a plan, or move the running one to a new codec.
@@ -5267,9 +5306,9 @@ fn fingerprints_in(
 
 // Free functions so the call's own catalogue is passed in, not `self.catalog` by habit.
 
-/// [`describe_ice`] for a call's first description. `answering` is the offer for an answer: one
-/// whose default destination is none of its candidates gets no ICE and is told so (RFC 8839
-/// §4.2.5, §5.3), since the call then runs without an agent ([`MediaEngine::ice_for`]).
+/// [`describe_ice`] for a call's first description. `answering` is the offer for an answer: where
+/// the call then runs without an agent ([`MediaEngine::ice_for`]) it says nothing of ICE, and one
+/// whose default destination is none of its candidates is told so (RFC 8839 §4.2.5, §5.3).
 #[cfg(feature = "ice")]
 fn describe_first_ice(
     description: &mut SessionDescription,
@@ -5282,8 +5321,11 @@ fn describe_first_ice(
     if let Some((local, (offer, offered))) = local.zip(offered)
         && let Some(peer) = sipral_nat::ice::parse_remote(offer, offered)
         && !both_lite(local, &peer)
-        && sipral_nat::ice::ice_mismatch(offer, offered, &peer, offered.has_rtcp_mux())
+        && local.peer(offer, offered, offered.has_rtcp_mux()).is_none()
     {
+        if !sipral_nat::ice::ice_mismatch(offer, offered, &peer, offered.has_rtcp_mux()) {
+            return;
+        }
         let index = audio_index(description, offer);
         let stream = description.media.get_mut(index);
         if let Some(stream) = stream.filter(|stream| !stream.is_rejected()) {

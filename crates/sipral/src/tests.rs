@@ -2240,6 +2240,261 @@ fn a_call_whose_path_comes_with_a_restart_is_keyed_over_it() {
     assert!(heard > 4_000, "the callee heard {heard}");
 }
 
+/// A restart before a path was found, answered by a far end that no longer does ICE.
+#[cfg(all(feature = "ice", feature = "dtls"))]
+#[test]
+fn a_restart_answered_without_ice_does_not_leave_the_handshake_waiting_for_ever() {
+    let catalog = CodecCatalog::with_order(&["PCMU"])
+        .expect("an order")
+        .with_srtp(SrtpPolicy::DtlsRequired)
+        .with_ice(crate::IcePolicy::Offered);
+    let mut pair = Pair::new(catalog);
+    let call = pair.connect();
+    let silent = |pair: &mut Pair, span: Duration| {
+        let end = pair.now + span;
+        while pair.now < end {
+            pair.now += Duration::from_millis(50);
+            pair.caller.engine.handle_timeout(pair.now);
+            while pair.caller.engine.poll_transmit(pair.now).is_some() {}
+            pair.caller.drain(pair.now, false);
+        }
+    };
+    silent(&mut pair, Duration::from_secs(10));
+    assert_eq!(failures(&pair), []);
+    let Pair { caller, now, .. } = &mut pair;
+    caller
+        .engine
+        .restart_ice(&mut caller.agent, call, *now)
+        .expect("the offer goes");
+    pair.caller.drain(pair.now, false);
+    settle_editing(&mut pair, false, &|body| {
+        body.split_inclusive("\r\n")
+            .filter(|line| !line.starts_with("a=ice") && !line.starts_with("a=candidate"))
+            .collect()
+    });
+    silent(&mut pair, Duration::from_secs(600));
+    let session = pair.caller.engine.session(call).expect("media");
+    assert!(!session.is_encrypted());
+    assert_eq!(session.ice_path(), None);
+    drop(session);
+    assert_ne!(
+        failures(&pair),
+        [],
+        "ten minutes without a key and nobody was told"
+    );
+}
+
+/// RFC 8839 §4.3.2: an offer without ICE is answered without it. The far end answered this end's
+/// ICE offer without ICE (a PBX with it off), and holds the call later; this end's own hold after
+/// that asks for no checks either, since it would answer none.
+#[cfg(feature = "ice")]
+#[test]
+fn a_hold_without_ice_is_not_answered_with_ice() {
+    let catalog = |ice| {
+        CodecCatalog::with_order(&["PCMU"])
+            .expect("an order")
+            .with_srtp(SrtpPolicy::NotOffered)
+            .with_ice(ice)
+    };
+    let mut pair = Pair::asymmetric(
+        catalog(crate::IcePolicy::Offered),
+        catalog(crate::IcePolicy::Off),
+    );
+    let call = pair.connect();
+    let remote = pair.callee.call().expect("the callee's call");
+    let answer = pair.caller.answer_received().expect("the answer");
+    assert_eq!(says_of_ice(&answer), (0, false), "{answer}");
+    assert_eq!(
+        pair.caller.engine.session(call).expect("media").ice_path(),
+        None
+    );
+    pair.callee.agent.hold(remote, pair.now).expect("the hold");
+    pair.callee.drain(pair.now, true);
+    pair.settle();
+    let (offer, answer) = last_described(&pair.callee).expect("the callee saw the answer");
+    assert_eq!(offer.direction_of(&one_stream(&offer)), Direction::SendOnly);
+    assert_eq!(says_of_ice(&offer), (0, false), "{offer}");
+    assert_eq!(says_of_ice(&answer), (0, false), "{answer}");
+    pair.caller.agent.hold(call, pair.now).expect("the hold");
+    pair.caller.drain(pair.now, true);
+    pair.settle();
+    let (_, offer) = last_described(&pair.callee).expect("the callee took the offer");
+    assert_eq!(offer.direction_of(&one_stream(&offer)), Direction::SendOnly);
+    assert_eq!(says_of_ice(&offer), (0, false), "{offer}");
+}
+
+/// A call that requires ICE is not taken off it: an offer without it is refused, and the call
+/// goes on over the pair it has.
+#[cfg(feature = "ice")]
+#[test]
+fn a_call_that_requires_ice_refuses_to_go_on_without_it() {
+    let catalog = CodecCatalog::with_order(&["PCMU"])
+        .expect("an order")
+        .with_srtp(SrtpPolicy::NotOffered)
+        .with_ice(crate::IcePolicy::Required);
+    let mut pair = Pair::new(catalog);
+    let call = pair.connect();
+    let remote = pair.callee.call().expect("the callee's call");
+    pair.check_paths(call, remote);
+    let path = pair.caller.engine.session(call).expect("media").ice_path();
+    assert!(path.is_some());
+    let mut offer = pair.caller.answer_received().expect("the answer");
+    offer.origin.version += 1;
+    withdraw_ice_lines(&mut offer);
+    pair.callee
+        .agent
+        .reoffer(remote, &offer.to_bytes(), pair.now)
+        .expect("the offer goes");
+    pair.settle();
+    assert!(pair.callee.heard.iter().any(|event| matches!(
+        event,
+        Event::Signalling(UaEvent::SessionChangeFailed {
+            status: Some(sipral_ua::StatusCode::NOT_ACCEPTABLE_HERE),
+            ..
+        })
+    )));
+    assert_eq!(failures(&pair), [("caller", MediaError::IceRequired)]);
+    assert_eq!(
+        pair.caller.engine.session(call).expect("media").ice_path(),
+        path
+    );
+}
+
+/// Write a description as an end without ICE would.
+#[cfg(feature = "ice")]
+fn withdraw_ice_lines(description: &mut SessionDescription) {
+    for stream in &mut description.media {
+        stream
+            .attributes
+            .retain(|line| !line.name.starts_with("ice") && line.name != "candidate");
+    }
+}
+
+/// A call on an ICE path is moved by its far end to a media server without ICE: a re-INVITE with
+/// another address and no ICE lines (a B2BUA after a transfer, music on hold).
+#[cfg(feature = "ice")]
+#[test]
+fn a_call_moved_to_a_far_end_without_ice_sends_its_audio_there() {
+    let catalog = CodecCatalog::with_order(&["PCMU"])
+        .expect("an order")
+        .with_srtp(SrtpPolicy::NotOffered)
+        .with_ice(crate::IcePolicy::Offered);
+    let mut pair = Pair::new(catalog);
+    let call = pair.connect();
+    let remote = pair.callee.call().expect("the callee's call");
+    pair.check_paths(call, remote);
+    let elsewhere: SocketAddr = "192.0.2.77:7000".parse().expect("an address");
+    let mut offer = pair.caller.answer_received().expect("the answer");
+    offer.origin.version += 1;
+    if let Some(connection) = offer.connection.as_mut() {
+        connection.address = "192.0.2.77".to_owned();
+    }
+    for stream in &mut offer.media {
+        stream.port = 7000;
+    }
+    withdraw_ice_lines(&mut offer);
+    pair.callee
+        .agent
+        .reoffer(remote, &offer.to_bytes(), pair.now)
+        .expect("the offer goes");
+    pair.settle();
+    let answer = last_described(&pair.callee).expect("the answer").1;
+    let mut samples = vec![0_i16; 160];
+    let mut phase = 0;
+    let mut went = Vec::new();
+    for _ in 0..3 {
+        tone(&mut samples, 8_000, &mut phase);
+        let mut session = pair.caller.engine.session(call).expect("media");
+        let sent = session.capture(&samples, pair.now).expect("it encodes");
+        went.extend(sent.map(|datagram| datagram.destination));
+        drop(session);
+        pair.advance();
+    }
+    // nobody answers for the path any more
+    let mut said = Vec::new();
+    let end = pair.now + Duration::from_secs(60);
+    while pair.now < end {
+        pair.now += Duration::from_millis(100);
+        pair.caller.engine.handle_timeout(pair.now);
+        while pair.caller.engine.poll_transmit(pair.now).is_some() {}
+        pair.caller.drain(pair.now, false);
+    }
+    said.extend(failures(&pair));
+    assert_eq!(
+        (went, says_of_ice(&answer).0, said),
+        (vec![elsewhere; 3], 0, Vec::new()),
+        "(where the audio went, ICE lines in the answer, failures)"
+    );
+}
+
+/// An offer with ICE whose candidates are all names (RFC 8839 §5.1 `<connection-address>`, as a
+/// browser writes them with `c=0.0.0.0` and port 9), from a far end that answers and sends checks.
+#[cfg(feature = "ice")]
+#[test]
+fn an_offer_whose_candidates_are_all_names_runs_ice() {
+    let policies = [
+        crate::IcePolicy::Offered,
+        #[cfg(any(feature = "ice-lite", feature = "headless"))]
+        crate::IcePolicy::Lite,
+    ];
+    let mut wrong = Vec::new();
+    for answering in policies {
+        for trickles in [false, true] {
+            let catalog = |ice| {
+                CodecCatalog::with_order(&["PCMU"])
+                    .expect("an order")
+                    .with_srtp(SrtpPolicy::DtlsRequired)
+                    .with_ice(ice)
+            };
+            let mut pair = Pair::asymmetric(catalog(crate::IcePolicy::Offered), catalog(answering));
+            let remote = pair.ring_with(|invite| {
+                let body = String::from_utf8(wire_message_body(invite)).expect("text");
+                let mut body = body
+                    .replace("c=IN IP4 192.0.2.1", "c=IN IP4 0.0.0.0")
+                    .replace("m=audio 40000 ", "m=audio 9 ")
+                    .replace(
+                        " 192.0.2.1 40000 typ host",
+                        " 3f1a2b3c-0000-4000-8000-000000000001.local 40000 typ host",
+                    );
+                if trickles {
+                    // what a browser writes
+                    body = body
+                        .split_inclusive("\r\n")
+                        .filter(|line| !line.starts_with("a=ice-options"))
+                        .filter(|line| !line.starts_with("a=end-of-candidates"))
+                        .collect();
+                    body.push_str("a=ice-options:trickle\r\n");
+                }
+                assert!(body.contains(".local 40000 typ host"), "{body}");
+                with_body(invite, "application/sdp", &body)
+            });
+            let answered =
+                pair.callee
+                    .engine
+                    .answer(&mut pair.callee.agent, remote, callee_media(), pair.now);
+            answered.expect("the answer goes");
+            pair.settle();
+            let call = pair.caller.call().expect("the caller's call");
+            let answer = pair.caller.answer_received().expect("the answer");
+            let promised = says_of_ice(&answer).0 > 0;
+            pair.check_paths(call, remote);
+            let ran = pair
+                .callee
+                .engine
+                .session(remote)
+                .is_some_and(|session| session.ice_path().is_some());
+            if !promised || !ran {
+                wrong.push((answering, trickles, promised, ran));
+            }
+        }
+    }
+    assert_eq!(
+        wrong,
+        [],
+        "(policy, the offer trickles, the answer describes ICE, ICE ran)"
+    );
+}
+
 /// The far end checks, is answered and shakes hands at once: its check is what this end has of it
 /// then, its own being on the way and no pair chosen.
 #[cfg(all(feature = "ice", feature = "dtls"))]

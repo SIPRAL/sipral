@@ -216,8 +216,15 @@ impl InviteClientMachine {
     }
 
     /// The transport could not deliver the request.
+    ///
+    /// Nothing to one that has its final response, which waits for repeats
+    /// and other forks' alone: the call it set up stands without the
+    /// connection it came over, and its dialog says when that one is missed.
     pub(crate) fn on_transport_error(&mut self) -> Effects {
-        if self.state == InviteClientState::Terminated {
+        if !matches!(
+            self.state,
+            InviteClientState::Calling | InviteClientState::Proceeding
+        ) {
             return Effects::default();
         }
         self.terminate();
@@ -547,6 +554,22 @@ mod tests {
         assert_eq!(machine.state(), InviteClientState::Terminated);
         // and once is enough
         assert_eq!(machine.on_transport_error().notify, None);
+    }
+
+    #[test]
+    fn a_transport_error_after_the_final_response_is_nothing_to_it() {
+        for (status, state) in [
+            (200, InviteClientState::Accepted),
+            (486, InviteClientState::Completed),
+        ] {
+            let (mut machine, _, now, _) = start(false);
+            feed(&mut machine, &response(status, Some(b"a6c85cf")), now);
+            let effects = machine.on_transport_error();
+            assert_eq!((effects.notify, effects.terminated), (None, false));
+            assert_eq!(machine.state(), state);
+            // its timer still ends it
+            assert!(machine.next_deadline().is_some());
+        }
     }
 
     #[test]

@@ -2040,6 +2040,23 @@ impl MediaSession {
         followed
     }
 
+    /// The far end described itself again without ICE: from now on the stream goes where it says
+    /// (RFC 8839 §4.2.5), and the agent is handed back. A handshake that waited for a path has its
+    /// own time from here.
+    #[cfg(feature = "ice")]
+    pub(crate) fn leave_ice(&mut self, now: Instant) -> Option<crate::ice::Ice> {
+        let ice = self.ice.take()?;
+        self.rtp.relocate(self.plan.remote);
+        self.forget_handshake_source();
+        #[cfg(feature = "dtls")]
+        if let Some(dtls) = self.dtls.as_mut() {
+            dtls.path_found(now);
+        }
+        #[cfg(not(feature = "dtls"))]
+        let _ = now;
+        Some(ice)
+    }
+
     /// Whether a datagram on a shared fork socket belongs to this session. With ICE, as
     /// [`sipral_nat::ice::IceAgent::claims`]; without, by the described address.
     #[cfg(feature = "ice")]

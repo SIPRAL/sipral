@@ -238,6 +238,141 @@ fn a_video_that_failed_is_not_offered_again_by_a_hold() {
     );
 }
 
+/// Let `span` pass with both ends' signalling running.
+fn signal_for(call: &mut Call, span: Duration) {
+    let end = call.pair.now + span;
+    while call.pair.now < end {
+        call.pair.now += Duration::from_millis(100);
+        let now = call.pair.now;
+        for stack in [&mut call.pair.caller, &mut call.pair.callee] {
+            stack.agent.handle_timeout(now);
+        }
+        call.settle();
+    }
+}
+
+/// End the video of `stack` as a handshake that came to nothing does.
+fn fail(stack: &mut Stack, call: CallHandle, now: Instant) {
+    let share = stack.engine.video(call).expect("video");
+    share
+        .with(|stream| stream.handle_timeout(now))
+        .expect("a stream");
+}
+
+fn change_failures(stack: &Stack) -> usize {
+    stack
+        .heard
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                Event::Signalling(UaEvent::SessionChangeFailed { retry_in: None, .. })
+            )
+        })
+        .count()
+}
+
+/// The far end holds the call in the moment this end takes its failed video out, and comes first
+/// after the two 491s.
+#[test]
+fn a_failed_video_is_taken_out_though_the_far_end_holds_at_the_same_moment() {
+    let dtls = pcmu().with_srtp(SrtpPolicy::DtlsRequired);
+    let (mut call, ends) = connected(dtls.clone(), dtls);
+    call.pair.shake_hands(ends.0, ends.1);
+    call.pair.now += Duration::from_secs(300);
+    let now = call.pair.now;
+    fail(&mut call.pair.caller, ends.0, now);
+    call.pair.callee.agent.hold(ends.1, now).expect("a hold");
+    call.settle();
+    assert!(failed(&call.pair.caller));
+    signal_for(&mut call, Duration::from_secs(60));
+    assert!(call.pair.caller.engine.video(ends.0).is_none());
+    assert_eq!(
+        (
+            call.pair.callee.engine.video(ends.1).is_none(),
+            change_failures(&call.pair.caller)
+        ),
+        (true, 0),
+        "(the far end was told, changes reported failed that nobody asked for)"
+    );
+}
+
+/// A handshake that comes to nothing does so at both ends at once.
+#[test]
+fn a_video_that_fails_at_both_ends_at_once_leaves_the_call_as_it_was() {
+    let dtls = pcmu().with_srtp(SrtpPolicy::DtlsRequired);
+    let (mut call, ends) = connected(dtls.clone(), dtls);
+    call.pair.shake_hands(ends.0, ends.1);
+    call.pair.now += Duration::from_secs(300);
+    let now = call.pair.now;
+    fail(&mut call.pair.caller, ends.0, now);
+    fail(&mut call.pair.callee, ends.1, now);
+    signal_for(&mut call, Duration::from_secs(60));
+    let ended = |stack: &Stack| {
+        stack
+            .heard
+            .iter()
+            .any(|event| matches!(event, Event::Signalling(UaEvent::CallEnded { .. })))
+    };
+    assert!(!ended(&call.pair.caller) && !ended(&call.pair.callee));
+    let (offer, answer) = call.last_exchange();
+    assert!(video_line(&offer).is_rejected() && video_line(&answer).is_rejected());
+    let now = call.pair.now;
+    let (engine, agent) = halves(&mut call.pair.caller);
+    assert_eq!(engine.add_video(agent, ends.0, callers(), now), Ok(()));
+    assert_eq!(
+        (
+            change_failures(&call.pair.caller),
+            change_failures(&call.pair.callee)
+        ),
+        (0, 0),
+        "changes reported failed that nobody asked for"
+    );
+}
+
+/// A held call loses its video and is resumed.
+#[test]
+fn a_held_call_that_loses_its_video_resumes_its_audio_both_ways() {
+    let dtls = pcmu().with_srtp(SrtpPolicy::DtlsRequired);
+    for loser_holds in [true, false] {
+        let (mut call, ends) = connected(dtls.clone(), dtls.clone());
+        call.pair.shake_hands(ends.0, ends.1);
+        let now = call.pair.now;
+        let holds = if loser_holds {
+            call.pair.caller.agent.hold(ends.0, now)
+        } else {
+            call.pair.callee.agent.hold(ends.1, now)
+        };
+        holds.expect("a hold");
+        call.settle();
+        call.pair.now += Duration::from_secs(300);
+        let now = call.pair.now;
+        fail(&mut call.pair.caller, ends.0, now);
+        signal_for(&mut call, Duration::from_secs(5));
+        let (offer, answer) = call.last_exchange();
+        assert!(video_line(&offer).is_rejected(), "{offer}");
+        let said = [&offer, &answer].map(|sdp| sdp.direction_of(&sdp.media[0]));
+        let expected = if loser_holds {
+            [Direction::SendOnly, Direction::RecvOnly]
+        } else {
+            // offered what this end would have, and narrowed by the end that holds
+            [Direction::SendRecv, Direction::SendOnly]
+        };
+        assert_eq!(said, expected, "still held");
+        let now = call.pair.now;
+        let resumes = if loser_holds {
+            call.pair.caller.agent.resume(ends.0, now)
+        } else {
+            call.pair.callee.agent.resume(ends.1, now)
+        };
+        resumes.expect("the resume");
+        signal_for(&mut call, Duration::from_secs(5));
+        let (offer, answer) = call.last_exchange();
+        let said = [&offer, &answer].map(|sdp| sdp.direction_of(&sdp.media[0]));
+        assert_eq!(said, [Direction::SendRecv; 2], "{loser_holds}: {answer}");
+    }
+}
+
 /// A check that nominates its pair: USE-CANDIDATE, which has no value.
 fn nominates(datagram: &[u8]) -> bool {
     datagram.starts_with(&[0, 1]) && datagram.windows(4).any(|at| at == [0, 0x25, 0, 0])

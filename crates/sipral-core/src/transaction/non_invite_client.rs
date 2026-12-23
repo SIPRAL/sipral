@@ -161,9 +161,13 @@ impl NonInviteClientMachine {
         }
     }
 
-    /// The transport could not deliver the request.
+    /// The transport could not deliver the request. Nothing to one that has
+    /// its final response and swallows repeats of it.
     pub(crate) fn on_transport_error(&mut self) -> Effects {
-        if self.state == NonInviteClientState::Terminated {
+        if matches!(
+            self.state,
+            NonInviteClientState::Completed | NonInviteClientState::Terminated
+        ) {
             return Effects::default();
         }
         self.terminate();
@@ -320,5 +324,15 @@ mod tests {
         let effects = machine.on_transport_error();
         assert!(effects.terminated);
         assert_eq!(machine.state(), NonInviteClientState::Terminated);
+    }
+
+    #[test]
+    fn a_transport_error_after_the_final_response_is_nothing_to_it() {
+        let (mut machine, now, _) = start(false);
+        feed(&mut machine, &response(200), now);
+        let effects = machine.on_transport_error();
+        assert_eq!((effects.notify, effects.terminated), (None, false));
+        assert_eq!(machine.state(), NonInviteClientState::Completed);
+        assert!(machine.next_deadline().is_some());
     }
 }

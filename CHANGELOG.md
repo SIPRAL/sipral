@@ -73,6 +73,14 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A call whose first ICE path comes with a restart can still be keyed.** The two minutes a DTLS-SRTP handshake is given ran while there was nowhere to send it, so a call that found no path at first had its handshake given up before a later ICE restart found one, and stayed without audio. They now start with the first path; that there is none is still reported as `MediaError::IcePathLost`.
 
+- **A call on ICE that its PBX passes to somebody without it keeps its audio.** After a re-INVITE with a new address and no ICE, as a transfer or music on hold brings, the audio went on to the old address until its consent ran out, and the call was then reported without a path. The agent is now dropped, its relay given back, and the audio goes where the new description says. A call under `IcePolicy::Required` refuses the change with 488.
+
+- **A call outlives the TCP or TLS connection it was set up over.** One that closed within 32 seconds of the call's answer, or of a hold's, ended the call as unreachable, though nothing was left to send on it, and so did one that closed while a change of the call waited for its answer, as when a phone leaves Wi-Fi. The call now stands and goes on over the next connection; a change left unanswered is reported as `SessionChangeFailed` with no status, the session being what it was (RFC 3261 §8.1.3.1, §14.1).
+
+- **A browser that hides its addresses behind names is heard.** An offer whose ICE candidates were all `.local` names was answered with ICE credentials and candidates while nobody ran the checks, so the call was up without audio. The agent now runs and learns the address from the browser's own checks.
+
+- **ICE is described only to a far end that does it.** The answers to a hold, a resume or a session refresh without ICE, and this end's own later offers to a far end that had answered without it, still carried credentials and candidates, against RFC 8839 §4.3.2 and with nobody here to answer the checks.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

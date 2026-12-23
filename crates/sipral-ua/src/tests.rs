@@ -14335,6 +14335,76 @@ fn a_hangup_this_layer_decided_on_waits_for_the_stream() {
     );
 }
 
+/// The transaction of an INVITE, or of a re-INVITE, outlives its 2xx by 32 seconds (RFC 6026 §7.2):
+/// the connection may close under it, and the call goes on over the next one. A re-INVITE that
+/// loses its connection has failed (RFC 3261 §8.1.3.1), and the session is what it was.
+#[test]
+fn a_call_outlives_its_connection() {
+    #[derive(Debug, PartialEq)]
+    enum Hold {
+        None,
+        Asked,
+        Agreed,
+    }
+    for hold in [Hold::None, Hold::Asked, Hold::Agreed] {
+        let t0 = Instant::now();
+        let mut agent = agent(t0);
+        let id = agent.add_account(account());
+        open_the_stream(&mut agent, t0);
+        let call = agent
+            .call(id, &outgoing().to_address(TCP, registrar()), t0)
+            .expect("the INVITE goes");
+        let invite = on_the_stream(&written(&mut agent), "INVITE ");
+        stream(
+            &mut agent,
+            &answered(&invite, 200, "OK", "desk", Some(ANSWER)),
+            t0,
+        );
+        on_the_stream(&written(&mut agent), "ACK ");
+        if hold != Hold::None {
+            agent.hold(call, t0).expect("the re-INVITE goes");
+        }
+        if hold == Hold::Agreed {
+            let reinvite = on_the_stream(&written(&mut agent), "INVITE ");
+            stream(
+                &mut agent,
+                &answered(&reinvite, 200, "OK", "desk", Some(ANSWER)),
+                t0,
+            );
+            on_the_stream(&written(&mut agent), "ACK ");
+        }
+        events(&mut agent);
+
+        agent
+            .receive(Input::StreamClosed { transport: TCP }, t0)
+            .expect("the stream closes");
+        let said = events(&mut agent);
+        assert_eq!(said.len(), usize::from(hold == Hold::Asked), "{said:?}");
+        assert!(
+            said.iter().all(|event| matches!(
+                event,
+                UaEvent::SessionChangeFailed {
+                    status: None,
+                    retry_in: None,
+                    ..
+                }
+            )),
+            "{said:?}"
+        );
+
+        open_the_stream(&mut agent, t0);
+        written(&mut agent);
+        if hold == Hold::Agreed {
+            agent.resume(call, t0).expect("the re-INVITE goes");
+        } else {
+            agent.hold(call, t0).expect("the re-INVITE goes");
+        }
+        on_the_stream(&written(&mut agent), "INVITE ");
+        agent.hangup(call, t0).expect("the BYE goes");
+        on_the_stream(&written(&mut agent), "BYE ");
+    }
+}
+
 #[test]
 fn a_change_offered_again_after_491_waits_for_the_stream_rather_than_failing() {
     let t0 = Instant::now();
