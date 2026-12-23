@@ -45,6 +45,10 @@ object Glyphs {
     // drawn for this application on the same grid
     val lock = line("lock", "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4")
     val headset = line("headset", "M3 18v-6a9 9 0 0 1 18 0v6M21 19a2 2 0 0 1-2 2h-1v-6h3zM3 19a2 2 0 0 0 2 2h1v-6H3z")
+    val video = line("video", "M4 6h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2zM15 11l7-4v10l-7-4")
+    val videoOff = line("video-off", "M10 6h3a2 2 0 0 1 2 2v3l7-4v10l-4-2.3M15 15.5v.5a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 1.5-1.9M2 2l20 20")
+    val switchCamera = line("switch-camera", "M4 11a8 8 0 0 1 14.5-3.5M19 3v5h-5M20 13a8 8 0 0 1-14.5 3.5M5 21v-5h5")
+    val more = dots("more", listOf(5f to 12f, 12f to 12f, 19f to 12f))
     val trash = line("trash", "M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3")
     val share = line("share", "M12 3v12M7 8l5-5 5 5M5 14v6h14v-6")
 
