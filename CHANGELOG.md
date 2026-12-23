@@ -63,6 +63,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **An ICE offer whose addresses were rewritten on the way is told so.** A router that changes the address of an offer and not its candidates makes this end run the call without ICE, but the answer still carried ICE credentials and candidates, so the far end checked paths that nobody answered on and could send no audio. The answer now says `a=ice-mismatch` instead (RFC 8839 §5.3), and a call running without ICE describes none in its later answers.
 
+- **A hold keeps all that a call's ICE said.** The answers the user agent writes by itself, to a hold, a resume or a session refresh, left out `a=end-of-candidates` and `a=mid`, so a far end that trickles was told to expect more candidates and could not tie one of its own to the stream (RFC 8840 §4), and `a=ice-lite` and `a=ice-pacing`, so a lite end read as a full one.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added
