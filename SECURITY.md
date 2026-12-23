@@ -12,18 +12,12 @@ refuses each, and what has not been read for this yet — is
 
 ## Reporting a vulnerability
 
-Do not open a public issue for a vulnerability, on this repository or, once it
-exists, its public successor.
+Do not open a public issue for a vulnerability.
 
-GitHub only offers private vulnerability reporting on a public repository.
-This one is private for now, and the only people who can see it were invited
-by the maintainer, so report the same way you were invited: through that
-channel, to the maintainer directly. GitHub's **private vulnerability
-reporting** — the Security tab on the repository, then "Report a
-vulnerability" — is switched on the day this repository turns public, and
-becomes the channel from that day on: private between you and the
-maintainer, and the one this
-policy's own time commitments below are measured against from then on.
+Report it through GitHub's **private vulnerability reporting**: the Security
+tab on this repository, then "Report a vulnerability". What is written there
+stays between you and the maintainer, and it is the channel the time
+commitments below are measured against.
 
 ## What happens after a report
 
@@ -110,7 +104,7 @@ advisory published after a commit still stops the next release.
 ## Supported versions
 
 From 1.0.0 on, security fixes reach the current minor release and the one
-before it: at 1.4.0, that is 1.4.x and 1.3.x. The supported artefacts are the C
+before it: at 1.4.1, that is 1.4.x and 1.3.x. The supported artefacts are the C
 library, the language packages and the `sipral` crate a release publishes
 (`docs/11-testing.md`, "Releasing"). A fix that reaches only the current
 minor still reaches every application: the C ABI only grows within 1.x,

@@ -11,6 +11,14 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-23
+
+### Security
+
+- **With ICE, only the far end can take part in a DTLS-SRTP handshake.** Until the checks had chosen a path, a handshake record was taken from any address, so somebody else who could reach the call's port could make the handshake fail and leave the call without audio. A record is now taken only from an address that proved itself with a signed ICE check, and dropped otherwise (`IceAgent::vouches_for` in `sipral-nat`). Every release from 1.0.0 to 1.4.0 is affected on calls that run ICE and DTLS-SRTP together; none lets anybody else read or forge the audio.
+
+- **A far end that never nominates an ICE pair does not keep a processor busy.** With checks answered and no pair chosen by the controlling end, or with the last checks still out when the wait for the far end ran over, the agent's next deadline stayed in the past, and an application that sleeps until it was woken without pause for as long as the call lasted. Each wait now ends once, and a path the far end never chooses is given up on after a second one of the same length. Every release from 1.0.0 to 1.4.0 is affected on calls that run ICE.
+
 ### Added
 
 - **A call that runs ICE follows this end to another network.** `MediaEngine::readdress` and `sipral_call_media_readdress` refused it; the re-INVITE now offers an ICE restart whose candidates are the new socket's, its TURN relay among them, over SDES and DTLS-SRTP as well, and the relay left on the old socket is given back (RFC 8445 §9; `docs/16-lifecycle.md`).
@@ -45,8 +53,6 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A call whose first INVITE outgrows a datagram can be placed on a UDP-only server.** With `datagram_without_stream_bytes` set, an application of the C ABI that found no TCP connection to open said so with `sipral_stack_transport_failed`, was refused because no request was waiting, and placing the call again asked for the connection once more. The report is now taken, and the call placed again goes over the datagram.
 
-- **A far end that never nominates an ICE pair does not keep a processor busy.** With checks answered and no pair chosen by the controlling end, or with the last checks still out when the wait for the far end ran over, the agent's next deadline stayed in the past, and an application that sleeps until it was woken without pause for as long as the call lasted. Each wait now ends once, and a path the far end never chooses is given up on after a second one of the same length.
-
 - **A call that moves to another network keeps its text's own port.** The offer that follows the new address described every stream on the audio's port, the real-time text included.
 
 - **RTCP feedback stays agreed after a hold.** The answers the user agent writes by itself, to a hold, a resume or a session refresh, left out the `a=rtcp-fb` and `a=rtcp-rsize` lines, so a call with feedback negotiated lost it at the first of them.
@@ -74,8 +80,6 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 - **An ICE offer whose addresses were rewritten on the way is told so.** A router that changes the address of an offer and not its candidates makes this end run the call without ICE, but the answer still carried ICE credentials and candidates, so the far end checked paths that nobody answered on and could send no audio. The answer now says `a=ice-mismatch` instead (RFC 8839 §5.3), and a call running without ICE describes none in its later answers.
 
 - **A hold keeps all that a call's ICE said.** The answers the user agent writes by itself, to a hold, a resume or a session refresh, left out `a=end-of-candidates` and `a=mid`, so a far end that trickles was told to expect more candidates and could not tie one of its own to the stream (RFC 8840 §4), and `a=ice-lite` and `a=ice-pacing`, so a lite end read as a full one.
-
-- **With ICE, only the far end can take part in a DTLS-SRTP handshake.** Until the checks had chosen a path, a handshake record was taken from any address, so somebody else who could reach the call's port could make the handshake fail. A record is now taken only from an address that proved itself with a signed ICE check, and dropped otherwise (`IceAgent::vouches_for` in `sipral-nat`).
 
 - **A call whose first ICE path comes with a restart can still be keyed.** The two minutes a DTLS-SRTP handshake is given ran while there was nowhere to send it, so a call that found no path at first had its handshake given up before a later ICE restart found one, and stayed without audio. They now start with the first path; that there is none is still reported as `MediaError::IcePathLost`.
 

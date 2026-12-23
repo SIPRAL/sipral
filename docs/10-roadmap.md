@@ -45,7 +45,13 @@ the Node.js and .NET MAUI packages, SIP over a WebSocket the stack opens,
 the Rust API promised between releases and published on crates.io, a week of
 calls with no error, and the fixes `CHANGELOG.md` lists.
 
-**1.4.0 is released** (December 2026), at ABI 1.17, which only adds to 1.13:
+**1.4.1 is released** (23 December 2026), at ABI 1.17 unchanged: two security
+fixes for calls that run ICE, a call under ICE that follows its phone to
+another network, calls that outlive the connection they were set up over, and
+the fixes `CHANGELOG.md` lists for holds, forked calls, DTLS-SRTP and TURN
+relays.
+
+**1.4.0 was released** (17 December 2026), at ABI 1.17, which only adds to 1.13:
 a push that wakes a phone with several accounts, voice agents that call the
 application's functions and run in production, Sipral Phone, calls that keep
 their audio through a NAT that forgets or moves them, a TURN credential

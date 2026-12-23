@@ -1020,7 +1020,7 @@ logs, the decision records, the state snapshot and the application's
 logcat, with no password in it.
 
 `org.sipral:sipral` and `org.sipral:sipral-opus`, the AAR without and with
-Opus, are on Maven Central, 1.4.0 the newest there; a version built from
+Opus, are on Maven Central, 1.4.1 the newest there; a version built from
 this tree is taken from the local Maven
 repository `android.sh` writes. The telecom helper is
 `org.sipral:sipral-telecom` from 1.3 on, with its POM and sources jar,
