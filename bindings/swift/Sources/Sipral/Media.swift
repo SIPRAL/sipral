@@ -351,12 +351,11 @@ public final class Media: @unchecked Sendable {
         ioQueue.sync { socket.localAddress }
     }
 
-    /// Swap in `fresh` and close the old socket (for `Call.moveMedia`).
-    func replaceSocket(with fresh: UDPSocket) {
+    /// Swap in `fresh` and hand back the old socket (for `Call.moveMedia`).
+    func replaceSocket(with fresh: UDPSocket) -> UDPSocket {
         ioQueue.sync {
-            let old = socket
-            socket = fresh
-            old.close()
+            defer { socket = fresh }
+            return socket
         }
     }
 
@@ -376,7 +375,13 @@ public final class Media: @unchecked Sendable {
         while let (receivedData, from) = receiveOne() {
             stateQueue.sync { _remoteAddress = from }
             var mutableData = receivedData
-            _ = try? Sipral.mediaReceive(media: handle, data: &mutableData, from: from, nowMs: stack.nowMs())
+            do {
+                _ = try Sipral.mediaReceive(media: handle, data: &mutableData, from: from, nowMs: stack.nowMs())
+            } catch let ended as SipralError where ended.status == .wrongState {
+                stack.receiveAfterCall(receivedData, from: from, to: localAddress)
+            } catch {
+                // refused, one datagram's worth
+            }
         }
     }
 
@@ -572,11 +577,11 @@ public final class Media: @unchecked Sendable {
         try? Sipral.mediaRelease(media: handle)
         let copies = ioQueue.sync { () -> (thisEnd: UDPSocket, farEnd: UDPSocket)? in
             socketClosed = true
-            socket.close()
             textSocket?.close()
             defer { recordingSockets = nil }
             return recordingSockets
         }
+        stack.closeMediaSocket(ioQueue.sync { socket })
         copies?.thisEnd.close()
         copies?.farEnd.close()
         frameBroadcast.finish()

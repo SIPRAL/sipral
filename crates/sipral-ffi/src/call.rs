@@ -1402,6 +1402,9 @@ entry! {
     /// new socket is the call's whatever the answer: `SIPRAL_EVENT_KIND_SESSION_CHANGED` and
     /// `SIPRAL_EVENT_KIND_MEDIA_CHANGED`, or `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`.
     ///
+    /// Its `sipral_stack_nat_map`, if any, is spent, as at `sipral_call_place`: a TURN relay
+    /// goes back in `sipral_stack_poll_stun`, to drain before the call's media reads the socket.
+    ///
     /// For a call placed or answered with `media_address`. `SIPRAL_STATUS_WRONG_STATE`: no
     /// stack-written description, a session running ICE (moved by a restart instead), no
     /// description yet, or another change on its way.
@@ -1450,7 +1453,9 @@ entry! {
                          sipral_call_restart_ice moves it, not a new address",
                     ),
                     other => media_failed(&other),
-                })
+                })?;
+            crate::nat::Nat::spent(state, local, now);
+            Ok(())
         })
     }
 }

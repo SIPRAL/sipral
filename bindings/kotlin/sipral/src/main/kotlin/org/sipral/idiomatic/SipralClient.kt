@@ -2524,7 +2524,7 @@ class SipralClient private constructor(
      * are local because the poll thread and a thread giving a socket back can
      * both be here.
      */
-    private fun drainStun() {
+    internal fun drainStun() {
         if (stunServer == null) {
             return
         }
@@ -2862,6 +2862,18 @@ class SipralClient private constructor(
         } catch (_: SipralException) {
             // a mapping the stack already let go of
         }
+    }
+
+    /** For the socket a call moved from: [forgetMapping], and
+     * [closeMediaSocket]. */
+    internal fun retireMediaSocket(mediaSocket: DatagramSocket, local: String) {
+        if (stunServer != null) {
+            mediaSocket.soTimeout = 1
+            synchronized(natLock) { stunSockets[local] = mediaSocket }
+            forgetMapping(local)
+            drainStun()
+        }
+        closeMediaSocket(mediaSocket, local)
     }
 
     // The library's own audio engine

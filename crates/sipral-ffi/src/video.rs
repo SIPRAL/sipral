@@ -880,7 +880,7 @@ entry! {
     /// `SIPRAL_VIDEO_CHANGE_STARTED` says when there is one. Any thread may use
     /// it: no `sipral_video_` entry point takes the stack's lock or the audio's.
     /// Holds and changes keep it valid; once the video ends they answer
-    /// `SIPRAL_STATUS_WRONG_STATE`. Several handles on one call are the same
+    /// `SIPRAL_STATUS_WRONG_STATE`, except `sipral_video_statistics`. Several handles on one call are the same
     /// video, and what one reads the others do not. Release each with
     /// `sipral_video_release`.
     ///
@@ -989,7 +989,8 @@ entry! {
 
 entry! {
     /// What the video has counted since it started, whatever holds, moves and
-    /// changes of format came between.
+    /// changes of format came between. Once it ended, what it had counted by
+    /// then, until the handle is released.
     ///
     /// # Safety
     ///
@@ -998,7 +999,8 @@ entry! {
     fn sipral_video_statistics(video: SipralHandle, stats: *mut SipralVideoStats) {
         // size first, so a wrong size is reported before anything about the call
         unsafe { crate::versioned::declared_size(stats.cast_const()) }?;
-        let counted = with_video(video, |stream, _| Ok(stream.statistics()))?;
+        let entry = VIDEOS.get(video).map_err(handle_failed)?;
+        let counted = entry.share.statistics();
         let out = SipralVideoStats {
             size: size_of::<SipralVideoStats>(),
             packets_sent: counted.packets_sent,

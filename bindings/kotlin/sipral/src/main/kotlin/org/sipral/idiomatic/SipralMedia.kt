@@ -369,15 +369,11 @@ class SipralMedia internal constructor(
     val localAddress: String
         get() = synchronized(ioLock) { formatAddress(socket.localAddress.hostAddress, socket.localPort) }
 
-    /** Swap in [fresh] and close the old socket, once [SipralCall.moveMedia]
-     * has offered the new one. */
-    internal fun replaceSocket(fresh: DatagramSocket) {
+    /** Swap in [fresh] and hand back the old socket, once
+     * [SipralCall.moveMedia] has offered the new one. */
+    internal fun replaceSocket(fresh: DatagramSocket): DatagramSocket {
         fresh.soTimeout = 5
-        synchronized(ioLock) {
-            val old = socket
-            socket = fresh
-            old.close()
-        }
+        return synchronized(ioLock) { socket.also { socket = fresh } }
     }
 
     override fun close() {

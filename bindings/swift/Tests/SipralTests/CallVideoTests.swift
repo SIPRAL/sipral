@@ -300,7 +300,8 @@ final class CallVideoTests: XCTestCase {
         var setup = try Setup.ice()
         let password = "turn-secret-\(UInt32.random(in: 100_000...999_999))"
         let stun = try FakeStunServer(
-            host: setup.host, publicHost: setup.host, credential: ("alice-turn", password), staleNonce: true
+            host: setup.host, publicHost: setup.host, credential: ("alice-turn", password),
+            nextNonce: "fedcba9876543210"
         )
         defer { stun.stop() }
         stun.open = true

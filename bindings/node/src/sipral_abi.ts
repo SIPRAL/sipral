@@ -11257,6 +11257,9 @@ export class Sipral {
    * new socket is the call's whatever the answer: `SIPRAL_EVENT_KIND_SESSION_CHANGED` and
    * `SIPRAL_EVENT_KIND_MEDIA_CHANGED`, or `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`.
    *
+   * Its `sipral_stack_nat_map`, if any, is spent, as at `sipral_call_place`: a TURN relay
+   * goes back in `sipral_stack_poll_stun`, to drain before the call's media reads the socket.
+   *
    * For a call placed or answered with `media_address`. `SIPRAL_STATUS_WRONG_STATE`: no
    * stack-written description, a session running ICE (moved by a restart instead), no
    * description yet, or another change on its way.
@@ -13980,7 +13983,7 @@ export class Sipral {
    * `SIPRAL_VIDEO_CHANGE_STARTED` says when there is one. Any thread may use
    * it: no `sipral_video_` entry point takes the stack's lock or the audio's.
    * Holds and changes keep it valid; once the video ends they answer
-   * `SIPRAL_STATUS_WRONG_STATE`. Several handles on one call are the same
+   * `SIPRAL_STATUS_WRONG_STATE`, except `sipral_video_statistics`. Several handles on one call are the same
    * video, and what one reads the others do not. Release each with
    * `sipral_video_release`.
    *
@@ -14013,7 +14016,8 @@ export class Sipral {
 
   /**
    * What the video has counted since it started, whatever holds, moves and
-   * changes of format came between.
+   * changes of format came between. Once it ended, what it had counted by
+   * then, until the handle is released.
    *
    * Safety
    *
