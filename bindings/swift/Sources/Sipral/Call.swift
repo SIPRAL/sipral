@@ -307,9 +307,11 @@ public final class Call: @unchecked Sendable {
                 stack.giveBackMediaSocket(fresh)
                 throw error
             }
-            stack.leaveMediaSocket(media.currentSocket)
+            // no longer read by the media before the TURN server can answer on it
+            let left = media.replaceSocket(with: fresh)
+            stack.leaveMediaSocket(left)
             stack.mediaSocketTaken(fresh.localAddress)
-            stack.retireMediaSocket(media.replaceSocket(with: fresh))
+            stack.retireMediaSocket(left)
             stateQueue.sync { _mediaAddress = fresh.localAddress }
         }
     }

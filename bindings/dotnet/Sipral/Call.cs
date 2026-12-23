@@ -367,11 +367,12 @@ public sealed class Call : IDisposable
             _mediaAddress = address;
             started = Media;
         }
+        // no longer read by the media before the TURN server can answer on it
+        started?.Rebind(socket);
         _stack.LeaveMediaSocket(old, left);
-        if (started is { } media)
+        if (started is not null)
         {
             _stack.ReleaseStunSocket(address);
-            media.Rebind(socket);
         }
         _stack.CloseMediaSocket(old, left);
     }

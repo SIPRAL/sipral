@@ -369,10 +369,6 @@ class SipralMedia internal constructor(
     val localAddress: String
         get() = synchronized(ioLock) { formatAddress(socket.localAddress.hostAddress, socket.localPort) }
 
-    /** The socket [SipralCall.moveMedia] is about to leave. */
-    internal val currentSocket: DatagramSocket
-        get() = synchronized(ioLock) { socket }
-
     /** Swap in [fresh] and hand back the old socket, once
      * [SipralCall.moveMedia] has offered the new one. */
     internal fun replaceSocket(fresh: DatagramSocket): DatagramSocket {
@@ -425,10 +421,15 @@ class SipralMedia internal constructor(
             } catch (_: Exception) {
                 return
             }
-            val from = InetSocketAddress(packet.address, packet.port)
-            remoteAddress = from
             val data = packet.data.copyOfRange(0, packet.length)
             val fromText = "${packet.address.hostAddress}:${packet.port}"
+            if (synchronized(ioLock) { socket } !== current) {
+                // the call moved while this was read: it may be the TURN server's
+                // answer about the relay left behind
+                client.receiveAfterCall(data, fromText, formatAddress(current.localAddress.hostAddress, current.localPort))
+                return
+            }
+            remoteAddress = InetSocketAddress(packet.address, packet.port)
             try {
                 Sipral.mediaReceive(handle, data, fromText, client.nowMs())
             } catch (ended: SipralException) {

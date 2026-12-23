@@ -384,9 +384,11 @@ class SipralCall internal constructor(
                 throw refused
             }
             val old = mediaAddress
-            client.leaveMediaSocket(current.currentSocket, old)
+            // no longer read by the media before the TURN server can answer on it
+            val left = current.replaceSocket(fresh)
+            client.leaveMediaSocket(left, old)
             client.mediaSocketTaken(local)
-            client.retireMediaSocket(current.replaceSocket(fresh), old)
+            client.retireMediaSocket(left, old)
             mediaAddress = local
         }
     }

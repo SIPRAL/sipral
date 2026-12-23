@@ -1011,11 +1011,10 @@ private suspend fun aCallUnderIceMovesAndGivesItsOldRelayBack(host: String): Str
                         val moved = aliceCall.mediaAddress
                         assertTrue(moved != left, "the call did not move from $left")
                         assertTrue(stun.asked(0x0003, moved).isNotEmpty(), "no relay was asked for at $moved")
-                        until(10_000) { stun.asked(0x0004, left).size >= 2 }
-                        val refreshes = stun.asked(0x0004, left)
-                        assertTrue(refreshes.size >= 2, "the relay of $left was not given back")
-                        val last = refreshes.last().attributes
-                        assertTrue(last[0x0015].contentEquals(fresh.toByteArray()), "under the stale nonce still")
+                        fun accepted() = stun.asked(0x0004, left).filter { it.attributes[0x0015].contentEquals(fresh.toByteArray()) }
+                        until(10_000) { accepted().isNotEmpty() }
+                        assertTrue(accepted().isNotEmpty(), "the relay of $left was not given back under the new nonce")
+                        val last = accepted().last().attributes
                         assertTrue(last[0x000D].contentEquals(ByteArray(4)), "the Refresh does not ask for a lifetime of zero")
                         assertTrue(stun.asked(0x0004, moved).isEmpty(), "the relay in use was given back")
                         return "a call under ICE moved to a new relay and gave the old one back"

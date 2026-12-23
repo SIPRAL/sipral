@@ -351,9 +351,6 @@ public final class Media: @unchecked Sendable {
         ioQueue.sync { socket.localAddress }
     }
 
-    /// The socket `Call.moveMedia` is about to leave.
-    var currentSocket: UDPSocket { ioQueue.sync { socket } }
-
     /// Swap in `fresh` and hand back the old socket (for `Call.moveMedia`).
     func replaceSocket(with fresh: UDPSocket) -> UDPSocket {
         ioQueue.sync {

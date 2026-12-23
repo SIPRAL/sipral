@@ -515,9 +515,10 @@ describe('a stack behind a NAT', () => {
     assert.notEqual(after, before);
     assert.ok(turn.asked(3, after).length > 0, 'no relay was asked for the new socket');
     await again;
-    await until(() => turn.asked(4, before).length >= 2);
+    const nonce = () => turn.asked(4, before).at(-1)?.attributes.get(0x0015)?.toString('utf8');
+    await until(() => nonce() === TurnServer.nextNonce);
     const refresh = turn.asked(4, before).at(-1);
-    assert.equal(refresh?.attributes.get(0x0015)?.toString('utf8'), TurnServer.nextNonce);
+    assert.equal(nonce(), TurnServer.nextNonce);
     assert.deepEqual(refresh?.attributes.get(0x000d), Buffer.alloc(4));
     assert.equal(turn.asked(4, after).length, 0, 'the relay in use was given back');
   });

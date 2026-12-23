@@ -484,10 +484,12 @@ class Call:
         old, left = self._media_socket, self._media_address
         self._media_socket = sock
         self._media_address = moved
+        if self.media is not None:
+            # no longer read by the media before the TURN server can answer on it
+            self.media.rebind(sock)
         self.stack._leave_media_socket(old, left)
         if self.media is not None:
             self.stack._release_stun_socket(moved)
-            self.media.rebind(sock)
         self.stack._close_media_socket(old, left)
 
     def answer_with(
