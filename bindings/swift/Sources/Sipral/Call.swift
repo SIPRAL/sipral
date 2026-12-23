@@ -287,8 +287,8 @@ public final class Call: @unchecked Sendable {
     /// it via STUN if configured, and sends a re-INVITE changing only `c=`
     /// and the port (RFC 3264 §8.3.1) with the new `Contact`. The new socket
     /// is used whatever the answer: `.sessionChanged` or
-    /// `.sessionChangeFailed`. Under ICE this throws `.wrongState`; use
-    /// `restartIce()`.
+    /// `.sessionChangeFailed`. Under ICE the re-INVITE offers a restart from
+    /// the new socket, and audio goes on at `.mediaPathChosen`.
     public func moveMedia(host: String? = nil, port: UInt16 = 0) throws {
         try stack.moving {
             guard let media else {
@@ -383,7 +383,8 @@ public final class Call: @unchecked Sendable {
 
     /// `sipral_call_restart_ice`: re-offer with new ICE credentials (RFC 8445
     /// §9) and recheck pairs while the current path carries audio; for lost
-    /// consent or a network change. The new path arrives as `.mediaPathChosen`.
+    /// consent (a network change is `moveMedia`'s). The new path arrives as
+    /// `.mediaPathChosen`.
     public func restartIce() throws {
         try retryingBusy {
             try Sipral.callRestartIce(stack: stack.handle, call: handle, nowMs: stack.nowMs())

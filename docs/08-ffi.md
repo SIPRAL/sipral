@@ -781,9 +781,24 @@ description, only `c=` and the port on `m=` moved, and the account's
 `SIPRAL_EVENT_KIND_SESSION_CHANGED`, a refusal as
 `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`, and the new socket is the call's
 either way. `SIPRAL_STATUS_WRONG_STATE` for a call whose description is the
-application's, one whose session runs ICE (`sipral_call_restart_ice` moves
-that), or one with a change already on its way. `SIPRAL_FEATURE_CALL_READDRESS`
-(`1 << 13`) says the build has both. `docs/16-lifecycle.md` has the reasoning.
+application's, or one with a change already on its way.
+`SIPRAL_FEATURE_CALL_READDRESS` (`1 << 13`) says the build has both.
+`docs/16-lifecycle.md` has the reasoning.
+
+**A call running ICE moves the same way**, and its re-INVITE offers an ICE
+restart from the new socket. Name that socket with `sipral_stack_nat_map`
+first, as for a new call: with `public_address` empty the call takes the
+address the STUN server saw, and it takes the socket's relay if the stack has
+a TURN server. While either is still awaited the answer is
+`SIPRAL_STATUS_WRONG_STATE`; the wait ends with
+`SIPRAL_EVENT_KIND_NAT_MAPPING` and `SIPRAL_EVENT_KIND_NAT_RELAY`. Audio
+stops at the call and goes on at `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`. A
+refusal leaves the call without a path, to be moved again or restarted with
+`sipral_call_restart_ice`. The relay of the old socket goes back in
+`sipral_stack_poll_stun`, whose `source` is the old socket, not among the
+call's farewells: keep that socket open, and its datagrams going to
+`sipral_stack_receive_stun`, while `sipral_stack_nat_held` says so, which is
+at most some forty seconds on a network that is gone.
 
 ### Behind a NAT
 
@@ -1467,8 +1482,9 @@ credentials while the pair it had goes on carrying the audio, and the new
 selection arrives as another `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`. The far
 end's checks that beat its answer back are kept and answered when it comes.
 A refusal is `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`, with ICE as it was.
-It is the remedy for `SIPRAL_MEDIA_FAULT_ICE` after consent was lost, and for
-a network change this end sees first. `SIPRAL_STATUS_WRONG_STATE` for a call
+It is the remedy for `SIPRAL_MEDIA_FAULT_ICE` after consent was lost on a
+socket that still works; a call whose own network changed moves to another
+socket with `sipral_call_media_readdress`. `SIPRAL_STATUS_WRONG_STATE` for a call
 placed or answered with `sdp`, a call running no ICE agent, or while another
 change is on its way; `SIPRAL_STATUS_NOT_SUPPORTED` from a build without
 `SIPRAL_FEATURE_ICE`.

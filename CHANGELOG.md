@@ -13,6 +13,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Added
 
+- **A call that runs ICE follows this end to another network.** `MediaEngine::readdress` and `sipral_call_media_readdress` refused it; the re-INVITE now offers an ICE restart whose candidates are the new socket's, its TURN relay among them, over SDES and DTLS-SRTP as well, and the relay left on the old socket is given back (RFC 8445 §9; `docs/16-lifecycle.md`).
+
 - **Post-quantum key exchange in the networking component.** `sipral-net`'s new `aws-lc-rs` feature (`network-aws-lc-rs` in `sipral-ffi`) sets its TLS up with AWS-LC, which offers the hybrid X25519MLKEM768 first, so that a connection recorded today, with the SRTP keys an SDES offer carries, stays unreadable to a quantum computer later; `ring` stays the default, the provider that builds without CMake (`docs/26-network.md`, "Post-quantum key exchange"). rustls 0.23.49.
 
 - **One stream of a call changed by itself.** `UserAgent::change_stream` in `sipral-ua` offers a session again with one stream turned to another direction, or added, and every other direction written from the hold state as `change_formats` does; a stream changed on a held call takes its new direction when the call is resumed. `UserAgent::direct_stream` says what a stream is when nothing is held without offering anything (`docs/04-ua.md`).

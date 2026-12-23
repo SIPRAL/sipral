@@ -20,7 +20,6 @@ import kotlinx.coroutines.launch
 import org.sipral.SipralEventKind
 import org.sipral.SipralException
 import org.sipral.SipralLink
-import org.sipral.SipralStatus
 import org.sipral.idiomatic.SipralClient
 import org.sipral.idiomatic.SipralNetwork
 import org.sipral.telecom.IdiomaticSipCalls
@@ -29,8 +28,7 @@ import org.sipral.telecom.IdiomaticSipCalls
  * The phone's default network, followed: every change Android reports for
  * it becomes [SipralClient.networkChanged], and every call the stack then
  * asks to move (`SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED`) is offered at the
- * new network with [org.sipral.idiomatic.SipralCall.moveMedia], or
- * [org.sipral.idiomatic.SipralCall.restartIce] for a call under ICE.
+ * new network with [org.sipral.idiomatic.SipralCall.moveMedia].
  *
  * Wi-Fi giving way to mobile data, the reverse, and a network coming back
  * after airplane mode change the address the phone is reached at; without
@@ -141,17 +139,7 @@ class SipralNetworkMonitor(
             call.moveMedia()
             report("call ${handle.toString(16)}: media offered on the new network")
         } catch (refused: SipralException) {
-            if (refused.status != SipralStatus.WRONG_STATE || call.media == null) {
-                report("call ${handle.toString(16)}: media not moved, ${refused.message}")
-                return
-            }
-            // under ICE the address is not moved, every path is checked again
-            try {
-                call.restartIce()
-                report("call ${handle.toString(16)}: ICE restarted on the new network")
-            } catch (again: SipralException) {
-                report("call ${handle.toString(16)}: media not moved, ${again.message}")
-            }
+            report("call ${handle.toString(16)}: media not moved, ${refused.message}")
         } catch (refused: java.io.IOException) {
             report("call ${handle.toString(16)}: no media socket on the new network (${refused.message})")
         }

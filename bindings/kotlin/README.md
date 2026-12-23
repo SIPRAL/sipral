@@ -267,8 +267,9 @@ changed (`SipralRecovery.REBUILD`) the signalling socket is bound again there,
 every account is pointed at it, and every call up raises
 `SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED`: `call.moveMedia()` binds a socket on
 the new network and offers the call there with a re-INVITE that moves only
-`c=` and the port (RFC 3264 §8.3.1). A call under ICE moves with
-`restartIce()` instead. A client opened with no `bindHost` keeps its socket on
+`c=` and the port (RFC 3264 §8.3.1). For a call under ICE that offer is an ICE
+restart from the new socket, and audio goes on once a path from there is
+found. A client opened with no `bindHost` keeps its socket on
 every interface, and its port, and goes on choosing its own address: it
 advertises the route toward its first account's server again, and each account
 the route toward its own, rather than taking the new address as fixed.

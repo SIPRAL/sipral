@@ -254,8 +254,9 @@ After a network change, what the application does, in this order:
 3. hand its address to `MediaEngine::readdress(call, local, public)`
    (`sipral_call_media_readdress` in C).
 
-The re-INVITE is the call's last description with only `c=` and the port on
-`m=` moved: codecs, direction, keys and fingerprint stay, `o=` keeps its
+Without ICE the re-INVITE is the call's last description with only `c=` and the
+port on `m=` moved: codecs, direction and fingerprint stay, an SDES stream gets
+a new key under its old tag and suite (RFC 4568 §7.1.4), `o=` keeps its
 address (RFC 3264 §8 wants it identical but for the version), and a DTLS
 association outlives the move because a datagram transport lets one span
 several 5-tuples (RFC 8842 §3.2). It carries the account's `Contact` as it is
@@ -264,10 +265,38 @@ the dialog, the BYE included, to the new target. The new socket is the call's
 from the moment it is handed over, whatever the far end answers: the old one
 names nothing any more.
 
-A call running ICE is refused (`MediaError::MovesWithIce`): its candidates
-were gathered on the old socket, and moving it is a restart gathered on the
-new one. A call that offered ICE to a peer that answered without it is an
-ordinary call, and its re-offer leaves the ICE lines out.
+A call running ICE moves with an ICE restart in the same re-INVITE (RFC 8445
+§9): new credentials, the role it had, and the new socket's candidates — its
+own address, the public one, and the relay, which `readdress_with_relay` takes
+and the C ABI finds by itself on a socket named with `sipral_stack_nat_map`.
+Its keys move as above, and a DTLS association goes on over the new pair. What
+differs from a call without ICE:
+
+- **Nothing is sent until a pair has passed its check** (RFC 8445 §12.1). The
+  old pair died with its socket, so the call is silent from the offer until
+  `PathChosen`: the far end's answer and a round trip or two of checks.
+- **A refusal leaves the call without a path**, the far end still knowing only
+  the old socket (RFC 8839 §4.4). It stands, and is moved again, to the same
+  socket or another, or offered again there by `restart_ice`. Until then an
+  offer of the far end's own is answered with what both ends last agreed, and
+  one that restarts ICE with the new socket, which is a way back too.
+- **A far end that answers without ICE** gets the call on its `c=` and `m=`,
+  as RFC 8839 §4.2.5 has it, unless the call requires ICE.
+- **The relay of the old socket is deleted** (RFC 8656 §8) from that socket,
+  because the server knows the allocation by it. The network it was on may be
+  gone; the call does not wait for the answer, and the stack gives up after
+  some forty seconds. Keep the old socket open until then
+  (`Relays::holds`, `sipral_stack_nat_held`).
+
+A second move asked while the first is unanswered is refused
+(`UaError::ChangeInProgress`), the call and the relay handed in staying as
+they were; so is one of a call that is not up and whose far end takes no
+UPDATE. A call that trickled its candidates offers them all at once when it
+moves, a lite end offers its one, and a held call stays held. The far end
+moving instead is its own restart, which this end answers at the address it
+has (`docs/06-nat.md`, "Restarts, from either end"). A call that offered ICE
+to a peer that answered without it is an ordinary call, and its re-offer
+leaves the ICE lines out.
 
 The lab proves it against Asterisk on its default endpoint settings, which
 send RTP to the `c=` they were given and nowhere else (`scripts/lab.sh move`):

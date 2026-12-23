@@ -258,8 +258,9 @@ server again, and each account the route toward its own, rather than taking
 whose media was described at the old address gets
 `SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED`, and `call.readdress(host)` offers it
 again from a socket there — a re-INVITE moving only `c=` and the `m=` port —
-so the far end sends its audio where this machine now is. A call running ICE
-is moved with `call.restart_ice()` instead.
+so the far end sends its audio where this machine now is. For a call running
+ICE that offer is an ICE restart from the new socket, and audio goes on once a
+path from there is found.
 
 `call.srtp_suite` is the transform a DTLS-SRTP handshake settled on, from
 `SIPRAL_EVENT_KIND_MEDIA_SECURED` — `SrtpSuite.AEAD_AES256_GCM` between two

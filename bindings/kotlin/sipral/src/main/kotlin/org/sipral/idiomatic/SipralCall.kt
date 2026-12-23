@@ -365,8 +365,9 @@ class SipralCall internal constructor(
      * (RFC 3264 §8.3.1), with the account's new `Contact`. The new socket
      * carries the call whatever the far end answers; the answer arrives as
      * `SIPRAL_EVENT_KIND_SESSION_CHANGED`, a refusal as
-     * `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`. Under ICE this throws
-     * `WRONG_STATE`; use [restartIce].
+     * `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`. Under ICE the re-INVITE
+     * offers a restart from the new socket, and audio goes on at
+     * `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`.
      */
     fun moveMedia(host: String? = null, port: Int = 0) {
         val bindOn = host ?: client.currentHost

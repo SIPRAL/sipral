@@ -323,8 +323,9 @@ public sealed class Call : IDisposable
     /// new socket is kept whatever the answer
     /// (<see cref="SipralEventKind.SessionChanged"/> or
     /// <see cref="SipralEventKind.SessionChangeFailed"/>); the old one is
-    /// closed. <see cref="SipralStatus.WrongState"/> under ICE (use
-    /// <see cref="RestartIce"/>) or with a change already pending.
+    /// closed. Under ICE the re-INVITE offers a restart from the new socket,
+    /// and audio goes on at <see cref="SipralEventKind.MediaPathChosen"/>.
+    /// <see cref="SipralStatus.WrongState"/> with a change already pending.
     /// </summary>
     public void Readdress(string mediaHost, int mediaPort = 0, string? publicAddress = null)
     {

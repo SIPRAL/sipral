@@ -1211,10 +1211,16 @@ What it does, in the order a session meets it:
   goes on carrying the audio, and answering and sending consent checks under
   the old credentials, until the new session selects a pair, reported as a
   second `PathChosen` (§4.4.3.1.1, RFC 7675 §5.1). That is the remedy for
-  `IcePathLost`, which forbids the old credentials on the pair, and for a
-  network change the application sees first. Over the C ABI it is
-  `sipral_call_restart_ice`, and `restartIce()` / `restart_ice()` /
+  `IcePathLost`, which forbids the old credentials on the pair. Over the C ABI
+  it is `sipral_call_restart_ice`, and `restartIce()` / `restart_ice()` /
   `RestartIce()` in the four bindings.
+
+  After a network change of this end's own the socket is gone and so are its
+  candidates, and the restart is `MediaEngine::readdress`'s: the same offer
+  from another socket, with that one's candidates. An agent is made of its
+  socket, so the call runs a new one from the moment the offer has gone, and
+  the old pair carries nothing meanwhile (`docs/16-lifecycle.md`,
+  "network_changed").
 
   The far end checks under its new credentials as soon as it has answered,
   and those checks can reach this end before the answer does — every time,

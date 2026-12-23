@@ -452,8 +452,9 @@ class Call:
         `c=` and the `m=` port changed (``public_address`` instead when a
         known NAT sits in front). The new socket is kept whatever the answer
         (`SESSION_CHANGED` or `SESSION_CHANGE_FAILED`); the old one closes.
-        ``SIPRAL_STATUS_WRONG_STATE`` under ICE (use :meth:`restart_ice`) or
-        with a change already pending.
+        Under ICE the re-INVITE offers a restart from the new socket, and
+        audio goes on at `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`.
+        ``SIPRAL_STATUS_WRONG_STATE`` with a change already pending.
         """
         sock = self.stack.open_media_socket(media_host, media_port)
         host, port = sock.getsockname()
