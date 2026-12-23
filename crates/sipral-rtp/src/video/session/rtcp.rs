@@ -9,8 +9,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use super::{
-    Protection, SenderClock, VIDEO_CLOCK_RATE, VideoEvent, VideoRtcp, VideoRtcpDiscard,
-    VideoRtcpReceived, VideoSession, VideoStreamConfig, VideoTransmit,
+    Protection, VideoEvent, VideoRtcp, VideoRtcpDiscard, VideoRtcpReceived, VideoSession,
+    VideoStreamConfig, VideoTransmit,
 };
 use crate::avpf::{
     AvpfConfig, AvpfTimer, FirSeen, FirSequence, FullIntraRequestBuilder, GenericNackBuilder,
@@ -86,8 +86,6 @@ pub(super) struct Rtcp {
     we_sent: bool,
     member_known: bool,
     pub(super) round_trip: Option<Duration>,
-    /// The clock of the source received, out of its last sender report.
-    pub(super) clock: Option<SenderClock>,
     pending: Pending,
     fir: FirSequence,
     fir_seen: FirSeen,
@@ -169,7 +167,6 @@ impl Rtcp {
             we_sent: false,
             member_known: false,
             round_trip: None,
-            clock: None,
             pending: Pending::default(),
             fir: FirSequence::new(config.fir_sequence),
             fir_seen: FirSeen::new(),
@@ -700,13 +697,9 @@ impl VideoSession {
             let blocks = match packet {
                 RtcpPacket::SenderReport(report) => {
                     if Some(report.ssrc()) == remote {
-                        let info = report.info();
-                        self.rtcp.reception.on_sender_report(info.ntp, arrival_ntp);
-                        self.rtcp.clock = Some(SenderClock {
-                            timestamp: info.rtp_timestamp,
-                            ntp: info.ntp,
-                            rate: VIDEO_CLOCK_RATE,
-                        });
+                        self.rtcp
+                            .reception
+                            .on_sender_report(report.info(), arrival_ntp);
                     }
                     report.reports()
                 }

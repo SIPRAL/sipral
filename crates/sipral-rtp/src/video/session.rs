@@ -257,8 +257,8 @@ impl VideoSession {
     /// What the last report of the source being received said of its clock,
     /// for [`shown_at`](super::shown_at).
     #[must_use]
-    pub const fn sender_clock(&self) -> Option<SenderClock> {
-        self.rtcp.clock
+    pub fn sender_clock(&self) -> Option<SenderClock> {
+        self.rtcp.reception.sender_clock(VIDEO_CLOCK_RATE)
     }
 
     /// Our SSRC.
@@ -293,13 +293,12 @@ impl VideoSession {
             let ticks = ticks as u32;
             ticks
         };
-        match captured.checked_duration_since(self.epoch) {
-            Some(after) => self.timestamp.wrapping_add(ticks(after)),
-            None => {
-                let before = self.epoch.saturating_duration_since(captured);
-                self.timestamp.wrapping_sub(ticks(before))
-            }
-        }
+        // one of the two is zero
+        let after = captured.saturating_duration_since(self.epoch);
+        let before = self.epoch.saturating_duration_since(captured);
+        self.timestamp
+            .wrapping_add(ticks(after))
+            .wrapping_sub(ticks(before))
     }
 
     /// When to call again: the pacer's next packet, the next RTCP packet, the

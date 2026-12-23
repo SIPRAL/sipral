@@ -2334,7 +2334,8 @@ impl MediaEngine {
     ///
     /// For a call already described by [`MediaEngine::ring_with`], `local` and `media` are ignored:
     /// the ring's session and description are reused (see there). A relay in `media` then comes
-    /// back from [`MediaEngine::poll_returned_relay`].
+    /// back from [`MediaEngine::poll_returned_relay`], and video in it, for a call rung without
+    /// any, is refused with [`UaError::WrongState`]: answer without and add it.
     pub fn answer_with(
         &mut self,
         agent: &mut UserAgent,
@@ -2362,6 +2363,13 @@ impl MediaEngine {
     ) -> Result<(), MediaError> {
         let managed = self.calls.get(&call).ok_or(MediaError::NoSuchCall)?;
         if managed.rung_with_media {
+            // a description with no video in it cannot be answered with one: the call is answered
+            // without, and the video added
+            #[cfg(feature = "video")]
+            if media.video.is_some() && managed.video.address().is_none() {
+                let state = agent.call_state(call).unwrap_or(CallState::EarlyMedia);
+                return Err(MediaError::from(UaError::WrongState(state)));
+            }
             // already described at ring time; a second relay was never sent, so it stays in
             // `handed` and goes back to the application
             return self.answer_after_ring(agent, call, now);
@@ -5837,9 +5845,7 @@ impl MediaEngine {
         let range = self.rtp_ports?;
         self.claim_ports();
         let in_use: std::collections::BTreeSet<u16> = self
-            .calls
-            .values()
-            .filter_map(|managed| managed.address.map(|address| address.port()))
+            .calls_ports()
             .chain(self.reserved_ports.keys().copied())
             .collect();
         let pairs = range.pairs();
@@ -5867,6 +5873,20 @@ impl MediaEngine {
         self.reserved_ports.len()
     }
 
+    /// The ports the calls' streams are on.
+    fn calls_ports(&self) -> impl Iterator<Item = u16> + '_ {
+        self.calls.values().flat_map(|managed| {
+            #[cfg(feature = "video")]
+            let video = managed.video.address();
+            #[cfg(not(feature = "video"))]
+            let video: Option<SocketAddr> = None;
+            [managed.address, video]
+                .into_iter()
+                .flatten()
+                .map(|address| address.port())
+        })
+    }
+
     /// Mark reservations a call now uses as taken, and release ones a call used and no longer does.
     ///
     /// Run at the top of [`MediaEngine::poll_event`], before the engine learns a call ended, so the
@@ -5875,11 +5895,7 @@ impl MediaEngine {
         if self.reserved_ports.is_empty() {
             return;
         }
-        let described: std::collections::BTreeSet<u16> = self
-            .calls
-            .values()
-            .filter_map(|managed| managed.address.map(|address| address.port()))
-            .collect();
+        let described: std::collections::BTreeSet<u16> = self.calls_ports().collect();
         self.reserved_ports.retain(|port, claimed| {
             if described.contains(port) {
                 *claimed = true;

@@ -317,7 +317,6 @@ impl VideoSession {
         self.inbound.departed = false;
         self.inbound.source.reset();
         self.rtcp.reception = ReceptionTracker::new();
-        self.rtcp.clock = None;
         self.rtcp.forget_feedback();
     }
 
@@ -429,13 +428,19 @@ impl VideoSession {
         !self.events.is_empty()
     }
 
+    /// Whether [`VideoEvent::KeyframeNeeded`] is among them.
+    #[must_use]
+    pub fn needs_keyframe(&self) -> bool {
+        self.events.contains(&VideoEvent::KeyframeNeeded)
+    }
+
     /// Take [`VideoEvent::KeyframeNeeded`] out of its turn, for a caller that
     /// asks from elsewhere than where it reads the frames.
     pub fn take_keyframe_needed(&mut self) -> bool {
-        let before = self.events.len();
+        let needed = self.needs_keyframe();
         self.events
             .retain(|event| !matches!(event, VideoEvent::KeyframeNeeded));
-        self.events.len() != before
+        needed
     }
 
     /// The next thing the stream has to say, oldest first.

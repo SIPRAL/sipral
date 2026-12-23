@@ -39,8 +39,8 @@ use sipral_rtp::avpf::{
 };
 use sipral_rtp::is_rtcp;
 use sipral_rtp::video::{
-    H264Input, VideoEvent, VideoReceived, VideoRtcp, VideoRtcpReceived, VideoSendError,
-    VideoSession, VideoStreamConfig, VideoTransmit,
+    H264Input, Heard, VideoEvent, VideoReceived, VideoRtcp, VideoRtcpReceived, VideoSendError,
+    VideoSession, VideoStreamConfig, VideoTransmit, shown_at,
 };
 
 use crate::clock::WallClock;
@@ -50,9 +50,9 @@ use crate::keying::{self, Shape};
 use crate::session::{Draws, Rekey, StreamIdentity};
 use crate::share::SessionUnavailable;
 
-/// How much faster than the picture's own bit rate its packets leave, as a fraction: a frame is out
-/// well before the next one, and a keyframe still does not leave as one burst.
-const PACING: (u32, u32) = (5, 2);
+/// Where the audio session says what is heard when, for the picture to follow without either thread
+/// waiting for the other's stream.
+pub(crate) type HeardSlot = Arc<Mutex<Option<Heard>>>;
 
 /// The least between two keyframes asked for by SIP INFO.
 const ASK_SPACING: Duration = Duration::from_secs(1);
@@ -409,6 +409,7 @@ pub struct VideoStream {
     /// sends it, no sooner than `ask_after`.
     ask_by_info: bool,
     ask_after: Instant,
+    heard: HeardSlot,
 }
 
 impl VideoStream {
@@ -458,6 +459,7 @@ impl VideoStream {
             draws,
             ask_by_info: false,
             ask_after: now,
+            heard: HeardSlot::default(),
         })
     }
 
@@ -610,12 +612,32 @@ impl VideoStream {
             .map_err(VideoFrameRefused::Stream)
     }
 
-    /// The bit rate the encoder was set to, in bits per second. Packets leave at two and a half
-    /// times it.
+    /// The bit rate the encoder was set to, in bits per second, whatever the way to the far end
+    /// carries. Packets leave at two and a half times it.
     pub fn set_bit_rate(&mut self, bits_per_second: u32, now: Instant) {
-        let (faster, over) = PACING;
-        self.session
-            .set_pacing_rate(bits_per_second.saturating_mul(faster) / over, now);
+        self.session.set_bit_rate(bits_per_second, now);
+    }
+
+    /// Let the far end's reports settle the encoder's bit rate, up to `most`:
+    /// [`VideoEvent::BitRate`] says what to aim for, now and whenever it moves. It starts at
+    /// 300 kbit/s, or at `most` if that is less, and stays there for a far end that sends no
+    /// reports.
+    pub fn adapt_bit_rate(&mut self, most: u32, now: Instant) {
+        self.session.adapt_bit_rate(most, now);
+    }
+
+    /// When to show the frame at `timestamp`, which arrived at `arrived`: with the audio of the
+    /// same moment, as the far end's reports on both streams tie them together, or as long after
+    /// it arrived as audio waits to be heard. The audio is never held back for the picture.
+    #[must_use]
+    pub fn shown_at(&self, timestamp: u32, arrived: Instant) -> Instant {
+        let heard = *self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        shown_at(timestamp, arrived, self.session.sender_clock(), heard)
+    }
+
+    /// Follow what the audio session beside this stream says is heard.
+    pub(crate) fn listen_beside(&mut self, heard: HeardSlot) {
+        self.heard = heard;
     }
 
     /// Take a datagram that arrived on the video socket, or on the RTCP port after it. `false` when
@@ -682,14 +704,31 @@ impl VideoStream {
         }
     }
 
+    /// Whether [`VideoStream::poll_event`] has something to give: not all of it comes with a
+    /// datagram, so whoever drives the stream's timers asks here.
+    #[must_use]
+    pub fn has_events(&self) -> bool {
+        self.session.has_events()
+    }
+
+    /// Whether the engine has something new to do for this stream, a keyframe to ask for by SIP
+    /// INFO: said once, for the thread that drives the stream to wake the one that polls the
+    /// engine.
+    pub fn take_engine_call(&mut self) -> bool {
+        let fresh = self.session.take_keyframe_needed();
+        self.ask_by_info |= fresh;
+        fresh
+    }
+
     /// When the engine is to ask for a keyframe by SIP INFO, if it is.
     pub(crate) fn picture_deadline(&self) -> Option<Instant> {
-        self.ask_by_info.then_some(self.ask_after)
+        (self.ask_by_info || self.session.needs_keyframe()).then_some(self.ask_after)
     }
 
     /// Whether to ask now. The next is held back a second, since the far end's answer takes a
     /// round trip and the pictures until then are all missing it.
     pub(crate) fn take_picture_request(&mut self, now: Instant) -> bool {
+        self.ask_by_info |= self.session.take_keyframe_needed();
         let due = self.picture_deadline().is_some_and(|at| at <= now);
         if due {
             self.ask_by_info = false;

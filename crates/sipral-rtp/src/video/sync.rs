@@ -8,9 +8,13 @@
 
 use std::time::{Duration, Instant};
 
-/// Further than this from when it arrived, a time is a mistake of the clocks
-/// it was worked out from, not a delay to show a picture with.
-const PLAUSIBLE: Duration = Duration::from_secs(2);
+/// Further than this from when audio that arrived with it is heard, a time is
+/// a mistake of the clocks it was worked out from: a server between the two
+/// ends may write reports of its own for each stream.
+const PLAUSIBLE: Duration = Duration::from_millis(500);
+
+/// No audio waits longer.
+const LONGEST: Duration = Duration::from_secs(2);
 
 /// What a sender report says of its stream's clock: that an RTP timestamp and
 /// a wall-clock time are the same moment.
@@ -65,6 +69,7 @@ pub fn shown_at(
     let Some(heard) = heard else {
         return arrived;
     };
+    let as_audio = arrived + heard.delay.min(LONGEST);
     clock
         .zip(heard.clock)
         .and_then(|(picture, sound)| {
@@ -77,11 +82,11 @@ pub fn shown_at(
             }
         })
         .filter(|at| {
-            at.saturating_duration_since(arrived)
-                .max(arrived.saturating_duration_since(*at))
+            at.saturating_duration_since(as_audio)
+                .max(as_audio.saturating_duration_since(*at))
                 < PLAUSIBLE
         })
-        .unwrap_or(arrived + heard.delay.min(PLAUSIBLE))
+        .unwrap_or(as_audio)
         .max(arrived)
 }
 
