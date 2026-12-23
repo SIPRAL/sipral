@@ -215,6 +215,12 @@ listed() {
     sed -n '/^pub const SURFACE/,/^};/p' crates/sipral-ffi/src/abi.rs | grep -o "$1" | sort -u
 }
 
+# The same, of the default build: a line under a `#[cfg(feature` is another build's.
+listed_by_default() {
+    sed -n '/^pub const SURFACE/,/^};/p' crates/sipral-ffi/src/abi.rs |
+        awk '/#\[cfg\(feature/ { getline; next } { print }' | grep -o "$1" | sort -u
+}
+
 # The C library, as the release build of sipral-ffi leaves it: what the abi
 # area checks and every layer loads. Linux names a shared object .so: a
 # Mach-O name there is a file that never exists, and every layer that loads
@@ -1050,7 +1056,7 @@ step_the_library() {
         # compared: `comm -23` against an empty left side prints nothing, which
         # reads as "every entry point is there" when what happened is that SURFACE
         # was never read at all.
-        declared=$(listed 'sipral_[a-z0-9_]*')
+        declared=$(listed_by_default 'sipral_[a-z0-9_]*')
         if [ -z "$declared" ]; then
             fail "SURFACE listed no entry point, so the library was compared against nothing"
         else
