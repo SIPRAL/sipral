@@ -155,9 +155,10 @@ class LoopbackCallKotlinIT {
                         }
                         val mediaA = checkNotNull(callA.media)
                         val mediaB = checkNotNull(callB.media)
-                        mediaA.sendAudio(ShortArray(mediaA.frameSamples * 40) { 8_000 })
+                        // a tone, not a constant level, which Opus filters out
+                        mediaA.sendAudio(ShortArray(mediaA.frameSamples * 200) { if (it / 8 % 2 == 0) 8_000 else -8_000 })
                         var loudest = 0
-                        withTimeoutOrNull(1_500) {
+                        withTimeoutOrNull(4_000) {
                             mediaB.frames.collect { frame ->
                                 for (sample in frame) {
                                     loudest = maxOf(loudest, abs(sample.toInt()))
