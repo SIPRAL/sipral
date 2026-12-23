@@ -18,9 +18,11 @@ final class CallVideoTests: XCTestCase {
         private let lock = NSLock()
         private var _frames: [VideoFrame] = []
         private var _keyframesWanted = 0
+        private var _bitRates: [Int] = []
 
         var frames: [VideoFrame] { lock.withLock { _frames } }
         var keyframesWanted: Int { lock.withLock { _keyframesWanted } }
+        var bitRates: [Int] { lock.withLock { _bitRates } }
 
         func video(_ video: CallVideo, received frame: VideoFrame) {
             lock.withLock { _frames.append(frame) }
@@ -28,6 +30,10 @@ final class CallVideoTests: XCTestCase {
 
         func videoNeedsKeyframe(_ video: CallVideo) {
             lock.withLock { _keyframesWanted += 1 }
+        }
+
+        func video(_ video: CallVideo, bitRate: Int) {
+            lock.withLock { _bitRates.append(bitRate) }
         }
     }
 
@@ -144,6 +150,12 @@ final class CallVideoTests: XCTestCase {
         let next = await eventually(within: 10) { atBob.frames.last?.keyframe == false }
         XCTAssertTrue(next)
         XCTAssertEqual(atBob.frames.last?.afterLoss, false)
+        let last = try XCTUnwrap(atBob.frames.last)
+        XCTAssertEqual(last.codec, .h264)
+        let uptime = DispatchTime.now().uptimeNanoseconds
+        XCTAssertTrue(last.arrivedUptimeNs <= uptime && uptime - last.arrivedUptimeNs < 5_000_000_000)
+        XCTAssertTrue(last.showAtUptimeNs >= last.arrivedUptimeNs
+            && last.showAtUptimeNs - last.arrivedUptimeNs <= 3_000_000_000)
 
         let wanted = atAlice.keyframesWanted
         try bob.requestKeyframe()
@@ -154,6 +166,68 @@ final class CallVideoTests: XCTestCase {
         XCTAssertGreaterThan(bob.counters.packetsReceived, 60)
     }
 
+    /// The rate starts low, and a keyframe with nowhere to take its parameter
+    /// sets from is refused rather than sent for nothing.
+    func testTheBitRateIsSaidAndAKeyframeNeedsItsParameterSets() async throws {
+        let pair = try await call(alice: VideoOptions(), bob: VideoOptions())
+        defer { pair.close() }
+        let alice = try await started(pair.aliceCall, pair.aliceVideo)
+        let atAlice = Pictures()
+        alice.setReceiver(atAlice)
+        let first = await eventually(within: 10) { atAlice.keyframesWanted > 0 }
+        XCTAssertTrue(first, "the first keyframe is asked for with no datagram")
+        try alice.adaptBitRate(upTo: 900_000)
+        let said = await eventually(within: 10) { !atAlice.bitRates.isEmpty }
+        XCTAssertTrue(said)
+        XCTAssertEqual(atAlice.bitRates.first, 300_000)
+        XCTAssertThrowsError(try alice.sendFrame(picture(0x65, 100))) {
+            XCTAssertEqual(($0 as? SipralError)?.status, .invalidArgument)
+        }
+        try alice.sendFrame(keyframe(100))
+        try alice.sendFrame(picture(0x65, 100))
+
+        // more than two seconds of the rate: the frame is gone, and a
+        // keyframe is wanted in its place
+        let wanted = atAlice.keyframesWanted
+        var refused: SipralStatus?
+        for _ in 0..<40 where refused == nil {
+            do { try alice.sendFrame(keyframe(30_000)) } catch { refused = (error as? SipralError)?.status }
+        }
+        XCTAssertEqual(refused, .exhausted)
+        let again = await eventually(within: 10) { atAlice.keyframesWanted > wanted }
+        XCTAssertTrue(again)
+    }
+
+    /// Seen before it is answered, and answered with the same video.
+    func testACallRungWithVideoKeepsIt() async throws {
+        let alice = try SipralStack(audio: .application, bindHost: "127.0.0.1")
+        let bob = try SipralStack(audio: .application, bindHost: "127.0.0.1")
+        defer { alice.close(); bob.close() }
+        let account = try alice.addAccount(aor: "sip:alice@sipral.invalid", registrarAddress: bob.bindAddress)
+        _ = try bob.addAccount(aor: "sip:bob@sipral.invalid", registrarAddress: alice.bindAddress)
+        let bobEvents = Recorder(bob.events())
+        let placed = try alice.placeCall(
+            account: account, target: "sip:bob@\(bob.bindAddress)", video: VideoOptions()
+        )
+        defer { placed.close() }
+        let placedVideo = Recorder(placed.videoEvents())
+        let arrived = await bobEvents.first(within: 10) { $0.kind == .incomingCall }
+        let taken = try bob.takeIncomingCall(try XCTUnwrap(arrived))
+        defer { taken.close() }
+        let takenVideo = Recorder(taken.videoEvents())
+        try taken.ringMedia(video: VideoOptions())
+        let sender = try await started(taken, takenVideo)
+        XCTAssertNotEqual(try taken.state, .confirmed)
+        let sockets = bob.debugVideoDescriptors
+        try taken.answer(video: VideoOptions())
+        let up = await eventually(within: 10) { (try? taken.state) == .confirmed }
+        XCTAssertTrue(up)
+        XCTAssertEqual(bob.debugVideoDescriptors, sockets, "the answer opened another socket")
+        let atAlice = Pictures()
+        try await started(placed, placedVideo).setReceiver(atAlice)
+        try await crosses(3_000, from: taken.video ?? sender, to: atAlice)
+    }
+
     func testVideoIsRefusedByAnEndThatTakesNone() async throws {
         let pair = try await call(alice: VideoOptions(), bob: nil)
         defer { pair.close() }
@@ -162,7 +236,10 @@ final class CallVideoTests: XCTestCase {
         XCTAssertNotNil(refused, "\(pair.aliceVideo.elements)")
         XCTAssertNil(pair.aliceCall.video)
         XCTAssertNil(pair.bobCall.video)
+        XCTAssertEqual(pair.alice.debugVideoSockets, 1, "the offer stands, and its socket with it")
         try pair.aliceCall.removeVideo()
+        let closed = await eventually(within: 10) { pair.alice.debugVideoSockets == 0 }
+        XCTAssertTrue(closed)
     }
 
     /// Added by one end, taken by the other, a camera off and on, and gone

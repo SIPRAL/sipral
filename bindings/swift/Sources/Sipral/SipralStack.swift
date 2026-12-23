@@ -1330,9 +1330,14 @@ public final class SipralStack: @unchecked Sendable {
         return uptimeNs <= origin.uptimeNanoseconds ? 0 : (uptimeNs - origin.uptimeNanoseconds) / 1_000_000
     }
 
+    /// A time of the stack's on `DispatchTime`'s clock.
+    func uptimeNs(atMs ms: UInt64) -> UInt64 {
+        origin.uptimeNanoseconds &+ ms &* 1_000_000
+    }
+
     // MARK: - accounts and calls
 
-    ///`sipral_account_add`.
+    /// `sipral_account_add`.
     ///
     /// `sessionTimer` (RFC 4028) defaults to thirty minutes. `privacy`
     /// places calls anonymously (RFC 3323): `[.id]` withholds the number,

@@ -100,12 +100,19 @@ public struct CallVideoInfo: Sendable, Equatable {
 /// stream.
 public struct VideoFrame: Sendable, Equatable {
     public let data: [UInt8]
+    /// What it is encoded with, which may change from one frame to the next
+    /// where the ends agreed several.
+    public let codec: SipralVideoCodec
     /// Whether it decodes on its own.
     public let keyframe: Bool
     /// Its RTP timestamp, on the 90 kHz clock.
     public let timestamp: UInt32
-    /// When its last packet arrived, on `SipralStack.nowMs()`'s clock.
-    public let arrivedMs: UInt64
+    /// When its last packet arrived, on the clock of
+    /// `DispatchTime.uptimeNanoseconds`, as `CallVideo.sendFrame` has it.
+    public let arrivedUptimeNs: UInt64
+    /// When to show it for the picture to match the sound, on the same clock;
+    /// never before it arrived.
+    public let showAtUptimeNs: UInt64
     /// Whether something was lost since the frame before it.
     public let afterLoss: Bool
 }
@@ -131,8 +138,12 @@ public struct CallVideoCounters: Sendable, Equatable {
 public protocol CallVideoReceiver: AnyObject, Sendable {
     func video(_ video: CallVideo, received frame: VideoFrame)
     /// The far end cannot go on without a keyframe: the encoder's next frame
-    /// is to be one. Asked for at the start and after a hold too.
+    /// is to be one. Asked for at the start and after a hold too, and after a
+    /// frame `sendFrame` had no room for.
     func videoNeedsKeyframe(_ video: CallVideo)
+    /// The encoder is to aim for `bitRate`, in bits a second, from now on:
+    /// what the way to the far end carries (`CallVideo.adaptBitRate`).
+    func video(_ video: CallVideo, bitRate: Int)
 }
 
 /// A call's video socket and the port after it, for RTCP the ends did not
@@ -304,8 +315,10 @@ public final class CallVideo: @unchecked Sendable {
     /// `CMClockGetHostTimeClock()`); `nil` for now.
     ///
     /// Throws `.wrongState` while the video is not sending, and `.exhausted`
-    /// when the encoder writes faster than `setBitRate(_:)` said: that frame
-    /// is gone, and the next worth sending is a keyframe.
+    /// when the encoder writes faster than its bit rate: that frame is gone,
+    /// and `videoNeedsKeyframe` follows. An H.264 keyframe with no parameter
+    /// sets in it, and none before it on this video, is `.invalidArgument`:
+    /// VideoToolbox keeps them in the format description, so put them in front.
     @discardableResult
     public func sendFrame(_ frame: [UInt8], capturedUptimeNs: UInt64? = nil) throws -> Int {
         do {
@@ -324,7 +337,17 @@ public final class CallVideo: @unchecked Sendable {
         }
     }
 
-    /// The bit rate the encoder was set to, which paces the packets.
+    /// Have the far end's reports settle the encoder's bit rate, up to `most`
+    /// bits a second: `video(_:bitRate:)` says what to aim for, now and
+    /// whenever it moves. It starts at 300 kbit/s, or at `most` if that is
+    /// less. Once for each `CallVideo`, and again for another ceiling.
+    public func adaptBitRate(upTo most: Int) throws {
+        try Sipral.videoAdaptBitRate(video: handle, most: UInt32(clamping: most), nowMs: stack.nowMs())
+        queue.async { [weak self] in self?.pump() }
+    }
+
+    /// The bit rate the encoder was set to, which paces the packets, whatever
+    /// the way to the far end carries.
     public func setBitRate(_ bitsPerSecond: Int) throws {
         try Sipral.videoSetBitRate(
             video: handle, bitsPerSecond: UInt32(clamping: bitsPerSecond), nowMs: stack.nowMs()
@@ -338,7 +361,8 @@ public final class CallVideo: @unchecked Sendable {
         queue.async { [weak self] in self?.pump() }
     }
 
-    /// The stream was agreed again, which can leave it something to say.
+    /// The stream was agreed again, or the far end asked for a keyframe by
+    /// SIP: either leaves it something to say with no datagram to wake it.
     func changed() {
         queue.async { [weak self] in self?.pump() }
     }
@@ -396,14 +420,14 @@ public final class CallVideo: @unchecked Sendable {
     }
 
     private func pump() {
-        guard !isClosed else { return }
-        transmit()
-        tell()
+        while !isClosed, transmit(), tell() {}
     }
 
-    /// Send what is due, and come back when the next is.
-    private func transmit() {
+    /// Send what is due, and come back when the next is; whether the stream
+    /// has something to say.
+    private func transmit() -> Bool {
         var sent = UInt64(0)
+        var news = false
         while true {
             var packet = sipral_video_packet_t.sized()
             let taken: (payload: [UInt8], destination: String)?
@@ -415,6 +439,9 @@ public final class CallVideo: @unchecked Sendable {
                         packet.destination = destination.baseAddress
                         packet.destination_capacity = destination.count
                         try Sipral.videoPollTransmit(video: handle, nowMs: stack.nowMs(), packet: &packet)
+                        // `poll_stack` needs nothing here: the stack's own
+                        // thread comes round within 50 ms
+                        news = packet.has_news != 0
                         guard packet.len > 0 else { return nil }
                         return (
                             Array(data.prefix(packet.len)),
@@ -442,10 +469,13 @@ public final class CallVideo: @unchecked Sendable {
             sent += 1
         }
         count { $0.packetsSent += sent }
+        return news
     }
 
-    /// Hand over what the stream has to say.
-    private func tell() {
+    /// Hand over what the stream has to say; whether there was anyone to
+    /// take it and anything was said, which can leave more to send.
+    private func tell() -> Bool {
+        var said = false
         while let receiver, !isClosed {
             var frame = sipral_video_frame_t.sized()
             do {
@@ -458,7 +488,7 @@ public final class CallVideo: @unchecked Sendable {
                 frameData = [UInt8](repeating: 0, count: frame.len)
                 continue
             } catch {
-                return
+                return false
             }
             switch SipralVideoNews(rawValue: frame.kind) {
             case .frame:
@@ -467,16 +497,22 @@ public final class CallVideo: @unchecked Sendable {
                     $0.keyframesReceived += frame.keyframe != 0 ? 1 : 0
                 }
                 receiver.video(self, received: VideoFrame(
-                    data: Array(frameData.prefix(frame.len)), keyframe: frame.keyframe != 0, timestamp: frame.timestamp,
-                    arrivedMs: frame.arrived_ms, afterLoss: frame.after_loss != 0
+                    data: Array(frameData.prefix(frame.len)), codec: SipralVideoCodec(rawValue: frame.codec) ?? .unknown,
+                    keyframe: frame.keyframe != 0, timestamp: frame.timestamp,
+                    arrivedUptimeNs: stack.uptimeNs(atMs: frame.arrived_ms),
+                    showAtUptimeNs: stack.uptimeNs(atMs: frame.show_at_ms), afterLoss: frame.after_loss != 0
                 ))
             case .keyframeRequested:
                 count { $0.keyframesRequested += 1 }
                 receiver.videoNeedsKeyframe(self)
+            case .bitRate:
+                receiver.video(self, bitRate: Int(frame.bit_rate))
             case .none?, nil:
-                return
+                return said
             }
+            said = true
         }
+        return false
     }
 }
 
@@ -512,11 +548,17 @@ extension Call {
     }
 
     /// `sipral_call_remove_video`: `.ended` follows, and the audio goes on.
-    /// On a call whose video the far end refused, nothing is sent and a video
-    /// it adds later is `.offered` rather than answered.
+    ///
+    /// On a call whose video the far end refused, nothing is sent: the offer,
+    /// which would have taken a video the far end adds later, is taken back
+    /// with its socket, and such a video is `.offered` instead. Call it after
+    /// `.refused` when the camera is not to come on by itself.
     public func removeVideo() throws {
         try retryingBusy {
             try Sipral.callRemoveVideo(stack: stack.handle, call: handle, nowMs: stack.nowMs())
+        }
+        if video == nil, let unused = exchangeVideoSockets(nil) {
+            stack.retireVideoSockets(unused)
         }
     }
 

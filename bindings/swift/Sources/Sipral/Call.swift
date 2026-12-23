@@ -114,6 +114,8 @@ public final class Call: @unchecked Sendable {
     /// What the call was given for its video, kept while the far end may still
     /// take it.
     private var _videoSockets: VideoSockets?
+    /// What `ringMedia(video:)` described, which the answer keeps.
+    private var _rungVideo: VideoOptions?
     /// Its last video ended, and nothing has taken its place.
     private var videoOver = false
 
@@ -218,7 +220,7 @@ public final class Call: @unchecked Sendable {
                 }
                 unwanted?.close()
             }
-        case .changed:
+        case .changed, .keyframeRequested:
             video?.changed()
         case .ended:
             takeVideo()?.close()
@@ -281,10 +283,24 @@ public final class Call: @unchecked Sendable {
     ///
     /// `video` takes the video the far end offers (`offersVideo()`), and any
     /// it adds later. With `nil`, and no `videoAnswer`, the video offered is
-    /// refused and the audio goes on alone.
+    /// refused and the audio goes on alone. A call rung with
+    /// `ringMedia(video:)` keeps the video it rang with; one rung with media
+    /// and no video is `.wrongState` here with some: answer without, then
+    /// `addVideo(_:)`.
     public func answer(
         codecs: String? = nil, focus: Bool = false, feedback: Bool = false, video: VideoOptions? = nil
     ) throws {
+        if let rung = stateQueue.sync(execute: { _videoSockets == nil ? nil : _rungVideo }) {
+            try rung.withConfig(at: videoAddress) { videoConfig in
+                try answering(codecs: codecs, focus: focus, feedback: feedback) { config in
+                    try Sipral.callAnswerWithVideo(
+                        stack: stack.handle, call: handle, config: config, configHeaders: [], video: videoConfig,
+                        nowMs: stack.nowMs()
+                    )
+                }
+            }
+            return
+        }
         if let video = video ?? videoAnswer {
             try givingVideo(video) { videoConfig in
                 try answering(codecs: codecs, focus: focus, feedback: feedback) { config in
@@ -339,6 +355,35 @@ public final class Call: @unchecked Sendable {
             try Sipral.callRing(stack: stack.handle, call: handle, sdp: [], nowMs: stack.nowMs())
         }
     }
+
+    /// `sipral_call_ring_media`: ring with this end's audio already running,
+    /// so the caller hears what is played before anybody answers; with
+    /// `video`, `sipral_call_ring_media_with_video`, and sees it too.
+    /// `answer()` keeps what was described here. `codecs`, `focus` and
+    /// `feedback` are as in `answer(codecs:focus:feedback:video:)`.
+    public func ringMedia(
+        codecs: String? = nil, focus: Bool = false, feedback: Bool = false, video: VideoOptions? = nil
+    ) throws {
+        guard let video else {
+            try answering(codecs: codecs, focus: focus, feedback: feedback) { config in
+                try Sipral.callRingMedia(
+                    stack: stack.handle, call: handle, config: config, configHeaders: [], nowMs: stack.nowMs()
+                )
+            }
+            return
+        }
+        try givingVideo(video) { videoConfig in
+            try answering(codecs: codecs, focus: focus, feedback: feedback) { config in
+                try Sipral.callRingMediaWithVideo(
+                    stack: stack.handle, call: handle, config: config, configHeaders: [], video: videoConfig,
+                    nowMs: stack.nowMs()
+                )
+            }
+        }
+        stateQueue.sync { _rungVideo = video }
+    }
+
+    private var videoAddress: String { stateQueue.sync { _videoSockets?.localAddress ?? "" } }
 
     /// `sipral_call_reject`: 486 Busy Here, 603 Decline, or whatever
     /// response code fits.
