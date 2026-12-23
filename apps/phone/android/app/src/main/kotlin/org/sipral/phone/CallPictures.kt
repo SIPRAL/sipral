@@ -175,8 +175,10 @@ class CallPictures(
         }
 
         override fun onKeyframeWanted(video: CallVideo) {
-            // with no encoder it is the first moment pictures may go: the keys and the path are there
-            encoder?.requestKeyframe() ?: work { settle() }
+            encoder?.requestKeyframe()
+            // also the first moment pictures may go, the keys and the path being there: with no
+            // encoder yet, or with one a move of the call is just stopping
+            work { settle() }
         }
 
         override fun onBitRate(video: CallVideo, bitsPerSecond: Long) {
