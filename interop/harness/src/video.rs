@@ -62,8 +62,8 @@ const HELD: Duration = Duration::from_secs(1);
 const ENDING: Duration = Duration::from_secs(5);
 const AUDIBLE_WANTED: u32 = 25;
 /// The largest request a WebRTC line sends as one datagram, with two streams
-/// described in it.
-const UDP_ANYWAY: u32 = 4000;
+/// described in it: what Asterisk's own SIP stack reads.
+const WEBRTC_DATAGRAM: u32 = 4000;
 /// The films are made at 25 pictures a second.
 const PICTURE: Duration = Duration::from_millis(40);
 const BIT_RATE: u32 = 1_500_000;
@@ -420,8 +420,9 @@ impl<'a> Filming<'a> {
         let ip = route_to(lab.remote);
         let mut config = EndpointConfig::default();
         if line == Line::WebRtc {
-            // such an offer is past what fits a datagram, and this harness opens no TCP
-            config.datagram_limit.without_stream_bytes = Some(UDP_ANYWAY);
+            // such an offer is past RFC 3261 §18.1.1's 1300 bytes from the first INVITE on, and
+            // this harness opens no TCP
+            config.datagram_limit.max_datagram_bytes = WEBRTC_DATAGRAM;
         }
         let mut endpoint = Endpoint::bind_with(
             config,
@@ -537,9 +538,6 @@ impl<'a> Filming<'a> {
                 return Err(format!("a re-INVITE was refused {status:?}"));
             }
             Event::Signalling(UaEvent::PictureRequested { .. }) => self.asked.by_info += 1,
-            Event::Signalling(UaEvent::TransportWanted { .. }) => {
-                self.endpoint.agent.stream_unavailable(now);
-            }
             Event::Signalling(UaEvent::CallEnded { reason, .. }) => {
                 self.ended = true;
                 if self.stage != Stage::Ending {
