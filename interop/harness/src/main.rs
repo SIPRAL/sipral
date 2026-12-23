@@ -326,13 +326,16 @@ fn list_audio_devices() -> ExitCode {
 /// greeting and the beep `inband`'s machine flow has the far end play,
 /// written where `scripts/lab.sh` then copies them from; or one DTLS-SRTP
 /// handshake against OpenSSL, for `scripts/lab.sh dtls-interop`; or one film
-/// to or from FFmpeg's RTP, for `scripts/lab.sh video`.
+/// to or from FFmpeg's RTP, for `scripts/lab.sh video`; or the far end of an
+/// application's video.
 fn tool() -> Option<ExitCode> {
     match env::args().nth(1).as_deref() {
         Some("--write-greeting") => Some(inband::write_greeting_into(env::args().nth(2))),
         Some("--dtls") => Some(dtls::run(&env::args().skip(2).collect::<Vec<_>>())),
         #[cfg(feature = "video")]
         Some("--video-rtp") => Some(video::exchange(&env::args().skip(2).collect::<Vec<_>>())),
+        #[cfg(feature = "video")]
+        Some("--video-echo") => Some(video::echo::run(&env::args().skip(2).collect::<Vec<_>>())),
         _ => None,
     }
 }
@@ -3748,6 +3751,11 @@ mod tests {
             nway::MEMBER_MEDIA_SEEDS[1] => crate::nway::MEMBER_MEDIA_SEEDS[1],
             nway::MEMBER_MEDIA_SEEDS[2] => crate::nway::MEMBER_MEDIA_SEEDS[2],
         ];
+        #[cfg(feature = "video")]
+        all.extend(id![
+            video::echo::SEED => crate::video::echo::SEED,
+            video::echo::MEDIA_SEED => crate::video::echo::MEDIA_SEED,
+        ]);
         #[cfg(feature = "video")]
         for at in 0..3 {
             all.push((format!("video::SEEDS[{at}]"), crate::video::SEEDS[at]));
