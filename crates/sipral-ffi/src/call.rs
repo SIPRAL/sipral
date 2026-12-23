@@ -657,6 +657,27 @@ fn outside(
     Ok((public, relay))
 }
 
+/// [`outside`] for a call that moves to `local`: `public` stands where the application gave one,
+/// and a call without ICE neither takes a relay nor waits for it.
+pub(crate) fn outside_next(
+    state: &mut StackState,
+    call: sipral::CallHandle,
+    (local, public): (SocketAddr, Option<SocketAddr>),
+) -> Result<(Option<SocketAddr>, crate::nat::HeldRelay), Fail> {
+    crate::stack::media_port_allowed(state, local)?;
+    let public = match public {
+        Some(public) => Some(public),
+        None => crate::nat::Nat::public_for(state, local)?,
+    };
+    #[cfg(feature = "ice")]
+    if state.engine.runs_ice(call) {
+        return Ok((public, crate::nat::Nat::relay_for(state, local)?));
+    }
+    #[cfg(not(feature = "ice"))]
+    let _ = call;
+    Ok((public, None))
+}
+
 /// Whether a call described from `catalog` trickles in full: full ICE offered, and
 /// `SIPRAL_ICE_TRICKLE_FULL`. `answering` names the call that came in, whose far end's offer has
 /// to trickle as well (RFC 8838 §5); `None` for a call being placed.
@@ -1337,7 +1358,8 @@ entry! {
     /// selection arrives as `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`. A refusal arrives as
     /// `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED` and leaves ICE as it was.
     ///
-    /// The remedy for lost consent (`SIPRAL_MEDIA_FAULT_ICE`) and a local network change. For a
+    /// The remedy for lost consent (`SIPRAL_MEDIA_FAULT_ICE`) while the call's socket still
+    /// works; a call whose network is gone moves with [`sipral_call_media_readdress`]. For a
     /// call placed or answered with `media_address`. `SIPRAL_STATUS_WRONG_STATE`: no
     /// stack-written description, no ICE agent, no description yet, or another change on its
     /// way. `SIPRAL_STATUS_NOT_SUPPORTED` from a build without ICE.
@@ -1397,14 +1419,22 @@ entry! {
     /// to the far end (RFC 3264 §8.3.1), as `SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED` asks.
     ///
     /// `media_address` is the new socket, `host:port`; `public_address` is where it appears
-    /// from outside, or null with length zero. The re-INVITE moves only `c=` and the `m=` port,
-    /// and carries the account's current `Contact`, so `sipral_account_rebind` goes first. The
-    /// new socket is the call's whatever the answer: `SIPRAL_EVENT_KIND_SESSION_CHANGED` and
+    /// from outside, or null with length zero for what `sipral_stack_nat_map` learned of it. The
+    /// re-INVITE carries the account's current `Contact`, so `sipral_account_rebind` goes first.
+    /// The new socket is the call's whatever the answer: `SIPRAL_EVENT_KIND_SESSION_CHANGED` and
     /// `SIPRAL_EVENT_KIND_MEDIA_CHANGED`, or `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`.
     ///
+    /// Without ICE only `c=` and the `m=` port move, and audio leaves from the new socket at
+    /// once. A call that runs ICE offers a restart (RFC 8445 §9) with the new socket's
+    /// candidates, its TURN relay among them, and is silent until the far end has answered and
+    /// `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN` names the new pair; after a refusal it has no path,
+    /// and is moved again or restarted. The old socket's relay is given back in
+    /// `sipral_stack_poll_stun`, from the old socket: keep that open while
+    /// `sipral_stack_nat_held` says so.
+    ///
     /// For a call placed or answered with `media_address`. `SIPRAL_STATUS_WRONG_STATE`: no
-    /// stack-written description, a session running ICE (moved by a restart instead), no
-    /// description yet, or another change on its way.
+    /// stack-written description, no description yet, another change on its way, or a new socket
+    /// whose mapping, or relay under ICE, is still awaited.
     ///
     /// # Safety
     ///
@@ -1432,27 +1462,47 @@ entry! {
         };
         with_stack_at(stack, now_ms, |state, now| {
             let id = state.calls.get(call).map_err(handle_failed)?;
-            crate::stack::media_port_allowed(state, local)?;
-            state
-                .engine
-                .readdress(&mut state.agent, id, local, public, now)
-                .map_err(|error| match error {
-                    // the handle was just found, so what the engine lacks is its media
-                    sipral::MediaError::NoSuchCall => fail(
-                        SipralStatus::WrongState,
-                        "the stack writes no description for this call: it was placed or \
-                         answered without media_address, so its offers are the application's",
-                    ),
-                    #[cfg(feature = "ice")]
-                    sipral::MediaError::MovesWithIce => fail(
-                        SipralStatus::WrongState,
-                        "this call runs ICE, whose candidates name the old socket: \
-                         sipral_call_restart_ice moves it, not a new address",
-                    ),
-                    other => media_failed(&other),
-                })
+            let next = outside_next(state, id, (local, public))?;
+            if let Err(refused) = readdress(state, id, local, next, now) {
+                // its relay goes back onto its socket
+                crate::nat::Nat::take_back(state, now);
+                return Err(refused);
+            }
+            crate::nat::Nat::spent(state, local, now);
+            crate::nat::Nat::moved(state, now);
+            Ok(())
         })
     }
+}
+
+/// [`sipral_call_media_readdress`] on a call the handle table found.
+fn readdress(
+    state: &mut StackState,
+    call: sipral::CallHandle,
+    local: SocketAddr,
+    (public, relay): (Option<SocketAddr>, crate::nat::HeldRelay),
+    now: std::time::Instant,
+) -> Result<(), Fail> {
+    let (engine, agent) = (&mut state.engine, &mut state.agent);
+    #[cfg(feature = "ice")]
+    let moved = match relay {
+        Some(relay) => engine.readdress_with_relay(agent, call, (local, public), relay, now),
+        None => engine.readdress(agent, call, local, public, now),
+    };
+    #[cfg(not(feature = "ice"))]
+    let moved = {
+        let _: crate::nat::HeldRelay = relay;
+        engine.readdress(agent, call, local, public, now)
+    };
+    moved.map_err(|error| match error {
+        // the handle was just found, so what the engine lacks is its media
+        sipral::MediaError::NoSuchCall => fail(
+            SipralStatus::WrongState,
+            "the stack writes no description for this call: it was placed or answered without \
+             media_address, so its offers are the application's",
+        ),
+        other => media_failed(&other),
+    })
 }
 
 entry! {
@@ -4803,7 +4853,7 @@ a=sendrecv\r\n";
         recovery
     }
 
-    fn readdress(
+    pub(crate) fn readdress(
         stack: SipralHandle,
         call: SipralHandle,
         local: &str,

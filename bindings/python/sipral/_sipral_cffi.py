@@ -9625,7 +9625,8 @@ sipral_status_t sipral_call_change_codecs(sipral_handle_t stack, sipral_handle_t
  * selection arrives as `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`. A refusal arrives as
  * `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED` and leaves ICE as it was.
  *
- * The remedy for lost consent (`SIPRAL_MEDIA_FAULT_ICE`) and a local network change. For a
+ * The remedy for lost consent (`SIPRAL_MEDIA_FAULT_ICE`) while the call's socket still
+ * works; a call whose network is gone moves with sipral_call_media_readdress. For a
  * call placed or answered with `media_address`. `SIPRAL_STATUS_WRONG_STATE`: no
  * stack-written description, no ICE agent, no description yet, or another change on its
  * way. `SIPRAL_STATUS_NOT_SUPPORTED` from a build without ICE.
@@ -9641,14 +9642,22 @@ sipral_status_t sipral_call_restart_ice(sipral_handle_t stack, sipral_handle_t c
  * to the far end (RFC 3264 §8.3.1), as `SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED` asks.
  *
  * `media_address` is the new socket, `host:port`; `public_address` is where it appears
- * from outside, or null with length zero. The re-INVITE moves only `c=` and the `m=` port,
- * and carries the account's current `Contact`, so `sipral_account_rebind` goes first. The
- * new socket is the call's whatever the answer: `SIPRAL_EVENT_KIND_SESSION_CHANGED` and
+ * from outside, or null with length zero for what `sipral_stack_nat_map` learned of it. The
+ * re-INVITE carries the account's current `Contact`, so `sipral_account_rebind` goes first.
+ * The new socket is the call's whatever the answer: `SIPRAL_EVENT_KIND_SESSION_CHANGED` and
  * `SIPRAL_EVENT_KIND_MEDIA_CHANGED`, or `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`.
  *
+ * Without ICE only `c=` and the `m=` port move, and audio leaves from the new socket at
+ * once. A call that runs ICE offers a restart (RFC 8445 §9) with the new socket's
+ * candidates, its TURN relay among them, and is silent until the far end has answered and
+ * `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN` names the new pair; after a refusal it has no path,
+ * and is moved again or restarted. The old socket's relay is given back in
+ * `sipral_stack_poll_stun`, from the old socket: keep that open while
+ * `sipral_stack_nat_held` says so.
+ *
  * For a call placed or answered with `media_address`. `SIPRAL_STATUS_WRONG_STATE`: no
- * stack-written description, a session running ICE (moved by a restart instead), no
- * description yet, or another change on its way.
+ * stack-written description, no description yet, another change on its way, or a new socket
+ * whose mapping, or relay under ICE, is still awaited.
  *
  * Safety
  *
@@ -10450,8 +10459,10 @@ sipral_status_t sipral_stack_transport_bind(sipral_handle_t stack, uint32_t tran
  * on the number it would have bound, waiting requests stop waiting (RFC 3261 §18.1.1:
  * trimmed into a datagram if it fits, else ended with 513), and an account waiting for a
  * connection of its own to a server found by RFC 3263 sends its REGISTER to the next
- * address at once (§4.3), asking for a connection there. A never-bound number is
- * `SIPRAL_STATUS_INVALID_ARGUMENT` when nothing waits.
+ * address at once (§4.3), asking for a connection there. A call refused at once for want
+ * of the stream waits nowhere: place it again, and it goes over the datagram where
+ * `datagram_without_stream_bytes` allows. A never-bound number is
+ * `SIPRAL_STATUS_INVALID_ARGUMENT` when no stream was asked for.
  *
  * The next poll raises `SIPRAL_EVENT_KIND_TRANSPORT_FAILED` before the effects.
  * sipral_stack_transport_failed_with adds the TLS reason.
@@ -10621,7 +10632,8 @@ sipral_status_t sipral_stack_nat_held(sipral_handle_t stack, const char *local, 
  *
  * A call on a relayed socket also sends here until it has a media handle: Binding
  * indications keeping the NAT open and the allocation refresh. After that they leave via
- * `sipral_media_poll_transmit`.
+ * `sipral_media_poll_transmit`. A call that moved to another socket gives the old one's
+ * relay back here: loop after `sipral_call_media_readdress` too.
  *
  * Safety
  *

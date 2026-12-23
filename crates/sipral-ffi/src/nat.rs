@@ -757,8 +757,9 @@ impl Nat {
         raised
     }
 
-    /// The relays ended calls gave back go to the stack's relays, which hear the server's answer
-    /// to each deletion and send it again after a 438 (`sipral::Relays::see_off`).
+    /// The relays that calls gave back, having ended or moved, go to the stack's relays, which
+    /// hear the server's answer to each deletion and send it again after a 438
+    /// (`sipral::Relays::see_off`).
     #[cfg(feature = "ice")]
     fn see_off(state: &mut StackState) {
         while let Some(relay) = state.engine.poll_releasing_relay() {
@@ -1122,6 +1123,28 @@ impl Nat {
     #[cfg(not(feature = "ice"))]
     pub(crate) const fn take_back(_state: &mut StackState, _now: Instant) {}
 
+    /// A call has moved: the relays it had no use for, on sockets already spent, go back to the
+    /// server, and the old socket's is seen off now, for [`Nat::held`] to know of it at once.
+    #[cfg(feature = "ice")]
+    pub(crate) fn moved(state: &mut StackState, now: Instant) {
+        while let Some(relay) = state.engine.poll_returned_relay() {
+            let local = relay.local();
+            if let Some(relays) = state
+                .nat
+                .active
+                .as_mut()
+                .and_then(|active| active.relays.as_mut())
+            {
+                relays.put_back(relay, now);
+            }
+            Self::spent(state, local, now);
+        }
+        Self::see_off(state);
+    }
+
+    #[cfg(not(feature = "ice"))]
+    pub(crate) const fn moved(_state: &mut StackState, _now: Instant) {}
+
     /// A network test's state on `local`: STUN answer, TURN result, TURN protocol.
     pub(crate) fn tested(state: &StackState, local: SocketAddr) -> Tested {
         let Some(active) = state.nat.active.as_ref() else {
@@ -1162,6 +1185,8 @@ impl Nat {
         local: SocketAddr,
         now: Instant,
     ) -> Result<(), Fail> {
+        // a video that ended before it moved left its next socket's relay with the engine
+        Self::take_back(state, now);
         let Some(active) = state.nat.active.as_mut() else {
             return Err(not_asking());
         };
@@ -1637,6 +1662,8 @@ impl Nat {
     }
 
     pub(crate) const fn take_back(_state: &mut StackState, _now: Instant) {}
+
+    pub(crate) const fn moved(_state: &mut StackState, _now: Instant) {}
 
     /// A stack that asks nobody holds no relay.
     pub(crate) const fn held(_state: &StackState, _local: SocketAddr) -> bool {
@@ -2198,7 +2225,8 @@ entry! {
     ///
     /// A call on a relayed socket also sends here until it has a media handle: Binding
     /// indications keeping the NAT open and the allocation refresh. After that they leave via
-    /// `sipral_media_poll_transmit`.
+    /// `sipral_media_poll_transmit`. A call that moved to another socket gives the old one's
+    /// relay back here: loop after `sipral_call_media_readdress` too.
     ///
     /// # Safety
     ///
@@ -2350,6 +2378,8 @@ pub(crate) mod tests {
         SIPRAL_MESSAGE_BYTES, SIPRAL_TRANSPORT_MAIN, SipralTransmit, sipral_stack_poll_transmit,
         sipral_stack_receive_datagram,
     };
+
+    pub(crate) mod moves;
 
     pub(crate) const SERVER: &str = "198.51.100.1:3478";
     const MEDIA: &str = crate::call::tests::MEDIA;

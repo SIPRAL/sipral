@@ -1792,6 +1792,21 @@ impl MediaEngine {
         self.calls.get(&call).is_some_and(Managed::peer_trickles)
     }
 
+    /// Whether a call's audio or video runs an ICE agent, and so has a use for a relay on the
+    /// socket it moves to ([`MediaEngine::readdress_with_relay`]). `false` for an unknown call and
+    /// one not agreed yet.
+    #[cfg(feature = "ice")]
+    #[must_use]
+    pub fn runs_ice(&self, call: CallHandle) -> bool {
+        #[cfg(feature = "video")]
+        if self.video_runs_ice(call) {
+            return true;
+        }
+        self.sessions
+            .get(&call)
+            .is_some_and(|held| share::lock(held).session.runs_ice())
+    }
+
     /// The health counters since this engine was created. A plain copy, cheap enough to sample on a
     /// timer.
     #[must_use]
