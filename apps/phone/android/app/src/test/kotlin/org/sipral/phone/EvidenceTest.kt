@@ -88,6 +88,21 @@ class EvidenceTest {
     }
 
     @Test
+    fun aVideosTallyIsOneLine() {
+        val tally = VideoTally(
+            sent = 300, keyframesSent = 3, tooFast = 0, received = 290, keyframesReceived = 2, decoded = 288,
+            askedByFarEnd = 1, askedOfFarEnd = 0, datagramsSent = 900, datagramsReceived = 880, bitsPerSecond = 450_500, heldMs = 90,
+        )
+        assertEquals(
+            tally.text(),
+            "video: sent 300 frames, 3 of them keyframes, in 900 datagrams, now at 450 kbit/s; " +
+                "received 290, 2 of them keyframes, in 880 datagrams, decoded 288, shown 90 ms after they came; " +
+                "keyframes asked for by the far end 1, of the far end 0",
+        )
+        assertTrue("in 900 datagrams, 4 dropped as too fast, now" in tally.copy(tooFast = 4).text())
+    }
+
+    @Test
     fun aStampCarriesItsOffset() {
         assertEquals(stamp(0, ZoneOffset.ofHours(3)), "1970-01-01T03:00:00.000+03:00")
         assertEquals(stamp(1_500, ZoneOffset.UTC), "1970-01-01T00:00:01.500Z")
