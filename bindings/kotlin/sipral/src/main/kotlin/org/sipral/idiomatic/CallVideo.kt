@@ -149,8 +149,18 @@ internal class VideoSockets private constructor(val rtp: DatagramChannel, val rt
 
     val port: Int = rtp.socket().localPort
 
+    /** Whether the datagram went. A socket with no room for it is waited for:
+     * one datagram lost freezes the picture until the next keyframe. */
     fun send(control: Boolean, payload: ByteBuffer, to: InetSocketAddress): Boolean = try {
-        (if (control) rtcp else rtp).send(payload, to) > 0
+        val socket = if (control) rtcp else rtp
+        var tries = ROOM_TRIES
+        var sent = socket.send(payload, to) > 0
+        while (!sent && tries > 0) {
+            Thread.sleep(1)
+            tries -= 1
+            sent = socket.send(payload, to) > 0
+        }
+        sent
     } catch (_: IOException) {
         // best effort, like every media datagram
         false
@@ -162,6 +172,9 @@ internal class VideoSockets private constructor(val rtp: DatagramChannel, val rt
     }
 
     companion object {
+        /** How many times, a millisecond apart, a full socket is tried again. */
+        private const val ROOM_TRIES = 20
+
         /** A pair at [host]: at [port], from the client's RTP range, or
          * wherever the system has an even port with the next one free. */
         fun open(client: SipralClient, host: String, port: Int): VideoSockets {

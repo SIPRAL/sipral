@@ -384,8 +384,9 @@ class VideoDecoder(
     }
 
     private companion object {
-        /** A second of pictures: further behind than that, start afresh. */
-        const val MOST_WAITING = 30
+        /** 2.5 s of pictures, the longest a frame may be held for its sound:
+         * further behind than that, start afresh. */
+        const val MOST_WAITING = 75
         const val ASK_SPACING_MS = 1_000L
     }
 }
