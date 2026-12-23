@@ -126,6 +126,71 @@ final class VideoTests: XCTestCase {
         return stream
     }
 
+    // MARK: - encoded frames waiting for their time
+
+    private static let ms = UInt64(1_000_000)
+
+    /// Frames that come in a burst, each to be shown much later: all of them
+    /// wait, and each comes out in its turn, shortly before its time.
+    func testABurstWaitsEncodedAndComesOutInTime() {
+        let ms = Self.ms
+        var queue = FrameQueue<Int>()
+        for frame in 0..<20 {
+            XCTAssertEqual(queue.add(frame, keyframe: frame == 0, showAt: UInt64(700 + frame * 33) * ms), 0)
+        }
+        XCTAssertFalse(queue.awaitsKeyframe)
+        XCTAssertEqual(queue.nextAt, 660 * ms)
+        XCTAssertNil(queue.due(at: 659 * ms))
+        for frame in 0..<20 {
+            XCTAssertEqual(queue.due(at: UInt64(660 + frame * 33) * ms), frame)
+            XCTAssertNil(queue.due(at: UInt64(660 + frame * 33) * ms), "one at a time")
+        }
+        XCTAssertNil(queue.nextAt)
+
+        XCTAssertEqual(queue.add(20, keyframe: false, showAt: 0), 0)
+        XCTAssertEqual(queue.due(at: 0), 20, "one with no time of its own goes at once")
+    }
+
+    /// Whatever has to be dropped, a frame never comes out without the one it
+    /// refers to, and the queue says that a keyframe is needed.
+    func testNoFrameIsDroppedWithoutAKeyframeWanted() {
+        let far = 60_000 * Self.ms
+        var queue = FrameQueue<Int>()
+        XCTAssertTrue(queue.awaitsKeyframe)
+        XCTAssertEqual(queue.add(-1, keyframe: false, showAt: 0), 1, "nothing to refer to")
+        XCTAssertNil(queue.due(at: far))
+
+        let most = FrameQueue<Int>.most
+        for frame in 0..<most { XCTAssertEqual(queue.add(frame, keyframe: frame == 0, showAt: far), 0) }
+        XCTAssertFalse(queue.awaitsKeyframe)
+        XCTAssertEqual(queue.add(most, keyframe: false, showAt: far), 1)
+        XCTAssertTrue(queue.awaitsKeyframe)
+        XCTAssertEqual(queue.due(at: far), 0)
+        XCTAssertEqual(queue.add(most + 1, keyframe: false, showAt: far), 1, "there is room, but a frame is missing")
+        XCTAssertEqual(queue.add(100, keyframe: true, showAt: far), 0)
+        XCTAssertFalse(queue.awaitsKeyframe)
+        XCTAssertEqual(queue.count, most)
+        XCTAssertEqual(queue.add(200, keyframe: true, showAt: far), most, "a keyframe needs none of those before it")
+        XCTAssertEqual(queue.add(201, keyframe: false, showAt: far), 0)
+        XCTAssertEqual([queue.due(at: far), queue.due(at: far), queue.due(at: far)], [200, 201, nil])
+    }
+
+    func testAFailedDecoderGoesOnFromTheNextKeyframe() {
+        var queue = FrameQueue<Int>()
+        for frame in 0..<6 { _ = queue.add(frame, keyframe: frame == 0 || frame == 4, showAt: 0) }
+        XCTAssertEqual(queue.due(at: 0), 0)
+        XCTAssertEqual(queue.restart(), 3)
+        XCTAssertFalse(queue.awaitsKeyframe, "one is waiting already")
+        XCTAssertEqual(queue.due(at: 0), 4)
+        XCTAssertEqual(queue.restart(), 1)
+        XCTAssertTrue(queue.awaitsKeyframe)
+        XCTAssertEqual(queue.add(6, keyframe: false, showAt: 0), 1)
+
+        _ = queue.add(7, keyframe: true, showAt: 0)
+        XCTAssertEqual(queue.clear(), 1)
+        XCTAssertTrue(queue.awaitsKeyframe)
+    }
+
     // MARK: - the video of a call
 
     private final class FakeCall: VideoCall {
@@ -213,6 +278,7 @@ final class VideoTests: XCTestCase {
     func testTheFarEndOffersRefusesAndFails() async throws {
         let call = FakeCall()
         let (control, runs) = control(call)
+        control.offerStands = 0.05
         control.handle(CallVideoEvent(change: .offered))
         XCTAssertEqual(control.state, .offered)
         control.dismissOffer()
@@ -222,8 +288,9 @@ final class VideoTests: XCTestCase {
         _ = await eventually { control.state == .asked }
         control.handle(CallVideoEvent(change: .refused))
         XCTAssertEqual(control.state, .none)
-        XCTAssertEqual(call.log, ["add sendRecv H264", "remove"])
         XCTAssertEqual(control.message, "The other side did not take the video.")
+        let back = await eventually { call.log == ["add sendRecv H264", "remove"] }
+        XCTAssertTrue(back, "\(call.log)")
 
         control.add()
         _ = await eventually { control.state == .asked }
@@ -236,6 +303,34 @@ final class VideoTests: XCTestCase {
         control.add()
         _ = await eventually { control.message == "Video could not be added to this call." }
         XCTAssertEqual(control.state, .none)
+    }
+
+    /// A far end that refuses and offers its own: the person asked for video
+    /// a moment ago, and has it.
+    @MainActor
+    func testARefusalFollowedByTheFarEndsOwnOfferIsVideo() async throws {
+        let call = FakeCall()
+        let (control, runs) = control(call)
+        control.offerStands = 0.05
+        control.add()
+        _ = await eventually { control.state == .asked }
+        control.handle(CallVideoEvent(change: .refused))
+        control.handle(CallVideoEvent(change: .started))
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(control.state, .running)
+        XCTAssertNil(control.message)
+        XCTAssertEqual(call.log, ["add sendRecv H264"])
+        XCTAssertEqual(runs(), [true])
+
+        control.remove()
+        control.offerStands = 60
+        control.add()
+        _ = await eventually { control.state == .asked }
+        control.handle(CallVideoEvent(change: .refused))
+        control.add()
+        _ = await eventually { control.state == .asked }
+        XCTAssertEqual(call.log.suffix(3), ["add sendRecv H264", "remove", "add sendRecv H264"],
+                       "an offer that still stands is taken back before another")
     }
 
     func testTheLaunchScriptReadsTheVideo() {

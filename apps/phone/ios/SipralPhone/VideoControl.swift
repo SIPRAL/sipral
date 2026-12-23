@@ -52,6 +52,9 @@ final class VideoControl: ObservableObject {
     let far = PictureDisplay()
     let own = PictureDisplay()
 
+    /// How long an offer the far end refused still takes a video it adds in
+    /// turn: one that answers the refusal with an offer of its own.
+    var offerStands = 3.0
     /// Takes the far end's offer without asking the person (`LaunchScript`).
     var acceptsOffers = false
 
@@ -68,6 +71,8 @@ final class VideoControl: ObservableObject {
     private var asking = false
     private var runningTold = false
     private var events: Task<Void, Never>?
+    /// Takes a refused offer back once it has stood long enough.
+    private var standing: Task<Void, Never>?
     /// Told when the video starts and when it is over.
     private var runs: (Bool) -> Void = { _ in }
 
@@ -122,6 +127,7 @@ final class VideoControl: ObservableObject {
         Task {
             if camera { await askForCamera() }
             guard state == .none || state == .offered else { return }
+            if standing != nil { takeBack() }
             do {
                 try call.addVideo(Self.options(direction))
                 told = direction
@@ -189,6 +195,8 @@ final class VideoControl: ObservableObject {
         note("video \(event.change)\(event.fault == .none ? "" : " (\(event.fault))")")
         switch event.change {
         case .started:
+            standing?.cancel()
+            standing = nil
             state = .running
             message = nil
             sync()
@@ -202,21 +210,32 @@ final class VideoControl: ObservableObject {
             state = .offered
             if acceptsOffers { add() }
         case .refused:
+            // the far end's own offer may have been taken since
+            guard call.video == nil else { break }
             message = "The other side did not take the video."
-            withdraw()
+            let offered = told
+            over()
+            told = offered
+            standing = Task { [weak self, offerStands] in
+                try? await Task.sleep(nanoseconds: UInt64(offerStands * 1_000_000_000))
+                if !Task.isCancelled { self?.takeBack() }
+            }
         case .failed:
             message = "The two sides have no video in common."
-            withdraw()
-        case .none:
+            takeBack()
+            over()
+        case .keyframeRequested, .none:
             break
         }
     }
 
-    /// The offer came to nothing: a video the far end adds later is asked
-    /// about here rather than taken at once.
-    private func withdraw() {
+    /// The offer came to nothing: a video the far end adds from now on is
+    /// asked about here rather than taken at once.
+    private func takeBack() {
+        standing?.cancel()
+        standing = nil
+        guard state != .running, call.video == nil else { return }
         try? call.removeVideo()
-        over()
     }
 
     /// The far end refused a change of the call, which may have been the
@@ -331,6 +350,8 @@ final class VideoControl: ObservableObject {
     func finish() {
         events?.cancel()
         events = nil
+        standing?.cancel()
+        standing = nil
         over()
     }
 

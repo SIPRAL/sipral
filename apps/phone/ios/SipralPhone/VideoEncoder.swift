@@ -29,6 +29,7 @@ final class VideoEncoder: @unchecked Sendable {
     private let note: @Sendable (String) -> Void
     // Everything below is used on `queue`.
     private var session: VTCompressionSession?
+    private var bitsPerSecond: Int
     private var size = (width: Int32(0), height: Int32(0))
     private lazy var scaler = CIContext(options: [.cacheIntermediates: false])
     private var pool: CVPixelBufferPool?
@@ -42,6 +43,7 @@ final class VideoEncoder: @unchecked Sendable {
     /// `output` is called on VideoToolbox's own thread, one frame at a time.
     init(limits: PictureLimits, note: @escaping @Sendable (String) -> Void, output: @escaping @Sendable (Frame) -> Void) {
         self.limits = limits
+        bitsPerSecond = limits.bitsPerSecond
         self.note = note
         self.output = output
     }
@@ -49,6 +51,14 @@ final class VideoEncoder: @unchecked Sendable {
     /// The next frame will be a keyframe.
     func forceKeyframe() {
         queue.async { self.keyframeWanted = true }
+    }
+
+    /// Aim for this many bits a second, from the next frame on.
+    func setBitRate(_ bitsPerSecond: Int) {
+        queue.async {
+            self.bitsPerSecond = bitsPerSecond
+            self.applyBitRate()
+        }
     }
 
     func encode(_ picture: CVPixelBuffer, at time: CMTime) {
@@ -127,13 +137,9 @@ final class VideoEncoder: @unchecked Sendable {
             return
         }
         broken = false
-        let bytesPerSecond = limits.bitsPerSecond / 8
         let settings: [(CFString, CFTypeRef)] = [
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
-            (kVTCompressionPropertyKey_AverageBitRate, limits.bitsPerSecond as CFNumber),
-            // at most half as much again in any one second
-            (kVTCompressionPropertyKey_DataRateLimits, [bytesPerSecond * 3 / 2, 1] as CFArray),
             (kVTCompressionPropertyKey_ExpectedFrameRate, limits.framesPerSecond as CFNumber),
             (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, Self.keyframeSeconds as CFNumber),
         ]
@@ -146,11 +152,21 @@ final class VideoEncoder: @unchecked Sendable {
             let status = VTSessionSetProperty(made, key: key, value: value)
             if status != noErr { note("video encoder does not take \(key) (\(status))") }
         }
-        VTCompressionSessionPrepareToEncodeFrames(made)
         session = made
+        applyBitRate()
+        VTCompressionSessionPrepareToEncodeFrames(made)
         note("video encoder \(Self.name(of: made)), \(profile.map { $0 as String } ?? "profile of its own choice"), "
             + "\(wanted.width)x\(wanted.height), "
             + "up to \(limits.framesPerSecond) frames and \(limits.bitsPerSecond / 1000) kbit a second")
+    }
+
+    private func applyBitRate() {
+        guard let session else { return }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitsPerSecond as CFNumber)
+        // at most half as much again in any one second
+        VTSessionSetProperty(
+            session, key: kVTCompressionPropertyKey_DataRateLimits, value: [bitsPerSecond / 8 * 3 / 2, 1] as CFArray
+        )
     }
 
     /// `picture` at the size being encoded.

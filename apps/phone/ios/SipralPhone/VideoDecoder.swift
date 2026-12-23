@@ -6,8 +6,8 @@ import CoreVideo
 import Foundation
 import VideoToolbox
 
-/// The far end's H.264 as pictures. Used from one queue at a time, the
-/// video's own; a picture comes out before `decode` returns.
+/// The far end's H.264 as pictures. Used from one queue at a time; a picture
+/// comes out before `decode` returns.
 ///
 /// Made again when the parameter sets change, and after a failure, which
 /// nothing but a keyframe repairs.

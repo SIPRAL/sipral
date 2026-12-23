@@ -31,20 +31,26 @@ final class PictureDisplay: @unchecked Sendable {
     /// How many pictures were handed to the screen.
     var count: UInt64 { lock.withLock { shown } }
 
-    func show(_ picture: CVPixelBuffer) {
+    /// Shows `picture` at once, or at `uptimeNs` on the clock of
+    /// `DispatchTime.uptimeNanoseconds` if that is still to come.
+    func show(_ picture: CVPixelBuffer, at uptimeNs: UInt64 = 0) {
         var format: CMVideoFormatDescription?
         CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: picture, formatDescriptionOut: &format)
         guard let format else { return }
-        var timing = CMSampleTimingInfo(
-            duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid
-        )
+        // the layer reads the times by the same clock (`controlTimebase`)
+        let now = DispatchTime.now().uptimeNanoseconds
+        let time = CMTime(value: CMTimeValue(max(now, uptimeNs)), timescale: 1_000_000_000)
+        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
         var sample: CMSampleBuffer?
         CMSampleBufferCreateReadyWithImageBuffer(
             allocator: nil, imageBuffer: picture, formatDescription: format, sampleTiming: &timing, sampleBufferOut: &sample
         )
         guard let sample else { return }
-        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary]
-        attachments?.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
+        if uptimeNs <= now {
+            let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true)
+                as? [NSMutableDictionary]
+            attachments?.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
+        }
         let wanted = CGSize(width: CVPixelBufferGetWidth(picture), height: CVPixelBufferGetHeight(picture))
         let changed = lock.withLock { () -> Bool in
             shown += 1
@@ -80,21 +86,27 @@ final class VideoLine: CallVideoReceiver, @unchecked Sendable {
         /// frames together.
         var encodingNs: UInt64 = 0
         var decodingNs: UInt64 = 0
+        /// Held back for the sound, and the most frames that waited at once.
+        var heldNs: UInt64 = 0
+        var mostWaiting = 0
+        var bitRate = 0
     }
 
     let video: CallVideo
     private let display: PictureDisplay
     private let note: @Sendable (String) -> Void
-    private let decoder: VideoDecoder
     private let lock = NSLock()
     private var encoder: VideoEncoder?
     private var counters = Counters()
     private var paused = false
-    /// The decoder is to be made again: what it had is gone, or no use.
-    private var stale = false
-    // Both used on the video's queue alone.
-    private var awaitingKeyframe = true
+    private var waiting = FrameQueue<VideoFrame>()
     private var asked: DispatchTime?
+
+    private let decoding = DispatchQueue(label: "org.sipral.phone.video.decoding", qos: .userInitiated)
+    /// Used on `decoding` alone once the video runs.
+    private let decoder: VideoDecoder
+    /// Goes off when the next frame is due.
+    private let alarm: DispatchSourceTimer
 
     init(video: CallVideo, display: PictureDisplay, note: @escaping @Sendable (String) -> Void) {
         self.video = video
@@ -102,6 +114,10 @@ final class VideoLine: CallVideoReceiver, @unchecked Sendable {
         self.note = note
         decoder = VideoDecoder(note: note)
         if let sets = try? video.parameterSets(), !sets.isEmpty { decoder.prime(sets) }
+        alarm = DispatchSource.makeTimerSource(flags: .strict, queue: decoding)
+        alarm.schedule(deadline: .distantFuture)
+        alarm.setEventHandler { [weak self] in self?.decodeDue() }
+        alarm.activate()
         renegotiated()
     }
 
@@ -111,15 +127,18 @@ final class VideoLine: CallVideoReceiver, @unchecked Sendable {
         note("video \(info.codec), \(info.direction), \(info.encrypted ? "encrypted" : "not encrypted"), "
             + "far end decodes up to level \(info.h264SendLevel)")
         let limits = PictureLimits(level: info.h264SendLevel)
+        guard lock.withLock({ encoder?.limits != limits }) else { return }
+        let fresh = VideoEncoder(limits: limits, note: note) { [weak self] in self?.send($0) }
         let old = lock.withLock { () -> VideoEncoder? in
-            guard encoder?.limits != limits else { return nil }
-            defer {
-                encoder = VideoEncoder(limits: limits, note: note) { [weak self] in self?.send($0) }
-            }
+            defer { encoder = fresh }
             return encoder
         }
         old?.close()
-        try? video.setBitRate(limits.bitsPerSecond)
+        do {
+            try video.adaptBitRate(upTo: limits.bitsPerSecond)
+        } catch {
+            note("bit rate not adapted: \(error)")
+        }
     }
 
     // MARK: - this end's pictures
@@ -144,6 +163,14 @@ final class VideoLine: CallVideoReceiver, @unchecked Sendable {
         }
     }
 
+    func video(_ video: CallVideo, bitRate: Int) {
+        let encoder = lock.withLock { () -> VideoEncoder? in
+            counters.bitRate = bitRate
+            return self.encoder
+        }
+        encoder?.setBitRate(bitRate)
+    }
+
     func videoNeedsKeyframe(_ video: CallVideo) {
         lock.withLock { encoder }?.forceKeyframe()
     }
@@ -151,62 +178,88 @@ final class VideoLine: CallVideoReceiver, @unchecked Sendable {
     // MARK: - the far end's
 
     func video(_ video: CallVideo, received frame: VideoFrame) {
-        let (paused, stale) = lock.withLock { () -> (Bool, Bool) in
-            defer { self.stale = false }
-            return (self.paused, self.stale)
+        let useless = lock.withLock { () -> Bool in
+            // H.264 is all this phone offers, and all it decodes
+            guard !paused, frame.codec == .h264 else {
+                counters.skipped += 1
+                return !paused
+            }
+            let dropped = waiting.add(frame, keyframe: frame.keyframe, showAt: frame.showAtUptimeNs)
+            counters.skipped += UInt64(dropped)
+            counters.mostWaiting = max(counters.mostWaiting, waiting.count)
+            return waiting.awaitsKeyframe
         }
-        if stale {
-            decoder.reset()
-            awaitingKeyframe = true
+        if useless { ask() }
+        decoding.async { [weak self] in self?.decodeDue() }
+    }
+
+    /// Decodes the frames whose time has come, and sets the alarm for the
+    /// next. Runs on `decoding`.
+    private func decodeDue() {
+        while let frame = lock.withLock({ waiting.due(at: DispatchTime.now().uptimeNanoseconds) }) {
+            decode(frame)
         }
-        guard !paused, frame.keyframe || !awaitingKeyframe else {
-            lock.withLock { counters.skipped += 1 }
-            if !paused { ask() }
-            return
+        if let next = lock.withLock({ waiting.nextAt }) {
+            alarm.schedule(deadline: DispatchTime(uptimeNanoseconds: next), leeway: .milliseconds(1))
         }
+    }
+
+    private func decode(_ frame: VideoFrame) {
         let began = DispatchTime.now().uptimeNanoseconds
         switch decoder.decode(frame.data, timestamp: frame.timestamp) {
         case .picture(let picture):
-            awaitingKeyframe = false
-            display.show(picture)
+            let now = DispatchTime.now().uptimeNanoseconds
+            display.show(picture, at: frame.showAtUptimeNs)
             lock.withLock {
                 counters.decoded += 1
-                counters.decodingNs += DispatchTime.now().uptimeNanoseconds - began
+                counters.decodingNs += now - began
+                counters.heldNs += frame.showAtUptimeNs - min(frame.arrivedUptimeNs, frame.showAtUptimeNs)
             }
         case .nothing:
             break
         case .failed(let status):
-            lock.withLock { counters.undecoded += 1 }
-            note("video frame not decoded (\(status)), keyframe asked for")
-            awaitingKeyframe = true
-            ask()
+            let useless = lock.withLock { () -> Bool in
+                counters.undecoded += 1
+                counters.skipped += UInt64(waiting.restart())
+                return waiting.awaitsKeyframe && !paused
+            }
+            note("video frame not decoded (\(status))\(useless ? ", keyframe asked for" : "")")
+            if useless { ask() }
         }
     }
 
     /// Ask for a keyframe, twice a second at most.
     private func ask() {
-        let now = DispatchTime.now()
-        if let asked, now.uptimeNanoseconds - asked.uptimeNanoseconds < 500_000_000 { return }
-        asked = now
-        try? video.requestKeyframe()
+        let due = lock.withLock { () -> Bool in
+            let now = DispatchTime.now()
+            if let asked, now.uptimeNanoseconds - asked.uptimeNanoseconds < 500_000_000 { return false }
+            asked = now
+            return true
+        }
+        if due { try? video.requestKeyframe() }
     }
 
     /// Out of sight nothing is decoded: iOS takes the decoder away there.
     func pause() {
-        lock.withLock { paused = true }
+        lock.withLock {
+            paused = true
+            counters.skipped += UInt64(waiting.clear())
+        }
     }
 
     func resume() {
-        lock.withLock {
-            paused = false
-            stale = true
+        decoding.async { [self] in
+            decoder.reset()
+            display.flush()
         }
-        display.flush()
+        lock.withLock { paused = false }
         try? video.requestKeyframe()
     }
 
     func close() {
         video.setReceiver(nil)
+        pause()
+        alarm.cancel()
         lock.withLock { encoder }?.close()
     }
 
@@ -224,6 +277,7 @@ final class VideoLine: CallVideoReceiver, @unchecked Sendable {
             + "packets \(wire.packetsSent) out, \(wire.packetsReceived) in; "
             + "keyframes asked of us \(wire.keyframesRequested), by us \(wire.keyframesAsked); "
             + "encoding \(each(here.encodingNs, wire.framesSent)), decoding \(each(here.decodingNs, here.decoded)), "
+            + "held for the sound \(each(here.heldNs, here.decoded)) (\(here.mostWaiting) frames at most), rate \(here.bitRate / 1000) kbit/s, "
             + "round trip \(roundTrip ?? "-")"
     }
 }
