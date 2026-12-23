@@ -54,4 +54,9 @@ sipral_subscribe_config_t reserved 88 88 48 48 48 48
 sipral_suspending_t calls 32 32 16 16 16 16
 sipral_transmit_t source_len 88 88 48 48 48 48
 sipral_transport_failure_t detail_len 40 40 24 24 24 24
+sipral_video_config_t reserved 56 56 36 36 36 36
+sipral_video_event_t fault 24 24 20 20 24 24
+sipral_video_frame_t after_loss 56 56 40 40 40 40
+sipral_video_info_t round_trip_us 56 56 52 52 56 56
+sipral_video_packet_t control 72 72 44 44 48 48
 sipral_watched_dialog_t duration_ms 32 32 28 28 32 32

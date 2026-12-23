@@ -3797,6 +3797,101 @@ export const SipralDomainIdentity = Object.freeze({
 koffi.alias('sipral_domain_identity_t', 'uint32_t');
 
 /**
+ * A video codec.
+ */
+export const SipralVideoCodec = Object.freeze({
+  /**
+   * None yet, or one this ABI has no number for.
+   */
+  Unknown: 0,
+  /**
+   * VP8 (RFC 7741).
+   */
+  Vp8: 1,
+  /**
+   * H.264, packetization mode 1 (RFC 6184).
+   */
+  H264: 2,
+} as const);
+koffi.alias('sipral_video_codec_t', 'uint32_t');
+
+/**
+ * How the application's H.264 encoder writes a frame.
+ */
+export const SipralH264Input = Object.freeze({
+  /**
+   * Annex B.
+   */
+  Default: 0,
+  /**
+   * NAL units behind start codes, as Android's MediaCodec writes them.
+   */
+  AnnexB: 1,
+  /**
+   * Each NAL unit behind its length in four bytes, big-endian, as
+   * VideoToolbox writes them.
+   */
+  LengthPrefixed: 2,
+} as const);
+koffi.alias('sipral_h264_input_t', 'uint32_t');
+
+/**
+ * What a video handle has to say (sipral_video_next).
+ */
+export const SipralVideoNews = Object.freeze({
+  /**
+   * Nothing.
+   */
+  None: 0,
+  /**
+   * A frame for the decoder.
+   */
+  Frame: 1,
+  /**
+   * The far end needs a keyframe: the encoder's next frame should be one.
+   */
+  KeyframeRequested: 2,
+} as const);
+koffi.alias('sipral_video_news_t', 'uint32_t');
+
+/**
+ * What became of a call's video (sipral_stack_poll_video_event).
+ */
+export const SipralVideoChange = Object.freeze({
+  /**
+   * Nothing happened.
+   */
+  None: 0,
+  /**
+   * The call has video: sipral_call_video gives its handle.
+   */
+  Started: 1,
+  /**
+   * It was agreed again: a camera on or off, a hold, another format.
+   * sipral_video_info has what stands now.
+   */
+  Changed: 2,
+  /**
+   * The call goes on without video. Not said for a call that ends.
+   */
+  Ended: 3,
+  /**
+   * The far end took the call, or the change, without the video offered.
+   */
+  Refused: 4,
+  /**
+   * The far end added video to a call this end gave none.
+   * sipral_call_add_video offers it back.
+   */
+  Offered: 5,
+  /**
+   * The video could not start or go on; `fault` says why.
+   */
+  Failed: 6,
+} as const);
+koffi.alias('sipral_video_change_t', 'uint32_t');
+
+/**
  * The version of the ABI this library provides.
  *
  * Set `size` to `sizeof(sipral_abi_version_t)` before the call.
@@ -9746,6 +9841,286 @@ koffi.struct('sipral_network_config_t', {
 });
 
 /**
+ * Where a call's video goes and what it may be.
+ *
+ * Set `size` and zero the rest before filling it in.
+ */
+export interface SipralVideoConfig {
+  /**
+   * `sizeof` this struct, as the caller's header declares it.
+   */
+  size: number;
+  /**
+   * The socket video arrives at, as `host:port`: one of its own, never
+   * the audio's. RTCP uses the port after it unless the ends agree to
+   * share one.
+   */
+  address: Pointer;
+  /**
+   * How many bytes of it.
+   */
+  address_len: number;
+  /**
+   * The codecs, most preferred first, comma separated: `H264`, `VP8`.
+   * Null for both in that order.
+   */
+  codecs: Pointer;
+  /**
+   * How many bytes of it.
+   */
+  codecs_len: number;
+  /**
+   * The H.264 `profile-level-id` as a number, `0x42e01f` for constrained
+   * baseline at level 3.1, which zero stands for.
+   */
+  h264_profile_level_id: number;
+  /**
+   * How the H.264 encoder writes a frame.
+   */
+  h264_input: number;
+  /**
+   * Which way pictures may flow. Zero for both;
+   * `SIPRAL_DIRECTION_RECV_ONLY` shows the far end's picture with this
+   * end's camera off.
+   */
+  direction: number;
+  /**
+   * Zero.
+   */
+  reserved: number;
+}
+koffi.struct('sipral_video_config_t', {
+  size: 'size_t',
+  address: 'void *',
+  address_len: 'size_t',
+  codecs: 'void *',
+  codecs_len: 'size_t',
+  h264_profile_level_id: 'uint32_t',
+  h264_input: 'sipral_h264_input_t',
+  direction: 'sipral_direction_t',
+  reserved: 'uint32_t',
+});
+
+/**
+ * What a call's video runs with now. Set `size` first.
+ */
+export interface SipralVideoInfo {
+  /**
+   * How many bytes of this struct the library filled in.
+   */
+  size: number;
+  /**
+   * The codec both ways.
+   */
+  codec: number;
+  /**
+   * Which way pictures may flow, as seen from here.
+   */
+  direction: number;
+  /**
+   * Whether frames are taken for sending. Zero while the call is held or
+   * the direction does not send.
+   */
+  sending: number;
+  /**
+   * Whether the stream is encrypted.
+   */
+  encrypted: number;
+  /**
+   * The far end's H.264 `profile-level-id`; zero for VP8.
+   */
+  h264_profile_level_id: number;
+  /**
+   * The highest H.264 level to encode at, as a `level_idc`: 31 for level
+   * 3.1, 9 for level 1b. Zero for VP8.
+   */
+  h264_send_level: number;
+  /**
+   * The most VP8 frames a second the far end decodes; zero for no limit
+   * said, and for H.264.
+   */
+  vp8_max_frame_rate: number;
+  /**
+   * The most 16x16 macroblocks in a VP8 frame it decodes; zero for no
+   * limit said, and for H.264.
+   */
+  vp8_max_macroblocks: number;
+  /**
+   * Whether `round_trip_us` is known.
+   */
+  has_round_trip: number;
+  /**
+   * Zero.
+   */
+  reserved: number;
+  /**
+   * The round trip to the far end, from its last report.
+   */
+  round_trip_us: Wide;
+}
+koffi.struct('sipral_video_info_t', {
+  size: 'size_t',
+  codec: 'sipral_video_codec_t',
+  direction: 'sipral_direction_t',
+  sending: 'uint32_t',
+  encrypted: 'uint32_t',
+  h264_profile_level_id: 'uint32_t',
+  h264_send_level: 'uint32_t',
+  vp8_max_frame_rate: 'uint32_t',
+  vp8_max_macroblocks: 'uint32_t',
+  has_round_trip: 'uint32_t',
+  reserved: 'uint32_t',
+  round_trip_us: 'uint64_t',
+});
+
+/**
+ * One datagram of a call's video on its way out.
+ *
+ * The caller fills in `size`, the two pointers and the two capacities.
+ */
+export interface SipralVideoPacket {
+  /**
+   * `sizeof` this struct, as the caller's header declares it.
+   */
+  size: number;
+  /**
+   * Where to write the packet. At least `SIPRAL_MEDIA_PACKET_BYTES`.
+   */
+  data: Pointer;
+  /**
+   * How much room `data` has.
+   */
+  capacity: number;
+  /**
+   * How much was written. Zero: nothing is due.
+   */
+  len: number;
+  /**
+   * Where to write the destination, as `host:port` with a trailing NUL,
+   * or null.
+   */
+  destination: Pointer;
+  /**
+   * How much room it has. At least `SIPRAL_ADDRESS_BYTES` when not null.
+   */
+  destination_capacity: number;
+  /**
+   * How many bytes of it were written, the NUL not counted.
+   */
+  destination_len: number;
+  /**
+   * Milliseconds until something may be due, when `len` is zero and
+   * `has_deadline` is one. Never zero then.
+   */
+  next_poll_in_ms: Wide;
+  /**
+   * Whether there is such a time. Zero: wait for a frame or a datagram.
+   */
+  has_deadline: number;
+  /**
+   * One for a packet that leaves from the port after the video socket's:
+   * RTCP, where the ends did not agree to share the port.
+   */
+  control: number;
+}
+koffi.struct('sipral_video_packet_t', {
+  size: 'size_t',
+  data: 'void *',
+  capacity: 'size_t',
+  len: 'size_t',
+  destination: 'void *',
+  destination_capacity: 'size_t',
+  destination_len: 'size_t',
+  next_poll_in_ms: 'uint64_t',
+  has_deadline: 'uint32_t',
+  control: 'uint32_t',
+});
+
+/**
+ * What sipral_video_next hands over: a frame, or word of the far end.
+ *
+ * The caller fills in `size`, `data` and `capacity`.
+ */
+export interface SipralVideoFrame {
+  /**
+   * `sizeof` this struct, as the caller's header declares it.
+   */
+  size: number;
+  /**
+   * Where to write the frame.
+   */
+  data: Pointer;
+  /**
+   * How much room `data` has.
+   */
+  capacity: number;
+  /**
+   * The frame's length, written also when there was no room for it.
+   */
+  len: number;
+  /**
+   * When its last packet arrived, on the caller's clock.
+   */
+  arrived_ms: Wide;
+  /**
+   * What this is. The members below are a frame's.
+   */
+  kind: number;
+  /**
+   * Whether it decodes on its own.
+   */
+  keyframe: number;
+  /**
+   * Its RTP timestamp, on the 90 kHz clock.
+   */
+  timestamp: number;
+  /**
+   * Whether something was lost since the last frame handed over, so that
+   * what this one depends on may never have arrived.
+   */
+  after_loss: number;
+}
+koffi.struct('sipral_video_frame_t', {
+  size: 'size_t',
+  data: 'void *',
+  capacity: 'size_t',
+  len: 'size_t',
+  arrived_ms: 'uint64_t',
+  kind: 'sipral_video_news_t',
+  keyframe: 'uint32_t',
+  timestamp: 'uint32_t',
+  after_loss: 'uint32_t',
+});
+
+/**
+ * What became of one call's video. Set `size` first.
+ */
+export interface SipralVideoEvent {
+  /**
+   * How many bytes of this struct the library filled in.
+   */
+  size: number;
+  /**
+   * The call.
+   */
+  call: Wide;
+  /**
+   * What happened. `SIPRAL_VIDEO_CHANGE_NONE`: nothing left to tell.
+   */
+  change: number;
+  /**
+   * Why, for `SIPRAL_VIDEO_CHANGE_FAILED`.
+   */
+  fault: number;
+}
+koffi.struct('sipral_video_event_t', {
+  size: 'size_t',
+  call: 'sipral_handle_t',
+  change: 'sipral_video_change_t',
+  fault: 'sipral_media_fault_t',
+});
+
+/**
  * The one callback a stack has.
  *
  * Called inside `sipral_stack_poll` on its thread, never concurrently
@@ -13299,6 +13674,235 @@ export class Sipral {
    */
   readonly sipral_network_media_close: (stack: Wide, address: Pointer, address_len: number) => number;
 
+  /**
+   * `sipral_call_place` with video offered beside the audio.
+   *
+   * `config.media_address` is required. A far end without video takes the
+   * call without it (`SIPRAL_VIDEO_CHANGE_REFUSED`).
+   *
+   * Safety
+   *
+   * `config` and `out_call` as for `sipral_call_place`. `video` must point at
+   * a `sipral_video_config_t` whose `size` member says how long it is, with
+   * every pointer in it readable for the length beside it.
+   */
+  readonly sipral_call_place_with_video: (stack: Wide, account: Wide, config: Pointer, video: Pointer, out_call: Pointer, now_ms: Wide) => number;
+
+  /**
+   * `sipral_call_answer_with`, answering the video the far end offers too.
+   *
+   * A call without video in its offer is answered without, and video the far
+   * end adds later is then answered with `video`.
+   *
+   * Safety
+   *
+   * `config` as for `sipral_call_answer_with`, and `video` as for
+   * `sipral_call_place_with_video`.
+   */
+  readonly sipral_call_answer_with_video: (stack: Wide, call: Wide, config: Pointer, video: Pointer, now_ms: Wide) => number;
+
+  /**
+   * Whether the far end's description has video this end has not refused.
+   *
+   * Safety
+   *
+   * `out_offers` must point at one `uint32_t`.
+   */
+  readonly sipral_call_offers_video: (stack: Wide, call: Wide, out_offers: Pointer) => number;
+
+  /**
+   * Add video to a call that has none, with a re-INVITE.
+   *
+   * `SIPRAL_STATUS_WRONG_STATE` for a call that has video or can have none,
+   * or with another change of it still unanswered.
+   *
+   * Safety
+   *
+   * `video` as for `sipral_call_place_with_video`.
+   */
+  readonly sipral_call_add_video: (stack: Wide, call: Wide, video: Pointer, now_ms: Wide) => number;
+
+  /**
+   * Take the video out of a call and leave its audio.
+   *
+   * Safety
+   *
+   * Safe to call with any handle values.
+   */
+  readonly sipral_call_remove_video: (stack: Wide, call: Wide, now_ms: Wide) => number;
+
+  /**
+   * Change which way a call's video may flow, as a `sipral_direction_t`:
+   * `SIPRAL_DIRECTION_RECV_ONLY` turns this end's camera off.
+   * `SIPRAL_VIDEO_CHANGE_CHANGED` follows once the far end agrees.
+   *
+   * Safety
+   *
+   * Safe to call with any handle values.
+   */
+  readonly sipral_call_direct_video: (stack: Wide, call: Wide, direction: number, now_ms: Wide) => number;
+
+  /**
+   * Give a call's video another socket, before the
+   * `sipral_call_media_readdress` that tells the far end of both.
+   * `public_address` is that socket as seen from outside, or null.
+   *
+   * Safety
+   *
+   * `address` must be readable for `address_len` bytes, and
+   * `public_address` null or readable for `public_address_len`.
+   */
+  readonly sipral_call_move_video: (stack: Wide, call: Wide, address: Pointer, address_len: number, public_address: Pointer, public_address_len: number) => number;
+
+  /**
+   * The next thing that happened to a call's video. Call after every
+   * `sipral_stack_poll` until `change` is `SIPRAL_VIDEO_CHANGE_NONE`.
+   *
+   * Safety
+   *
+   * `event` must point at a `sipral_video_event_t` whose `size` member says
+   * how long it is.
+   */
+  readonly sipral_stack_poll_video_event: (stack: Wide, event: Pointer) => number;
+
+  /**
+   * The RTCP goodbye of a video that ended, from the socket the call named by
+   * `out_call` gave it. Call after every `sipral_stack_poll` until `packet`
+   * has `len` zero.
+   *
+   * Safety
+   *
+   * `out_call` must point at one `sipral_handle_t`, and `packet` at a
+   * `sipral_video_packet_t` as `sipral_video_poll_transmit` describes.
+   */
+  readonly sipral_stack_poll_video_farewell: (stack: Wide, out_call: Pointer, packet: Pointer) => number;
+
+  /**
+   * A handle on one call's running video, written to `out_video`.
+   *
+   * `SIPRAL_VIDEO_CHANGE_STARTED` says when there is one. Any thread may use
+   * it: no `sipral_video_` entry point takes the stack's lock or the audio's.
+   * Holds and changes keep it valid; once the video ends they answer
+   * `SIPRAL_STATUS_WRONG_STATE`. Release each with `sipral_video_release`.
+   *
+   * `SIPRAL_STATUS_WRONG_STATE` for a call without video.
+   *
+   * Safety
+   *
+   * `out_video` must point at one `sipral_handle_t`.
+   */
+  readonly sipral_call_video: (stack: Wide, call: Wide, out_video: Pointer) => number;
+
+  /**
+   * Let a video handle go. The video itself is not touched.
+   *
+   * Safety
+   *
+   * Safe to call with any handle value.
+   */
+  readonly sipral_video_release: (video: Wide) => number;
+
+  /**
+   * What the video runs with now.
+   *
+   * Safety
+   *
+   * `info` must point at a `sipral_video_info_t` whose `size` member says how
+   * long it is.
+   */
+  readonly sipral_video_info: (video: Wide, info: Pointer) => number;
+
+  /**
+   * The H.264 parameter sets the far end described, as an Annex B stream to
+   * give the decoder before its first frame. `out_len` zero: it described
+   * none, and sends them in its stream.
+   *
+   * Always writes the length needed; `SIPRAL_STATUS_BUFFER_TOO_SMALL` when
+   * `capacity` is less.
+   *
+   * Safety
+   *
+   * `buffer` must be writable for `capacity` bytes, or null with a capacity
+   * of zero, and `out_len` must point at one `size_t`.
+   */
+  readonly sipral_video_parameter_sets: (video: Wide, buffer: Pointer, capacity: number, out_len: Pointer) => number;
+
+  /**
+   * Send one encoded frame, captured at `captured_ms` on the clock every
+   * other call here is given. `out_packets`, when not null, gets how many
+   * packets it made; `sipral_video_poll_transmit` gives them.
+   *
+   * `SIPRAL_STATUS_WRONG_STATE` while the video is not sending;
+   * `SIPRAL_STATUS_EXHAUSTED` when the encoder writes faster than the rate
+   * set, with nothing of the frame queued; `SIPRAL_STATUS_INVALID_ARGUMENT`
+   * for bytes that are no frame.
+   *
+   * Safety
+   *
+   * `data` must be readable for `len` bytes, and `out_packets` null or
+   * pointing at one `uint32_t`.
+   */
+  readonly sipral_video_send_frame: (video: Wide, data: Pointer, len: number, captured_ms: Wide, out_packets: Pointer) => number;
+
+  /**
+   * The bit rate the encoder was set to, which paces the packets.
+   *
+   * Safety
+   *
+   * Safe to call with any handle value.
+   */
+  readonly sipral_video_set_bit_rate: (video: Wide, bits_per_second: number, now_ms: Wide) => number;
+
+  /**
+   * Hand in a datagram that arrived on the video socket, or on the port after
+   * it. `out_taken`, when not null, is 1 when it was this video's.
+   *
+   * Safety
+   *
+   * `data` must be readable for `len` bytes, `from` for `from_len`, and
+   * `out_taken` null or pointing at one `uint32_t`.
+   */
+  readonly sipral_video_receive: (video: Wide, data: Pointer, len: number, from: Pointer, from_len: number, now_ms: Wide, out_taken: Pointer) => number;
+
+  /**
+   * The next datagram the video has to send, from its socket, or from the
+   * port after it when `control` is one. Loop until `len` is zero, then again
+   * when `next_poll_in_ms` has passed or a frame or datagram went in. One
+   * thread at a time, so that packets leave in order.
+   *
+   * Safety
+   *
+   * `packet` must point at a `sipral_video_packet_t` whose `size` member says
+   * how long it is, with `data` writable for `capacity` bytes and
+   * `destination` null or writable for `destination_capacity`.
+   */
+  readonly sipral_video_poll_transmit: (video: Wide, now_ms: Wide, packet: Pointer) => number;
+
+  /**
+   * The next frame for the decoder, or word that the far end needs a
+   * keyframe. Loop until `kind` is `SIPRAL_VIDEO_NEWS_NONE`, after every
+   * datagram taken in. H.264 comes as an Annex B stream.
+   *
+   * `SIPRAL_STATUS_BUFFER_TOO_SMALL` writes `len`, and the frame waits for a
+   * call with room for it.
+   *
+   * Safety
+   *
+   * `frame` must point at a `sipral_video_frame_t` whose `size` member says
+   * how long it is, with `data` writable for `capacity` bytes or null with a
+   * capacity of zero.
+   */
+  readonly sipral_video_next: (video: Wide, frame: Pointer) => number;
+
+  /**
+   * The decoder cannot go on without a keyframe: ask the far end for one.
+   *
+   * Safety
+   *
+   * Safe to call with any handle value.
+   */
+  readonly sipral_video_request_keyframe: (video: Wide, now_ms: Wide) => number;
+
   private constructor(library: ReturnType<typeof koffi.load>, path: string) {
     this.path = path;
     this.sipral_last_error_message = library.func('sipral_status_t sipral_last_error_message(char *buffer, size_t capacity, size_t *out_needed)');
@@ -13515,6 +14119,25 @@ export class Sipral {
     this.sipral_network_media_attach = library.func('sipral_status_t sipral_network_media_attach(sipral_handle_t stack, const char *address, size_t address_len, sipral_handle_t call, sipral_handle_t media)');
     this.sipral_network_media_capture = library.func('sipral_status_t sipral_network_media_capture(sipral_handle_t stack, sipral_handle_t media, uint64_t now_ms, const int16_t *samples, size_t sample_count)');
     this.sipral_network_media_close = library.func('sipral_status_t sipral_network_media_close(sipral_handle_t stack, const char *address, size_t address_len)');
+    this.sipral_call_place_with_video = library.func('sipral_status_t sipral_call_place_with_video(sipral_handle_t stack, sipral_handle_t account, const sipral_call_config_t *config, const sipral_video_config_t *video, sipral_handle_t *out_call, uint64_t now_ms)');
+    this.sipral_call_answer_with_video = library.func('sipral_status_t sipral_call_answer_with_video(sipral_handle_t stack, sipral_handle_t call, const sipral_call_config_t *config, const sipral_video_config_t *video, uint64_t now_ms)');
+    this.sipral_call_offers_video = library.func('sipral_status_t sipral_call_offers_video(sipral_handle_t stack, sipral_handle_t call, uint32_t *out_offers)');
+    this.sipral_call_add_video = library.func('sipral_status_t sipral_call_add_video(sipral_handle_t stack, sipral_handle_t call, const sipral_video_config_t *video, uint64_t now_ms)');
+    this.sipral_call_remove_video = library.func('sipral_status_t sipral_call_remove_video(sipral_handle_t stack, sipral_handle_t call, uint64_t now_ms)');
+    this.sipral_call_direct_video = library.func('sipral_status_t sipral_call_direct_video(sipral_handle_t stack, sipral_handle_t call, sipral_direction_t direction, uint64_t now_ms)');
+    this.sipral_call_move_video = library.func('sipral_status_t sipral_call_move_video(sipral_handle_t stack, sipral_handle_t call, const char *address, size_t address_len, const char *public_address, size_t public_address_len)');
+    this.sipral_stack_poll_video_event = library.func('sipral_status_t sipral_stack_poll_video_event(sipral_handle_t stack, sipral_video_event_t *event)');
+    this.sipral_stack_poll_video_farewell = library.func('sipral_status_t sipral_stack_poll_video_farewell(sipral_handle_t stack, sipral_handle_t *out_call, sipral_video_packet_t *packet)');
+    this.sipral_call_video = library.func('sipral_status_t sipral_call_video(sipral_handle_t stack, sipral_handle_t call, sipral_handle_t *out_video)');
+    this.sipral_video_release = library.func('sipral_status_t sipral_video_release(sipral_handle_t video)');
+    this.sipral_video_info = library.func('sipral_status_t sipral_video_info(sipral_handle_t video, sipral_video_info_t *info)');
+    this.sipral_video_parameter_sets = library.func('sipral_status_t sipral_video_parameter_sets(sipral_handle_t video, uint8_t *buffer, size_t capacity, size_t *out_len)');
+    this.sipral_video_send_frame = library.func('sipral_status_t sipral_video_send_frame(sipral_handle_t video, const uint8_t *data, size_t len, uint64_t captured_ms, uint32_t *out_packets)');
+    this.sipral_video_set_bit_rate = library.func('sipral_status_t sipral_video_set_bit_rate(sipral_handle_t video, uint32_t bits_per_second, uint64_t now_ms)');
+    this.sipral_video_receive = library.func('sipral_status_t sipral_video_receive(sipral_handle_t video, const uint8_t *data, size_t len, const char *from, size_t from_len, uint64_t now_ms, uint32_t *out_taken)');
+    this.sipral_video_poll_transmit = library.func('sipral_status_t sipral_video_poll_transmit(sipral_handle_t video, uint64_t now_ms, sipral_video_packet_t *packet)');
+    this.sipral_video_next = library.func('sipral_status_t sipral_video_next(sipral_handle_t video, sipral_video_frame_t *frame)');
+    this.sipral_video_request_keyframe = library.func('sipral_status_t sipral_video_request_keyframe(sipral_handle_t video, uint64_t now_ms)');
   }
 }
 
@@ -13602,4 +14225,9 @@ export const RECORD_LAYOUTS: Readonly<Record<string, readonly [number, number, n
   sipral_network_test_config_t: [48, 36, 40],
   sipral_isup_t: [80, 76, 76],
   sipral_network_config_t: [216, 124, 124],
+  sipral_video_config_t: [56, 36, 36],
+  sipral_video_info_t: [56, 52, 56],
+  sipral_video_packet_t: [72, 44, 48],
+  sipral_video_frame_t: [56, 40, 40],
+  sipral_video_event_t: [24, 20, 24],
 };
