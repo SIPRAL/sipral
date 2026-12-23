@@ -169,6 +169,20 @@ final class CallLoopbackTests: XCTestCase {
         }
     }
 
+    /// A stack closed in the middle of a call hangs it up, and says so.
+    func testAStackClosedDuringACallTellsTheFarEnd() async throws {
+        let alice = try SipralStack(audio: .application)
+        let bob = try SipralStack(audio: .application)
+        defer { alice.close(); bob.close() }
+
+        let (_, bobCall) = try await placeAndAnswer(alice, bob)
+        defer { bobCall.close() }
+        let events = bobCall.events()
+        alice.close()
+        let ended = await firstOrGiveUp(events, within: 5) { $0.kind == .callEnded }
+        XCTAssertNotNil(ended, "the far end was never told")
+    }
+
     func testHoldResumeDtmfAndStatistics() async throws {
         let alice = try SipralStack(audio: .application)
         let bob = try SipralStack(audio: .application)

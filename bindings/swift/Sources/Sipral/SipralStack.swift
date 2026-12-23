@@ -172,6 +172,8 @@ public final class SipralStack: @unchecked Sendable {
     private let closedSemaphore = DispatchSemaphore(value: 0)
     private let stateQueue = DispatchQueue(label: "org.sipral.stack.state")
     private var closed = false
+    /// The poll thread outlives `closed` until the goodbyes are out.
+    private var saidGoodbye = false
 
     // Poll-loop scratch buffers, allocated once and freed in `close()`.
     private let transmitData: UnsafeMutablePointer<UInt8>
@@ -2497,7 +2499,7 @@ public final class SipralStack: @unchecked Sendable {
     }
 
     private func run() {
-        while !isClosed {
+        while !stateQueue.sync(execute: { saidGoodbye }) {
             // Signalling socket first (absent over TCP/TLS: -1 is ignored by
             // poll), then media sockets awaiting their call's media handle.
             var signalling = signallingQueue.sync { socket }
@@ -2630,6 +2632,7 @@ public final class SipralStack: @unchecked Sendable {
             giveBackMediaSocket(socket)
         }
 
+        stateQueue.sync { saidGoodbye = true }
         _ = closedSemaphore.wait(timeout: .now() + 5)
         // Remaining TURN connections: releases were sent above.
         let connections = natQueue.sync { () -> [TurnConnection] in

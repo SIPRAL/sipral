@@ -307,10 +307,20 @@ private suspend fun everything(): String {
         assertEquals(SipralStatus.STALE_HANDLE, staleMedia.status)
         callB.close()
 
+        // A client closed in the middle of a call hangs it up, and says so.
+        val (cut, ringing) = clientB.events.awaitNext(SipralEventKind.INCOMING_CALL, timeoutMs = 15_000) {
+            clientA.placeCall(accountA, target = "sip:bob@example.invalid")
+        }
+        val left = clientB.answerCall(ringing)
+        cut.waitConfirmed()
+        left.waitConfirmed()
+
         // Closing the client with events still buffered must not crash or touch
         // the handle again: the stack handle is stale afterwards too.
         val stackHandle = clientA.handle
         clientA.close()
+        left.waitEnded(timeoutMs = 5_000)
+        left.close()
         val staleStack = assertFailsWith<SipralException> { Sipral.stackPoll(stackHandle, clientA.nowMs()) }
         assertEquals(SipralStatus.STALE_HANDLE, staleStack.status)
         clientB.close()

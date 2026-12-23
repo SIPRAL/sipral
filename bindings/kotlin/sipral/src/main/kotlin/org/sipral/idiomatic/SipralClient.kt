@@ -225,6 +225,9 @@ class SipralClient private constructor(
     private val calls = ConcurrentHashMap<Long, SipralCall>()
     private val closed = AtomicBoolean(false)
 
+    // The poll thread outlives [closed] until the goodbyes are out.
+    private val saidGoodbye = AtomicBoolean(false)
+
     private lateinit var thread: Thread
 
     companion object {
@@ -2661,7 +2664,7 @@ class SipralClient private constructor(
 
     private fun run() {
         val buffer = ByteArray(TRANSMIT_BYTES)
-        while (!closed.get()) {
+        while (!saidGoodbye.get()) {
             try {
                 // this pass's socket: [networkChanged] closes the one it replaces, which
                 // ends a receive waiting on it
@@ -2689,11 +2692,11 @@ class SipralClient private constructor(
             } catch (_: SocketTimeoutException) {
                 // expected: the receive timeout is what gives the loop its cadence
             } catch (_: Exception) {
-                if (closed.get()) {
+                if (saidGoodbye.get()) {
                     return
                 }
             }
-            if (closed.get()) {
+            if (saidGoodbye.get()) {
                 return
             }
             receiveStun()
@@ -2756,6 +2759,7 @@ class SipralClient private constructor(
         for ((local, mediaSocket) in unspent) {
             giveBackMediaSocket(mediaSocket, local)
         }
+        saidGoodbye.set(true)
         if (Thread.currentThread() !== thread) {
             thread.join(5000)
         }

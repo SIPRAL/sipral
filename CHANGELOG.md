@@ -37,6 +37,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A stream the far end refused is not asked for again at every hold.** The offers the user agent writes by itself, for a hold, a resume or a session refresh, and the engine's own repeated the refused stream with its port, so a call placed with real-time text to a phone without it asked for the text again each time. A refused stream is now offered at port zero, as RFC 3264 §8.2 has it, until the application asks for it again (`SessionDescription::leave_refused` and `MediaDescription::withdraw` in `sipral-core`).
 
+- **A Kotlin client closed during a call tells the far end.** `SipralClient.close()` hung its calls up after its poll thread had been told to stop, so the BYE stayed unsent and the far end was left on a call with nobody in it until a timer of its own ended it. The thread now runs until the goodbyes are out, and so does the Swift package's, which could stop too early only when closed at the wrong moment.
+
 - **A stream the far end brings back into a call reaches the application.** An offer that gave a removed stream a port again was answered by the user agent as a mere refresh, refusing it; it now arrives as the re-offer it is.
 
 - **A call that moves to another network keeps its text's own port.** The offer that follows the new address described every stream on the audio's port, the real-time text included.
