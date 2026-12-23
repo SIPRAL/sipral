@@ -796,7 +796,7 @@ impl VideoStream {
     /// Ask the encoder for a keyframe, if its frames can leave: one that waits for keys or a path
     /// is asked when they are there, for a picture that is new then.
     fn ask_encoder(&mut self, now: Instant) {
-        if self.is_sending() && !self.is_awaiting_keys() && !self.session.is_suspended() {
+        if self.is_sending() && !self.is_awaiting_keys() && !self.is_awaiting_path() {
             self.session.keyframe_requested(now);
         }
     }
@@ -838,6 +838,13 @@ impl VideoStream {
     #[must_use]
     pub const fn is_awaiting_keys(&self) -> bool {
         self.settled.plan.keying.is_some() && !self.session.is_protected()
+    }
+
+    /// Whether the video runs over ICE and there is no path to send on: none found yet, or the one
+    /// it had is lost. No picture flows meanwhile, as while it waits for keys.
+    #[must_use]
+    pub const fn is_awaiting_path(&self) -> bool {
+        self.session.is_suspended()
     }
 
     /// The SRTP suite the pictures go under: `None` for video in the clear, and until a handshake

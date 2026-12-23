@@ -1008,8 +1008,22 @@ impl Nat {
     /// none; refused while still waiting, as in [`Nat::public_for`].
     #[cfg(feature = "ice")]
     pub(crate) fn relay_for(state: &mut StackState, local: SocketAddr) -> Result<HeldRelay, Fail> {
-        let Some(active) = state.nat.active.as_mut() else {
-            return Ok(None);
+        Self::relay_ready(state, local)?;
+        Ok(Self::take_relay(state, local))
+    }
+
+    /// The relay on `local`, if one was allocated.
+    #[cfg(feature = "ice")]
+    pub(crate) fn take_relay(state: &mut StackState, local: SocketAddr) -> HeldRelay {
+        let active = state.nat.active.as_mut()?;
+        active.relays.as_mut()?.take(local)
+    }
+
+    /// Refused while a relay for `local` is still waited for.
+    #[cfg(feature = "ice")]
+    pub(crate) fn relay_ready(state: &StackState, local: SocketAddr) -> Result<(), Fail> {
+        let Some(active) = state.nat.active.as_ref() else {
+            return Ok(());
         };
         if active.streams.connecting.contains(&local) {
             return Err(fail(
@@ -1021,10 +1035,11 @@ impl Nat {
                 ),
             ));
         }
-        let Some(relays) = active.relays.as_mut() else {
-            return Ok(None);
-        };
-        if relays.pending(local) {
+        if active
+            .relays
+            .as_ref()
+            .is_some_and(|relays| relays.pending(local))
+        {
             return Err(fail(
                 SipralStatus::WrongState,
                 format!(
@@ -1033,7 +1048,7 @@ impl Nat {
                 ),
             ));
         }
-        Ok(relays.take(local))
+        Ok(())
     }
 
     /// Without ICE no relay was ever allocated, so there is none to take.
@@ -1414,6 +1429,24 @@ impl Nat {
         Ok(None)
     }
 
+    /// The call described on `local` takes the datagram, for its audio or for its video.
+    fn taken_by_a_call(
+        state: &mut StackState,
+        (local, from): (SocketAddr, SocketAddr),
+        data: &[u8],
+        now: Instant,
+    ) -> bool {
+        if state.engine.receive_early(local, from, data, now) {
+            return true;
+        }
+        #[cfg(feature = "video")]
+        {
+            state.engine.receive_video(local, from, data, now)
+        }
+        #[cfg(not(feature = "video"))]
+        false
+    }
+
     fn receive_media(
         state: &mut StackState,
         local: SocketAddr,
@@ -1423,7 +1456,7 @@ impl Nat {
     ) -> Result<(), Fail> {
         if state.nat.active.is_none() {
             // forked branches sharing a socket need this even without STUN
-            if state.engine.receive_early(local, from, data, now) {
+            if Self::taken_by_a_call(state, (local, from), data, now) {
                 return Ok(());
             }
             return Err(not_asking());
@@ -1433,7 +1466,7 @@ impl Nat {
         }
         // then the call described on the socket, before its media handle: TURN answers (the refresh
         // keeps the allocation through a long ring) and the far end's first ICE checks
-        if state.engine.receive_early(local, from, data, now) {
+        if Self::taken_by_a_call(state, (local, from), data, now) {
             return Ok(());
         }
         Err(fail(
@@ -2288,7 +2321,7 @@ entry! {
 }
 
 #[cfg(all(test, feature = "stun"))]
-mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
     use std::ffi::{CStr, c_char, c_void};
     use std::net::{IpAddr, SocketAddr};
@@ -2318,7 +2351,7 @@ mod tests {
         sipral_stack_receive_datagram,
     };
 
-    const SERVER: &str = "198.51.100.1:3478";
+    pub(crate) const SERVER: &str = "198.51.100.1:3478";
     const MEDIA: &str = crate::call::tests::MEDIA;
     /// The public address the test NAT shows for the SIP and media sockets.
     const SIP_PUBLIC: &str = "203.0.113.7:41000";
@@ -2455,10 +2488,10 @@ mod tests {
     /// One `SIPRAL_EVENT_KIND_TURN_STREAM`, copied out.
     #[cfg(feature = "ice")]
     #[derive(Clone, Debug, PartialEq, Eq)]
-    struct StreamSaid {
-        state: u32,
+    pub(crate) struct StreamSaid {
+        pub(crate) state: u32,
         protocol: u32,
-        local: String,
+        pub(crate) local: String,
         server: String,
     }
 
@@ -2468,7 +2501,7 @@ mod tests {
     }
 
     #[cfg(feature = "ice")]
-    fn streams() -> Vec<StreamSaid> {
+    pub(crate) fn streams() -> Vec<StreamSaid> {
         STREAMS.with(|all| std::mem::take(&mut *all.borrow_mut()))
     }
 
@@ -2533,7 +2566,7 @@ mod tests {
 
     /// A STUN success response to `request` built by hand from RFC 8489 §5 and §14.2, with `seen`
     /// in XOR-MAPPED-ADDRESS.
-    fn answer(request: &[u8], seen: &str) -> Vec<u8> {
+    pub(crate) fn answer(request: &[u8], seen: &str) -> Vec<u8> {
         const COOKIE: u32 = 0x2112_a442;
         let seen: SocketAddr = seen.parse().expect("an address");
         let IpAddr::V4(ip) = seen.ip() else {
@@ -3720,7 +3753,7 @@ mod tests {
 
     /// Everything `sipral_stack_poll_stun` hands out, with its protocol.
     #[cfg(feature = "ice")]
-    fn stun_out_marked(stack: SipralHandle) -> Vec<(Vec<u8>, String, String, u32)> {
+    pub(crate) fn stun_out_marked(stack: SipralHandle) -> Vec<(Vec<u8>, String, String, u32)> {
         let mut buffers = Buffers::new();
         let mut all = Vec::new();
         loop {
@@ -3737,7 +3770,7 @@ mod tests {
 
     /// Where the TURN server relays the media socket from, in these tests.
     #[cfg(feature = "ice")]
-    const RELAYED_AT: &str = "198.51.100.1:50000";
+    pub(crate) const RELAYED_AT: &str = "198.51.100.1:50000";
 
     /// A stack asking `SERVER` for mappings and relays, like one coturn.
     #[cfg(feature = "ice")]
@@ -3752,7 +3785,7 @@ mod tests {
     /// A TURN success response to `request` (RFC 8656 §7.3, RFC 8489 §14.2): the relayed and
     /// mapped addresses and ten minutes for an Allocate.
     #[cfg(feature = "ice")]
-    fn turn_answer(request: &[u8], relayed: &str, seen: &str) -> Vec<u8> {
+    pub(crate) fn turn_answer(request: &[u8], relayed: &str, seen: &str) -> Vec<u8> {
         const COOKIE: u32 = 0x2112_a442;
         let xor = |kind: u16, address: &str| -> Vec<u8> {
             let address: SocketAddr = address.parse().expect("an address");
@@ -4053,7 +4086,7 @@ mod tests {
 
     /// A stack whose TURN server is reached over `protocol`.
     #[cfg(feature = "ice")]
-    fn relaying_over(observed: &mut Observed, protocol: u32) -> SipralStackConfig {
+    pub(crate) fn relaying_over(observed: &mut Observed, protocol: u32) -> SipralStackConfig {
         let mut settings = relaying(observed);
         settings.turn_transport = protocol;
         settings
