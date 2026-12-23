@@ -7,14 +7,14 @@ use std::ptr;
 
 use super::{
     SipralVideoChange, SipralVideoCodec, SipralVideoConfig, SipralVideoEvent, SipralVideoFrame,
-    SipralVideoInfo, SipralVideoNews, SipralVideoPacket, sipral_call_add_video,
+    SipralVideoInfo, SipralVideoNews, SipralVideoPacket, SipralVideoStats, sipral_call_add_video,
     sipral_call_answer_with_video, sipral_call_direct_video, sipral_call_move_video,
     sipral_call_offers_video, sipral_call_place_with_video, sipral_call_remove_video,
     sipral_call_ring_media_with_video, sipral_call_video, sipral_stack_poll_video_event,
     sipral_stack_poll_video_farewell, sipral_video_adapt_bit_rate, sipral_video_info,
     sipral_video_next, sipral_video_parameter_sets, sipral_video_poll_transmit,
     sipral_video_receive, sipral_video_release, sipral_video_request_keyframe,
-    sipral_video_send_frame, sipral_video_set_bit_rate,
+    sipral_video_send_frame, sipral_video_set_bit_rate, sipral_video_statistics,
 };
 use crate::call::tests::{
     accepted, acknowledged, as_text, body, call_config, called, deliver, invitation,
@@ -142,6 +142,15 @@ fn info(video: SipralHandle) -> SipralVideoInfo {
     out
 }
 
+fn statistics(video: SipralHandle) -> SipralVideoStats {
+    // Safety: integers, and zero is a valid value of each
+    let mut out: SipralVideoStats = unsafe { std::mem::zeroed() };
+    out.size = size_of::<SipralVideoStats>();
+    let status = unsafe { sipral_video_statistics(video, &raw mut out) };
+    assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+    out
+}
+
 /// A packet's bytes, where it goes, and whether from the RTCP port.
 type Sent = (Vec<u8>, String, bool);
 
@@ -173,13 +182,16 @@ fn polled_marked(
         has_news: 0,
         poll_stack: 0,
         protocol: u32::MAX,
-        reserved: 0,
+        from_port: u32::MAX,
     };
     let status = poll(&raw mut packet);
     assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
     if packet.len == 0 {
         return Err((packet.has_deadline == 1).then_some(packet.next_poll_in_ms));
     }
+    // every video of these tests has an even port, and the next one for RTCP
+    assert_eq!(packet.from_port % 2, packet.control, "{}", packet.from_port);
+    assert_ne!(packet.from_port, 0);
     data.truncate(packet.len);
     let destination = destination[..packet.destination_len]
         .iter()
@@ -360,6 +372,15 @@ fn a_call_placed_with_video_carries_whole_frames_both_ways() {
         unsafe { sipral_video_parameter_sets(video, sets.as_mut_ptr(), sets.len(), &raw mut len) };
     assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
     assert_eq!(sets[..len], frame[..16], "the two the answer carried");
+
+    let counted = statistics(video);
+    assert_eq!(counted.packets_sent, u64::from(packets));
+    assert_eq!(counted.packets_received, u64::from(packets));
+    assert!(counted.bytes_sent > 20_000, "{}", counted.bytes_sent);
+    assert_eq!((counted.frames_sent, counted.keyframes_sent), (1, 1));
+    assert_eq!((counted.frames_received, counted.frames_dropped), (1, 0));
+    assert_eq!((counted.packets_lost, counted.has_far_lost), (0, 0));
+    assert_eq!(counted.keyframes_requested, 1);
     assert_eq!(unsafe { sipral_video_release(video) }, SipralStatus::Ok);
     assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
 }
