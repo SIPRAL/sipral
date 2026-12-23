@@ -51,6 +51,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A `BargeInGuard` asking half a second or more can be met.** It counted the caller's speech only while it never dipped, and the pauses between words cut real speech into pieces of 420 ms at most: a guard of `min_speech_ms=500` never let the caller cut the agent off. Pauses up to 250 ms now count as between words.
 
+- **A DTLS-SRTP call through its own TURN relay hears the far end's later handshakes.** Once ICE had chosen a relayed pair, only handshake records from the far end's own address were taken, and those arrive from the TURN server. A far end that started its handshake over, as Asterisk does at a hold, was not answered, and a first handshake still under way when the pair was chosen never finished. The records are now taken from the relay.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

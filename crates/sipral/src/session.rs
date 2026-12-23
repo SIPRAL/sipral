@@ -1089,10 +1089,11 @@ impl MediaSession {
             // the agent's checks supersede the RTP latch, which would otherwise cut audio on a
             // mid-call re-selection
             self.rtp.relocate(pair.remote);
-            // same for the DTLS latch, or records from the newly chosen pair would be dropped
+            // same for the DTLS latch, or records from the newly chosen pair would be dropped. It
+            // holds from the first, so it takes the relay's address where the pair is relayed
             #[cfg(feature = "dtls")]
-            if let Some(dtls) = self.dtls.as_mut() {
-                dtls.follow(pair.remote);
+            if let (Some(dtls), Some(from)) = (self.dtls.as_mut(), ice.chosen_source()) {
+                dtls.follow(from);
             }
             self.events.push_back(MediaEvent::PathChosen {
                 local: pair.local,

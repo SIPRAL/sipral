@@ -7448,6 +7448,8 @@ struct TcpTurn {
     channels: Vec<(sipral_nat::turn::ChannelNumber, SocketAddr)>,
     to_caller: Vec<u8>,
     to_callee: Vec<Vec<u8>>,
+    /// Whether the callee's DTLS records (RFC 7983 §7) are lost on their way here.
+    loses_records: bool,
 }
 
 #[cfg(feature = "ice")]
@@ -7514,6 +7516,9 @@ impl TcpTurn {
         use sipral_nat::stun::{AttributeType, Class, MessageBuilder, TransactionId};
         use sipral_nat::turn::{ChannelData, Transport, method};
 
+        if self.loses_records && matches!(datagram.first(), Some(20..=63)) {
+            return;
+        }
         if let Some((number, _)) = self
             .channels
             .iter()
@@ -7616,6 +7621,79 @@ impl Pair {
         }
         panic!("no path through the relay");
     }
+}
+
+/// A call keyed by DTLS-SRTP whose only path is the caller's relay over TCP, with that path chosen.
+/// The callee is the DTLS client, and its records arrive from the TURN server, not from its own
+/// address, which is what the chosen pair names.
+#[cfg(all(feature = "ice", feature = "dtls"))]
+fn dtls_call_over_a_relay(turn: &mut TcpTurn) -> (Pair, CallHandle, CallHandle) {
+    let catalog = CodecCatalog::with_order(&["PCMU"])
+        .expect("an order")
+        .with_srtp(SrtpPolicy::DtlsRequired)
+        .with_ice(crate::IcePolicy::Offered);
+    let mut pair = Pair::new(catalog.clone());
+    let relay = relay_over_tcp_for_the_caller(&mut pair);
+    let call = place_with_this_relay(&mut pair, catalog, relay);
+    let remote = pair.callee.call().expect("the callee's side of the call");
+    pair.check_paths_through(turn, call, remote);
+    (pair, call, remote)
+}
+
+/// How many associations each end was keyed by: the caller's, the callee's.
+#[cfg(all(feature = "ice", feature = "dtls"))]
+fn associations(pair: &Pair) -> (usize, usize) {
+    let secured = |stack: &Stack| {
+        stack
+            .media_events()
+            .iter()
+            .filter(|event| matches!(event, MediaEvent::Secured { .. }))
+            .count()
+    };
+    (secured(&pair.caller), secured(&pair.callee))
+}
+
+#[cfg(all(feature = "ice", feature = "dtls"))]
+#[test]
+fn a_handshake_unfinished_when_our_own_relay_is_chosen_finishes_through_it() {
+    let mut turn = TcpTurn {
+        loses_records: true,
+        ..TcpTurn::default()
+    };
+    let (mut pair, call, remote) = dtls_call_over_a_relay(&mut turn);
+    assert_eq!(associations(&pair), (0, 0));
+    turn.loses_records = false;
+    // long enough for the client's flight to go again (RFC 6347 §4.2.4)
+    for _ in 0..200 {
+        pair.advance();
+        pair.callee.engine.handle_timeout(pair.now);
+        pair.check_paths_through(&mut turn, call, remote);
+    }
+    assert_eq!(associations(&pair), (1, 1));
+}
+
+#[cfg(all(feature = "ice", feature = "dtls"))]
+#[test]
+fn a_far_end_that_starts_its_handshake_over_is_heard_through_our_own_relay() {
+    let mut turn = TcpTurn::default();
+    let (mut pair, call, remote) = dtls_call_over_a_relay(&mut turn);
+    for _ in 0..20 {
+        pair.advance();
+        pair.check_paths_through(&mut turn, call, remote);
+    }
+    assert_eq!(associations(&pair), (1, 1));
+    assert!(
+        pair.callee
+            .engine
+            .session(remote)
+            .expect("media")
+            .start_the_handshake_over(pair.now)
+    );
+    for _ in 0..100 {
+        pair.advance();
+        pair.check_paths_through(&mut turn, call, remote);
+    }
+    assert_eq!(associations(&pair), (2, 2));
 }
 
 #[cfg(feature = "ice")]

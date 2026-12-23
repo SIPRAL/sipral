@@ -1751,6 +1751,13 @@ impl Ice {
         }
     }
 
+    /// Where the far end's datagrams come from on the pair the agent selected: the TURN server
+    /// where that pair is relayed at this end, not the address the pair names.
+    pub(crate) fn chosen_source(&self) -> Option<SocketAddr> {
+        let pair = self.selected_pair()?;
+        Some(self.route().map_or(pair.remote, |route| route.destination))
+    }
+
     /// Candidates this agent still holds: what it gathered, minus a relay released after choosing
     /// another pair (RFC 8445 §8.3.1). `None` for a lite end.
     ///
