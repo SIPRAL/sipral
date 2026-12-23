@@ -81,7 +81,6 @@ final class VideoControl: ObservableObject {
     private(set) var offerUnderWay = false
     private var shownBefore = UInt64(0)
     private var secondsStanding = 0
-    private var arrivedBeforeLoss = UInt64(0)
     private var asking = false
     private var runningTold = false
     private var events: Task<Void, Never>?
@@ -280,6 +279,9 @@ final class VideoControl: ObservableObject {
                 takeBack()
             }
             over()
+        case .pathFound:
+            pathLost = false
+            try? line?.video.requestKeyframe()
         case .keyframeRequested, .none:
             break
         }
@@ -289,20 +291,8 @@ final class VideoControl: ObservableObject {
     /// is not what the far end shows now.
     private func losePath() {
         pathLost = true
-        arrivedBeforeLoss = (try? line?.video.statistics())?.packetsReceived ?? 0
         farSize = nil
         far.clear()
-    }
-
-    /// Nobody says that a path was found: this end is sending again, or, with
-    /// nothing to send, the far end's packets come in again.
-    private func lookForPath() {
-        guard pathLost, let video = line?.video else { return }
-        let arrived = (try? video.statistics())?.packetsReceived ?? 0
-        guard (try? video.info())?.sending == true || (!sendsPicture && arrived > arrivedBeforeLoss) else { return }
-        pathLost = false
-        note("the video has a path again")
-        try? video.requestKeyframe()
     }
 
     /// The offer came to nothing: a video the far end adds from now on is
@@ -328,7 +318,6 @@ final class VideoControl: ObservableObject {
     /// arrives.
     func tick() {
         sync()
-        lookForPath()
         let shown = far.count
         secondsStanding = shown == shownBefore ? secondsStanding + 1 : 0
         shownBefore = shown

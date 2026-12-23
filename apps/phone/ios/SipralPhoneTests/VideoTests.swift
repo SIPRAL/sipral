@@ -264,6 +264,11 @@ final class VideoTests: XCTestCase {
         XCTAssertTrue(control.pathLost, "no word of another path")
         XCTAssertEqual(call.log, ["add sendRecv H264"])
 
+        control.handle(CallVideoEvent(change: .pathFound))
+        XCTAssertFalse(control.pathLost)
+        XCTAssertEqual(control.state, .running)
+
+        control.handle(CallVideoEvent(change: .failed, fault: .ice))
         control.handle(CallVideoEvent(change: .ended))
         XCTAssertFalse(control.pathLost)
         XCTAssertEqual(runs(), [true, false])

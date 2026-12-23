@@ -282,8 +282,11 @@ final class CallVideoTests: XCTestCase {
 
         let wanted = atAlice.keyframesWanted
         try pair.aliceCall.followNetwork()
-        let found = await eventually(within: 15) { atAlice.keyframesWanted > wanted }
-        XCTAssertTrue(found, "no keyframe was asked for on the path found")
+        let found = await pair.aliceVideo.first(within: 15) { $0.change == .pathFound }
+        XCTAssertNotNil(found, "nobody said that the path is back")
+        XCTAssertTrue(pair.aliceCall.video === alice)
+        let asked = await eventually(within: 15) { atAlice.keyframesWanted > wanted }
+        XCTAssertTrue(asked, "no keyframe was asked for on the path found")
         XCTAssertTrue(try alice.info().sending)
         try await crosses(3_000, from: alice, to: atBob)
     }

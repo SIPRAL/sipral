@@ -220,7 +220,7 @@ public final class Call: @unchecked Sendable {
                 }
                 unwanted?.close()
             }
-        case .changed, .keyframeRequested:
+        case .changed, .keyframeRequested, .pathFound:
             video?.changed()
         case .ended:
             takeVideo()?.close()
