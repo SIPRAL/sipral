@@ -254,6 +254,11 @@ impl Managed {
         if let Some(theirs) = self.remote.as_ref() {
             offer.leave_refused(theirs, |_| true);
         }
+        // a video that failed, or was taken back before it started, stands in no later offer
+        #[cfg(feature = "video")]
+        if self.video.is_over() {
+            offer.leave_out(|_, stream| stream.media == sipral_core::sdp::video::VIDEO);
+        }
         Ok(offer)
     }
 
@@ -3112,7 +3117,10 @@ impl MediaEngine {
         }
         let Some(signalling) = agent.poll_event() else {
             #[cfg(feature = "video")]
-            self.ask_for_pictures(agent, now);
+            {
+                self.withdraw_videos(agent, now);
+                self.ask_for_pictures(agent, now);
+            }
             #[cfg(feature = "redaction")]
             self.log_decisions(agent, now);
             return None;
@@ -3640,11 +3648,13 @@ impl MediaEngine {
             return;
         };
         let version = managed.version.saturating_add(1);
-        if !self.fresh_key_line(call, &mut offer) {
+        let rekeyed = self.fresh_key_line(call, &mut offer);
+        // either stream can hold a key of the offer's beside one keyed by a handshake
+        #[cfg(feature = "video")]
+        let rekeyed = self.fresh_video_key(call, &mut offer) || rekeyed;
+        if !rekeyed {
             return;
         }
-        #[cfg(feature = "video")]
-        self.fresh_video_key(call, &mut offer);
         for stream in &mut offer.media {
             stream.offer_roles_again();
         }

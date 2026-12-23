@@ -28,6 +28,8 @@ use crate::{
 mod dtls_tests;
 #[cfg(feature = "ice")]
 mod ice_tests;
+#[cfg(all(feature = "dtls", feature = "ice"))]
+mod lifecycle_tests;
 #[cfg(feature = "ice")]
 mod relay_tests;
 

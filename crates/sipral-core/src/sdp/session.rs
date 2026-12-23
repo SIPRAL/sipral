@@ -411,12 +411,17 @@ impl SessionDescription {
                 && which(stream)
         };
         let live = |at: (usize, &MediaDescription)| !at.1.is_rejected() && !refused(at);
-        if !self.media.iter().enumerate().any(live) {
-            return;
+        if self.media.iter().enumerate().any(live) {
+            self.leave_out(|index, stream| refused((index, stream)));
         }
+    }
+
+    /// Take each live stream `which` picks out of a description, by its place
+    /// and its line: port zero, and out of its group.
+    pub fn leave_out(&mut self, which: impl Fn(usize, &MediaDescription) -> bool) {
         let mut gone = Vec::new();
         for (index, stream) in self.media.iter_mut().enumerate() {
-            if refused((index, stream)) && !stream.is_rejected() {
+            if !stream.is_rejected() && which(index, stream) {
                 gone.extend(stream.mid().map(str::to_owned));
                 stream.withdraw();
             }

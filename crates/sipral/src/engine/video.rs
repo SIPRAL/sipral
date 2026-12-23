@@ -90,6 +90,9 @@ pub(super) struct CallsVideo {
     asked: Option<(u64, Direction)>,
     /// Whether this end offered video and has not heard what became of it.
     offered: bool,
+    /// Whether the call still describes a video that is over, for an offer without it to say so
+    /// ([`MediaEngine::withdraw_videos`]).
+    leaving: bool,
     /// What the INVITE offered. Every phone a proxy sent it to answers that offer, whatever became
     /// of the first one's video.
     invited: Option<(CallVideo, Option<LocalIce>)>,
@@ -138,6 +141,11 @@ impl CallsVideo {
         };
     }
 
+    /// Whether the call has nothing left of its video but the line that describes it.
+    pub(super) const fn is_over(&self) -> bool {
+        self.given.is_none() && !self.offered
+    }
+
     /// The socket the call was given for its video, for as long as it may be used.
     pub(super) fn address(&self) -> Option<std::net::SocketAddr> {
         self.given.as_ref().map(|given| given.video.address)
@@ -160,6 +168,32 @@ impl CallsVideo {
 /// The starting numbers of a call's video.
 fn numbers(agent: &mut UserAgent) -> StreamIdentity {
     draw(agent).0
+}
+
+/// The starting numbers of a stream that takes another's place in a call, new ones: the call offers
+/// the same SDES key again, and one key, SSRC and index for two packets is one keystream for both
+/// (RFC 3711 §9.1).
+fn numbers_after(keys: &mut sipral_core::auth::KeySource) -> StreamIdentity {
+    let block = keys.block();
+    let word = |at: usize| {
+        block
+            .get(at..at + 8)
+            .and_then(|octets| octets.try_into().ok())
+            .map_or(0, u64::from_be_bytes)
+    };
+    let half = |at: usize| {
+        block
+            .get(at..at + 4)
+            .and_then(|octets| octets.try_into().ok())
+            .map_or(0, u32::from_be_bytes)
+    };
+    StreamIdentity {
+        ssrc: half(0),
+        // below 2^15, as for the first ones (RFC 4568 §6.4)
+        sequence: u16::try_from(half(4) & 0x7fff).unwrap_or(0),
+        timestamp: half(8),
+        seed: word(16),
+    }
 }
 
 /// A tag no stream of an offer has yet, for its video line; the audio's is zero.
@@ -640,9 +674,53 @@ impl MediaEngine {
         self.close_video(call, now);
         #[cfg(feature = "ice")]
         self.let_go_video(call, now);
-        managed_video(&mut self.calls, call, CallsVideo::forget);
+        managed_video(&mut self.calls, call, |video| {
+            video.forget();
+            video.leaving = true;
+        });
         self.events
             .push_back((call, MediaEvent::VideoFailed(error)));
+    }
+
+    /// Offer without its video each call that still describes one that is over, so that the far end
+    /// stops sending it. One in the middle of another change, or not up yet, is offered once it can
+    /// be.
+    pub(super) fn withdraw_videos(&mut self, agent: &mut UserAgent, now: Instant) {
+        let leaving: Vec<(CallHandle, Option<SessionDescription>)> = self
+            .calls
+            .iter()
+            .filter(|(_, managed)| managed.video.leaving)
+            .map(|(call, managed)| {
+                // a video the far end refused is out of the call already
+                let described = managed
+                    .local
+                    .as_ref()
+                    .zip(managed.remote.as_ref())
+                    .is_some_and(|(local, remote)| {
+                        let index = video::position(local);
+                        index
+                            .and_then(|index| remote.media.get(index))
+                            .is_some_and(video::is_live)
+                    });
+                let offer = (managed.video.is_over() && described)
+                    .then(|| managed.offer_again().ok())
+                    .flatten();
+                (*call, offer)
+            })
+            .collect();
+        for (call, offer) in leaving {
+            let waits = offer.is_some_and(|offer| {
+                matches!(
+                    self.offer_changed(agent, call, offer, None, now),
+                    Err(MediaError::Signalling(
+                        UaError::ChangeInProgress | UaError::CannotRenegotiate
+                    ))
+                )
+            });
+            if !waits {
+                managed_video(&mut self.calls, call, |video| video.leaving = false);
+            }
+        }
     }
 
     /// Report the streams that failed since the last time, a handshake that came to nothing among
@@ -739,7 +817,11 @@ impl MediaEngine {
             handshake,
             now,
         };
-        let mut stream = match VideoStream::open(given, settled, opening) {
+        let mut given = given.clone();
+        if replaced.is_some() {
+            given.identity = numbers_after(&mut self.keys);
+        }
+        let mut stream = match VideoStream::open(&given, settled, opening) {
             Ok(stream) => stream,
             Err(error) => {
                 #[cfg(feature = "ice")]
@@ -841,7 +923,12 @@ impl MediaEngine {
 
     /// A fresh key for the call's video beside the audio's (`fresh_key_line`), under the tag and
     /// suite it runs with.
-    pub(super) fn fresh_video_key(&mut self, call: CallHandle, offer: &mut SessionDescription) {
+    /// `false` where it has none.
+    pub(super) fn fresh_video_key(
+        &mut self,
+        call: CallHandle,
+        offer: &mut SessionDescription,
+    ) -> bool {
         let agreed =
             self.videos
                 .get(&call)
@@ -850,16 +937,17 @@ impl MediaEngine {
                     _ => None,
                 });
         let Some((tag, suite)) = agreed else {
-            return;
+            return false;
+        };
+        let Some(stream) = video::position(offer).and_then(|index| offer.media.get_mut(index))
+        else {
+            return false;
         };
         let line = CryptoPolicy::new(tag, suite, draw_key_for(suite, &mut self.keys))
             .to_crypto()
             .attribute();
-        if let Some(index) = video::position(offer)
-            && let Some(stream) = offer.media.get_mut(index)
-        {
-            replace_keys(stream, vec![line]);
-        }
+        replace_keys(stream, vec![line]);
+        true
     }
 
     /// Write the call's video line at the addresses it has now, for a call that moves
@@ -1102,6 +1190,13 @@ impl MediaEngine {
         if in_clear {
             self.mark_keys_in_clear(call, now);
         }
+        #[cfg(feature = "dtls")]
+        {
+            let named = self.named(dtls.is_some());
+            if let Some(managed) = self.calls.get_mut(&call) {
+                managed.dtls_identity = managed.dtls_identity.take().or(named);
+            }
+        }
         #[cfg(feature = "ice")]
         self.keep_video_agent(call, &mut handed.video, now);
         let identity = numbers(agent);
@@ -1140,8 +1235,10 @@ impl MediaEngine {
     }
 
     /// Take the video out of a call and leave its audio: [`MediaEvent::VideoEnded`] once the far
-    /// end agrees. On a call whose video the far end refused, it only takes back what the call was
-    /// given, so that a video the far end adds later is not answered; nothing is sent.
+    /// end agrees. One this end answered and that has not started yet does not start, and goes as
+    /// soon as the call can be changed, with no event. On a call whose video the far end refused,
+    /// it only takes back what the call was given, so that a video the far end adds later is not
+    /// answered; nothing is sent.
     ///
     /// # Errors
     ///
@@ -1159,12 +1256,14 @@ impl MediaEngine {
             && managed.video.given.take().is_some()
         {
             managed.video.invited = None;
+            managed.video.leaving = true;
+            #[cfg(feature = "ice")]
+            self.let_go_video(call, now);
+            self.withdraw_videos(agent, now);
             return Ok(());
         }
         let (mut offer, index) = self.described_video(call)?;
-        if let Some(stream) = offer.media.get_mut(index) {
-            stream.withdraw();
-        }
+        offer.leave_out(|at, _| at == index);
         self.offer_changed(agent, call, offer, None, now)?;
         Ok(())
     }

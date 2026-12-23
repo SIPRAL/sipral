@@ -263,6 +263,12 @@ impl VideoStream {
     pub(crate) fn run_ice(&mut self, ice: Option<Ice>) {
         let waiting = ice.as_ref().is_some_and(|ice| ice.route().is_none());
         self.session.set_suspended(waiting);
+        // an agent that chose its pair for the stream before this one says nothing of it again
+        #[cfg(feature = "dtls")]
+        if let (Some(dtls), Some(from)) = (self.dtls.as_mut(), ice.as_ref().and_then(chosen_source))
+        {
+            dtls.follow(from);
+        }
         self.ice = ice;
     }
 

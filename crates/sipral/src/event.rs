@@ -219,7 +219,9 @@ pub enum MediaEvent {
     ///
     /// The stream is over, but for an error of its ICE (`IcePathLost`, `Ice`): it is then left
     /// standing, sending nothing without a path, and an ICE restart brings it back
-    /// ([`VideoEvent::KeyframeRequested`](crate::VideoEvent::KeyframeRequested) says when).
+    /// ([`VideoEvent::KeyframeRequested`](crate::VideoEvent::KeyframeRequested) says when). One
+    /// that is over leaves the call by itself, with a re-INVITE that says so to the far end, and
+    /// another can be added once that is answered.
     #[cfg(feature = "video")]
     VideoFailed(MediaError),
 }

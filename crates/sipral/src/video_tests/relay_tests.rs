@@ -23,7 +23,12 @@ fn offered() -> CodecCatalog {
 }
 
 /// A relay for `local`, a socket of the stack's.
-fn relay_for(stack: &mut Stack, local: SocketAddr, over: TurnTransport, now: Instant) -> Relay {
+pub(super) fn relay_for(
+    stack: &mut Stack,
+    local: SocketAddr,
+    over: TurnTransport,
+    now: Instant,
+) -> Relay {
     let engine = &mut stack.engine;
     let mut relays = engine
         .relays(at(SERVER), "alice", "correct horse")
@@ -42,14 +47,14 @@ fn relay_for(stack: &mut Stack, local: SocketAddr, over: TurnTransport, now: Ins
 
 /// The TURN server in front of the caller's video socket, over UDP or over a connection. Nothing
 /// else of either end's reaches the other.
-struct Turn {
+pub(super) struct Turn {
     over: TurnTransport,
     framing: StreamFraming,
     channels: Vec<(ChannelNumber, SocketAddr)>,
     /// What goes back to the caller, message by message.
-    back: Vec<Vec<u8>>,
+    pub(super) back: Vec<Vec<u8>>,
     /// What it sends from the relayed address, and to whom.
-    out: Vec<(SocketAddr, Vec<u8>)>,
+    pub(super) out: Vec<(SocketAddr, Vec<u8>)>,
     /// The lifetime of every Refresh it was asked for, its own ten minutes where one names none.
     refreshed: Vec<u32>,
     /// How many DTLS records of the caller's it relayed.
@@ -57,7 +62,7 @@ struct Turn {
 }
 
 impl Turn {
-    fn new(over: TurnTransport) -> Self {
+    pub(super) fn new(over: TurnTransport) -> Self {
         Self {
             over,
             framing: StreamFraming::default(),
@@ -91,7 +96,7 @@ impl Turn {
         }
     }
 
-    fn message(&mut self, bytes: &[u8]) {
+    pub(super) fn message(&mut self, bytes: &[u8]) {
         if let Ok(data) = ChannelData::parse_frame(bytes) {
             let bound = self.channels.iter().find(|(at, _)| *at == data.channel());
             let (_, peer) = bound.expect("a channel bound before it is used");
@@ -124,7 +129,7 @@ impl Turn {
     }
 
     /// Relay what `peer` sent to the relayed address.
-    fn relay(&mut self, peer: SocketAddr, data: &[u8]) {
+    pub(super) fn relay(&mut self, peer: SocketAddr, data: &[u8]) {
         let mut wrapped = Vec::new();
         if let Some((number, _)) = self.channels.iter().find(|(_, to)| *to == peer) {
             ChannelData::encode(*number, data, self.over, &mut wrapped).expect("fits");
@@ -178,7 +183,7 @@ impl Turn {
         self.answer(&mut caller.engine, now);
     }
 
-    fn carry(&mut self, call: &mut Call, span: Duration) {
+    pub(super) fn carry(&mut self, call: &mut Call, span: Duration) {
         let end = call.pair.now + span;
         while call.pair.now < end {
             let Pair {
@@ -193,7 +198,7 @@ impl Turn {
 }
 
 /// Place a call with a relay for its video, and give back both handles once it is answered.
-fn relayed_call(call: &mut Call, over: TurnTransport) -> (CallHandle, CallHandle) {
+pub(super) fn relayed_call(call: &mut Call, over: TurnTransport) -> (CallHandle, CallHandle) {
     let now = call.pair.now;
     let account = call.pair.caller.account("alice", callee_sip());
     let _ = call.pair.callee.account("bob", caller_sip());
@@ -210,7 +215,7 @@ fn relayed_call(call: &mut Call, over: TurnTransport) -> (CallHandle, CallHandle
 
 /// What the caller's video says after its call ended or left it: every relay given back with it,
 /// from the socket it was allocated on.
-fn given_back(call: &mut Call, turn: &mut Turn) -> Vec<u32> {
+pub(super) fn given_back(call: &mut Call, turn: &mut Turn) -> Vec<u32> {
     turn.refreshed.clear();
     let now = call.pair.now;
     while let Some((_, sent)) = call.pair.caller.engine.poll_video(now) {
