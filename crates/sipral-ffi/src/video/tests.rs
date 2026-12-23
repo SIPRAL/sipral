@@ -381,8 +381,14 @@ fn a_call_placed_with_video_carries_whole_frames_both_ways() {
     assert_eq!((counted.frames_received, counted.frames_dropped), (1, 0));
     assert_eq!((counted.packets_lost, counted.has_far_lost), (0, 0));
     assert_eq!(counted.keyframes_requested, 1);
-    assert_eq!(unsafe { sipral_video_release(video) }, SipralStatus::Ok);
+
+    // an ended video still says what it had counted
     assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+    assert_eq!(send(video, &frame, 2_400).0, SipralStatus::WrongState);
+    let last = statistics(video);
+    assert_eq!(last.packets_sent, counted.packets_sent);
+    assert_eq!(last.frames_received, counted.frames_received);
+    assert_eq!(unsafe { sipral_video_release(video) }, SipralStatus::Ok);
 }
 
 /// Hundreds of packets a second are the video thread's: the stack is not asked back for them.

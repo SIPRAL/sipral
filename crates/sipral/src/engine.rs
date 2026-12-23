@@ -1919,7 +1919,7 @@ impl Drop for MediaEngine {
         }
         #[cfg(feature = "video")]
         for held in self.videos.values() {
-            crate::video::lock(held).ended = true;
+            crate::video::lock(held).end();
         }
     }
 }

@@ -956,11 +956,10 @@ impl MediaEngine {
     fn end_video(&mut self, call: CallHandle, now: Instant) -> Option<video::Held> {
         let held = self.videos.remove(&call)?;
         let mut slot = video::lock(&held);
-        // ended first, under the lock, so that a waiting share sends nothing after the BYE
-        slot.ended = true;
         for bye in slot.stream.goodbye(now) {
             self.video_farewell(call, bye);
         }
+        slot.end();
         drop(slot);
         Some(held)
     }
