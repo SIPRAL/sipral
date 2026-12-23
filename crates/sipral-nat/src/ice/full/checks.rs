@@ -1011,18 +1011,7 @@ impl IceAgent {
         if entry.patience_until.is_some_and(|until| now < until) {
             return;
         }
-        let finished = self
-            .pairs
-            .iter()
-            .filter(|pair| pair.stream == stream)
-            .all(|pair| matches!(pair.state, PairState::Succeeded | PairState::Failed))
-            && entry.triggered.is_empty()
-            && !self.checks.iter().any(|check| {
-                check.stream == stream
-                    && !check.cancelled
-                    && matches!(check.purpose, Purpose::Connectivity { .. })
-            });
-        if !finished {
+        if !self.checked_everything(stream) {
             return;
         }
         let valid_everywhere = entry.components.iter().all(|slot| {
@@ -1032,7 +1021,31 @@ impl IceAgent {
         });
         if !valid_everywhere {
             self.fail_checklist(stream, now);
+        } else if self.role == Role::Controlled
+            && let Some(entry) = self.streams.get_mut(stream)
+            && entry.nominated_by.is_none()
+        {
+            // §8.1.1 leaves the choice to the peer, which had all of its own
+            // checks' time to make it
+            entry.nominated_by = now.checked_add(self.config.patience);
         }
+    }
+
+    /// Whether the checklist has no check left to make or to hear about.
+    fn checked_everything(&self, stream: usize) -> bool {
+        self.pairs
+            .iter()
+            .filter(|pair| pair.stream == stream)
+            .all(|pair| matches!(pair.state, PairState::Succeeded | PairState::Failed))
+            && self
+                .streams
+                .get(stream)
+                .is_some_and(|entry| entry.triggered.is_empty())
+            && !self.checks.iter().any(|check| {
+                check.stream == stream
+                    && !check.cancelled
+                    && matches!(check.purpose, Purpose::Connectivity { .. })
+            })
     }
 
     fn fail_checklist(&mut self, stream: usize, now: Instant) {
@@ -1208,17 +1221,30 @@ impl IceAgent {
     /// checklist with no pairs can now Fail: the other three callers are
     /// reached from a response or a timeout on a check, and a checklist with
     /// no pairs never sent one.
+    ///
+    /// Each deadline is cleared as it is acted on: a checklist that is still
+    /// Running afterwards has checks out, whose own deadlines come next, and
+    /// one left in the past would have the caller come back at once for ever.
     fn patience_timeout(&mut self, now: Instant) {
-        let spent: Vec<usize> = self
-            .streams
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.state == ChecklistState::Running && entry.formed)
-            .filter(|(_, entry)| entry.patience_until.is_some_and(|until| until <= now))
-            .map(|(stream, _)| stream)
-            .collect();
-        for stream in spent {
-            self.update_checklist(stream, now);
+        for stream in 0..self.streams.len() {
+            let Some(entry) = self
+                .streams
+                .get_mut(stream)
+                .filter(|entry| entry.state == ChecklistState::Running && entry.formed)
+            else {
+                continue;
+            };
+            let spent = entry.patience_until.take_if(|until| *until <= now);
+            let given_up = entry.nominated_by.take_if(|until| *until <= now);
+            if spent.is_some() {
+                self.update_checklist(stream, now);
+            }
+            if given_up.is_some()
+                && self.role == Role::Controlled
+                && self.checked_everything(stream)
+            {
+                self.fail_checklist(stream, now);
+            }
         }
     }
 
@@ -1242,7 +1268,8 @@ impl IceAgent {
             .streams
             .iter()
             .filter(|entry| entry.state == ChecklistState::Running && entry.formed)
-            .filter_map(|entry| entry.patience_until)
+            .flat_map(|entry| [entry.patience_until, entry.nominated_by])
+            .flatten()
             .min();
         [checks, nomination, patience].into_iter().flatten().min()
     }

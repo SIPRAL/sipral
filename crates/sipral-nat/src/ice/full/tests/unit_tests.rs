@@ -2166,6 +2166,72 @@ fn checks_answered(
     sent
 }
 
+/// The pair works and the peer, whose choice it is, never makes it: the wait
+/// ends in a failure, and every deadline on the way is one to sleep until.
+#[test]
+fn a_peer_that_never_nominates_is_given_up_on_and_asks_for_no_busy_loop() {
+    let (mut agent, stream, mut ids, start) = gathered(Role::Controlled, config(false, false));
+    agent
+        .set_remote(
+            stream,
+            &from_peer(vec![host(PEER, PEER_PRIORITY, "1")]),
+            start,
+        )
+        .expect("the answer");
+    let mut now = start;
+    checks_answered(&mut agent, &mut ids, &mut now, &[address(PEER)], |agent| {
+        !agent.valid.is_empty()
+    });
+    assert!(!agent.valid.is_empty(), "the check was answered");
+    let patience = IceConfig::default().patience;
+    let mut wakes = 0;
+    let failed = loop {
+        if events(&mut agent).contains(&IceEvent::StreamFailed { stream }) {
+            break now;
+        }
+        let deadline = agent.deadline().expect("something to wait for");
+        assert!(deadline > now, "asked to come back at once");
+        now = deadline;
+        agent.handle_timeout(now);
+        drain(&mut agent);
+        wakes += 1;
+        assert!(wakes < 100, "still waiting after {:?}", now - start);
+    };
+    // its own patience, then the same again for the peer's choice
+    assert_eq!(failed, start + patience * 2);
+    assert_eq!(agent.state(), IceState::Failed);
+}
+
+/// The same peer, choosing late rather than never.
+#[test]
+fn a_peer_that_nominates_after_patience_still_connects_the_call() {
+    let (mut agent, stream, mut ids, start) = gathered(Role::Controlled, config(false, false));
+    agent
+        .set_remote(
+            stream,
+            &from_peer(vec![host(PEER, PEER_PRIORITY, "1")]),
+            start,
+        )
+        .expect("the answer");
+    let mut now = start;
+    checks_answered(&mut agent, &mut ids, &mut now, &[address(PEER)], |agent| {
+        !agent.valid.is_empty()
+    });
+    let now = start + IceConfig::default().patience + Duration::from_secs(10);
+    agent.handle_timeout(now);
+    agent.handle_datagram(
+        address(LOCAL),
+        address(PEER),
+        &nomination_from_peer(9, b"Afrag:Bfrag"),
+        now,
+    );
+    assert_eq!(agent.state(), IceState::Completed);
+    let later = now + IceConfig::default().patience * 3;
+    assert!(agent.deadline().is_none_or(|deadline| deadline > now));
+    agent.handle_timeout(later);
+    assert!(!events(&mut agent).contains(&IceEvent::StreamFailed { stream }));
+}
+
 #[test]
 fn a_candidate_trickled_into_an_empty_checklist_is_paired_and_checked() {
     let (mut agent, stream, mut ids, now) = trickling(Role::Controlling, config(false, false));

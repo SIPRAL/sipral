@@ -41,6 +41,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A stream the far end brings back into a call reaches the application.** An offer that gave a removed stream a port again was answered by the user agent as a mere refresh, refusing it; it now arrives as the re-offer it is.
 
+- **A far end that never nominates an ICE pair does not keep a processor busy.** With checks answered and no pair chosen by the controlling end, or with the last checks still out when the wait for the far end ran over, the agent's next deadline stayed in the past, and an application that sleeps until it was woken without pause for as long as the call lasted. Each wait now ends once, and a path the far end never chooses is given up on after a second one of the same length.
+
 - **A call that moves to another network keeps its text's own port.** The offer that follows the new address described every stream on the audio's port, the real-time text included.
 
 - **RTCP feedback stays agreed after a hold.** The answers the user agent writes by itself, to a hold, a resume or a session refresh, left out the `a=rtcp-fb` and `a=rtcp-rsize` lines, so a call with feedback negotiated lost it at the first of them.

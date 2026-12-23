@@ -648,6 +648,10 @@ struct Stream {
     /// moment this agent has done everything it can and the rest is the
     /// peer's — and cleared by a restart, which starts the wait again.
     patience_until: Option<Instant>,
+    /// Until when a controlling peer may still nominate one of the pairs that
+    /// work: past that it never will, and the stream has no path. Set once
+    /// there is nothing left to check.
+    nominated_by: Option<Instant>,
     /// The peer declared trickle ICE for this stream.
     remote_trickles: bool,
     /// The peer has said no more candidates of this generation follow, or
@@ -917,6 +921,7 @@ impl IceAgent {
             state: ChecklistState::Running,
             triggered: VecDeque::new(),
             patience_until: None,
+            nominated_by: None,
             remote_trickles: false,
             remote_ended: false,
             components: components.iter().map(|id| Component::new(*id)).collect(),
@@ -1219,6 +1224,7 @@ impl IceAgent {
             // a restart is a fresh session on the same sockets, so the wait
             // starts again rather than carrying the old one's remainder
             stream.patience_until = None;
+            stream.nominated_by = None;
             stream.remote_trickles = false;
             stream.remote_ended = false;
             let mut ids: Vec<ComponentId> = self
