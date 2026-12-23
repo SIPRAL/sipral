@@ -65,30 +65,19 @@ fn via_with(
     out.into_boxed_slice()
 }
 
-/// Whether a response's top `Via` names this endpoint (§18.1.2). Parameters
-/// the far end added (`received`, `rport`) are ignored.
-pub(crate) fn is_ours(via: &ViaRef<'_>, local: SocketAddr, protocol: TransportProtocol) -> bool {
-    if !via.transport.eq_ignore_ascii_case(protocol.as_str()) {
-        return false;
-    }
-    let host_matches = match via.host {
-        HostRef::Ipv4(addr) => IpAddr::V4(addr) == local.ip(),
-        HostRef::Ipv6(addr) => IpAddr::V6(addr) == local.ip(),
-        // we never write a name into our own sent-by
-        HostRef::Name(_) => false,
+/// Whether a response's top `Via` is the one its request was `sent` with (§18.1.2): the same
+/// transport and `sent-by`, a name in either case (§19.1.4). Parameters the far end added
+/// (`received`, `rport`) are ignored.
+///
+/// The request's, not the transport's: one bound again after a network change has another address,
+/// and the answer to what went out before still names the old one.
+pub(crate) fn is_ours(via: &ViaRef<'_>, sent: &ViaRef<'_>, protocol: TransportProtocol) -> bool {
+    let same_host = match (via.host, sent.host) {
+        (HostRef::Name(host), HostRef::Name(name)) => host.eq_ignore_ascii_case(name),
+        (host, address) => host == address,
     };
-    host_matches && via.port.unwrap_or_else(|| default_port(protocol)) == local.port()
-}
-
-/// [`is_ours`] for a named `sent-by`: case-insensitive host (§19.1.4), no port.
-pub(crate) fn is_ours_named(via: &ViaRef<'_>, name: &str, protocol: TransportProtocol) -> bool {
-    if !via.transport.eq_ignore_ascii_case(protocol.as_str()) {
-        return false;
-    }
-    match via.host {
-        HostRef::Name(host) => host.eq_ignore_ascii_case(name) && via.port.is_none(),
-        HostRef::Ipv4(_) | HostRef::Ipv6(_) => false,
-    }
+    let port = |via: &ViaRef<'_>| via.port.unwrap_or_else(|| default_port(protocol));
+    same_host && port(via) == port(sent) && via.transport.eq_ignore_ascii_case(sent.transport)
 }
 
 /// Where the response to a request from `source` goes. `None` when a
@@ -131,7 +120,7 @@ fn default_port(protocol: TransportProtocol) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_ours, is_ours_named, local_via, named_via, response_destination};
+    use super::{is_ours, local_via, named_via, response_destination};
     use crate::endpoint::TransportProtocol;
     use crate::msg::ViaRef;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -183,35 +172,24 @@ mod tests {
     #[test]
     fn a_response_addressed_to_somebody_else_is_not_ours() {
         // §18.1.2
-        let local = addr("192.0.2.1:5060");
-        assert!(is_ours(
-            &via("SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK1"),
-            local,
-            TransportProtocol::Udp
-        ));
-        assert!(!is_ours(
-            &via("SIP/2.0/UDP 192.0.2.9:5060;branch=z9hG4bK1"),
-            local,
-            TransportProtocol::Udp
-        ));
-        assert!(!is_ours(
-            &via("SIP/2.0/UDP 192.0.2.1:5070;branch=z9hG4bK1"),
-            local,
-            TransportProtocol::Udp
-        ));
-        assert!(!is_ours(
-            &via("SIP/2.0/TCP 192.0.2.1:5060;branch=z9hG4bK1"),
-            local,
-            TransportProtocol::Udp
-        ));
+        let sent = via("SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK1;rport");
+        let ours = |value| is_ours(&via(value), &sent, TransportProtocol::Udp);
+        assert!(ours("SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK1"));
+        for other in [
+            "SIP/2.0/UDP 192.0.2.9:5060;branch=z9hG4bK1",
+            "SIP/2.0/UDP 192.0.2.1:5070;branch=z9hG4bK1",
+            "SIP/2.0/TCP 192.0.2.1:5060;branch=z9hG4bK1",
+            "SIP/2.0/UDP host.example.com:5060;branch=z9hG4bK1",
+        ] {
+            assert!(!ours(other), "{other}");
+        }
     }
 
     #[test]
     fn the_parameters_the_far_end_added_are_not_part_of_the_comparison() {
-        let local = addr("192.0.2.1:5060");
         assert!(is_ours(
             &via("SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK1;received=198.51.100.7;rport=41234"),
-            local,
+            &via("SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK1;rport"),
             TransportProtocol::Udp
         ));
     }
@@ -220,12 +198,12 @@ mod tests {
     fn a_missing_port_means_the_default_for_the_transport() {
         assert!(is_ours(
             &via("SIP/2.0/UDP 192.0.2.1;branch=z9hG4bK1"),
-            addr("192.0.2.1:5060"),
+            &via("SIP/2.0/UDP 192.0.2.1:5060;branch=z9hG4bK1"),
             TransportProtocol::Udp
         ));
         assert!(is_ours(
             &via("SIP/2.0/TLS 192.0.2.1;branch=z9hG4bK1"),
-            addr("192.0.2.1:5061"),
+            &via("SIP/2.0/TLS 192.0.2.1:5061;branch=z9hG4bK1"),
             TransportProtocol::Tls
         ));
     }
@@ -238,31 +216,19 @@ mod tests {
             &*value,
             b"SIP/2.0/WS df7jal23ls0d.invalid;branch=z9hG4bK1;rport"
         );
-        assert!(is_ours_named(
-            &via("SIP/2.0/WS DF7JAL23LS0D.invalid;branch=z9hG4bK1;received=192.0.2.4"),
-            name,
-            TransportProtocol::Ws
+        let sent = ViaRef::parse(&value).unwrap();
+        let ours = |value| is_ours(&via(value), &sent, TransportProtocol::Ws);
+        assert!(ours(
+            "SIP/2.0/WS DF7JAL23LS0D.invalid;branch=z9hG4bK1;received=192.0.2.4"
         ));
         for other in [
             "SIP/2.0/WSS df7jal23ls0d.invalid;branch=z9hG4bK1",
             "SIP/2.0/WS other.invalid;branch=z9hG4bK1",
-            "SIP/2.0/WS df7jal23ls0d.invalid:80;branch=z9hG4bK1",
+            "SIP/2.0/WS df7jal23ls0d.invalid:8080;branch=z9hG4bK1",
             "SIP/2.0/WS 192.0.2.1;branch=z9hG4bK1",
         ] {
-            assert!(
-                !is_ours_named(&via(other), name, TransportProtocol::Ws),
-                "{other}"
-            );
+            assert!(!ours(other), "{other}");
         }
-    }
-
-    #[test]
-    fn a_name_in_our_own_sent_by_is_somebody_elses_via() {
-        assert!(!is_ours(
-            &via("SIP/2.0/UDP host.example.com:5060;branch=z9hG4bK1"),
-            addr("192.0.2.1:5060"),
-            TransportProtocol::Udp
-        ));
     }
 
     #[test]

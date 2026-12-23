@@ -81,6 +81,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A call on ICE that its PBX passes to somebody without it keeps its audio.** After a re-INVITE with a new address and no ICE, as a transfer or music on hold brings, the audio went on to the old address until its consent ran out, and the call was then reported without a path. The agent is now dropped, its relay given back, and the audio goes where the new description says. A call under `IcePolicy::Required` refuses the change with 488.
 
+- **An answer that arrives after a network change is taken.** A response was held against the transport's address of the moment, so once the transport was bound again on another network the answer to anything sent before was dropped, and a call with a change on its way ended 32 seconds later. It is now held against the `Via` its own request went out with (RFC 3261 §18.1.2).
+
+- **An Android call follows a second network change that comes close on the first.** `SipralNetworkMonitor` tried to move a call's media once, and a call with another change still unanswered was left on the network that had gone. It now tries again each second until the call can move.
+
 - **A call outlives the TCP or TLS connection it was set up over.** One that closed within 32 seconds of the call's answer, or of a hold's, ended the call as unreachable, though nothing was left to send on it, and so did one that closed while a change of the call waited for its answer, as when a phone leaves Wi-Fi. The call now stands and goes on over the next connection; a change left unanswered is reported as `SessionChangeFailed` with no status, the session being what it was (RFC 3261 §8.1.3.1, §14.1).
 
 - **A call without ICE that moves leaves no relay behind.** `sipral_call_media_readdress` took the public address `sipral_stack_nat_map` had learned for the new socket and left the rest: the mapping went on being refreshed, and the TURN relay allocated with it was held until the stack ended. Both are now spent as at `sipral_call_place`, and `moveMedia` in Swift and Kotlin sends the relay's end from the socket before the call takes it.

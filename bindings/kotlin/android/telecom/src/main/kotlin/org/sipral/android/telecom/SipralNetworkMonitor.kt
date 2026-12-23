@@ -16,10 +16,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.sipral.SipralEventKind
 import org.sipral.SipralException
 import org.sipral.SipralLink
+import org.sipral.SipralStatus
 import org.sipral.idiomatic.SipralClient
 import org.sipral.idiomatic.SipralNetwork
 import org.sipral.telecom.IdiomaticSipCalls
@@ -101,9 +103,11 @@ class SipralNetworkMonitor(
     }
 
     private val mover: Job = scope.launch(Dispatchers.IO) {
+        val moves = HashMap<Long, Job>()
         client.events.collect { event ->
             if (event.kind == SipralEventKind.CALL_ADDRESS_WANTED.value.toLong()) {
-                move(event.call)
+                moves.values.removeAll { it.isCompleted }
+                moves.put(event.call, launch { move(event.call) })?.cancel()
             }
         }
     }
@@ -133,15 +137,26 @@ class SipralNetworkMonitor(
         }
     }
 
-    private fun move(handle: Long) {
-        val call = calls.call(handle) ?: return
-        try {
-            call.moveMedia()
-            report("call ${handle.toString(16)}: media offered on the new network")
-        } catch (refused: SipralException) {
-            report("call ${handle.toString(16)}: media not moved, ${refused.message}")
-        } catch (refused: java.io.IOException) {
-            report("call ${handle.toString(16)}: no media socket on the new network (${refused.message})")
+    private suspend fun move(handle: Long) {
+        var tries = MOVE_TRIES
+        while (true) {
+            val call = calls.call(handle) ?: return
+            try {
+                call.moveMedia()
+                report("call ${handle.toString(16)}: media offered on the new network")
+                return
+            } catch (refused: SipralException) {
+                // another change of the call, the move to the network before
+                // this one perhaps, still waits for its answer
+                if (refused.status != SipralStatus.WRONG_STATE || call.media == null || --tries == 0) {
+                    report("call ${handle.toString(16)}: media not moved, ${refused.message}")
+                    return
+                }
+            } catch (refused: java.io.IOException) {
+                report("call ${handle.toString(16)}: no media socket on the new network (${refused.message})")
+                return
+            }
+            delay(MOVE_AGAIN_MS)
         }
     }
 
@@ -157,6 +172,11 @@ class SipralNetworkMonitor(
     }
 
     companion object {
+        /** As long as a change goes unanswered at most: 64*T1 (RFC 3261
+         * §17.1.1.2). */
+        private const val MOVE_TRIES = 33
+        private const val MOVE_AGAIN_MS = 1_000L
+
         private val TRANSPORTS = listOf(
             NetworkCapabilities.TRANSPORT_WIFI,
             NetworkCapabilities.TRANSPORT_CELLULAR,

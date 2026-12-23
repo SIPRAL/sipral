@@ -375,6 +375,14 @@ impl Transactions {
         self.clients.get(&key).copied()
     }
 
+    /// The request `client` sent.
+    pub(crate) fn sent_by(&self, client: Client) -> Option<&OwnedMessage> {
+        match client {
+            Client::Invite(id) => Some(self.invite_client(id)?.machine.request()),
+            Client::NonInvite(id) => Some(self.non_invite_client(id)?.machine.request()),
+        }
+    }
+
     /// The server transaction a request belongs to (§17.2.3).
     ///
     /// An ACK is keyed as the INVITE it answers. A legacy ACK that finds

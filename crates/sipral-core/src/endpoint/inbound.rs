@@ -81,7 +81,6 @@ impl Endpoint {
             return Err(ReceiveError::WrongKindOfTransport);
         }
         let protocol = bound.protocol;
-        let advertised = bound.local;
 
         let replaced;
         let data = match self.ask_hook(hook::Direction::Incoming, data, remote, protocol) {
@@ -100,7 +99,7 @@ impl Endpoint {
         let outcome = match parse_with_limits(data, &mut scratch, mode, limits) {
             Ok(message) => {
                 let flow = Self::flow_for(&message, transport, remote, Some(local), protocol);
-                self.dispatch(&message, flow, advertised, now);
+                self.dispatch(&message, flow, now);
                 Ok(())
             }
             Err(error) => Err(error),
@@ -132,10 +131,9 @@ impl Endpoint {
             return Err(ReceiveError::WrongKindOfTransport);
         }
         let protocol = bound.protocol;
-        let advertised = bound.local;
         // a connected transport has one far end; the destination is only for logs
         let named_far_end = bound.remote;
-        let remote = bound.remote.unwrap_or(advertised);
+        let remote = bound.remote.unwrap_or(bound.local);
         let Some(mut framer) = self
             .transports
             .get_mut(transport)
@@ -156,7 +154,7 @@ impl Endpoint {
                     match self.ask_hook(hook::Direction::Incoming, bytes, remote, protocol) {
                         hook::Verdict::Keep => {
                             let flow = Self::flow_for(&message, transport, remote, None, protocol);
-                            self.dispatch(&message, flow, advertised, now);
+                            self.dispatch(&message, flow, now);
                         }
                         hook::Verdict::Replace(replaced) => {
                             self.dispatch_replaced(&replaced, transport, remote, protocol, now);
@@ -244,16 +242,13 @@ impl Endpoint {
         protocol: super::TransportProtocol,
         now: Instant,
     ) {
-        let Some(advertised) = self.transports.get(transport).map(|bound| bound.local) else {
-            return;
-        };
         let mut scratch = core::mem::replace(&mut self.scratch, ParseScratch::new());
         let mode = self.config.parse_mode;
         let limits = self.config.limits;
         let outcome = match parse_with_limits(bytes, &mut scratch, mode, limits) {
             Ok(message) => {
                 let flow = Self::flow_for(&message, transport, remote, None, protocol);
-                self.dispatch(&message, flow, advertised, now);
+                self.dispatch(&message, flow, now);
                 Ok(())
             }
             Err(error) => Err(error),
@@ -366,15 +361,9 @@ impl Endpoint {
         self.queue(flow.transmit(message.bytes()));
     }
 
-    fn dispatch(
-        &mut self,
-        message: &RawMessage<'_>,
-        flow: Flow,
-        advertised: SocketAddr,
-        now: Instant,
-    ) {
+    fn dispatch(&mut self, message: &RawMessage<'_>, flow: Flow, now: Instant) {
         if message.status().is_some() {
-            self.on_response(message, flow, advertised, now);
+            self.on_response(message, flow, now);
         } else {
             self.on_request(message, flow, now);
         }
@@ -382,33 +371,24 @@ impl Endpoint {
 }
 
 impl Endpoint {
-    fn on_response(
-        &mut self,
-        response: &RawMessage<'_>,
-        flow: Flow,
-        advertised: SocketAddr,
-        now: Instant,
-    ) {
-        // §18.1.2: a response whose Via does not match MUST be discarded
-        let Ok(via) = response.top_via() else {
+    fn on_response(&mut self, response: &RawMessage<'_>, flow: Flow, now: Instant) {
+        // a stray or late response: §17.1.3 hands it to the core, which has no use for it
+        let Some(client) = self.transactions.client_for(response) else {
             return;
         };
-        let named = self
-            .transports
-            .get(flow.transport)
-            .and_then(|bound| bound.sent_by.as_deref());
-        let ours = match named {
-            Some(name) => via::is_ours_named(&via, name, flow.protocol),
-            None => via::is_ours(&via, advertised, flow.protocol),
-        };
+        // §18.1.2: a response whose Via does not match MUST be discarded
+        let ours = self.transactions.sent_by(client).is_some_and(|sent| {
+            matches!(
+                (response.top_via(), sent.as_raw().top_via()),
+                (Ok(via), Ok(sent)) if via::is_ours(&via, &sent, flow.protocol)
+            )
+        });
         if !ours {
             return;
         }
-        match self.transactions.client_for(response) {
-            Some(Client::NonInvite(id)) => self.on_non_invite_response(id, response, now),
-            Some(Client::Invite(id)) => self.on_invite_response(id, response, now),
-            // a stray or late response: §17.1.3 hands it to the core, which has no use for it
-            None => (),
+        match client {
+            Client::NonInvite(id) => self.on_non_invite_response(id, response, now),
+            Client::Invite(id) => self.on_invite_response(id, response, now),
         }
     }
 
