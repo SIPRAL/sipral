@@ -81,7 +81,8 @@ final class VideoLine: CallVideoReceiver, @unchecked Sendable {
         var decoded: UInt64 = 0
         var undecoded: UInt64 = 0
         var skipped: UInt64 = 0
-        var keyframesMade: UInt64 = 0
+        /// Frames of this end's the call took no more of.
+        var refused: UInt64 = 0
         /// From the camera to Sipral, and from Sipral to the screen, all
         /// frames together.
         var encodingNs: UInt64 = 0
@@ -154,12 +155,15 @@ final class VideoLine: CallVideoReceiver, @unchecked Sendable {
         do {
             try video.sendFrame(frame.data, capturedUptimeNs: frame.capturedNs)
             lock.withLock {
-                counters.keyframesMade += frame.keyframe ? 1 : 0
                 counters.encodingNs += now > frame.capturedNs ? now - frame.capturedNs : 0
             }
         } catch {
             // the frames that refer to this one are of no use either
-            lock.withLock { encoder }?.forceKeyframe()
+            let encoder = lock.withLock { () -> VideoEncoder? in
+                counters.refused += 1
+                return self.encoder
+            }
+            encoder?.forceKeyframe()
         }
     }
 
@@ -265,17 +269,18 @@ final class VideoLine: CallVideoReceiver, @unchecked Sendable {
 
     /// What was carried so far, for the log.
     var report: String {
-        let wire = video.counters
+        guard let wire = try? video.statistics() else { return "nothing counted" }
         let here = lock.withLock { counters }
         func each(_ total: UInt64, _ count: UInt64) -> String {
             count == 0 ? "-" : String(format: "%.0f ms", Double(total) / Double(count) / 1_000_000)
         }
         let roundTrip = (try? video.info().roundTripUs).flatMap { $0 }.map { String(format: "%.1f ms", Double($0) / 1000) }
-        return "sent \(wire.framesSent) frames (\(here.keyframesMade) key, \(wire.framesRefused) refused), "
-            + "received \(wire.framesReceived) (\(wire.keyframesReceived) key), decoded \(here.decoded), "
+        return "sent \(wire.framesSent) frames (\(wire.keyframesSent) key, \(here.refused) refused), "
+            + "received \(wire.framesReceived) (\(wire.framesDropped) given up on), decoded \(here.decoded), "
             + "failed \(here.undecoded), skipped \(here.skipped), shown \(display.count); "
-            + "packets \(wire.packetsSent) out, \(wire.packetsReceived) in; "
-            + "keyframes asked of us \(wire.keyframesRequested), by us \(wire.keyframesAsked); "
+            + "packets \(wire.packetsSent) out (\(wire.farLost.map { "\($0)" } ?? "?") lost), "
+            + "\(wire.packetsReceived) in (\(wire.packetsLost) lost), jitter \(wire.jitterUs / 1000) ms; "
+            + "keyframes asked of us \(wire.keyframesRequested), by us \(wire.keyframesNeeded); "
             + "encoding \(each(here.encodingNs, wire.framesSent)), decoding \(each(here.decodingNs, here.decoded)), "
             + "held for the sound \(each(here.heldNs, here.decoded)) (\(here.mostWaiting) frames at most), rate \(here.bitRate / 1000) kbit/s, "
             + "round trip \(roundTrip ?? "-")"

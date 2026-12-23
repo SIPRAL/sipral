@@ -43,6 +43,12 @@ final class VideoControl: ObservableObject {
     @Published private(set) var canSwitch = false
     /// Whether the far end sends its picture now.
     @Published private(set) var farEndSends = true
+    /// The far end says it sends, and nothing new has come for a while.
+    @Published private(set) var farStands = false
+    /// ICE lost the video's path. The video stays, and carries nothing until
+    /// another is found.
+    @Published private(set) var pathLost = false
+    @Published private(set) var encrypted = false
     /// The far end's picture, once there is one.
     @Published private(set) var farSize: CGSize?
     @Published private(set) var ownSize = CGSize(width: 3, height: 4)
@@ -68,6 +74,14 @@ final class VideoControl: ObservableObject {
     /// What the far end was last told, `nil` when that did not go through.
     private var told: SipralDirection?
     private var refusals = 0
+    /// Offering waits for the STUN server's answer, off the main thread.
+    private let offering = DispatchQueue(label: "org.sipral.phone.video.offering", qos: .userInitiated)
+    /// The person changed their mind while the offer was being made.
+    private var offerUnwanted = false
+    private(set) var offerUnderWay = false
+    private var shownBefore = UInt64(0)
+    private var secondsStanding = 0
+    private var arrivedBeforeLoss = UInt64(0)
     private var asking = false
     private var runningTold = false
     private var events: Task<Void, Never>?
@@ -121,21 +135,51 @@ final class VideoControl: ObservableObject {
 
     /// Offer video, or take the far end's.
     func add(camera: Bool = true) {
-        guard state == .none || state == .offered else { return }
+        guard state == .none || state == .offered, !offerUnderWay else { return }
         message = nil
         cameraOn = camera
         Task {
             if camera { await askForCamera() }
-            guard state == .none || state == .offered else { return }
+            guard state == .none || state == .offered, !offerUnderWay else { return }
             if standing != nil { takeBack() }
-            do {
-                try call.addVideo(Self.options(direction))
-                told = direction
-                state = .asked
-                note("video offered, \(direction)")
-            } catch {
+            let before = state
+            let direction = direction
+            // said before the far end can answer
+            told = direction
+            state = .asked
+            offerUnderWay = true
+            offerUnwanted = false
+            let refusal = await offer(direction)
+            offerUnderWay = false
+            if let refusal {
+                note("video not offered: \(refusal)")
+                guard state == .asked else { return }
+                state = before
+                told = nil
                 message = "Video could not be added to this call."
-                note("video not offered: \(error)")
+            } else {
+                note("video offered, \(direction)")
+                if offerUnwanted { remove() }
+            }
+        }
+    }
+
+    /// `nil` once the offer is on its way, else why it is not. While another
+    /// change of the call is unanswered it is tried again for a moment.
+    private func offer(_ direction: SipralDirection) async -> Error? {
+        await withCheckedContinuation { said in
+            offering.async { [call] in
+                let deadline = DispatchTime.now() + 3
+                while true {
+                    do {
+                        try call.addVideo(Self.options(direction))
+                        return said.resume(returning: nil)
+                    } catch {
+                        let mayPass = (error as? SipralError)?.status == .wrongState
+                        guard mayPass, DispatchTime.now() < deadline else { return said.resume(returning: error) }
+                        usleep(300_000)
+                    }
+                }
             }
         }
     }
@@ -147,13 +191,20 @@ final class VideoControl: ObservableObject {
     /// Take the video away; the call goes on.
     func remove() {
         guard state == .running || state == .asked else { return }
+        guard !offerUnderWay else {
+            offerUnwanted = true
+            return
+        }
         do {
             try call.removeVideo()
             note("video removed")
         } catch {
-            message = "The video could not be stopped. Try again in a moment."
             note("video not removed: \(error)")
-            return
+            // one that failed is gone already, taken out by the library
+            guard state == .running, call.video == nil else {
+                message = "The video could not be stopped. Try again in a moment."
+                return
+            }
         }
         over()
     }
@@ -221,12 +272,37 @@ final class VideoControl: ObservableObject {
                 if !Task.isCancelled { self?.takeBack() }
             }
         case .failed:
-            message = "The two sides have no video in common."
-            takeBack()
+            if state == .running {
+                guard event.fault != .ice else { return losePath() }
+                message = "The video stopped working. The call goes on without it."
+            } else {
+                message = "The two sides have no video in common."
+                takeBack()
+            }
             over()
         case .keyframeRequested, .none:
             break
         }
+    }
+
+    /// Nothing crosses any more: the last picture leaves the screen, since it
+    /// is not what the far end shows now.
+    private func losePath() {
+        pathLost = true
+        arrivedBeforeLoss = (try? line?.video.statistics())?.packetsReceived ?? 0
+        farSize = nil
+        far.clear()
+    }
+
+    /// Nobody says that a path was found: this end is sending again, or, with
+    /// nothing to send, the far end's packets come in again.
+    private func lookForPath() {
+        guard pathLost, let video = line?.video else { return }
+        let arrived = (try? video.statistics())?.packetsReceived ?? 0
+        guard (try? video.info())?.sending == true || (!sendsPicture && arrived > arrivedBeforeLoss) else { return }
+        pathLost = false
+        note("the video has a path again")
+        try? video.requestKeyframe()
     }
 
     /// The offer came to nothing: a video the far end adds from now on is
@@ -248,9 +324,16 @@ final class VideoControl: ObservableObject {
     }
 
     /// Once a second: what could not be said while the far end owed an
-    /// answer is said again.
+    /// answer is said again, and what the screen says is held against what
+    /// arrives.
     func tick() {
         sync()
+        lookForPath()
+        let shown = far.count
+        secondsStanding = shown == shownBefore ? secondsStanding + 1 : 0
+        shownBefore = shown
+        let stands = farSize != nil && farEndSends && visible && secondsStanding >= 3
+        if farStands != stands { farStands = stands }
     }
 
     /// The line of the video that runs, the far end told whether to expect a
@@ -272,6 +355,7 @@ final class VideoControl: ObservableObject {
         guard state == .running else { return capture(false) }
         if let info = try? video?.info() {
             farEndSends = info.direction != .sendOnly && info.direction != .inactive
+            encrypted = info.encrypted
         }
         if !runningTold {
             runningTold = true
@@ -338,6 +422,9 @@ final class VideoControl: ObservableObject {
         told = nil
         refusals = 0
         farSize = nil
+        farStands = false
+        pathLost = false
+        encrypted = false
         far.clear()
         own.clear()
         if runningTold {

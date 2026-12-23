@@ -47,6 +47,8 @@ final class CallSession: ObservableObject, Identifiable {
     /// Declined here, rather than missed.
     var declined = false
 
+    var path = PathSearch()
+
     var audio: CallAudio?
     var observer: AudioSessionObserver?
     var tasks: [Task<Void, Never>] = []
@@ -89,6 +91,58 @@ final class CallSession: ObservableObject, Identifiable {
         observer = nil
         audio?.close()
         audio = nil
+    }
+}
+
+/// When a call is next to ask its far end for another path, and what became
+/// of the last time.
+struct PathSearch {
+    private var at: Date?
+    private var onlyWhileLost = false
+    /// Asked, and not answered yet.
+    private var open = false
+    private var refusals = 0
+    /// Asked at least once since the path was lost.
+    private(set) var asked = false
+    /// The request is being made now.
+    var asking = false
+
+    var wanted: Bool { at != nil }
+
+    /// `lost`: wanted only for as long as the path is, unless it was already
+    /// wanted for another reason.
+    mutating func want(after seconds: TimeInterval, lost: Bool = false, now: Date = Date()) {
+        onlyWhileLost = lost && (at == nil || onlyWhileLost)
+        at = now.addingTimeInterval(seconds)
+    }
+
+    func due(at now: Date) -> Bool {
+        guard let at, !asking else { return false }
+        return now >= at
+    }
+
+    /// The request left, or never will.
+    mutating func done(sent: Bool) {
+        at = nil
+        open = sent
+        asked = true
+    }
+
+    /// The far end took a change of the call, or refused one: whether that
+    /// was this one. A refusal, which may be two requests that crossed, is
+    /// answered with another a few times.
+    mutating func settled(refused: Bool, again seconds: TimeInterval, now: Date = Date()) -> Bool {
+        guard open else { return false }
+        open = false
+        refusals = refused ? refusals + 1 : 0
+        if refused, refusals <= 3 { want(after: seconds, now: now) }
+        return true
+    }
+
+    /// The path is back.
+    mutating func found() {
+        asked = false
+        if onlyWhileLost { at = nil }
     }
 }
 

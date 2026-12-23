@@ -193,24 +193,35 @@ final class VideoTests: XCTestCase {
 
     // MARK: - the video of a call
 
-    private final class FakeCall: VideoCall {
+    private final class FakeCall: VideoCall, @unchecked Sendable {
         var video: CallVideo?
-        var log: [String] = []
-        var refusal: SipralError?
+        private let lock = NSLock()
+        private var _log: [String] = []
+        private var _refusal: SipralError?
+        private var _refused = 0
+
+        var log: [String] { lock.withLock { _log } }
+        /// How often `refusal` was thrown.
+        var refused: Int { lock.withLock { _refused } }
+        var refusal: SipralError? {
+            get { lock.withLock { _refusal } }
+            set { lock.withLock { _refusal = newValue } }
+        }
+
+        private func say(_ words: String) throws {
+            try lock.withLock {
+                if let _refusal {
+                    _refused += 1
+                    throw _refusal
+                }
+                _log.append(words)
+            }
+        }
 
         func videoEvents() -> AsyncStream<CallVideoEvent> { AsyncStream { $0.finish() } }
-
-        func addVideo(_ options: VideoOptions) throws {
-            if let refusal { throw refusal }
-            log.append("add \(options.direction) \(options.codecs ?? "-")")
-        }
-
-        func removeVideo() throws { log.append("remove") }
-
-        func setVideoDirection(_ direction: SipralDirection) throws {
-            if let refusal { throw refusal }
-            log.append("\(direction)")
-        }
+        func addVideo(_ options: VideoOptions) throws { try say("add \(options.direction) \(options.codecs ?? "-")") }
+        func removeVideo() throws { try say("remove") }
+        func setVideoDirection(_ direction: SipralDirection) throws { try say("\(direction)") }
     }
 
     @MainActor
@@ -221,12 +232,129 @@ final class VideoTests: XCTestCase {
         return (control, { runs })
     }
 
+    /// `control` offers its video, and the offer has left.
+    @MainActor
+    private func offer(_ control: VideoControl, on call: FakeCall) async {
+        let before = call.log.filter { $0.hasPrefix("add") }.count
+        control.add()
+        let left = await eventually { call.log.filter { $0.hasPrefix("add") }.count > before && !control.offerUnderWay }
+        XCTAssertTrue(left)
+        XCTAssertEqual(control.state, .asked)
+    }
+
+    /// The path of a running video is lost: nothing old stays on the screen,
+    /// nothing is told over, and the video is not offered anew.
+    @MainActor
+    func testAVideoWhosePathIsLostStaysAndSaysSo() async throws {
+        let call = FakeCall()
+        let (control, runs) = control(call)
+        await offer(control, on: call)
+        control.handle(CallVideoEvent(change: .started))
+        control.far.sizeChanged?(CGSize(width: 480, height: 640))
+        XCTAssertNotNil(control.farSize)
+        XCTAssertFalse(control.pathLost)
+
+        control.handle(CallVideoEvent(change: .failed, fault: .ice))
+        XCTAssertTrue(control.pathLost)
+        XCTAssertEqual(control.state, .running)
+        XCTAssertNil(control.farSize)
+        XCTAssertNil(control.message)
+        XCTAssertEqual(runs(), [true])
+        control.tick()
+        XCTAssertTrue(control.pathLost, "no word of another path")
+        XCTAssertEqual(call.log, ["add sendRecv H264"])
+
+        control.handle(CallVideoEvent(change: .ended))
+        XCTAssertFalse(control.pathLost)
+        XCTAssertEqual(runs(), [true, false])
+    }
+
+    /// Any other fault ends the video, which the library takes out of the
+    /// call itself; it can be offered again once that is answered.
+    @MainActor
+    func testAFailedVideoIsOverAndCanBeOfferedAgain() async throws {
+        let call = FakeCall()
+        let (control, runs) = control(call)
+        await offer(control, on: call)
+        control.handle(CallVideoEvent(change: .started))
+        control.handle(CallVideoEvent(change: .failed, fault: .securityPolicy))
+        XCTAssertEqual(control.state, .none)
+        XCTAssertEqual(control.message, "The video stopped working. The call goes on without it.")
+        XCTAssertEqual(runs(), [true, false])
+        XCTAssertEqual(call.log, ["add sendRecv H264"], "nothing is left to remove")
+
+        call.refusal = SipralError(status: .wrongState, message: "a change is in progress")
+        control.add()
+        _ = await eventually { call.refused > 0 }
+        XCTAssertEqual(control.state, .asked)
+        call.refusal = nil
+        let again = await eventually { call.log.count == 2 && !control.offerUnderWay }
+        XCTAssertTrue(again)
+        XCTAssertNil(control.message)
+
+        // gone before its button was pressed: no error to show
+        control.handle(CallVideoEvent(change: .started))
+        call.refusal = SipralError(status: .wrongState, message: "no video")
+        control.remove()
+        XCTAssertEqual(control.state, .none)
+        XCTAssertNil(control.message)
+    }
+
+    @MainActor
+    func testAnOfferTakenBackWhileItIsMadeIsRemoved() async throws {
+        let call = FakeCall()
+        let (control, _) = control(call)
+        call.refusal = SipralError(status: .wrongState, message: "")
+        control.add()
+        _ = await eventually { call.refused > 0 }
+        control.remove()
+        call.refusal = nil
+        let removed = await eventually { call.log == ["add sendRecv H264", "remove"] }
+        XCTAssertTrue(removed, "\(call.log)")
+        XCTAssertEqual(control.state, .none)
+    }
+
+    func testAnotherPathIsAskedForUntilThereIsOne() {
+        let start = Date()
+        var path = PathSearch()
+        XCTAssertFalse(path.due(at: start))
+        path.want(after: 4, now: start)
+        XCTAssertFalse(path.due(at: start.addingTimeInterval(3)))
+        XCTAssertTrue(path.due(at: start.addingTimeInterval(4)))
+        path.asking = true
+        XCTAssertFalse(path.due(at: start.addingTimeInterval(4)), "one request at a time")
+        path.asking = false
+        XCTAssertTrue(path.wanted, "refused while another change was open: due again")
+        path.done(sent: true)
+        XCTAssertTrue(path.asked && !path.wanted)
+
+        for _ in 0..<3 {
+            XCTAssertTrue(path.settled(refused: true, again: 2, now: start))
+            XCTAssertTrue(path.due(at: start.addingTimeInterval(2)))
+            XCTAssertFalse(path.settled(refused: true, again: 2, now: start), "not a change of the path's")
+            path.done(sent: true)
+        }
+        XCTAssertTrue(path.settled(refused: true, again: 2, now: start))
+        XCTAssertFalse(path.wanted, "a far end that keeps refusing is left alone")
+        path.done(sent: true)
+        XCTAssertTrue(path.settled(refused: false, again: 2, now: start))
+        path.found()
+        XCTAssertFalse(path.asked)
+
+        path.want(after: 10, lost: true, now: start)
+        path.found()
+        XCTAssertFalse(path.wanted, "found before it was time to ask again")
+        path.want(after: 0, now: start)
+        path.want(after: 4, lost: true, now: start)
+        path.found()
+        XCTAssertTrue(path.wanted, "a change of network is followed whatever the path")
+    }
+
     @MainActor
     func testTheCameraAndTheBackgroundTellTheFarEnd() async throws {
         let call = FakeCall()
         let (control, runs) = control(call)
-        control.add()
-        _ = await eventually { control.state == .asked }
+        await offer(control, on: call)
         XCTAssertEqual(call.log, ["add sendRecv H264"])
         control.handle(CallVideoEvent(change: .started))
         XCTAssertEqual(control.state, .running)
@@ -284,16 +412,14 @@ final class VideoTests: XCTestCase {
         control.dismissOffer()
         XCTAssertEqual(control.state, .none)
         control.handle(CallVideoEvent(change: .offered))
-        control.add()
-        _ = await eventually { control.state == .asked }
+        await offer(control, on: call)
         control.handle(CallVideoEvent(change: .refused))
         XCTAssertEqual(control.state, .none)
         XCTAssertEqual(control.message, "The other side did not take the video.")
         let back = await eventually { call.log == ["add sendRecv H264", "remove"] }
         XCTAssertTrue(back, "\(call.log)")
 
-        control.add()
-        _ = await eventually { control.state == .asked }
+        await offer(control, on: call)
         XCTAssertNil(control.message)
         control.handle(CallVideoEvent(change: .failed))
         XCTAssertEqual(control.message, "The two sides have no video in common.")
@@ -312,8 +438,7 @@ final class VideoTests: XCTestCase {
         let call = FakeCall()
         let (control, runs) = control(call)
         control.offerStands = 0.05
-        control.add()
-        _ = await eventually { control.state == .asked }
+        await offer(control, on: call)
         control.handle(CallVideoEvent(change: .refused))
         control.handle(CallVideoEvent(change: .started))
         try await Task.sleep(nanoseconds: 200_000_000)
@@ -324,11 +449,9 @@ final class VideoTests: XCTestCase {
 
         control.remove()
         control.offerStands = 60
-        control.add()
-        _ = await eventually { control.state == .asked }
+        await offer(control, on: call)
         control.handle(CallVideoEvent(change: .refused))
-        control.add()
-        _ = await eventually { control.state == .asked }
+        await offer(control, on: call)
         XCTAssertEqual(call.log.suffix(3), ["add sendRecv H264", "remove", "add sendRecv H264"],
                        "an offer that still stands is taken back before another")
     }
@@ -336,8 +459,12 @@ final class VideoTests: XCTestCase {
     func testTheLaunchScriptReadsTheVideo() {
         let script = LaunchScript(environment: [
             "SIPRAL_PHONE_VIDEO": "1", "SIPRAL_PHONE_CAMERA": "drawn", "SIPRAL_PHONE_VIDEO_AFTER": "4",
-            "SIPRAL_PHONE_CAMERA_OFF_AFTER": "9",
+            "SIPRAL_PHONE_CAMERA_OFF_AFTER": "9", "SIPRAL_PHONE_NETWORK_AFTER": "12", "SIPRAL_PHONE_ICE": "1",
+            "SIPRAL_PHONE_PATH_MTU": "9000", "SIPRAL_PHONE_SERVER": "192.0.2.1", "SIPRAL_PHONE_USER": "anna",
         ])
+        XCTAssertEqual(script.networkAfter, 12)
+        XCTAssertEqual(script.pathMtu, 9000)
+        XCTAssertEqual(script.settings?.ice, true)
         XCTAssertEqual(script.video, .calls)
         XCTAssertTrue(script.drawsPicture)
         XCTAssertEqual(script.videoAfter, 4)

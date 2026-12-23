@@ -14,8 +14,12 @@ import Foundation
 /// - `SIPRAL_PHONE_SERVER`, `_PORT`, `_TRANSPORT` (udp, tcp, tls), `_USER`,
 ///   `_AUTH_USER`, `_PASSWORD`, `_PROXY`, `_SRTP` (off, offered,
 ///   required), `_DTMF_MODE` (rfc4733, info), `_VOICEMAIL`, `_REGISTER=0` for a
-///   peer with no registrar: the account for this run.
+///   peer with no registrar, `_ICE=1`, `_STUN`: the account for this run.
 ///   `SIPRAL_PHONE_SAVE=1` keeps it as the account form's Connect would.
+///   `SIPRAL_PHONE_PATH_MTU`: how large a datagram gets to that peer, for one
+///   that takes no TCP.
+/// - `SIPRAL_PHONE_NETWORK_AFTER`: that many seconds after the call was placed
+///   or taken, the stack is told of another network at the same address.
 /// - `SIPRAL_PHONE_CALL`: what to dial once registered (or after five
 ///   seconds), `SIPRAL_PHONE_CALL_AFTER` seconds later (default none);
 ///   `SIPRAL_PHONE_CALL_SECONDS`: hang up that long after the call is
@@ -57,6 +61,8 @@ struct LaunchScript {
     let cameraOffAfter: Int?
     let cameraOnAfter: Int?
     let cameraSwitchAfter: Int?
+    let networkAfter: Int?
+    let pathMtu: UInt32
 
     /// The process's own environment in a debug build, none in a release.
     static var current: LaunchScript {
@@ -83,6 +89,8 @@ struct LaunchScript {
             settings.dtmf = value("DTMF_MODE").flatMap(DtmfChoice.init(rawValue:)) ?? .rfc4733
             settings.voicemail = value("VOICEMAIL") ?? ""
             settings.registers = value("REGISTER") != "0"
+            settings.ice = value("ICE") == "1"
+            settings.stunServer = value("STUN") ?? ""
             self.settings = settings
         } else {
             settings = nil
@@ -108,11 +116,14 @@ struct LaunchScript {
         cameraOffAfter = value("CAMERA_OFF_AFTER").flatMap(Int.init)
         cameraOnAfter = value("CAMERA_ON_AFTER").flatMap(Int.init)
         cameraSwitchAfter = value("CAMERA_SWITCH_AFTER").flatMap(Int.init)
+        networkAfter = value("NETWORK_AFTER").flatMap(Int.init)
+        pathMtu = value("PATH_MTU").flatMap(UInt32.init) ?? 0
     }
 
-    /// The in-call video buttons, each at its second of `session`.
+    /// The in-call video buttons and the change of network, each at its
+    /// second of `session`.
     @MainActor
-    func driveVideo(of session: CallSession, on model: PhoneModel) {
+    func drive(_ session: CallSession, on model: PhoneModel) {
         func after(_ seconds: Int?, _ action: @escaping @MainActor () -> Void) {
             guard let seconds else { return }
             session.tasks.append(Task {
@@ -126,6 +137,7 @@ struct LaunchScript {
         after(cameraOffAfter) { [weak session] in session?.video.setCamera(false) }
         after(cameraOnAfter) { [weak session] in session?.video.setCamera(true) }
         after(cameraSwitchAfter) { [weak session] in session?.video.switchCamera() }
+        after(networkAfter) { model.sayNetworkChanged() }
     }
 
     @MainActor

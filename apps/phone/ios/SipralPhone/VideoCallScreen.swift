@@ -20,9 +20,12 @@ struct VideoCallScreen: View {
             PictureView(display: video.far)
                 .ignoresSafeArea()
                 .accessibilityLabel("Picture from \(session.title)")
-            if video.farSize == nil || !video.farEndSends {
-                Text(video.farEndSends ? "Waiting for the picture…" : "The other side's camera is off")
-                    .foregroundColor(.white.opacity(0.8))
+            if let words = pictureWords {
+                Text(words)
+                    .multilineTextAlignment(.center)
+                    .foregroundColor(.white)
+                    .shadow(color: .black, radius: 3)
+                    .padding(.horizontal, 40)
             }
             VStack(spacing: 0) {
                 HStack(alignment: .top) {
@@ -55,7 +58,7 @@ struct VideoCallScreen: View {
                 Text(session.held ? "On hold" : session.status(at: context.date))
                     .font(.subheadline.monospacedDigit())
             }
-            if session.encrypted == true {
+            if session.encrypted == true, video.encrypted {
                 Label("Encrypted", systemImage: "lock.fill")
                     .font(.caption)
             }
@@ -78,9 +81,18 @@ struct VideoCallScreen: View {
             .accessibilityLabel("Your picture")
     }
 
+    /// Why there is no picture of the other side, or not one of now.
+    private var pictureWords: String? {
+        if video.pathLost { return "The connection for the video was lost. Looking for another way…" }
+        if !video.farEndSends { return "The other side's camera is off" }
+        if video.farSize == nil { return "Waiting for the picture…" }
+        return video.farStands ? "The picture has stopped" : nil
+    }
+
     /// Why the other side does not see the person, when they may not know.
     private var cameraWords: String? {
         if let message = video.message { return message }
+        if video.pathLost { return "The other side does not see you now." }
         switch video.access {
         case .refused: return "Sipral Phone may not use the camera, so the other side does not see you."
         case .missing: return "This phone has no camera to use, so the other side does not see you."
