@@ -366,6 +366,9 @@ class Phone(private val app: Application) {
                     ice = if (a.ice) SipralIce.OFFERED else null,
                     audio = mode,
                     network = network,
+                    // sound and video with their paths outgrow a datagram; a server that takes no
+                    // TCP either gets it in pieces rather than not at all
+                    datagramWithoutStreamBytes = 4_000,
                     signalling = transport,
                     signallingServer = if (streamed) server else null,
                     tlsServerName = if (transport == SipralTransport.TLS && server != typed) {
@@ -391,6 +394,7 @@ class Phone(private val app: Application) {
                             Encryption.PREFERRED -> SipralSrtp.OFFERED
                             Encryption.REQUIRED -> SipralSrtp.REQUIRED
                         },
+                        webrtc = VideoTest.webrtc,
                     ),
                     // a PBX that ties the mailbox to the extension reports it unasked
                     unsolicitedMwi = true,
@@ -936,15 +940,10 @@ class Phone(private val app: Application) {
                 if (VideoTest.answer) answer(call.id, video = true)
             }
         }
-        val known = pictures[call.id] ?: sipCalls?.call(call.call)?.let { answered ->
-            CallPictures(app, call.id, answered, videoGiven, onScreen, ::note).also {
-                videoGiven = null
-                pictures = pictures + (call.id to it)
-            }
-        }
-        if (call.phase == TelecomPhase.ACTIVE && !seen.videoSettled && known != null) {
-            seen.videoSettled = true
-            known.answered()
+        if (call.id in pictures) return
+        sipCalls?.call(call.call)?.let { answered ->
+            pictures = pictures + (call.id to CallPictures(app, call.id, answered, videoGiven, onScreen, ::note))
+            videoGiven = null
         }
     }
 
@@ -952,7 +951,6 @@ class Phone(private val app: Application) {
     private class Tracked(val incoming: Boolean, val number: String, var name: String?, val startedAt: Long) {
         var handle = 0L
         var askedVideo = false
-        var videoSettled = false
         var answeredAt: Long? = null
         var declined = false
         var answering = false

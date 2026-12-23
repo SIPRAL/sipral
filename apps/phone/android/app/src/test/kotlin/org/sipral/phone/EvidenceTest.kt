@@ -90,16 +90,19 @@ class EvidenceTest {
     @Test
     fun aVideosTallyIsOneLine() {
         val tally = VideoTally(
-            sent = 300, keyframesSent = 3, tooFast = 0, received = 290, keyframesReceived = 2, decoded = 288,
-            askedByFarEnd = 1, askedOfFarEnd = 0, datagramsSent = 900, datagramsReceived = 880, bitsPerSecond = 450_500, heldMs = 90,
+            sent = 300, keyframesSent = 3, tooFast = 0, received = 290, givenUp = 0, decoded = 288,
+            askedByFarEnd = 1, askedOfFarEnd = 0, packetsSent = 900, packetsReceived = 880, lost = 2, farLost = null,
+            jitterMs = 7, bitsPerSecond = 450_500, heldMs = 90,
         )
         assertEquals(
             tally.text(),
-            "video: sent 300 frames, 3 of them keyframes, in 900 datagrams, now at 450 kbit/s; " +
-                "received 290, 2 of them keyframes, in 880 datagrams, decoded 288, shown 90 ms after they came; " +
-                "keyframes asked for by the far end 1, of the far end 0",
+            "video: sent 300 frames, 3 of them keyframes, in 900 packets, now at 450 kbit/s; " +
+                "received 290 in 880 packets, 2 lost, jitter 7 ms, decoded 288, shown 90 ms after they came; " +
+                "keyframes wanted by the far end 1, of the far end 0",
         )
-        assertTrue("in 900 datagrams, 4 dropped as too fast, now" in tally.copy(tooFast = 4).text())
+        val worse = tally.copy(tooFast = 4, farLost = 5, givenUp = 6).text()
+        assertTrue("in 900 packets, 5 lost, 4 frames dropped as too fast, now" in worse)
+        assertTrue("jitter 7 ms, 6 frames given up on, decoded" in worse)
     }
 
     @Test

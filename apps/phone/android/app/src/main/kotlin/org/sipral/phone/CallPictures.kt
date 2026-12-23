@@ -18,6 +18,7 @@ import androidx.compose.runtime.setValue
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.random.Random
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -29,6 +30,8 @@ import kotlinx.coroutines.launch
 import org.sipral.SipralDirection
 import org.sipral.SipralException
 import org.sipral.SipralLink
+import org.sipral.SipralMediaFault
+import org.sipral.SipralStatus
 import org.sipral.SipralVideoChange
 import org.sipral.android.telecom.SipralNetworkMonitor
 import org.sipral.idiomatic.CallVideo
@@ -93,6 +96,10 @@ class CallPictures(
     var farSends by mutableStateOf(true)
         private set
 
+    /** Whether the way the pictures took is gone, with another looked for. */
+    var pathLost by mutableStateOf(false)
+        private set
+
     /** The shape of this end's own. */
     var ownSize by mutableStateOf(PictureSize(9, 16))
         private set
@@ -130,6 +137,11 @@ class CallPictures(
     /** Until when an offer the far end refused still stands. */
     private var standing: Job? = null
 
+    /** [pathLost], and the looking for another way. */
+    @Volatile
+    private var lost = false
+    private var search: Job? = null
+
     /** What the camera and the encoder are set to. */
     private data class Running(val plan: EncoderPlan, val lens: Lens?, val quarterTurns: Int)
 
@@ -140,7 +152,6 @@ class CallPictures(
     @Volatile
     private var rate = FIRST_RATE
     private val tooFast = AtomicLong()
-    private val keyframesSent = AtomicLong()
 
     private val decoder = VideoDecoder(
         nowMs = call.client::nowMs,
@@ -159,10 +170,15 @@ class CallPictures(
     )
 
     private val frames = object : CallVideoListener {
-        override fun onFrame(video: CallVideo, frame: VideoFrame) = decoder.take(frame)
+        override fun onFrame(video: CallVideo, frame: VideoFrame) {
+            decoder.take(frame)
+            // an end that sends nothing itself is told in no other way that there is a path again
+            if (lost) work { if (asked == SipralDirection.RECV_ONLY) found() }
+        }
 
         override fun onKeyframeWanted(video: CallVideo) {
-            encoder?.requestKeyframe()
+            // with no encoder it is the first moment pictures may go: the keys and the path are there
+            encoder?.requestKeyframe() ?: work { settle() }
         }
 
         override fun onBitRate(video: CallVideo, bitsPerSecond: Long) {
@@ -183,20 +199,10 @@ class CallPictures(
     init {
         app.getSystemService(DisplayManager::class.java).registerDisplayListener(turned, main)
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            call.videoChanges.collect { said(it.change, it.fault?.name) }
+            call.videoChanges.collect { said(it.change, it.fault) }
         }
         // what was told before this was listening
         work { if (call.video != null) said(SipralVideoChange.STARTED, null) }
-    }
-
-    /** The call is up: an offer of video was answered with it, and one that
-     * nothing is said of never left, as under ICE or DTLS-SRTP. */
-    fun answered() {
-        if (stage != VideoStage.ASKED) return
-        scope.launch {
-            delay(ANSWER_WAIT_MS)
-            if (video == null) show(VideoStage.NONE, "This call goes on without video.")
-        }
     }
 
     private fun work(what: () -> Unit) {
@@ -217,17 +223,26 @@ class CallPictures(
         cameraOn = withCamera
         stage = VideoStage.ASKED
         message = UNSEEN.takeIf { !withCamera }
-        work {
+        scope.launch {
             wantsCamera = withCamera
             asked = if (withCamera) SipralDirection.SEND_RECV else SipralDirection.RECV_ONLY
-            try {
-                call.addVideo(VideoOptions(codecs = CODEC, direction = asked))
-                note("video: offered, $asked ($id)")
-            } catch (refused: SipralException) {
-                note("video: not offered: ${refused.message} ($id)")
-                show(VideoStage.NONE, "This call cannot carry video.")
-            }
+            // another change of the call may be waiting for its answer
+            var tries = OFFER_TRIES
+            while (video == null && !offer(last = --tries == 0) && tries > 0) delay(RETRY_MS)
         }
+    }
+
+    /** Whether the offer is out, or never will be. */
+    private fun offer(last: Boolean): Boolean {
+        try {
+            call.addVideo(VideoOptions(codecs = CODEC, direction = asked))
+            note("video: offered, $asked ($id)")
+        } catch (refused: Exception) {
+            note("video: not offered: ${refused.message} ($id)")
+            if (!last && (refused as? SipralException)?.status == SipralStatus.WRONG_STATE) return false
+            show(VideoStage.NONE, "Video could not be turned on.")
+        }
+        return true
     }
 
     /** Go on with sound only. */
@@ -240,6 +255,8 @@ class CallPictures(
             } catch (refused: SipralException) {
                 note("video: not taken out: ${refused.message} ($id)")
             }
+            // nothing more is said of a video that never ran, or is over already
+            if (call.video == null) show(VideoStage.NONE)
         }
     }
 
@@ -298,8 +315,8 @@ class CallPictures(
 
     // The worker's
 
-    private fun said(change: SipralVideoChange, fault: String?) {
-        note("video: ${change.name.lowercase()}${fault?.takeIf { it != "NONE" }?.let { ", $it" }.orEmpty()} ($id)")
+    private fun said(change: SipralVideoChange, fault: SipralMediaFault?) {
+        note("video: ${change.name.lowercase()}${fault?.takeIf { it != SipralMediaFault.NONE }?.let { ", $it" }.orEmpty()} ($id)")
         standing?.cancel()
         when (change) {
             SipralVideoChange.STARTED, SipralVideoChange.CHANGED -> {
@@ -319,7 +336,9 @@ class CallPictures(
                     takeBack()
                 }
             }
-            SipralVideoChange.FAILED -> {
+            SipralVideoChange.FAILED -> if (fault == SipralMediaFault.ICE && call.video != null) {
+                lose()
+            } else {
                 follow()
                 show(VideoStage.NONE, "The video could not go on.")
             }
@@ -331,6 +350,40 @@ class CallPictures(
             else -> Unit
         }
         settle()
+    }
+
+    /** The path is gone and the video is not: look for another until there is
+     * one, without the camera meanwhile. Off the screen no picture goes that
+     * would tell, so there it is looked for once. */
+    private fun lose() {
+        lost = true
+        main.post { pathLost = true }
+        search?.cancel()
+        search = scope.launch {
+            // the far end may look too: at another moment, so that the two offers do not cross
+            delay(Random.nextLong(SEARCH_SPREAD_MS))
+            var asks = true
+            while (true) {
+                if (asks) {
+                    try {
+                        call.restartIce()
+                        note("video: looking for another path ($id)")
+                    } catch (busy: SipralException) {
+                        note("video: no other path looked for: ${busy.message} ($id)")
+                    }
+                }
+                delay(SEARCH_MS)
+                asks = shown
+            }
+        }
+    }
+
+    private fun found() {
+        if (!lost) return
+        lost = false
+        search?.cancel()
+        note("video: there is a path again ($id)")
+        main.post { pathLost = false }
     }
 
     private fun showOn(running: CallVideo) {
@@ -366,17 +419,23 @@ class CallPictures(
         if (now === video) return
         stopCapture()
         endTally()
+        lost = false
+        search?.cancel()
+        main.post { pathLost = false }
         video = now
         if (now != null) {
             rate = FIRST_RATE
-            for (count in listOf(keyframesSent, tooFast, decoder.decoded)) count.set(0)
+            for (count in listOf(tooFast, decoder.decoded)) count.set(0)
             val info = now.info()
-            note("video: ${direction(info.direction)}, H.264 level ${info.h264SendLevel}, ${if (info.encrypted != 0L) "encrypted" else "not encrypted"} ($id)")
+            note("video: ${direction(info.direction)}, H.264 level ${info.h264SendLevel} ($id)")
             now.listener = frames
             tally = scope.launch {
+                var reads = 0
                 while (true) {
-                    delay(TALLY_MS)
-                    noteTally(now)
+                    // read oftener than told: a video that is over has only what was read last
+                    delay(READ_MS)
+                    val read = readTally(now)
+                    if (++reads % READS_TOLD == 0) read?.let { note("${it.text()} ($id)") }
                 }
             }
         }
@@ -408,6 +467,7 @@ class CallPictures(
         } catch (_: SipralException) {
             false
         }
+        if (sending) found()
         if (shown && camera && sending) capture(on) else stopCapture()
     }
 
@@ -470,7 +530,7 @@ class CallPictures(
             drawing.fromCamera(using.upright, turns, using.front)
         }
         running = wanted
-        note("video: picture from ${using?.let { if (it.front) "the front camera, ${it.taken}" else "camera ${it.id}, ${it.taken}" } ?: "the test card"} ($id)")
+        note("video: picture from ${using?.let { if (it.front) "the front camera, ${it.taken}" else "camera ${it.id}, ${it.taken}" } ?: "the test card"}, ${if (on.info().encrypted != 0L) "encrypted" else "not encrypted"} ($id)")
         main.post {
             ownSize = wanted.plan.size
             capturing = true
@@ -481,7 +541,7 @@ class CallPictures(
         drawing.encodeOn(null, plan.size, plan.framesPerSecond)
         encoder?.close()
         encoder = null
-        val made = VideoEncoder(plan, minOf(rate, plan.bitsPerSecond), { data, keyframe, drawnNs -> send(on, data, keyframe, drawnNs) }) { why ->
+        val made = VideoEncoder(plan, minOf(rate, plan.bitsPerSecond), { data, _, drawnNs -> send(on, data, drawnNs) }) { why ->
             note("video: the encoder failed: $why ($id)")
             work {
                 stopCapture()
@@ -495,18 +555,12 @@ class CallPictures(
     }
 
     /** On the encoder's thread. */
-    private fun send(on: CallVideo, data: ByteBuffer, keyframe: Boolean, drawnNs: Long) {
+    private fun send(on: CallVideo, data: ByteBuffer, drawnNs: Long) {
         val behind = (System.nanoTime() - drawnNs) / 1_000_000
-        val became = try {
-            on.sendFrame(data, call.client.nowMs() - behind.coerceIn(0, 1_000))
+        try {
+            if (on.sendFrame(data, call.client.nowMs() - behind.coerceIn(0, 1_000)) == VideoSent.TOO_FAST) tooFast.incrementAndGet()
         } catch (refused: SipralException) {
             note("video: a frame was refused: ${refused.message} ($id)")
-            return
-        }
-        when (became) {
-            VideoSent.QUEUED -> if (keyframe) keyframesSent.incrementAndGet()
-            VideoSent.TOO_FAST -> tooFast.incrementAndGet()
-            VideoSent.NOT_SENDING -> Unit
         }
     }
 
@@ -521,23 +575,27 @@ class CallPictures(
         main.post { capturing = false }
     }
 
-    private fun noteTally(on: CallVideo) {
-        val carried = on.counters()
-        val said = VideoTally(
-            sent = carried.framesSent, keyframesSent = keyframesSent.get(), tooFast = tooFast.get(),
-            received = carried.framesReceived, keyframesReceived = carried.keyframesReceived, decoded = decoder.decoded.get(),
-            askedByFarEnd = carried.keyframesWanted, askedOfFarEnd = carried.keyframesRequested,
-            datagramsSent = carried.datagramsSent, datagramsReceived = carried.datagramsReceived, bitsPerSecond = rate,
-            heldMs = decoder.heldMs,
+    /** What the video has carried, or null for one that ended before it was
+     * ever asked. */
+    private fun readTally(on: CallVideo): VideoTally? = try {
+        val carried = on.statistics()
+        VideoTally(
+            sent = carried.framesSent, keyframesSent = carried.keyframesSent, tooFast = tooFast.get(),
+            received = carried.framesReceived, givenUp = carried.framesDropped, decoded = decoder.decoded.get(),
+            askedByFarEnd = carried.keyframesRequested, askedOfFarEnd = carried.keyframesNeeded,
+            packetsSent = carried.packetsSent, packetsReceived = carried.packetsReceived,
+            lost = carried.packetsLost, farLost = carried.farLost.takeIf { carried.hasFarLost != 0L },
+            jitterMs = carried.jitterUs / 1_000, bitsPerSecond = rate, heldMs = decoder.heldMs,
         )
-        note("${said.text()} ($id)")
+    } catch (_: SipralException) {
+        null
     }
 
     private fun endTally() {
         val gone = tally ?: return
         tally = null
         gone.cancel()
-        video?.let { noteTally(it) }
+        video?.let { readTally(it) }?.let { note("${it.text()} ($id)") }
     }
 
     companion object {
@@ -547,10 +605,13 @@ class CallPictures(
         /** Said when the camera is not allowed. */
         const val UNSEEN = "Without the camera the other side does not see you, and you still see them."
         private const val NOT_YET = "The other side has not turned on video."
-        private const val TALLY_MS = 5_000L
+        private const val READ_MS = 1_000L
+        private const val READS_TOLD = 5
         private const val RETRY_MS = 700L
-        private const val ANSWER_WAIT_MS = 3_000L
+        private const val OFFER_TRIES = 8
         private const val STANDS_MS = 30_000L
+        private const val SEARCH_SPREAD_MS = 1_500L
+        private const val SEARCH_MS = 5_000L
 
         /** Where the library starts, before the first report. */
         private const val FIRST_RATE = 300_000
