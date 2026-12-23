@@ -50,6 +50,7 @@ import org.sipral.SipralIceTrickle
 import org.sipral.SipralLink
 import org.sipral.SipralLogLevel
 import org.sipral.SipralLogListener
+import org.sipral.SipralMediaFault
 import org.sipral.SipralMessageHookListener
 import org.sipral.SipralNat
 import org.sipral.SipralNetworkTestConfig
@@ -64,6 +65,7 @@ import org.sipral.SipralTransport
 import org.sipral.SipralTransportFailure
 import org.sipral.SipralTransportError
 import org.sipral.SipralTransportWantedEvent
+import org.sipral.SipralVideoChange
 
 private const val TRANSMIT_BYTES = 1 shl 16
 private const val ADDRESS_BYTES = 64
@@ -841,7 +843,7 @@ class SipralClient private constructor(
         }
         var failure: Exception? = null
         repeat(maxOf(1, (range.second - range.first + 1) / 2)) {
-            val reserved = retryBusy { Sipral.stackRtpPortReserve(handle) }.toInt()
+            val reserved = reserveMediaPort()
             try {
                 return DatagramSocket(reserved, InetAddress.getByName(host))
             } catch (taken: java.net.SocketException) {
@@ -851,6 +853,10 @@ class SipralClient private constructor(
         }
         throw failure ?: SipralException(SipralStatus.EXHAUSTED, "no RTP port could be bound")
     }
+
+    /** `sipral_stack_rtp_port_reserve`: an even port of the range, with the
+     * odd one above it. */
+    internal fun reserveMediaPort(): Int = retryBusy { Sipral.stackRtpPortReserve(handle) }.toInt()
 
     /** `sipral_stack_rtp_port_release` for a port no call took. Best effort: a
      * call's own port comes back when the call ends. */
@@ -1260,6 +1266,10 @@ class SipralClient private constructor(
      * account's for this call: `setOf(SipralPrivacy.ID)` withholds the
      * number, an empty set shows it from an account that withholds it, null
      * keeps the account's.
+     *
+     * [video] offers video beside the audio (`sipral_call_place_with_video`),
+     * from a pair of sockets of its own; [SipralCall.videoChanges] says what
+     * became of it. A call under ICE or DTLS-SRTP goes out without it.
      */
     fun placeCall(
         account: SipralAccount,
@@ -1278,9 +1288,10 @@ class SipralClient private constructor(
         iceTrickle: SipralIceTrickle? = null,
         caller: String? = null,
         privacy: Set<SipralPrivacy>? = null,
+        video: VideoOptions? = null,
     ): SipralCall = place(
         account, target, mediaHost, mediaPort, destination, srtp, ice, headers, codecs, text, feedback, focus,
-        followRedirects, iceTrickle, consulting = null, caller = caller, privacy = privacy,
+        followRedirects, iceTrickle, consulting = null, caller = caller, privacy = privacy, video = video,
     )
 
     /** [placeCall], or with [consulting] the consultation leg of that call
@@ -1303,14 +1314,18 @@ class SipralClient private constructor(
         consulting: Long?,
         caller: String? = null,
         privacy: Set<SipralPrivacy>? = null,
+        video: VideoOptions? = null,
     ): SipralCall {
         val mediaHost = mediaHostFor(mediaHost, account, destination)
         val mediaSocket = openMediaSocket(mediaHost, mediaPort)
         val mediaAddress = formatAddress(mediaSocket.localAddress.hostAddress, mediaSocket.localPort)
-        val textSocket = try {
-            if (text) DatagramSocket(InetSocketAddress(mediaHost, 0)) else null
+        var textSocket: DatagramSocket? = null
+        val videoSockets = try {
+            textSocket = if (text) DatagramSocket(InetSocketAddress(mediaHost, 0)) else null
+            video?.let { VideoSockets.open(this, it.host ?: mediaHost, it.port) }
         } catch (refused: Exception) {
             giveBackMediaSocket(mediaSocket, mediaAddress)
+            textSocket?.close()
             throw refused
         }
         val config = SipralCallConfig(
@@ -1331,9 +1346,12 @@ class SipralClient private constructor(
         )
         val callHandle = try {
             mapMediaSocket(mediaSocket, mediaAddress)
+            videoSockets?.let { mapVideo(it) }
             retryBusy {
                 if (consulting != null) {
                     Sipral.callConsult(handle, consulting, config, nowMs())
+                } else if (video != null && videoSockets != null) {
+                    Sipral.callPlaceWithVideo(handle, account.handle, config, video.config(videoSockets.address), nowMs())
                 } else {
                     Sipral.callPlace(handle, account.handle, config, nowMs())
                 }
@@ -1341,9 +1359,13 @@ class SipralClient private constructor(
         } catch (refused: Exception) {
             giveBackMediaSocket(mediaSocket, mediaAddress)
             textSocket?.close()
+            videoSockets?.let { giveBackVideo(it) }
             throw refused
         }
-        val call = SipralCall(this, callHandle, mediaSocket, mediaAddress, textSocket = textSocket, account = account)
+        val call = SipralCall(
+            this, callHandle, mediaSocket, mediaAddress, textSocket = textSocket, account = account,
+            videoSockets = videoSockets,
+        )
         track(call, callHandle, mediaAddress)
         return call
     }
@@ -1357,6 +1379,10 @@ class SipralClient private constructor(
      * a conference focus (`isfocus`, RFC 4579). An offer asking for RTCP
      * feedback is answered on RTP/AVPF regardless (RFC 4585 §4.1 leaves no
      * other way); [feedback] adds Generic NACK and reduced-size RTCP.
+     *
+     * [video] takes the video the far end offers ([offersVideo]), or adds
+     * later (`sipral_call_answer_with_video`); without it an offered video is
+     * refused and the call goes on with its audio.
      */
     fun answerCall(
         event: SipralEvent,
@@ -1366,11 +1392,12 @@ class SipralClient private constructor(
         codecs: String? = null,
         focus: Boolean = false,
         feedback: Boolean = false,
+        video: VideoOptions? = null,
     ): SipralCall {
         val line = accountFor(event.account)
         return answerCall(
             event.call, mediaHostFor(mediaHost, line, null), mediaPort, event.payload.call,
-            Answered(text, codecs, focus, feedback), line,
+            Answered(text, codecs, focus, feedback, video), line,
         )
     }
 
@@ -1379,8 +1406,18 @@ class SipralClient private constructor(
      * [SipralAnnounced.Arrived]). [SipralCall.identity] then lacks what only
      * the event carried: whether the peer was trusted and what it asserted.
      */
-    fun answerCall(callHandle: Long, mediaHost: String? = null, mediaPort: Int = 0): SipralCall =
-        answerCall(callHandle, mediaHostFor(mediaHost, null, null), mediaPort, null, Answered())
+    fun answerCall(
+        callHandle: Long,
+        mediaHost: String? = null,
+        mediaPort: Int = 0,
+        video: VideoOptions? = null,
+    ): SipralCall =
+        answerCall(callHandle, mediaHostFor(mediaHost, null, null), mediaPort, null, Answered(video = video))
+
+    /** `sipral_call_offers_video`: whether the far end of [callHandle], as an
+     * incoming call nobody has answered, has video in its description that
+     * this end has not refused. */
+    fun offersVideo(callHandle: Long): Boolean = retryBusy { Sipral.callOffersVideo(handle, callHandle) } != 0L
 
     /** What `sipral_call_answer_with` takes beyond the media socket; nothing
      * asked for by default. */
@@ -1389,9 +1426,10 @@ class SipralClient private constructor(
         val codecs: String? = null,
         val focus: Boolean = false,
         val feedback: Boolean = false,
+        val video: VideoOptions? = null,
     ) {
         val plain: Boolean
-            get() = !text && codecs == null && !focus && !feedback
+            get() = !text && codecs == null && !focus && !feedback && video == null
     }
 
     private fun answerCall(
@@ -1404,29 +1442,98 @@ class SipralClient private constructor(
     ): SipralCall {
         val mediaSocket = openMediaSocket(mediaHost, mediaPort)
         val mediaAddress = formatAddress(mediaSocket.localAddress.hostAddress, mediaSocket.localPort)
-        val textSocket = try {
-            if (how.text) DatagramSocket(InetSocketAddress(mediaHost, 0)) else null
+        var textSocket: DatagramSocket? = null
+        val videoSockets = try {
+            textSocket = if (how.text) DatagramSocket(InetSocketAddress(mediaHost, 0)) else null
+            how.video?.let { VideoSockets.open(this, it.host ?: mediaHost, it.port) }
         } catch (refused: Exception) {
             giveBackMediaSocket(mediaSocket, mediaAddress)
+            textSocket?.close()
             throw refused
         }
-        val call = SipralCall(this, callHandle, mediaSocket, mediaAddress, incoming, textSocket, account)
+        val call = SipralCall(this, callHandle, mediaSocket, mediaAddress, incoming, textSocket, account, videoSockets)
         track(call, callHandle, mediaAddress)
         try {
             mapMediaSocket(mediaSocket, mediaAddress)
+            videoSockets?.let { mapVideo(it) }
             if (how.plain) {
                 call.answer(mediaAddress)
             } else {
-                call.answerWith(mediaAddress, how.codecs, how.focus, how.feedback)
+                call.answerWith(mediaAddress, how.codecs, how.focus, how.feedback, how.video)
             }
         } catch (refused: Exception) {
             calls.remove(callHandle)
             giveBackMediaSocket(mediaSocket, mediaAddress)
             textSocket?.close()
+            videoSockets?.let { giveBackVideo(it) }
             throw refused
         }
         return call
     }
+
+    // Video
+
+    /** Learn where a video socket appears from, for the call about to describe
+     * it: that address, or null on a client without a STUN server. A relay is
+     * not waited for, since only ICE takes one and video has none. */
+    internal fun mapVideo(sockets: VideoSockets): String? =
+        mapMediaSocket(sockets.rtp.socket(), sockets.address, needsRelay = false)
+
+    /** The video on [sockets] runs: they are its own to read, and its
+     * pictures keep their mapping open. */
+    internal fun videoTaken(sockets: VideoSockets) {
+        forgetMapping(sockets.address)
+        drainStun()
+        mediaSocketTaken(sockets.address)
+    }
+
+    /** Close a video's sockets and give their port back to the range, which
+     * the stack does by itself only for an audio port. */
+    internal fun giveBackVideo(sockets: VideoSockets) {
+        videoTaken(sockets)
+        sockets.close()
+        giveBackPort(sockets.port)
+    }
+
+    /** `sipral_stack_poll_video_event`, each to its call. */
+    private fun drainVideoEvents() {
+        while (true) {
+            val said = try {
+                retryBusy { Sipral.stackPollVideoEvent(handle) }
+            } catch (_: SipralException) {
+                return
+            }
+            val change = SipralVideoChange.of(said.change.toInt()) ?: return
+            if (change == SipralVideoChange.NONE) {
+                return
+            }
+            calls[said.call]?.deliverVideo(change, SipralMediaFault.of(said.fault.toInt()))
+        }
+    }
+
+    /** `sipral_stack_poll_video_farewell`, each from the socket its call's
+     * video had. */
+    private fun drainVideoFarewells() {
+        while (true) {
+            farewell.clear()
+            val status = SipralVideoNative.pollFarewell(handle, farewell, farewellTo, farewellNumbers)
+            if (status == SipralStatus.BUSY.value) {
+                Thread.sleep(1)
+                continue
+            }
+            val length = farewellNumbers[0].toInt()
+            if (status != SipralStatus.OK.value || length == 0) {
+                return
+            }
+            farewell.limit(length)
+            val to = parseHostPort(String(farewellTo, 0, farewellNumbers[1].toInt(), Charsets.UTF_8))
+            calls[farewellNumbers[5]]?.sendVideoFarewell(farewellNumbers[4] != 0L, farewell, to)
+        }
+    }
+
+    private val farewell = java.nio.ByteBuffer.allocateDirect(PACKET_BYTES)
+    private val farewellTo = ByteArray(ADDRESS_BYTES)
+    private val farewellNumbers = LongArray(SipralVideoNative.NUMBERS)
 
     /** `sipral_call_ring`: 180 Ringing, for a call nothing has answered that is
      * being shown to the person it is for (RFC 3261 §13.3.1.1), so the caller
@@ -2089,17 +2196,21 @@ class SipralClient private constructor(
      * the server does; an unanswered TURN Allocate is abandoned after 39.5 s.
      * Does nothing without a STUN server.
      */
-    private fun mapMediaSocket(mediaSocket: DatagramSocket, local: String): String? {
+    private fun mapMediaSocket(
+        mediaSocket: DatagramSocket,
+        local: String,
+        needsRelay: Boolean = turnServer != null,
+    ): String? {
         if (stunServer == null) {
             return null
         }
-        val waiter = NatWaiter(needsRelay = turnServer != null)
+        val waiter = NatWaiter(needsRelay)
         mediaSocket.soTimeout = 1
         synchronized(natLock) { stunSockets[local] = mediaSocket }
         natWaiters[local] = waiter
         try {
             retryBusy { Sipral.stackNatMap(handle, local, nowMs()) }
-            waiter.done.await(if (turnServer == null) 7L else 42L, TimeUnit.SECONDS)
+            waiter.done.await(if (needsRelay) 42L else 7L, TimeUnit.SECONDS)
         } finally {
             natWaiters.remove(local)
         }
@@ -2705,6 +2816,9 @@ class SipralClient private constructor(
             drainTransmit()
             drainStun()
             drainFarewells()
+            drainVideoEvents()
+            drainVideoFarewells()
+            calls.values.forEach { it.settleVideo() }
             seeOff()
             actOnTurnStreams()
             // where a server was located before a connection to it is made: the

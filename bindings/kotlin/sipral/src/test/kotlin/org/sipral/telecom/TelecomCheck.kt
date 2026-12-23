@@ -36,6 +36,7 @@ import org.sipral.idiomatic.SipralAnnounced
 import org.sipral.idiomatic.SipralAudioMode
 import org.sipral.idiomatic.SipralClient
 import org.sipral.idiomatic.SipralPrivacy
+import org.sipral.idiomatic.VideoOptions
 
 fun main() {
     val said = try {
@@ -193,6 +194,8 @@ internal class FakeSip(val log: Log) : SipCalls {
 
     override fun ring(call: Long) = log.add("ring $call")
     override fun answer(call: Long) = log.add("answer $call")
+    override fun answer(call: Long, video: VideoOptions?) =
+        if (video == null) answer(call) else log.add("answer $call video=${video.codecs}")
     override fun reject(call: Long, code: Long) = log.add("reject $call $code")
     override fun place(account: Long, target: String): Long = place(account, target, emptyList())
 
@@ -218,6 +221,7 @@ internal class FakeSip(val log: Log) : SipCalls {
             choices.iceTrickle?.let { " trickle=$it" },
             choices.caller?.let { " caller=$it" },
             choices.privacy?.let { " privacy=${it.joinToString("+")}" },
+            choices.video?.let { " video=${it.codecs}" },
         ).joinToString("")
 
     override fun transferTo(call: Long, other: Long) = log.add("transfer $call $other")
@@ -902,6 +906,27 @@ private fun consultSequences(): String {
         assertEquals(1, log.count("resume 950"), log.snapshot().toString())
         assertEquals("active", held.state, "the first call was left held")
         assertFailsWith<IllegalStateException> { bridge.transfer(id) }
+        ran++
+    }
+
+    // Video is offered by the call that asked for it, not by its
+    // consultation, and taken only by an answer that says so.
+    Rig().run {
+        val id = bridge.placeCall(ACCOUNT, "sip:bob@example.invalid", video = VideoOptions(codecs = "H264"))
+        platform.create(id)
+        assertEquals(1, log.count("place $ACCOUNT sip:bob@example.invalid video=H264"), log.snapshot().toString())
+        bridge.onEvent(event(SipralEventKind.CALL_CONFIRMED, call = bridge.callHandleOf(id)))
+        val held = bridge.callHandleOf(id)
+        platform.create(bridge.consult(id, CAROL))
+        assertEquals(1, log.count("consult $held $ACCOUNT $CAROL"), log.snapshot().toString())
+        for ((call, video) in listOf(970L to VideoOptions(codecs = "VP8"), 971L to null)) {
+            bridge.onEvent(event(SipralEventKind.INCOMING_CALL, call = call, account = ACCOUNT, message = invite("<$CAROL>")))
+            val incoming = bridge.calls.value.first { it.call == call }.id
+            platform.create(incoming)
+            bridge.answer(incoming, video)
+        }
+        assertEquals(1, log.count("answer 970 video=VP8"), log.snapshot().toString())
+        assertEquals(1, log.count("answer 971"), log.snapshot().toString())
         ran++
     }
 
