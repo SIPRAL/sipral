@@ -146,6 +146,8 @@ mod local_conference;
 mod local_conference_tests;
 #[cfg(feature = "redaction")]
 mod log;
+#[cfg(all(test, feature = "ice"))]
+mod moves_tests;
 #[cfg(feature = "stun")]
 mod nat;
 pub mod network_test;

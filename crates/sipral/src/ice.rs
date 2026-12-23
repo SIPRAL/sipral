@@ -52,8 +52,15 @@
 //! 8839 §4.4). The full agent then rebuilds its checklist and checks again on its remaining
 //! candidates, while the old pair carries audio (§4.4.3.1.1).
 //!
+//! A call that changes sockets ([`MediaEngine::readdress`]) offers a restart too, with another
+//! agent for the new socket at once ([`moves`]).
+//!
 //! [`MediaEvent::PathChosen`]: crate::MediaEvent::PathChosen
 //! [`MediaEngine::restart_ice`]: crate::MediaEngine::restart_ice
+//! [`MediaEngine::readdress`]: crate::MediaEngine::readdress
+
+#[cfg(feature = "ice")]
+pub(crate) mod moves;
 
 #[cfg(feature = "ice")]
 use std::collections::VecDeque;
@@ -662,6 +669,7 @@ impl LocalIce {
         let mut ice = Ice {
             local: address,
             stream: relay.transport().is_stream().then(|| relay.server()),
+            replaces: None,
             out: Vec::new(),
             probe: Vec::new(),
             running: Running::Full(Box::new(Full {
@@ -699,9 +707,10 @@ impl LocalIce {
         })
     }
 
-    /// The ICE of another stream of the call, on a socket of its own at `address`: an agent of its
-    /// own, with credentials and candidates of its own, in the call's role and under its tiebreaker,
-    /// as one agent for both streams would have had them (RFC 8445 §6.1.1, §7.3.1.1).
+    /// The ICE of another stream of the call, on a socket of its own at `address`, or of the same
+    /// one on its next socket ([`moves`]): an agent of its own, with credentials and candidates of
+    /// its own, in the call's role and under its tiebreaker, as one agent for both streams would
+    /// have had them (RFC 8445 §6.1.1, §7.3.1.1).
     ///
     /// The stream's candidates are all known when it is described. In a call that trickles, half or
     /// full, its line has every one and says no more follow (RFC 8838 §13), and it still takes what
@@ -714,7 +723,6 @@ impl LocalIce {
     /// # Errors
     ///
     /// As [`LocalIce::draw`].
-    #[cfg(feature = "video")]
     pub(crate) fn beside(
         &self,
         keys: &mut KeySource,
@@ -791,12 +799,13 @@ impl LocalIce {
         (!unusable).then_some(peer)
     }
 
-    /// Whether `description` carries these credentials on its audio stream.
-    pub(crate) fn written_in(&self, description: &SessionDescription) -> bool {
-        description
-            .media
-            .iter()
-            .find(|stream| stream.media == crate::engine::AUDIO && !stream.is_rejected())
+    /// Whether `stream` of `description` carries these credentials.
+    pub(crate) fn written_in(
+        &self,
+        description: &SessionDescription,
+        stream: Option<&MediaDescription>,
+    ) -> bool {
+        stream
             .and_then(|stream| sipral_nat::ice::parse_remote(description, stream))
             .is_some_and(|written| {
                 written.ufrag == self.credentials.ufrag() && written.pwd == self.credentials.pwd()
@@ -989,6 +998,7 @@ impl LocalIce {
             return Ok(Ice {
                 local: address,
                 stream: None,
+                replaces: None,
                 out: Vec::new(),
                 probe: Vec::new(),
                 running: Running::Lite(Box::new(Lite {
@@ -1023,6 +1033,7 @@ impl LocalIce {
         let mut ice = Ice {
             local: address,
             stream: None,
+            replaces: None,
             out: Vec::new(),
             probe: Vec::new(),
             running: Running::Full(Box::new(Full {
@@ -1090,6 +1101,7 @@ fn with_relay(
     let mut ice = Ice {
         local: address,
         stream: over,
+        replaces: None,
         out: Vec::new(),
         probe: Vec::new(),
         running: Running::Full(Box::new(Full {
@@ -1111,6 +1123,9 @@ pub(crate) struct Ice {
     local: SocketAddr,
     /// The TURN server reached over TCP or TLS from `local`, if the relay uses a connection.
     stream: Option<SocketAddr>,
+    /// The credentials the two ends last agreed on, when they are those of the agent this one took
+    /// the place of ([`moves`]). `None` once the far end has agreed to this one.
+    replaces: Option<Credentials>,
     /// Reusable buffer for outgoing application data, with a channel header on a relayed pair.
     out: Vec<u8>,
     /// The agent's own outgoing datagram, kept while the caller borrows it.
@@ -1218,6 +1233,9 @@ impl Ice {
     /// until a new one is selected (RFC 8839 §4.4.3.1.1, RFC 7675 §5.1). The role is unchanged. A
     /// lite end keeps its pair until the peer nominates under the new credentials.
     ///
+    /// An agent that took another's place takes up the exchange that agrees to it, whichever end
+    /// offered it, and none before that.
+    ///
     /// # Errors
     ///
     /// [`MediaError::Ice`] for peer credentials outside RFC 8839 §5.4; the old pair continues while
@@ -1228,6 +1246,10 @@ impl Ice {
         remote: Option<&RemoteIce>,
         now: Instant,
     ) -> Result<(), MediaError> {
+        if self.is_unagreed() && (remote.is_none() || self.is_ahead_of(local)) {
+            return Ok(());
+        }
+        let first = self.replaces.take().is_some();
         match &mut self.running {
             Running::Lite(lite) => {
                 if lite.agent.local_ufrag() != local.credentials().ufrag() {
@@ -1245,16 +1267,17 @@ impl Ice {
                 Ok(())
             }
             Running::Full(full) => {
-                if full.agent.local_credentials() == local.credentials() {
+                if full.agent.local_credentials() != local.credentials() {
+                    full.agent
+                        .restart(local.credentials().clone())
+                        .map_err(MediaError::Ice)?;
+                    // the restart forgets the end of candidates (RFC 8838 §13), and a restarted
+                    // description holds them all: nothing is trickled after it
+                    if local.ended() {
+                        full.agent.end_of_candidates();
+                    }
+                } else if !first {
                     return Ok(());
-                }
-                full.agent
-                    .restart(local.credentials().clone())
-                    .map_err(MediaError::Ice)?;
-                // the restart forgets the end of candidates (RFC 8838 §13), and a restarted
-                // description holds them all: nothing is trickled after it
-                if local.ended() {
-                    full.agent.end_of_candidates();
                 }
                 self.top_up();
                 let (Running::Full(full), Some(remote)) = (&mut self.running, remote) else {

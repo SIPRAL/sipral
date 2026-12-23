@@ -765,23 +765,11 @@ fn a_video_moved_to_a_far_end_without_ice_goes_where_it_says() {
     }
 }
 
+/// Offered and not taken up, it is withdrawn from both lines.
 #[test]
-fn a_video_that_runs_ice_moves_by_a_restart_and_no_other_way() {
-    let (mut call, ends) = checked_call(&offered());
+fn a_call_whose_far_end_took_up_no_ice_moves_without_it() {
     let audio: SocketAddr = "198.51.100.7:41000".parse().expect("an address");
     let video: SocketAddr = "198.51.100.7:43000".parse().expect("an address");
-    let now = call.pair.now;
-    let (engine, agent) = halves(&mut call.pair.caller);
-    assert_eq!(
-        engine.move_video(ends.0, video, None),
-        Err(MediaError::MovesWithIce)
-    );
-    assert_eq!(
-        engine.readdress(agent, ends.0, audio, None, now),
-        Err(MediaError::MovesWithIce)
-    );
-
-    // offered and not taken up, it is withdrawn from both lines
     let (mut call, ends) = connected(offered(), pcmu());
     let now = call.pair.now;
     let (engine, agent) = halves(&mut call.pair.caller);

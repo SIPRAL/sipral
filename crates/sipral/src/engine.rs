@@ -68,6 +68,7 @@ use crate::ports::{PortsExhausted, RtpPorts};
 use crate::session::{MediaConfig, MediaSession, Start, StreamIdentity};
 use crate::share::{self, Held, Ready, SessionGuard, SessionShare};
 
+mod moves;
 #[cfg(feature = "video")]
 mod video;
 #[cfg(feature = "video")]
@@ -520,6 +521,9 @@ pub struct MediaEngine {
     /// The allocations the videos of a fork share, as [`Self::fork_relays`].
     #[cfg(all(feature = "ice", feature = "video"))]
     video_fork_relays: BTreeMap<CallHandle, sipral_nat::ice::SharedRelay>,
+    /// Where a video that runs ICE goes with its call's next move ([`MediaEngine::move_video`]).
+    #[cfg(all(feature = "ice", feature = "video"))]
+    video_moves: BTreeMap<CallHandle, video::NextSocket>,
     /// Bytes for a relay's TCP or TLS connection, waiting for [`MediaEngine::poll_turn_stream`].
     #[cfg(feature = "ice")]
     streamed: VecDeque<(CallHandle, crate::RelayDatagram)>,
@@ -587,11 +591,11 @@ struct Handed {
 #[cfg(feature = "ice")]
 impl Handed {
     /// For a description that was handed no relay.
-    #[cfg(feature = "video")]
     fn nothing() -> Self {
         Self {
             relay: None,
             kept: None,
+            #[cfg(feature = "video")]
             video: video::HandedVideo::default(),
         }
     }
@@ -615,7 +619,6 @@ struct Handed;
 
 #[cfg(not(feature = "ice"))]
 impl Handed {
-    #[cfg(feature = "video")]
     const fn nothing() -> Self {
         Self
     }
@@ -714,6 +717,8 @@ impl MediaEngine {
             videos_gathered: BTreeMap::new(),
             #[cfg(all(feature = "ice", feature = "video"))]
             video_fork_relays: BTreeMap::new(),
+            #[cfg(all(feature = "ice", feature = "video"))]
+            video_moves: BTreeMap::new(),
             #[cfg(feature = "ice")]
             streamed: VecDeque::new(),
             rtp_ports: None,
@@ -1124,17 +1129,46 @@ impl MediaEngine {
         local.shared_agent(address, &relay, &mut self.keys, now)
     }
 
-    /// Forget an ended fork branch, and the fork's relay with the last branch.
+    /// Forget an ended fork branch, and the fork's relay with the last branch on it.
     #[cfg(feature = "ice")]
     fn forget_branch(&mut self, call: CallHandle) {
-        let root = self.root_of(call);
+        self.leave_fork_relay(call);
+        #[cfg(feature = "video")]
+        self.leave_video_fork_relay(call);
         self.branches.remove(&call);
-        let left =
-            self.calls.contains_key(&root) || self.branches.values().any(|first| *first == root);
-        if !left {
+    }
+
+    /// The other branches of the fork `call` belongs to.
+    #[cfg(feature = "ice")]
+    fn siblings_of(&self, call: CallHandle) -> impl Iterator<Item = CallHandle> {
+        let root = self.root_of(call);
+        let branches = self.branches.iter();
+        let of_it = branches.filter(move |(_, first)| **first == root);
+        core::iter::once(root)
+            .chain(of_it.map(|(branch, _)| *branch))
+            .filter(move |sibling| *sibling != call)
+    }
+
+    /// `call` lets go of its fork's relay: with no other branch on it the fork's own hold goes too,
+    /// so that a deletion still waiting for its answer can be handed on whole.
+    #[cfg(feature = "ice")]
+    fn leave_fork_relay(&mut self, call: CallHandle) {
+        let root = self.root_of(call);
+        let Some(relay) = self.fork_relays.get(&root) else {
+            return;
+        };
+        let holds = |ice: Option<&crate::ice::Ice>| {
+            ice.and_then(crate::ice::Ice::shared_relay).as_ref() == Some(relay)
+        };
+        let used = self.siblings_of(call).any(|sibling| {
+            holds(self.gathered.get(&sibling))
+                || self
+                    .sessions
+                    .get(&sibling)
+                    .is_some_and(|held| holds(share::lock(held).session.agent()))
+        });
+        if !used {
             self.fork_relays.remove(&root);
-            #[cfg(feature = "video")]
-            self.video_fork_relays.remove(&root);
         }
     }
 
@@ -1275,11 +1309,12 @@ impl MediaEngine {
         if !restarts_ice(before, offer, offered) {
             return Ok(Some(held));
         }
-        let running = self
-            .sessions
-            .get(&call)
-            .and_then(|held| share::lock(held).session.ice_candidates());
-        held.restarted(&mut self.keys, running).map(Some)
+        let slot = self.sessions.get(&call).map(|slot| share::lock(slot));
+        match slot.as_ref().and_then(|slot| slot.session.agent()) {
+            Some(agent) => agent.restarted(&held, public, &mut self.keys, now),
+            None => held.restarted(&mut self.keys, None),
+        }
+        .map(Some)
     }
 
     /// Tell the agent about a restart this end just accepted. The far end may check under the new
@@ -2679,7 +2714,9 @@ impl MediaEngine {
     /// pair again.
     ///
     /// Use it when the path is lost ([`MediaError::IcePathLost`]; RFC 7675 §5.1 forbids reusing the
-    /// credentials) or after a network change, since only a restart may change destinations (§9).
+    /// credentials) and the socket is still good. After a network change it is not, and
+    /// [`MediaEngine::readdress`] restarts ICE on another; a call whose move was refused offers its
+    /// new socket again with this.
     ///
     /// The call's video restarts with it, on its own agent.
     ///
@@ -2702,43 +2739,18 @@ impl MediaEngine {
         now: Instant,
     ) -> Result<(), MediaError> {
         let managed = self.calls.get(&call).ok_or(MediaError::NoSuchCall)?;
-        let (Some(ice), Some(held)) = (managed.ice.clone(), self.sessions.get(&call)) else {
+        let runs = self
+            .sessions
+            .get(&call)
+            .is_some_and(|held| share::lock(held).session.runs_ice());
+        if managed.ice.is_none() || !runs {
             return Err(MediaError::NoIce);
-        };
-        let running = {
-            let slot = share::lock(held);
-            if !slot.session.runs_ice() {
-                return Err(MediaError::NoIce);
-            }
-            slot.session.ice_candidates()
-        };
-        let mut offer = managed.offer_again()?;
-        let version = managed.version.saturating_add(1);
-        let restarted = ice.restarted(&mut self.keys, running)?;
-
-        withdraw_ice(&mut offer);
-        describe_ice(&mut offer, Some(&restarted), None);
-        #[cfg(feature = "video")]
-        let video = self.restart_video_ice(call, &mut offer)?;
-        for stream in &mut offer.media {
-            stream.offer_roles_again();
         }
-        offer.origin.version = version;
-
-        agent.change_formats(call, &offer.to_bytes(), now)?;
-        // checks under the new credentials may arrive before the answer; the agent keeps them until
-        // the restart is taken up
-        if let Some(held) = self.sessions.get(&call) {
-            share::lock(held)
-                .session
-                .expect_ice_restart(Some(&restarted));
-        }
-        if let Some(managed) = self.calls.get_mut(&call) {
-            managed.restarting = Some(restarted);
-        }
-        #[cfg(feature = "video")]
-        self.restarting_video_ice(call, video);
-        Ok(())
+        let at = (
+            managed.address.ok_or(MediaError::NoDescription)?,
+            managed.public,
+        );
+        self.offer_moved(agent, call, at, &mut Handed::nothing(), true, now)
     }
 
     /// Trickle the call's public address to the far end, learned after the call was described:
@@ -3015,104 +3027,6 @@ impl MediaEngine {
         #[cfg(feature = "video")]
         self.video_trickled_in(call, &frag, now);
     }
-
-    /// Move a call's media to a new socket after a network change and offer that to the far end
-    /// (RFC 3264 §8.3.1).
-    ///
-    /// [`UaEvent::CallAddressWanted`] names the calls; the application binds a new socket and
-    /// passes its address. `public` is its outside address, as in [`CallMedia::public_address`];
-    /// `None` uses `local`.
-    ///
-    /// Only `c=` and the `m=` port change. An SDES stream gets a new master key under the agreed
-    /// tag and suite (RFC 4568 §7.1.4). The `o=` address stays (§8). A DTLS association survives
-    /// the move (RFC 8842 §3.2), so `a=setup` is `actpass` and the fingerprint is unchanged.
-    ///
-    /// Call [`UserAgent::rebind`] first so the re-INVITE carries the new `Contact` (RFC 3261
-    /// §12.2). The new socket is the call's from now on, whatever the answer. Calls running ICE
-    /// must be restarted instead.
-    ///
-    /// # Errors
-    ///
-    /// [`MediaError::NoSuchCall`]; [`MediaError::NoDescription`]; [`MediaError::MovesWithIce`] for
-    /// a call running ICE; [`MediaError::Signalling`], mainly [`UaError::ChangeInProgress`], which
-    /// leaves the call to be moved again later.
-    pub fn readdress(
-        &mut self,
-        agent: &mut UserAgent,
-        call: CallHandle,
-        local: SocketAddr,
-        public: Option<SocketAddr>,
-        now: Instant,
-    ) -> Result<(), MediaError> {
-        let managed = self.calls.get(&call).ok_or(MediaError::NoSuchCall)?;
-        if managed.address.is_none() {
-            return Err(MediaError::NoDescription);
-        }
-        #[cfg(feature = "ice")]
-        let offered_ice = managed.ice.is_some();
-        #[cfg(feature = "ice")]
-        if self
-            .sessions
-            .get(&call)
-            .is_some_and(|held| share::lock(held).session.runs_ice())
-        {
-            return Err(MediaError::MovesWithIce);
-        }
-        #[cfg(all(feature = "ice", feature = "video"))]
-        if self.video_runs_ice(call) {
-            return Err(MediaError::MovesWithIce);
-        }
-        let mut offer = managed.offer_again()?;
-        let version = managed.version.saturating_add(1);
-        let described = public.unwrap_or(local);
-        let moved = managed.public.or(managed.address) != Some(described);
-
-        #[cfg(feature = "ice")]
-        if offered_ice {
-            withdraw_ice(&mut offer);
-        }
-        // RFC 4568 §7.1.4: a moved stream gets a new master key, so both ends restart with ROC zero
-        if moved {
-            let _ = self.fresh_key_line(call, &mut offer);
-        }
-        #[cfg(feature = "video")]
-        if moved || self.video_moved(call) {
-            self.fresh_video_key(call, &mut offer);
-        }
-        let connection = Connection::new(described.ip());
-        if offer.connection.is_some() {
-            offer.connection = Some(connection.clone());
-        }
-        for stream in &mut offer.media {
-            if stream.connection.is_some() {
-                stream.connection = Some(connection.clone());
-            }
-            // text and video keep sockets of their own; a fax the application runs is on the call's
-            if !matches!(stream.media.as_str(), crate::text::TEXT | "video")
-                && !stream.is_rejected()
-            {
-                stream.port = described.port();
-            }
-            stream.offer_roles_again();
-        }
-        #[cfg(feature = "video")]
-        self.readdress_video(call, &mut offer);
-        offer.origin.version = version;
-
-        agent.change_formats(call, &offer.to_bytes(), now)?;
-        if let Some(managed) = self.calls.get_mut(&call) {
-            managed.address = Some(local);
-            managed.public = public;
-            #[cfg(feature = "ice")]
-            {
-                managed.ice = None;
-                managed.restarting = None;
-                #[cfg(feature = "video")]
-                managed.video.withdraw_ice();
-            }
-        }
-        Ok(())
-    }
 }
 
 impl MediaEngine {
@@ -3236,16 +3150,18 @@ impl MediaEngine {
         self.returned.pop_front()
     }
 
-    /// A relay an ended call gave back whose deletion the server has not answered yet.
+    /// A relay an ended call gave back, or a call that moved left behind
+    /// ([`MediaEngine::readdress`]), whose deletion the server has not answered yet.
     ///
-    /// Its zero-lifetime Refresh is among the farewells ([`MediaEngine::poll_farewell`]). Hand it
+    /// Its zero-lifetime Refresh is among the farewells ([`MediaEngine::poll_farewell`]); that of a
+    /// call that moved is still in the relay, to go from the socket it is on, not the call's. Hand it
     /// to [`Relays::see_off`](crate::Relays::see_off), which hears the answer and, after a 438 (a
     /// nonce gone stale since the call's last request), sends the Refresh again under the new
     /// nonce (RFC 8656 §8.3); keep the socket open while
     /// [`Relays::holds`](crate::Relays::holds) says so. A relay nobody collects lapses at its
     /// server at the end of its lifetime, up to ten minutes; at most 256 wait here.
     ///
-    /// Ask after every call that ends.
+    /// Ask after every call that ends or moves.
     #[cfg(feature = "ice")]
     #[must_use]
     pub fn poll_releasing_relay(&mut self) -> Option<crate::Relay> {
@@ -3927,14 +3843,14 @@ impl MediaEngine {
             }
             // our ICE restart was accepted; `settle` passes the new credentials to the agent
             #[cfg(feature = "ice")]
-            if managed
-                .restarting
-                .as_ref()
-                .is_some_and(|restarting| restarting.written_in(&described))
             {
-                managed.ice = managed.restarting.take();
+                if managed.restarting.as_ref().is_some_and(|restarting| {
+                    restarting.written_in(&described, live_stream(&described))
+                }) {
+                    managed.ice = managed.restarting.take();
+                }
                 #[cfg(feature = "video")]
-                managed.video.restarted();
+                managed.video.restarted(&described);
             }
             managed.local = Some(described);
         }
@@ -4107,7 +4023,7 @@ impl MediaEngine {
         match write_answer(
             &catalog,
             &offer,
-            public.unwrap_or(address),
+            self.answers_at(call, &offer, ice.as_ref(), public.unwrap_or(address)),
             (session_id, version),
             keys.as_ref(),
             keyed(dtls.as_ref()),
@@ -4357,25 +4273,10 @@ impl MediaEngine {
         #[cfg(feature = "dtls")]
         let ours = setup_in(local, live_stream(local));
         #[cfg(feature = "ice")]
-        let settled_ice = managed.ice.clone();
-        #[cfg(feature = "ice")]
-        let peer_ice = theirs.and_then(|stream| sipral_nat::ice::parse_remote(remote, stream));
-        #[cfg(feature = "ice")]
-        if peer_ice.is_none() {
-            self.leave_ice(call, now);
-        }
+        self.follow_ice(call, &plan, now);
         let running = self.sessions.get(&call).map(Arc::clone);
         if let Some(held) = running {
             let mut slot = share::lock(&held);
-            // a restart now answered: the agent takes the new credentials and checks again while
-            // the old pair carries audio
-            #[cfg(feature = "ice")]
-            if let Err(error) =
-                slot.session
-                    .follow_ice(settled_ice.as_ref(), peer_ice.as_ref(), now)
-            {
-                self.fail(call, error);
-            }
             // an answer taking the other DTLS role asks for a new association; refuse it before
             // adopting anything
             #[cfg(feature = "dtls")]
@@ -5496,10 +5397,10 @@ fn stream_mid(stream: Option<&MediaDescription>) -> Option<String> {
         .map(|tag| tag.trim().to_owned())
 }
 
-/// Remove every ICE line from a description this end wrote, so [`describe_ice`] can write a
-/// restart's (RFC 8839 §5).
+/// Remove every ICE line from a stream this end described, so that a restart's can be written
+/// (RFC 8839 §5).
 #[cfg(feature = "ice")]
-fn withdraw_ice(description: &mut SessionDescription) {
+fn withdraw_stream_ice(stream: &mut MediaDescription) {
     const STREAM: [&str; 7] = [
         "ice-ufrag",
         "ice-pwd",
@@ -5509,6 +5410,14 @@ fn withdraw_ice(description: &mut SessionDescription) {
         "end-of-candidates",
         "ice-mismatch",
     ];
+    stream
+        .attributes
+        .retain(|attribute| !STREAM.contains(&attribute.name.as_str()));
+}
+
+/// The same for the lines that are the session's.
+#[cfg(feature = "ice")]
+fn withdraw_session_ice(description: &mut SessionDescription) {
     const SESSION: [&str; 5] = [
         "ice-ufrag",
         "ice-pwd",
@@ -5519,11 +5428,6 @@ fn withdraw_ice(description: &mut SessionDescription) {
     description
         .attributes
         .retain(|attribute| !SESSION.contains(&attribute.name.as_str()));
-    for stream in &mut description.media {
-        stream
-            .attributes
-            .retain(|attribute| !STREAM.contains(&attribute.name.as_str()));
-    }
 }
 
 /// Without the feature there is nothing to write.

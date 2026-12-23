@@ -39,6 +39,10 @@ use crate::video::{
 mod ice;
 #[cfg(feature = "ice")]
 pub(super) use ice::HandedVideo;
+#[cfg(feature = "ice")]
+mod moves;
+#[cfg(feature = "ice")]
+pub(super) use moves::{NextSocket, describe_path};
 
 /// What the call's audio line was written with, for the video to have the like of its own.
 #[derive(Clone, Copy)]
@@ -508,6 +512,16 @@ impl MediaEngine {
             else {
                 continue;
             };
+            #[cfg(feature = "ice")]
+            let known = self
+                .video_answers_at(call, ice.local.as_ref().filter(|_| ice.said))
+                .map(|address| CallVideo {
+                    address,
+                    public: None,
+                    ..video.clone()
+                });
+            #[cfg(feature = "ice")]
+            let video = known.as_ref().unwrap_or(video);
             let line = video::answer(
                 video,
                 catalog,
@@ -587,9 +601,18 @@ impl MediaEngine {
         Ok(Some(LineIce::default()))
     }
 
+    /// Whether the next offer of the call gives its video another address.
+    pub(super) fn video_moves(&self, call: CallHandle) -> bool {
+        #[cfg(feature = "ice")]
+        if self.video_moves.contains_key(&call) {
+            return true;
+        }
+        self.video_moved(call)
+    }
+
     /// Whether the call's video has an address its last description does not say
     /// ([`MediaEngine::move_video`]).
-    pub(super) fn video_moved(&self, call: CallHandle) -> bool {
+    fn video_moved(&self, call: CallHandle) -> bool {
         let described = || {
             let managed = self.calls.get(&call)?;
             let local = managed.local.as_ref()?;
@@ -920,8 +943,11 @@ impl MediaEngine {
         let ended = self.end_video(call, now);
         // last, since the goodbyes may have used the relay
         #[cfg(feature = "ice")]
-        if let Some(held) = &ended {
-            self.release_agent_of(call, held, now);
+        {
+            if let Some(held) = &ended {
+                self.release_agent_of(call, held, now);
+            }
+            self.forget_video_move(call);
         }
         ended.is_some()
     }
@@ -1002,21 +1028,32 @@ impl MediaEngine {
         true
     }
 
-    /// Write the call's video line at the addresses it has now, for a call that moves
-    /// ([`MediaEngine::readdress`]).
+    /// Write the call's video line at the addresses it has once the offer has gone, for a call that
+    /// moves ([`MediaEngine::readdress`]).
     pub(super) fn readdress_video(&self, call: CallHandle, offer: &mut SessionDescription) {
         let Some(index) = video::position(offer) else {
             return;
         };
-        let session = offer.connection.clone();
-        if let Some(given) = self
+        let given = self
             .calls
             .get(&call)
-            .and_then(|managed| managed.video.given.as_ref())
-            && let Some(stream) = offer.media.get_mut(index)
-        {
-            stream.port = given.video.described().port();
-            video::connect(stream, &given.video, session.as_ref());
+            .and_then(|managed| managed.video.given.as_ref());
+        let Some(video) = given.map(|given| given.video.clone()) else {
+            return;
+        };
+        #[cfg(feature = "ice")]
+        let video = match self.video_moves.get(&call) {
+            Some(next) => CallVideo {
+                address: next.address,
+                public: next.public,
+                ..video
+            },
+            None => video,
+        };
+        let session = offer.connection.clone();
+        if let Some(stream) = offer.media.get_mut(index) {
+            stream.port = video.described().port();
+            video::connect(stream, &video, session.as_ref());
         }
     }
 
@@ -1358,10 +1395,13 @@ impl MediaEngine {
     /// [`CallVideo::public`](crate::CallVideo). Pictures leave from the new socket at once, whatever
     /// the far end answers.
     ///
+    /// A video that runs ICE stays where it is until that re-INVITE goes, which offers a restart of
+    /// its own agent as [`MediaEngine::readdress`] does of the audio's. One not moved before a
+    /// `readdress` keeps its socket and its path.
+    ///
     /// # Errors
     ///
-    /// [`MediaError::NoSuchCall`], [`MediaError::NoVideo`] for a call without video, and
-    /// `MediaError::MovesWithIce` for one whose video runs ICE, as for the call.
+    /// [`MediaError::NoSuchCall`], and [`MediaError::NoVideo`] for a call without video.
     pub fn move_video(
         &mut self,
         call: CallHandle,
@@ -1370,7 +1410,13 @@ impl MediaEngine {
     ) -> Result<(), MediaError> {
         #[cfg(feature = "ice")]
         if self.video_runs_ice(call) {
-            return Err(MediaError::MovesWithIce);
+            let next = NextSocket {
+                address,
+                public,
+                relay: None,
+            };
+            self.move_video_next(call, next);
+            return Ok(());
         }
         let managed = self.calls.get_mut(&call).ok_or(MediaError::NoSuchCall)?;
         let video = managed.video.video_mut().ok_or(MediaError::NoVideo)?;
@@ -1380,6 +1426,35 @@ impl MediaEngine {
             video::lock(held).stream.set_local(address);
         }
         Ok(())
+    }
+
+    /// Like [`MediaEngine::move_video`], with a TURN relay allocated for the new socket, as
+    /// [`CallMedia::video_relay`](crate::CallMedia::video_relay). One that was not used comes back
+    /// from [`MediaEngine::poll_returned_relay`]: at once for a video without ICE and after an
+    /// error, else with the offer that had no use for it.
+    ///
+    /// # Errors
+    ///
+    /// As [`MediaEngine::move_video`].
+    #[cfg(feature = "ice")]
+    pub fn move_video_with_relay(
+        &mut self,
+        call: CallHandle,
+        (address, public): (SocketAddr, Option<SocketAddr>),
+        relay: crate::Relay,
+    ) -> Result<(), MediaError> {
+        let public = public.or_else(|| relay.mapped());
+        if self.video_runs_ice(call) {
+            let next = NextSocket {
+                address,
+                public,
+                relay: Some(relay),
+            };
+            self.move_video_next(call, next);
+            return Ok(());
+        }
+        self.return_relay(Some(relay));
+        self.move_video(call, address, public)
     }
 
     /// Hand in a datagram that arrived on `local`, a call's video socket or the port after it.

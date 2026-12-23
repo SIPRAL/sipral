@@ -2019,6 +2019,25 @@ impl MediaSession {
         self.ice.is_some()
     }
 
+    /// The agent this session runs.
+    #[cfg(feature = "ice")]
+    pub(crate) const fn agent(&self) -> Option<&crate::ice::Ice> {
+        self.ice.as_ref()
+    }
+
+    /// Run on `agent`, which is on another socket, from now on: the one before it back. The DTLS
+    /// association goes on (RFC 8842 §3.2), and hears the far end again once `agent` knows where it
+    /// is.
+    #[cfg(feature = "ice")]
+    pub(crate) fn move_ice(&mut self, agent: crate::ice::Ice) -> Option<crate::ice::Ice> {
+        self.forget_handshake_source();
+        #[cfg(feature = "dtls")]
+        if let Some(dtls) = self.dtls.as_mut() {
+            dtls.run_over(Some(&agent));
+        }
+        self.ice.replace(agent)
+    }
+
     /// Apply the ICE in the current descriptions to the agent: restart credentials and the peer's
     /// side ([`crate::ice::Ice::follow`]).
     ///

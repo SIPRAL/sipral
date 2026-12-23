@@ -281,6 +281,25 @@ impl VideoStream {
         self.ice = ice;
     }
 
+    /// The agent the stream runs.
+    pub(crate) const fn agent(&self) -> Option<&Ice> {
+        self.ice.as_ref()
+    }
+
+    /// Run on `agent`, which is on another socket, from now on, as [`crate::MediaSession`] does:
+    /// the one before it back.
+    pub(crate) fn move_ice(&mut self, agent: Ice) -> Option<Ice> {
+        let left = self.ice.take();
+        self.local = agent.local();
+        #[cfg(feature = "dtls")]
+        if let Some(dtls) = self.dtls.as_mut() {
+            dtls.forget_peer();
+            dtls.run_over(Some(&agent));
+        }
+        self.run_ice(Some(agent));
+        left
+    }
+
     pub(super) fn check_timeout(&mut self, now: Instant) {
         if let Some(ice) = self.ice.as_mut() {
             ice.top_up();
@@ -341,11 +360,6 @@ impl VideoStream {
         if let Some(ice) = self.ice.as_mut() {
             ice.expect_restart(restarting);
         }
-    }
-
-    /// The candidates the agent holds, for a restart to offer again ([`Ice::gathered`]).
-    pub(crate) fn ice_candidates(&self) -> Option<Vec<Candidate>> {
-        self.ice.as_ref().and_then(Ice::gathered)
     }
 
     /// Candidates the far end trickled for the stream; those of another generation are dropped
