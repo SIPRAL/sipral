@@ -65,7 +65,7 @@ impl Paths {
 
 impl Managed {
     /// Where the last description this call agreed on says its audio is.
-    fn described_at(&self) -> Option<SocketAddr> {
+    pub(super) fn described_at(&self) -> Option<SocketAddr> {
         let local = self.local.as_ref()?;
         let stream = live_stream(local)?;
         let host = local.connection_of(stream).and_then(Connection::ip)?;

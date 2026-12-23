@@ -178,6 +178,8 @@ struct Managed {
     /// [`Managed::ice`] once accepted; a refusal drops it (RFC 8839 §4.4).
     #[cfg(feature = "ice")]
     restarting: Option<crate::ice::LocalIce>,
+    /// Set once an exchange after the INVITE's was agreed on this dialog.
+    invited: Option<Box<Invited>>,
     /// What the far end trickled (RFC 8840 §4.4), kept until the call's agent can take it and to
     /// tell what is new in the next INFO.
     #[cfg(feature = "ice")]
@@ -203,6 +205,16 @@ struct Managed {
     /// What this call was given for video ([`CallMedia::video`]).
     #[cfg(feature = "video")]
     video: video::CallsVideo,
+}
+
+/// What this end described with the INVITE, kept for a phone that answers it after this dialog
+/// went on to something else (RFC 3261 §12.1): that phone knows no other description.
+#[derive(Clone, Debug)]
+struct Invited {
+    local: Option<SessionDescription>,
+    catalog: CodecCatalog,
+    #[cfg(feature = "ice")]
+    ice: Option<crate::ice::LocalIce>,
 }
 
 /// Who besides the far end may hold the SDES key this end wrote for a call.
@@ -2075,6 +2087,7 @@ impl MediaEngine {
                 ice,
                 #[cfg(feature = "ice")]
                 restarting: None,
+                invited: None,
                 #[cfg(feature = "ice")]
                 heard: crate::ice::Heard::default(),
                 rung_with_media: false,
@@ -2258,6 +2271,7 @@ impl MediaEngine {
                 ice,
                 #[cfg(feature = "ice")]
                 restarting: None,
+                invited: None,
                 #[cfg(feature = "ice")]
                 heard: crate::ice::Heard::default(),
                 rung_with_media: false,
@@ -3748,6 +3762,7 @@ impl MediaEngine {
                 ice: None,
                 #[cfg(feature = "ice")]
                 restarting: None,
+                invited: None,
                 #[cfg(feature = "ice")]
                 heard: crate::ice::Heard::default(),
                 rung_with_media: false,
@@ -3780,7 +3795,15 @@ impl MediaEngine {
         };
         // every branch holds the offered key, so the answering one is rekeyed later
         parent.exposure.forked = true;
-        let parent = parent.clone();
+        let mut parent = parent.clone();
+        if let Some(invited) = parent.invited.take() {
+            parent.local = invited.local;
+            parent.catalog = invited.catalog;
+            #[cfg(feature = "ice")]
+            {
+                parent.ice = invited.ice;
+            }
+        }
         let (identity, session_id) = draw(agent);
         #[cfg(feature = "video")]
         let video = parent.video.for_branch(agent);
@@ -3819,12 +3842,16 @@ impl MediaEngine {
 
     /// A response arrived: if it described a session, that is the far end's
     /// half of the negotiation and the plan can be worked out.
+    ///
+    /// Not once a later exchange was agreed: a response that repeats the INVITE's answer says
+    /// nothing about the session that replaced it (RFC 3261 §13.2.1).
     fn take_body(&mut self, call: CallHandle, message: Option<&OwnedMessage>, now: Instant) {
         if !self.calls.contains_key(&call) {
             return;
         }
         if let Some(described) = body_description(message)
             && let Some(managed) = self.calls.get_mut(&call)
+            && managed.invited.is_none()
         {
             managed.remote = Some(described);
         }
@@ -3846,6 +3873,14 @@ impl MediaEngine {
         // the application runs this call's audio; settling here would start a second stream
         if managed.address.is_none() {
             return;
+        }
+        if managed.invited.is_none() {
+            managed.invited = Some(Box::new(Invited {
+                local: managed.local.clone(),
+                catalog: managed.catalog.clone(),
+                #[cfg(feature = "ice")]
+                ice: managed.ice.clone(),
+            }));
         }
         if let Some(described) = local.and_then(|bytes| parse(bytes).ok()) {
             managed.version = managed.version.max(described.origin.version);
@@ -3905,6 +3940,22 @@ impl MediaEngine {
             .map(|inline| &inline.keys)
             .eq(taken.keys.iter().map(|inline| &inline.keys));
         same_key && !keying::key_carries_over(running.suite, taken.suite)
+    }
+
+    /// This end's running SDES key, for an answer whose audio is at `here`; none when the call was
+    /// last described elsewhere, since another address takes another master key (RFC 4568 §7.1.4).
+    ///
+    /// From the running plan, since the far end may have taken any of our offered lines.
+    fn key_in_force_at(
+        &self,
+        call: CallHandle,
+        here: SocketAddr,
+    ) -> Option<(CryptoSuite, KeySalt)> {
+        if self.calls.get(&call)?.described_at()? != here {
+            return None;
+        }
+        let held = self.sessions.get(&call)?;
+        keying::key_in_force(share::lock(held).session.plan().keying.as_ref())
     }
 
     /// The key for the answer to a re-offer.
@@ -4000,11 +4051,6 @@ impl MediaEngine {
         let (version, session_id) = (managed.version.saturating_add(1), managed.session_id);
         let (catalog, text) = (managed.catalog.clone(), managed.text);
         let (config, ssrc) = (managed.config.clone(), managed.identity.ssrc);
-        // repeat the running key (RFC 4568 §7.1.4 warns a new one opens a decrypt gap). It comes
-        // from the running plan, since the far end may have taken any of our offered lines
-        let in_force = self.sessions.get(&call).and_then(|held| {
-            keying::key_in_force(share::lock(held).session.plan().keying.as_ref())
-        });
         // refuse here, or an SRTP-required call silently downgrades; the far end's key under a
         // suite with another cipher mode would be one key under two transforms
         let refusal = keying_refusal(&catalog, Some(&offer)).or_else(|| {
@@ -4022,7 +4068,6 @@ impl MediaEngine {
             self.refuse_reoffer(call, error, agent, now);
             return;
         }
-        let keys = self.reoffer_keys(&catalog, &offer, in_force);
         let dtls = match self.dtls_lines(&catalog, Side::Answering, Some(&offer), Some(call), now) {
             Ok(lines) => lines,
             Err(error) => {
@@ -4037,10 +4082,13 @@ impl MediaEngine {
                 return;
             }
         };
+        let here = self.answers_at(call, &offer, ice.as_ref(), public.unwrap_or(address));
+        let in_force = self.key_in_force_at(call, here);
+        let keys = self.reoffer_keys(&catalog, &offer, in_force);
         match write_answer(
             &catalog,
             &offer,
-            self.answers_at(call, &offer, ice.as_ref(), public.unwrap_or(address)),
+            here,
             (session_id, version),
             keys.as_ref(),
             keyed(dtls.as_ref()),

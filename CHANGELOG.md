@@ -61,6 +61,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A second phone of a forked call that only rings opens no early media.** Its call began with the first phone's description, so a bare 180 from it opened a second stream towards the first phone; with ICE the answer that followed was then checked under the first phone's credentials and found no path, and a first phone that refused the call's encryption had the second one hung up. Each phone's call now waits for that phone's own description.
 
+- **A call changed while it still rings keeps the change.** After an ICE restart or other codecs agreed by UPDATE, a 200 that repeated the 183's description put that one back in force, and the far end's next offer then passed for an ICE restart and took the call's path away. A later response's repeat is now ignored (RFC 3261 §13.2.1). A second phone of a forked call that began to ring after such a change was given its credentials and codecs instead of the INVITE's, found no path and had no audio; it now gets what it was offered.
+
+- **An answer that moves a call's audio to another address draws a new SDES key.** After a refused change of address, the answer to the far end's next offer gave the new address under the key in use at the old one; RFC 4568 §7.1.4 asks for another.
+
 - **A plain call with a far end that also names a certificate has its audio.** An `a=fingerprint` beside a stream on `RTP/AVP`, for the whole session or on the stream, was read as an agreement to DTLS-SRTP though this end had answered plainly, and the call waited for a handshake that nobody would start. On a plain stream both ends now have to name a certificate.
 
 - **`DtlsOrSdes` answers an offer whose certificate stands for the whole session.** Only a fingerprint on the stream itself was looked for, so an offer with it at session level, as Firefox writes it, had its audio refused. It is now answered with a handshake, as RFC 8122 §5 allows either place.
@@ -76,6 +80,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 - **A call whose first ICE path comes with a restart can still be keyed.** The two minutes a DTLS-SRTP handshake is given ran while there was nowhere to send it, so a call that found no path at first had its handshake given up before a later ICE restart found one, and stayed without audio. They now start with the first path; that there is none is still reported as `MediaError::IcePathLost`.
 
 - **A call on ICE that its PBX passes to somebody without it keeps its audio.** After a re-INVITE with a new address and no ICE, as a transfer or music on hold brings, the audio went on to the old address until its consent ran out, and the call was then reported without a path. The agent is now dropped, its relay given back, and the audio goes where the new description says. A call under `IcePolicy::Required` refuses the change with 488.
+
+- **An answer that arrives after a network change is taken.** A response was held against the transport's address of the moment, so once the transport was bound again on another network the answer to anything sent before was dropped, and a call with a change on its way ended 32 seconds later. It is now held against the `Via` its own request went out with (RFC 3261 §18.1.2).
+
+- **An Android call follows a second network change that comes close on the first.** `SipralNetworkMonitor` tried to move a call's media once, and a call with another change still unanswered was left on the network that had gone. It now tries again each second until the call can move.
 
 - **A call outlives the TCP or TLS connection it was set up over.** One that closed within 32 seconds of the call's answer, or of a hold's, ended the call as unreachable, though nothing was left to send on it, and so did one that closed while a change of the call waited for its answer, as when a phone leaves Wi-Fi. The call now stands and goes on over the next connection; a change left unanswered is reported as `SessionChangeFailed` with no status, the session being what it was (RFC 3261 §8.1.3.1, §14.1).
 

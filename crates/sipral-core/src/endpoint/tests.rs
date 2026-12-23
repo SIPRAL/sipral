@@ -363,6 +363,33 @@ fn a_response_addressed_to_somebody_else_is_discarded() {
     assert!(events(&mut endpoint).is_empty(), "a stray was taken");
 }
 
+/// §18.1.2 has the response matched to the `Via` its request went out with, and a network change
+/// while it is awaited gives the transport another address.
+#[test]
+fn an_answer_to_a_request_sent_before_the_transport_was_bound_again_is_taken() {
+    for method in [Method::Options, Method::Invite] {
+        let t0 = Instant::now();
+        let mut endpoint = endpoint(t0);
+        endpoint.request(&request(method), t0).expect("it goes");
+        let bytes = sent(&mut endpoint);
+        let elsewhere = "198.51.100.4:5060".parse().expect("an address");
+        endpoint
+            .receive(
+                Input::TransportBound {
+                    transport: UDP,
+                    protocol: TransportProtocol::Udp,
+                    local: elsewhere,
+                    remote: None,
+                },
+                t0,
+            )
+            .expect("bound again");
+        events(&mut endpoint);
+        deliver(&mut endpoint, &respond_to(&bytes, 200, "OK", Some("r")), t0);
+        assert!(!events(&mut endpoint).is_empty(), "the answer was dropped");
+    }
+}
+
 #[test]
 fn a_response_for_a_branch_nobody_sent_is_ignored() {
     let t0 = Instant::now();
