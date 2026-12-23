@@ -57,7 +57,7 @@ fn h264_line(version_attributes: &str) -> String {
     )
 }
 
-fn video_config() -> SipralVideoConfig {
+pub(crate) fn video_config() -> SipralVideoConfig {
     let (address, address_len) = as_text(VIDEO_ADDRESS);
     SipralVideoConfig {
         size: size_of::<SipralVideoConfig>(),
@@ -72,7 +72,7 @@ fn video_config() -> SipralVideoConfig {
     }
 }
 
-fn place(
+pub(crate) fn place(
     stack: SipralHandle,
     account: SipralHandle,
     config: &SipralCallConfig,
@@ -469,8 +469,11 @@ fn video_joins_a_call_and_leaves_it_and_its_handle_says_so() {
     assert!(!drained(video, 1_400, 100).is_empty());
 
     let (moved, moved_len) = as_text("198.51.100.8:40104");
-    let status = unsafe { sipral_call_move_video(handle, call, moved, moved_len, ptr::null(), 0) };
-    assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+    // no public address, as a binding whose empty string has a place in memory says it
+    for none in [ptr::null(), moved] {
+        let status = unsafe { sipral_call_move_video(handle, call, moved, moved_len, none, 0) };
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+    }
 
     let off = SipralDirection::RecvOnly as u32;
     let status = unsafe { sipral_call_direct_video(handle, call, off, 1_500) };

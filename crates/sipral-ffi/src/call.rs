@@ -486,6 +486,18 @@ impl Beside {
         }
     }
 
+    /// The video's own socket.
+    fn video_socket(&self) -> Option<SocketAddr> {
+        #[cfg(feature = "video")]
+        {
+            self.video.as_ref().map(|video| video.address)
+        }
+        #[cfg(not(feature = "video"))]
+        {
+            None
+        }
+    }
+
     fn on(self, media: CallMedia) -> CallMedia {
         let media = match self.text {
             Some(address) => media.text(address),
@@ -838,6 +850,7 @@ fn place_managed(
     let catalog = call_catalog(&base, floor, choices, codecs)?;
     let trickling = full_trickle(state, catalog.as_ref().unwrap_or(&base), None);
     let beside = beside.outside(state)?;
+    let video = beside.video_socket();
     let outside = outside(state, local, trickling)?;
     let placed = match call_media(state, &base, catalog, outside, beside) {
         // the stack's own catalogue, untouched
@@ -854,6 +867,9 @@ fn place_managed(
     crate::nat::Nat::take_back(state, now);
     let placed = placed.map_err(|error| media_failed(&error))?;
     crate::nat::Nat::described(state, local, placed, trickling, now);
+    if let Some(video) = video {
+        crate::nat::Nat::spent(state, video, now);
+    }
     state.manage(placed);
     state.expect_audio(placed);
     Ok(placed)
@@ -971,6 +987,7 @@ pub(crate) unsafe fn described(
             beside = beside.outside(state)?;
             outside(state, local, trickling)?
         };
+        let video = beside.video_socket();
         let sent = match (
             call_media(state, &base, catalog, (public, relay), beside),
             reply,
@@ -993,6 +1010,9 @@ pub(crate) unsafe fn described(
         crate::nat::Nat::take_back(state, now);
         sent.map_err(|error| media_failed(&error))?;
         crate::nat::Nat::described(state, local, id, trickling, now);
+        if let Some(video) = video {
+            crate::nat::Nat::spent(state, video, now);
+        }
         state.manage(id);
         if reply == Reply::Answer {
             state.expect_audio(id);

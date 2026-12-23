@@ -530,10 +530,13 @@ entry! {
         with_stack_at(stack, now_ms, |state, now| {
             let id = state.calls.get(call).map_err(handle_failed)?;
             let video = outside(state, video)?;
+            let socket = video.address;
             state
                 .engine
                 .add_video(&mut state.agent, id, video, now)
-                .map_err(|error| media_failed(&error))
+                .map_err(|error| media_failed(&error))?;
+            crate::nat::Nat::spent(state, socket, now);
+            Ok(())
         })
     }
 }
@@ -583,7 +586,7 @@ entry! {
 entry! {
     /// Give a call's video another socket, before the
     /// `sipral_call_media_readdress` that tells the far end of both.
-    /// `public_address` is that socket as seen from outside, or null.
+    /// `public_address` is that socket as seen from outside, or empty.
     ///
     /// # Safety
     ///
@@ -598,7 +601,7 @@ entry! {
         public_address_len: usize,
     ) {
         let local = unsafe { self::address(address, address_len, "address") }?;
-        let public = if public_address.is_null() && public_address_len == 0 {
+        let public = if public_address_len == 0 {
             None
         } else {
             Some(unsafe {
@@ -860,10 +863,15 @@ entry! {
     /// other call here is given. `out_packets`, when not null, gets how many
     /// packets it made; `sipral_video_poll_transmit` gives them.
     ///
+    /// H.264 parameter sets go in front of the first keyframe, in the same
+    /// form, and of any keyframe they changed at; the ones after it carry them
+    /// whether the encoder repeats them or not.
+    ///
     /// `SIPRAL_STATUS_WRONG_STATE` while the video is not sending;
     /// `SIPRAL_STATUS_EXHAUSTED` when the encoder writes faster than the rate
-    /// set, with nothing of the frame queued; `SIPRAL_STATUS_INVALID_ARGUMENT`
-    /// for bytes that are no frame.
+    /// set, with nothing of the frame queued: the next to send is a keyframe,
+    /// since the ones that refer to this one no longer decode;
+    /// `SIPRAL_STATUS_INVALID_ARGUMENT` for bytes that are no frame.
     ///
     /// # Safety
     ///
@@ -1114,4 +1122,4 @@ entry! {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

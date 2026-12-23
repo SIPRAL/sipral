@@ -2683,6 +2683,63 @@ mod tests {
             .find_map(|line| line.strip_prefix(&format!("{name}: ")).map(str::to_owned))
     }
 
+    #[cfg(feature = "video")]
+    #[test]
+    fn a_calls_video_is_described_by_its_public_address_and_spends_the_mapping() {
+        const VIDEO: &str = "192.0.2.10:40004";
+        const VIDEO_PUBLIC: &str = "203.0.113.7:41004";
+        let mut observed = Observed::default();
+        let stack = asking_stack(&mut observed);
+        let account = account_on(stack);
+        let _ = signalling_out(stack);
+        for (local, public) in [(MEDIA, MEDIA_PUBLIC), (VIDEO, VIDEO_PUBLIC)] {
+            let (name, len) = as_text(local);
+            assert_eq!(
+                unsafe { sipral_stack_nat_map(stack, name, len, 10) },
+                SipralStatus::Ok,
+                "{}",
+                last_error_text()
+            );
+            let asked = stun_out(stack);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert_eq!(asked[0].2, local);
+            let said = answer(&asked[0].0, public);
+            let (server, server_len) = as_text(SERVER);
+            let status = unsafe {
+                sipral_stack_receive_stun(
+                    stack,
+                    said.as_ptr(),
+                    said.len(),
+                    server,
+                    server_len,
+                    name,
+                    len,
+                    20,
+                )
+            };
+            assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        }
+        let _ = poll(stack, 20);
+
+        let (status, _) = crate::video::tests::place(
+            stack,
+            account,
+            &managed_config(),
+            &crate::video::tests::video_config(),
+        );
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let offer = signalling_out(stack)
+            .iter()
+            .map(|(message, _)| String::from_utf8_lossy(message).into_owned())
+            .find(|message| message.starts_with("INVITE "))
+            .expect("an INVITE");
+        assert!(offer.contains("m=video 41004 "), "{offer}");
+
+        let _ = poll(stack, 30_000);
+        let refreshed = stun_out(stack);
+        assert!(refreshed.is_empty(), "{refreshed:?}");
+    }
+
     #[test]
     fn stun_needs_a_server_and_a_server_needs_stun() {
         let mut observed = Observed::default();
