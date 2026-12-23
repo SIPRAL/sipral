@@ -353,10 +353,13 @@ class VideoDecoder(
         thread.quitSafely()
     }
 
+    /** Whether [one] is the decoder in use, and not one let go. */
+    private fun uses(one: MediaCodec) = one === codec
+
     private inner class Output : MediaCodec.Callback() {
         override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
             synchronized(lock) {
-                if (codec !== this@VideoDecoder.codec) return
+                if (!uses(codec)) return
                 val next = waiting.removeFirstOrNull()
                 if (next == null) inputs.addLast(index) else feed(codec, index, next)
             }

@@ -18,7 +18,6 @@ import androidx.compose.runtime.setValue
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.random.Random
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -96,7 +95,8 @@ class CallPictures(
     var farSends by mutableStateOf(true)
         private set
 
-    /** Whether the way the pictures took is gone, with another looked for. */
+    /** Whether the way the pictures took is gone, with another looked for
+     * ([PathSearch]). */
     var pathLost by mutableStateOf(false)
         private set
 
@@ -136,11 +136,6 @@ class CallPictures(
 
     /** Until when an offer the far end refused still stands. */
     private var standing: Job? = null
-
-    /** [pathLost], and the looking for another way. */
-    @Volatile
-    private var lost = false
-    private var search: Job? = null
 
     /** What the camera and the encoder are set to. */
     private data class Running(val plan: EncoderPlan, val lens: Lens?, val quarterTurns: Int)
@@ -337,12 +332,12 @@ class CallPictures(
                 }
             }
             SipralVideoChange.FAILED -> if (fault == SipralMediaFault.ICE && call.video != null) {
-                lose()
+                main.post { pathLost = true }
             } else {
                 follow()
                 show(VideoStage.NONE, "The video could not go on.")
             }
-            SipralVideoChange.PATH_FOUND -> found()
+            SipralVideoChange.PATH_FOUND -> main.post { pathLost = false }
             SipralVideoChange.OFFERED -> if (VideoTest.answer) {
                 main.post { start(withCamera = true) }
             } else {
@@ -351,40 +346,6 @@ class CallPictures(
             else -> Unit
         }
         settle()
-    }
-
-    /** The path is gone and the video is not: look for another until there is
-     * one, without the camera meanwhile. Off the screen no picture goes that
-     * would tell, so there it is looked for once. */
-    private fun lose() {
-        lost = true
-        main.post { pathLost = true }
-        search?.cancel()
-        search = scope.launch {
-            // the far end may look too: at another moment, so that the two offers do not cross
-            delay(Random.nextLong(SEARCH_SPREAD_MS))
-            var asks = true
-            while (true) {
-                if (asks) {
-                    try {
-                        call.restartIce()
-                        note("video: looking for another path ($id)")
-                    } catch (busy: SipralException) {
-                        note("video: no other path looked for: ${busy.message} ($id)")
-                    }
-                }
-                delay(SEARCH_MS)
-                asks = shown
-            }
-        }
-    }
-
-    private fun found() {
-        if (!lost) return
-        lost = false
-        search?.cancel()
-        note("video: there is a path again ($id)")
-        main.post { pathLost = false }
     }
 
     private fun showOn(running: CallVideo) {
@@ -420,8 +381,6 @@ class CallPictures(
         if (now === video) return
         stopCapture()
         endTally()
-        lost = false
-        search?.cancel()
         main.post { pathLost = false }
         video = now
         if (now != null) {
@@ -610,8 +569,6 @@ class CallPictures(
         private const val RETRY_MS = 700L
         private const val OFFER_TRIES = 8
         private const val STANDS_MS = 30_000L
-        private const val SEARCH_SPREAD_MS = 1_500L
-        private const val SEARCH_MS = 5_000L
 
         /** Where the library starts, before the first report. */
         private const val FIRST_RATE = 300_000

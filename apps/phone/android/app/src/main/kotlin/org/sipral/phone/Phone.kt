@@ -50,8 +50,10 @@ import org.sipral.SipralException
 import org.sipral.SipralIce
 import org.sipral.SipralLink
 import org.sipral.SipralLogLevel
+import org.sipral.SipralMediaFault
 import org.sipral.SipralRegistrationState
 import org.sipral.SipralSrtp
+import org.sipral.SipralStatus
 import org.sipral.SipralTransport
 import org.sipral.android.telecom.AndroidTelecomPlatform
 import org.sipral.android.telecom.CoreTelecomPlatform
@@ -491,7 +493,8 @@ class Phone(private val app: Application) {
                 wired.onEvent(event)
             }
         }
-        monitor = SipralNetworkMonitor(app, opened, sip, scope, network) { note(it) }
+        // the calls follow the network by [findPath]
+        monitor = SipralNetworkMonitor(app, opened, sip, scope, network, movesCalls = false) { note(it) }
         foreground = SipralCallForeground.follow(app, wired, scope, ::ongoing) { note(it) }
         val audios = SipralCallAudios(app, wired, sip, opened.events, scope)
         audio = audios
@@ -557,7 +560,50 @@ class Phone(private val app: Application) {
                 keepDiagnostics()
             }
             SipralEventKind.TRANSFER_DONE -> transferDone(event)
+            SipralEventKind.CALL_ADDRESS_WANTED -> ofPath(event) { it.moved(SystemClock.elapsedRealtime()) }
+            SipralEventKind.MEDIA_FAILED -> if (event.payload.media.fault.toInt() == SipralMediaFault.ICE.value) {
+                note("the sound lost its path")
+                ofPath(event) { it.soundLost = true }
+            }
+            SipralEventKind.MEDIA_PATH_CHOSEN -> ofPath(event) { it.soundLost = false }
+            SipralEventKind.SESSION_CHANGED -> ofPath(event) { it.settled(refused = false, SystemClock.elapsedRealtime()) }
+            SipralEventKind.SESSION_CHANGE_FAILED -> ofPath(event) {
+                if (it.settled(refused = true, SystemClock.elapsedRealtime())) note("the far end did not take the other path")
+            }
             else -> Unit
+        }
+    }
+
+    /** What happened to a call's path is told to its search, and acted on. */
+    private fun ofPath(event: SipralEvent, tell: (PathSearch) -> Unit) {
+        val (id, call) = tracked.entries.firstOrNull { it.value.handle == event.call } ?: return
+        tell(call.path)
+        findPath(id)
+    }
+
+    /** Ask a call's far end for another path when it is time to: the network
+     * changed, or ICE lost the path there was. Off the main thread, since a
+     * new socket waits for the STUN server. */
+    private fun findPath(id: String) {
+        val path = tracked[id]?.path ?: return
+        val call = sipCalls?.call(tracked[id]?.handle ?: return) ?: return
+        val lost = path.soundLost || pictures[id]?.pathLost == true
+        val way = path.next(SystemClock.elapsedRealtime(), lost) ?: return
+        scope.launch {
+            val refusal = withContext(Dispatchers.IO) {
+                try {
+                    if (way == PathSearch.Way.SAME_SOCKETS) call.restartIce() else call.moveMedia()
+                    null
+                } catch (refused: Exception) {
+                    refused
+                }
+            }
+            if ((refusal as? SipralException)?.status == SipralStatus.WRONG_STATE) {
+                path.busy(SystemClock.elapsedRealtime())
+                return@launch
+            }
+            path.done(sent = refusal == null)
+            note(refusal?.let { "the call could not take another path: ${it.message} ($id)" } ?: "the call offered on another path, ${way.name.lowercase()} ($id)")
         }
     }
 
@@ -949,6 +995,7 @@ class Phone(private val app: Application) {
 
     /** One call between its first sight and Recents. */
     private class Tracked(val incoming: Boolean, val number: String, var name: String?, val startedAt: Long) {
+        val path = PathSearch(outgoing = !incoming)
         var handle = 0L
         var askedVideo = false
         var answeredAt: Long? = null
@@ -983,8 +1030,9 @@ class Phone(private val app: Application) {
 
     /**
      * Every live call's score, encryption and network, read each second while
-     * there are calls, and a line in the log whenever inbound audio stops and
-     * when it comes back, with the length of the gap.
+     * there are calls, with a look at whether it is to ask for another path,
+     * and a line in the log whenever inbound audio stops and when it comes
+     * back, with the length of the gap.
      */
     private suspend fun watchMedia() {
         val watches = HashMap<String, MediaWatch>()
@@ -1019,7 +1067,12 @@ class Phone(private val app: Application) {
                     }
                 }
             }
-            if (tick++ % 4 == 0) main.post { quality = read }
+            if (tick++ % 4 == 0) {
+                main.post {
+                    quality = read
+                    for (call in live) findPath(call.id)
+                }
+            }
             delay(250)
         }
     }

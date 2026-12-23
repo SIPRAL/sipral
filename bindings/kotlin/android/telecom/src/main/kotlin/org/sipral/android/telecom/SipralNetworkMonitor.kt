@@ -43,6 +43,9 @@ import org.sipral.telecom.IdiomaticSipCalls
  * [SipralClient.open], built with [current]): Android reports the default
  * network as soon as this starts listening, and that first report is then
  * recognised as no change.
+ *
+ * [movesCalls] off leaves the calls to an application that moves them itself,
+ * beside its own [org.sipral.idiomatic.SipralCall.restartIce] for a path lost.
  */
 class SipralNetworkMonitor(
     context: Context,
@@ -50,6 +53,7 @@ class SipralNetworkMonitor(
     private val calls: IdiomaticSipCalls,
     scope: CoroutineScope,
     initial: SipralNetwork? = null,
+    movesCalls: Boolean = true,
     private val report: (String) -> Unit = {},
 ) : AutoCloseable {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -103,6 +107,7 @@ class SipralNetworkMonitor(
     }
 
     private val mover: Job = scope.launch(Dispatchers.IO) {
+        if (!movesCalls) return@launch
         val moves = HashMap<Long, Job>()
         client.events.collect { event ->
             if (event.kind == SipralEventKind.CALL_ADDRESS_WANTED.value.toLong()) {

@@ -326,10 +326,15 @@ final class VideoTests: XCTestCase {
         path.want(after: 4, now: start)
         XCTAssertFalse(path.due(at: start.addingTimeInterval(3)))
         XCTAssertTrue(path.due(at: start.addingTimeInterval(4)))
-        path.asking = true
+        XCTAssertFalse(path.begin(), "a new network has new sockets")
         XCTAssertFalse(path.due(at: start.addingTimeInterval(4)), "one request at a time")
-        path.asking = false
-        XCTAssertTrue(path.wanted, "refused while another change was open: due again")
+        path.busy(now: start)
+        XCTAssertTrue(path.due(at: start), "refused while another change was open: due again")
+        _ = path.begin()
+        path.want(after: 0, now: start)
+        path.done(sent: true)
+        XCTAssertTrue(path.due(at: start), "the network changed again while the request was made")
+        _ = path.begin()
         path.done(sent: true)
         XCTAssertTrue(path.asked && !path.wanted)
 
@@ -337,6 +342,7 @@ final class VideoTests: XCTestCase {
             XCTAssertTrue(path.settled(refused: true, again: 2, now: start))
             XCTAssertTrue(path.due(at: start.addingTimeInterval(2)))
             XCTAssertFalse(path.settled(refused: true, again: 2, now: start), "not a change of the path's")
+            _ = path.begin()
             path.done(sent: true)
         }
         XCTAssertTrue(path.settled(refused: true, again: 2, now: start))
@@ -346,6 +352,9 @@ final class VideoTests: XCTestCase {
         path.found()
         XCTAssertFalse(path.asked)
 
+        path.want(after: 0, lost: true, now: start)
+        XCTAssertTrue(path.begin(), "a path lost on the same network keeps its sockets")
+        path.done(sent: true)
         path.want(after: 10, lost: true, now: start)
         path.found()
         XCTAssertFalse(path.wanted, "found before it was time to ask again")

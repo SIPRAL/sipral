@@ -672,6 +672,12 @@ final class PhoneModel: ObservableObject {
         case .callAddressWanted?:
             session.path.want(after: 0)
             findPath(session)
+        case .mediaFailed? where event.mediaData?.fault == SipralMediaFault.ice.rawValue:
+            note("the sound lost its path")
+            session.path.soundLost = true
+            findPath(session)
+        case .mediaPathChosen?:
+            session.path.soundLost = false
         case .transferProgress?:
             session.transferText = "Transferring…"
         case .transferDone?:
@@ -712,17 +718,15 @@ final class PhoneModel: ObservableObject {
     /// the STUN server, and at the next second again while another change of
     /// the call is unanswered.
     private func findPath(_ session: CallSession) {
-        if !session.video.pathLost {
+        if !session.path.soundLost, !session.video.pathLost {
             session.path.found()
         } else if !session.path.wanted {
             // the two ends lose it together, and only one is to ask first
             session.path.want(after: session.path.asked ? 10 : session.outgoing ? 0 : 4, lost: true)
         }
         guard session.path.due(at: Date()) else { return }
-        session.path.asking = true
         let call = session.call
-        // the network is the one it was: the sockets stay
-        let sameSockets = session.path.onlyWhileLost
+        let sameSockets = session.path.begin()
         Task { [weak self, weak session] in
             let refusal = await Task.detached(priority: .userInitiated) { () -> Error? in
                 do {
@@ -733,8 +737,10 @@ final class PhoneModel: ObservableObject {
                 }
             }.value
             guard let self, let session, self.session === session else { return }
-            session.path.asking = false
-            if let refusal, (refusal as? SipralError)?.status == .wrongState { return }
+            if let refusal, (refusal as? SipralError)?.status == .wrongState {
+                session.path.busy()
+                return
+            }
             session.path.done(sent: refusal == nil)
             self.note(refusal.map { "the call could not move: \($0)" } ?? "call offered on another path")
         }

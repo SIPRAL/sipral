@@ -97,18 +97,20 @@ final class CallSession: ObservableObject, Identifiable {
 /// When a call is next to ask its far end for another path, and what became
 /// of the last time.
 struct PathSearch {
+    /// ICE lost the path of the sound.
+    var soundLost = false
     private var at: Date?
     /// Wanted because the path was lost, and not for a new network.
-    private(set) var onlyWhileLost = false
+    private var onlyWhileLost = false
     /// Asked, and not answered yet.
     private var open = false
     private var refusals = 0
     /// Asked at least once since the path was lost.
     private(set) var asked = false
     /// The request is being made now.
-    var asking = false
+    private var asking = false
 
-    var wanted: Bool { at != nil }
+    var wanted: Bool { at != nil || asking }
 
     /// `lost`: wanted only for as long as the path is, unless it was already
     /// wanted for another reason.
@@ -122,9 +124,24 @@ struct PathSearch {
         return now >= at
     }
 
+    /// The request is about to be made, and `busy` or `done` is to follow;
+    /// what is wanted from here on is another. Whether the network is the one
+    /// it was, and the sockets are good.
+    mutating func begin() -> Bool {
+        at = nil
+        asking = true
+        return onlyWhileLost
+    }
+
+    /// Another change of the call is unanswered: due again.
+    mutating func busy(now: Date = Date()) {
+        asking = false
+        at = at ?? now
+    }
+
     /// The request left, or never will.
     mutating func done(sent: Bool) {
-        at = nil
+        asking = false
         open = sent
         asked = true
     }
