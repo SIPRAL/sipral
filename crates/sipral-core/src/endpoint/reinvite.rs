@@ -407,6 +407,9 @@ impl Endpoint {
     /// back within 64·T1.
     ///
     /// §12.2.1.2 treats a timeout as a 408, and terminates the dialog on one.
+    /// A transport that failed is a 503 (§8.1.3.1), which leaves the session
+    /// as it was: the connection may have gone alone, and the next one carries
+    /// the call on.
     pub(super) fn reinvite_gave_up(
         &mut self,
         id: TransactionId<InviteClient>,
@@ -420,6 +423,9 @@ impl Endpoint {
             reason,
             response: None,
         });
+        if reason == FailureReason::TransportFailed {
+            return;
+        }
         if let Some(held) = self.dialogs.get_mut(dialog) {
             held.terminate();
         }
