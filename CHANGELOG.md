@@ -15,7 +15,7 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Added
 
-- **`npm install sipral` is ready to run.** The native library comes with it, in a package for each platform that npm picks by itself: `sipral-darwin-arm64`, `sipral-darwin-x64`, `sipral-linux-arm64`, `sipral-linux-x64`, `sipral-win32-arm64` and `sipral-win32-x64`. `SIPRAL_LIBRARY` still names another library, and comes first.
+- **`npm install sipral` is ready to run.** The native library comes with it, in a package for each platform that npm picks by itself: `sipral-darwin-arm64`, `sipral-darwin-x64`, `sipral-linux-arm64`, `sipral-linux-x64` and `sipral-win32-x64`. `SIPRAL_LIBRARY` still names another library, and comes first.
 
 - **`dart pub add sipral` is ready to run.** The package carries the native library for macOS, Linux and Windows on x64 and arm64, and `Sipral.open()` finds it. `dart run sipral:library DIR` puts it beside a compiled program, and `Sipral.packagedLibrary()` says where it is. An application that brings its own library keeps using it.
 

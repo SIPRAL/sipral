@@ -15,8 +15,9 @@ npm install sipral
 ```
 
 With Node.js 20 or later it is ready to run: npm brings the native library for
-your machine with it, for macOS, Windows and Linux on x64 and arm64, and
-nothing is compiled.
+your machine with it, for macOS and Linux on x64 and arm64 and for Windows on
+x64, and nothing is compiled. Windows on arm64 takes it from the Python wheel
+([The library](#the-library)).
 
 - **Calls as promises and events.** Register, place, answer, hold, transfer,
   DTMF, conferences, recording, presence and messages, typed throughout.
@@ -79,12 +80,13 @@ header's member names in `camelCase` (`event.fields.authzServer`,
 
 The native library comes in a package of its own for each platform,
 `sipral-darwin-arm64`, `sipral-darwin-x64`, `sipral-linux-arm64`,
-`sipral-linux-x64`, `sipral-win32-arm64` and `sipral-win32-x64`, and npm
-installs the one your machine needs. On Linux it runs with glibc 2.28 or later,
-on macOS from version 12.
+`sipral-linux-x64` and `sipral-win32-x64`, and npm installs the one your
+machine needs. On Linux it runs with glibc 2.28 or later, on macOS from
+version 12.
 
 `SIPRAL_LIBRARY` names another one, as the file or its directory. The build
-with Opus, for example, is in the Python wheel `sipral-opus`:
+with Opus is in the Python wheel `sipral-opus`, and the one for Windows on
+arm64 in the wheel `sipral`:
 
 ```bash
 python3 -m pip install --no-deps --target native sipral-opus

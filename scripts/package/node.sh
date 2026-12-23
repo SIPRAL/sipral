@@ -15,7 +15,7 @@
 # decides what goes in; the tarball's listing is then held to it: the
 # printed binding and the layer in, the tests and node_modules out.
 #
-# The staged package.json names the six platform packages as optional
+# The staged package.json names the platform packages as optional
 # dependencies at this exact version, each with the `os`, `cpu` and `libc`
 # it is for, so npm installs the one the machine needs. The checkout's
 # package.json does not name them: they are not on the registry until this
@@ -112,7 +112,11 @@ pass "LICENSE, LICENSE-COMMERCIAL.md and THIRD-PARTY-NOTICES.md from the reposit
 npm_platform_of() { printf '%s' "$1" | sed -e 's/^macos/darwin/' -e 's/^windows/win32/'; }
 
 step "the platform packages"
-PLATFORMS="$WHEEL_PLATFORMS"
+# Only names this project holds on npm: a dependency on one it does not hold
+# would install whatever somebody else put there. npm refused the name
+# sipral-win32-arm64 (23 December 2026); it joins once npm grants it.
+NPM_PLATFORMS="$(printf '%s\n' $WHEEL_PLATFORMS | grep -vx windows-arm64 | tr '\n' ' ')"
+PLATFORMS="$NPM_PLATFORMS"
 [ "$DRY_RUN" -eq 1 ] && PLATFORMS="$(wheel_host_platform)"
 [ -n "$PLATFORMS" ] || { fail "no library is built for $(uname -s) on $(uname -m)"; finish; }
 rm -rf "$OUT/platform" "$OUT/packed"
@@ -149,14 +153,14 @@ require("fs").writeFileSync(to, JSON.stringify(out, null, 2) + "\n");
         fail "npm pack, $name:"; tail -20 "$OUT/pack-$name.log" | sed 's/^/        /'
     fi
 done
-# every one of the six is named, whichever were packed: what is published is
+# every one is named, whichever were packed: what is published is
 node -e '
 const [file, ...names] = process.argv.slice(1);
 const p = require(file);
 p.optionalDependencies = Object.fromEntries(names.map((name) => [name, p.version]));
 require("fs").writeFileSync(file, JSON.stringify(p, null, 2) + "\n");
-' "$STAGE/package.json" $(for p in $WHEEL_PLATFORMS; do printf 'sipral-%s ' "$(npm_platform_of "$p")"; done) \
-    && pass "the six named as optional dependencies at $VERSION" \
+' "$STAGE/package.json" $(for p in $NPM_PLATFORMS; do printf 'sipral-%s ' "$(npm_platform_of "$p")"; done) \
+    && pass "named as optional dependencies at $VERSION: $NPM_PLATFORMS" \
     || fail "the optional dependencies were not written into $STAGE/package.json"
 
 if [ "$DRY_RUN" -eq 1 ]; then

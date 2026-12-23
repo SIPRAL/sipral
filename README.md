@@ -78,10 +78,11 @@ dart pub add sipral
 ```
 
 The Python, .NET, Node.js and Dart packages carry the library ready built for
-macOS, Windows and Linux, on x64 and arm64: installed is ready to run.
-`cargo add sipral` builds libopus too, and needs CMake for it. A Flutter
-application takes the library from the AAR on Android and from the release's
-XCFramework on iOS ([`bindings/dart`](bindings/dart/README.md)).
+macOS, Windows and Linux, on x64 and arm64: installed is ready to run (in
+Node.js on Windows, on x64). `cargo add sipral` builds libopus too, and needs
+CMake for it. A Flutter application takes the library from the AAR on Android
+and from the release's XCFramework on iOS
+([`bindings/dart`](bindings/dart/README.md)).
 
 Android and the JVM: `org.sipral:sipral` and `org.sipral:sipral-jvm` on Maven
 Central (`-opus` for the variants with Opus). Swift: add this repository's URL
