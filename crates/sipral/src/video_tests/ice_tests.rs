@@ -654,7 +654,11 @@ fn a_video_that_loses_its_path_stops_alone_and_comes_back_with_a_restart() {
     let (_, said) = heard(&call.pair.caller, ends.0);
     assert_eq!(said, [VideoEvent::KeyframeRequested]);
     assert_pictures_cross(&mut call, ends);
-    assert_eq!(video_events(&call.pair.caller), [started(), lost]);
+    call.settle();
+    for stack in [&call.pair.caller, &call.pair.callee] {
+        let all = [started(), lost.clone(), MediaEvent::VideoPathFound];
+        assert_eq!(video_events(stack), all);
+    }
 }
 
 #[test]

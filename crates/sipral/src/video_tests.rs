@@ -269,6 +269,7 @@ fn video_events(stack: &Stack) -> Vec<MediaEvent> {
                     | MediaEvent::VideoRefused
                     | MediaEvent::VideoOffered
                     | MediaEvent::VideoKeyframeRequested
+                    | MediaEvent::VideoPathFound
                     | MediaEvent::VideoFailed(_)
             )
         })

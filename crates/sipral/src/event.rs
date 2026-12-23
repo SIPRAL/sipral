@@ -215,6 +215,10 @@ pub enum MediaEvent {
     /// last one was not a moment ago, and no datagram came to say so to the thread that reads it.
     #[cfg(feature = "video")]
     VideoKeyframeRequested,
+    /// The call's video has a path again after it lost one (`VideoFailed` with `IcePathLost`), by an
+    /// ICE restart of either end, and its pictures go on.
+    #[cfg(feature = "video")]
+    VideoPathFound,
     /// The call's video could not start or go on. Its audio is as it was.
     ///
     /// The stream is over, but for an error of its ICE (`IcePathLost`, `Ice`): it is then left

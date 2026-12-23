@@ -129,6 +129,9 @@ codes! {
         /// The far end asked for a keyframe by SIP: [`sipral_video_next`] says
         /// it, and no datagram of the video's came to wake its thread.
         KeyframeRequested = 7,
+        /// A video whose path was lost has another, after an ICE restart of
+        /// either end: its pictures go on under the same handle.
+        PathFound = 8,
     }
 }
 
@@ -426,6 +429,7 @@ pub(crate) fn told(state: &mut StackState, call: CallHandle, event: &MediaEvent)
         MediaEvent::VideoRefused => (SipralVideoChange::Refused, SipralMediaFault::None),
         MediaEvent::VideoOffered => (SipralVideoChange::Offered, SipralMediaFault::None),
         MediaEvent::VideoFailed(error) => (SipralVideoChange::Failed, fault_of(error)),
+        MediaEvent::VideoPathFound => (SipralVideoChange::PathFound, SipralMediaFault::None),
         MediaEvent::VideoKeyframeRequested => {
             (SipralVideoChange::KeyframeRequested, SipralMediaFault::None)
         }

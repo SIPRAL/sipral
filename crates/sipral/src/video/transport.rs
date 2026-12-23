@@ -173,6 +173,8 @@ impl VideoStream {
                 // would send where nobody agreed to be sent to (RFC 7675 §5.1)
                 PathNews::Lost => {
                     self.failed.get_or_insert((MediaError::IcePathLost, now));
+                    self.pathless = Some(now);
+                    self.regained = None;
                 }
             }
         }
@@ -184,6 +186,10 @@ impl VideoStream {
                 #[cfg(feature = "dtls")]
                 if let Some(dtls) = self.dtls.as_mut() {
                     dtls.path_found(now);
+                }
+                if self.pathless.take().is_some() {
+                    self.regained = Some(now);
+                    self.news_told = false;
                 }
                 self.ask_encoder(now);
             }

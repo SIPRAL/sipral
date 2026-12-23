@@ -596,8 +596,13 @@ pub struct VideoStream {
     suite: Option<Suite>,
     /// Why the stream cannot go on, and since when, for the engine to report.
     failed: Option<(MediaError, Instant)>,
+    /// Since when the stream is without the path it lost, until it finds another.
+    #[cfg(feature = "ice")]
+    pathless: Option<Instant>,
+    /// When it found one again, for the engine to report after the loss.
+    regained: Option<Instant>,
     /// Whether [`VideoStream::take_engine_call`] has said so.
-    failure_told: bool,
+    news_told: bool,
 }
 
 /// What a stream opens with beside what it was given and what was settled.
@@ -669,7 +674,10 @@ impl VideoStream {
             dtls: opening.handshake.map(crate::dtls::Association::new),
             suite: None,
             failed: None,
-            failure_told: false,
+            #[cfg(feature = "ice")]
+            pathless: None,
+            regained: None,
+            news_told: false,
         })
     }
 
@@ -1023,8 +1031,13 @@ impl VideoStream {
 
     /// Why the stream cannot go on, once.
     pub(crate) fn take_failure(&mut self) -> Option<MediaError> {
-        self.failure_told = false;
+        self.news_told = false;
         self.failed.take().map(|(error, _)| error)
+    }
+
+    /// Whether the stream found a path again after it had lost one, once.
+    pub(crate) fn take_regained(&mut self) -> bool {
+        self.regained.take().is_some()
     }
 
     fn control(&self, packet: VideoTransmit) -> VideoDatagram {
@@ -1067,13 +1080,14 @@ impl VideoStream {
     }
 
     /// Whether the engine has something new to do for this stream, a keyframe to ask for by SIP
-    /// INFO or a failure to report: said once, for the thread that drives the stream to wake the
+    /// INFO, a failure to report or a path found again: said once, for the thread that drives the stream to wake the
     /// one that polls the engine.
     pub fn take_engine_call(&mut self) -> bool {
         let fresh = self.session.take_keyframe_needed();
         self.ask_by_info |= fresh;
-        let failed = self.failed.is_some() && !std::mem::replace(&mut self.failure_told, true);
-        fresh || failed
+        let news = self.failed.is_some() || self.regained.is_some();
+        let untold = news && !std::mem::replace(&mut self.news_told, true);
+        fresh || untold
     }
 
     /// When the engine is to ask for a keyframe by SIP INFO, if it is.
@@ -1139,10 +1153,10 @@ impl VideoStream {
     }
 
     /// When the engine has something to do for the stream beside what [`VideoStream::poll_timeout`]
-    /// says: a failure to report, or a keyframe to ask for by SIP INFO.
+    /// says: a failure or a path found again to report, or a keyframe to ask for by SIP INFO.
     pub(crate) fn engine_deadline(&self) -> Option<Instant> {
         let failed = self.failed.as_ref().map(|(_, since)| *since);
-        [failed, self.picture_deadline()]
+        [failed, self.regained, self.picture_deadline()]
             .into_iter()
             .flatten()
             .min()

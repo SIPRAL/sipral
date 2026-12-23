@@ -728,6 +728,12 @@ impl MediaEngine {
                 _ => self.fail_video(call, error, now),
             }
         }
+        #[cfg(feature = "ice")]
+        for (call, held) in &self.videos {
+            if video::lock(held).stream.take_regained() {
+                self.events.push_back((*call, MediaEvent::VideoPathFound));
+            }
+        }
     }
 
     /// Open the call's video on what was settled, or have the running stream follow it.
