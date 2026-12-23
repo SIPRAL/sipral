@@ -11,10 +11,9 @@ using System.Threading;
 namespace Sipral.Interop;
 
 /// <summary>
-/// Finds the native library when it is not packaged under
-/// <c>runtimes/</c> (tests, lab containers, a checkout). A NuGet package
-/// loads without help; otherwise the runtime would throw
-/// <see cref="DllNotFoundException"/> although the library exists.
+/// Finds the native library: <c>SIPRAL_LIBRARY</c>, beside the assembly, in a
+/// checkout's <c>target/</c>, then where the runtime looks by itself, which is
+/// the package's <c>runtimes/</c>.
 /// </summary>
 internal static class NativeLibraryLoader
 {
@@ -54,6 +53,14 @@ internal static class NativeLibraryLoader
             {
                 return handle;
             }
+        }
+
+        // Where the package puts it, runtimes/<rid>/native: the runtime knows
+        // the folder from the application's .deps.json, and asks this method
+        // before it looks there itself.
+        if (NativeLibrary.TryLoad(libraryName, assembly, searchPath, out var packaged))
+        {
+            return packaged;
         }
 
         var tried = string.Join(Environment.NewLine, EnumerateTried());
