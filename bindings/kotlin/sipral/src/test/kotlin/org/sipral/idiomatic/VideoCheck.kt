@@ -46,6 +46,7 @@ private class End(val call: SipralCall, scope: CoroutineScope) : CallVideoListen
     val changes = LinkedBlockingQueue<SipralVideoChange>()
     val frames = LinkedBlockingQueue<ByteArray>()
     val wanted = AtomicInteger()
+    val rates = LinkedBlockingQueue<Long>()
 
     private val watching: Job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
         call.videoChanges.collect {
@@ -57,11 +58,17 @@ private class End(val call: SipralCall, scope: CoroutineScope) : CallVideoListen
     }
 
     override fun onFrame(video: CallVideo, frame: VideoFrame) {
+        assertEquals(SipralVideoCodec.H264, frame.codec)
+        assertTrue(frame.showAtMs >= frame.arrivedMs, "shown at ${frame.showAtMs}, arrived at ${frame.arrivedMs}")
         frames.add(ByteArray(frame.data.remaining()).also { frame.data.get(it) })
     }
 
     override fun onKeyframeWanted(video: CallVideo) {
         wanted.incrementAndGet()
+    }
+
+    override fun onBitRate(video: CallVideo, bitsPerSecond: Long) {
+        rates.add(bitsPerSecond)
     }
 
     val video: CallVideo
@@ -84,9 +91,15 @@ private class End(val call: SipralCall, scope: CoroutineScope) : CallVideoListen
 }
 
 /** An IDR slice of [length] octets behind its start code. */
-private fun picture(length: Int, fill: Int) = ByteArray(length) { fill.toByte() }.also {
+private fun slice(length: Int, fill: Int) = ByteArray(length) { fill.toByte() }.also {
     byteArrayOf(0, 0, 0, 1, 0x65).copyInto(it)
 }
+
+/** Parameter sets, as far as their first octets. */
+private val SETS = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0x40, 0x1f, 0x11, 0, 0, 0, 1, 0x68, 0x22, 0x33)
+
+/** The same slice behind its parameter sets. */
+private fun picture(length: Int, fill: Int) = SETS + slice(length - SETS.size, fill)
 
 private suspend fun carries(from: End, to: End) {
     to.frames.clear()
@@ -147,6 +160,8 @@ internal suspend fun videoChecks(): String = coroutineScope {
             assertEquals(1L, a.video.info().sending)
             assertEquals(31L, a.video.info().h264SendLevel)
             until("both start with a keyframe") { a.wanted.get() == 1 && b.wanted.get() == 1 }
+            val bare = assertFailsWith<SipralException> { a.video.sendFrame(ByteBuffer.wrap(slice(500, 0x90))) }
+            assertEquals(SipralStatus.INVALID_ARGUMENT, bare.status)
             carries(a, b)
             carries(b, a)
             assertEquals(3, a.video.counters().framesReceived)
@@ -157,6 +172,18 @@ internal suspend fun videoChecks(): String = coroutineScope {
 
             a.video.requestKeyframe()
             until("the far end is asked for a keyframe") { b.wanted.get() == 2 }
+
+            // the rate the reports settle, and a frame far over it
+            b.video.adaptBitRate(1_000_000)
+            assertEquals(300_000L, b.rates.poll(WAIT_MS, TimeUnit.MILLISECONDS))
+            val asked = b.wanted.get()
+            until("more than leaves is dropped") {
+                b.video.sendFrame(ByteBuffer.wrap(picture(100_000, 0x84))) == VideoSent.TOO_FAST
+            }
+            until("a dropped frame is followed by a keyframe") { b.wanted.get() > asked }
+            // what did leave is out before the next pictures are counted on
+            b.video.setBitRate(8_000_000)
+            until("the queue empties") { a.frames.size.toLong() == b.video.counters().framesSent - 3 }
 
             // the camera off and on again
             a.call.directVideo(SipralDirection.RECV_ONLY)
@@ -225,6 +252,21 @@ internal suspend fun videoChecks(): String = coroutineScope {
             carries(b, a)
             a.call.hangup()
             b.call.waitEnded()
+            a.stop()
+            b.stop()
+        }
+
+        // refused and taken back: what the other end adds later is an offer
+        run {
+            val (placed, incoming) = ringing(VideoOptions())
+            val a = End(placed, this@coroutineScope)
+            val b = End(bob.answerCall(incoming), this@coroutineScope)
+            a.expect(SipralVideoChange.REFUSED)
+            a.call.removeVideo()
+            b.call.waitConfirmed()
+            b.call.addVideo()
+            a.expect(SipralVideoChange.OFFERED)
+            b.expect(SipralVideoChange.REFUSED)
             a.stop()
             b.stop()
         }

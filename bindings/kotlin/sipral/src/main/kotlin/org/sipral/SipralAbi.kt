@@ -3779,7 +3779,8 @@ enum class SipralH264Input(val value: Int) {
     ANNEX_B(1),
     /**
      * Each NAL unit behind its length in four bytes, big-endian, as
-     * VideoToolbox writes them.
+     * VideoToolbox writes them. It leaves the parameter sets in the format
+     * description: put them in front of the keyframes, in the same form.
      */
     LENGTH_PREFIXED(2),
     ;
@@ -3805,6 +3806,11 @@ enum class SipralVideoNews(val value: Int) {
      * The far end needs a keyframe: the encoder's next frame should be one.
      */
     KEYFRAME_REQUESTED(2),
+    /**
+     * The encoder is to aim for `bit_rate` from now on
+     * (sipral_video_adapt_bit_rate).
+     */
+    BIT_RATE(3),
     ;
 
     companion object {
@@ -3835,6 +3841,10 @@ enum class SipralVideoChange(val value: Int) {
     ENDED(3),
     /**
      * The far end took the call, or the change, without the video offered.
+     * The offer stands: should the far end add its video later, it is
+     * answered with this one, at the same socket. An application that
+     * closes the socket or gives the camera up says so with
+     * sipral_call_remove_video.
      */
     REFUSED(4),
     /**
@@ -3846,6 +3856,11 @@ enum class SipralVideoChange(val value: Int) {
      * The video could not start or go on; `fault` says why.
      */
     FAILED(6),
+    /**
+     * The far end asked for a keyframe by SIP: sipral_video_next says
+     * it, and no datagram of the video's came to wake its thread.
+     */
+    KEYFRAME_REQUESTED(7),
     ;
 
     companion object {
@@ -5499,7 +5514,8 @@ data class SipralVideoInfo(
      */
     val size: Long,
     /**
-     * The codec both ways.
+     * The codec to send. The far end may send any other the two agreed:
+     * each frame of its says which.
      */
     val codec: Long,
     /**
@@ -9685,6 +9701,7 @@ internal object SipralNative {
     external fun sipral_network_media_capture(stack: Long, media: Long, nowMs: Long, samples: ShortArray): Int
     external fun sipral_network_media_close(stack: Long, address: ByteArray): Int
     external fun sipral_call_place_with_video(stack: Long, account: Long, configTarget: ByteArray?, configSdp: ByteArray?, configDestination: ByteArray?, configKeepAllForks: Long, configMediaAddress: ByteArray?, configHeadersBytes: ByteArray?, configHeadersLengths: LongArray?, configSrtp: Long, configTransport: Long, configCodecs: ByteArray?, configIce: Long, configTextAddress: ByteArray?, configFeedback: Long, configFocus: Long, configFollowRedirects: Long, configReserved: Long, configIceTrickle: Long, configReserved14: Long, configCaller: ByteArray?, configPrivacy: Long, configReserved115: Long, videoAddress: ByteArray?, videoCodecs: ByteArray?, videoH264ProfileLevelId: Long, videoH264Input: Long, videoDirection: Long, videoReserved: Long, call: LongArray, nowMs: Long): Int
+    external fun sipral_call_ring_media_with_video(stack: Long, call: Long, configTarget: ByteArray?, configSdp: ByteArray?, configDestination: ByteArray?, configKeepAllForks: Long, configMediaAddress: ByteArray?, configHeadersBytes: ByteArray?, configHeadersLengths: LongArray?, configSrtp: Long, configTransport: Long, configCodecs: ByteArray?, configIce: Long, configTextAddress: ByteArray?, configFeedback: Long, configFocus: Long, configFollowRedirects: Long, configReserved: Long, configIceTrickle: Long, configReserved14: Long, configCaller: ByteArray?, configPrivacy: Long, configReserved115: Long, videoAddress: ByteArray?, videoCodecs: ByteArray?, videoH264ProfileLevelId: Long, videoH264Input: Long, videoDirection: Long, videoReserved: Long, nowMs: Long): Int
     external fun sipral_call_answer_with_video(stack: Long, call: Long, configTarget: ByteArray?, configSdp: ByteArray?, configDestination: ByteArray?, configKeepAllForks: Long, configMediaAddress: ByteArray?, configHeadersBytes: ByteArray?, configHeadersLengths: LongArray?, configSrtp: Long, configTransport: Long, configCodecs: ByteArray?, configIce: Long, configTextAddress: ByteArray?, configFeedback: Long, configFocus: Long, configFollowRedirects: Long, configReserved: Long, configIceTrickle: Long, configReserved14: Long, configCaller: ByteArray?, configPrivacy: Long, configReserved115: Long, videoAddress: ByteArray?, videoCodecs: ByteArray?, videoH264ProfileLevelId: Long, videoH264Input: Long, videoDirection: Long, videoReserved: Long, nowMs: Long): Int
     external fun sipral_call_offers_video(stack: Long, call: Long, offers: LongArray): Int
     external fun sipral_call_add_video(stack: Long, call: Long, videoAddress: ByteArray?, videoCodecs: ByteArray?, videoH264ProfileLevelId: Long, videoH264Input: Long, videoDirection: Long, videoReserved: Long, nowMs: Long): Int
@@ -9698,6 +9715,7 @@ internal object SipralNative {
     external fun sipral_video_info(video: Long, info: LongArray): Int
     external fun sipral_video_parameter_sets(video: Long, buffer: ByteArray, len: LongArray): Int
     external fun sipral_video_send_frame(video: Long, data: ByteArray, capturedMs: Long, packets: LongArray): Int
+    external fun sipral_video_adapt_bit_rate(video: Long, most: Long, nowMs: Long): Int
     external fun sipral_video_set_bit_rate(video: Long, bitsPerSecond: Long, nowMs: Long): Int
     external fun sipral_video_receive(video: Long, data: ByteArray, from: ByteArray, nowMs: Long, taken: LongArray): Int
     external fun sipral_video_poll_transmit(video: Long, nowMs: Long, packet: Long): Int
@@ -10190,8 +10208,8 @@ object Sipral {
         "sipral_network_config_t" to intArrayOf(216, 124, 124),
         "sipral_video_config_t" to intArrayOf(56, 36, 36),
         "sipral_video_info_t" to intArrayOf(56, 52, 56),
-        "sipral_video_packet_t" to intArrayOf(72, 44, 48),
-        "sipral_video_frame_t" to intArrayOf(56, 40, 40),
+        "sipral_video_packet_t" to intArrayOf(80, 52, 56),
+        "sipral_video_frame_t" to intArrayOf(72, 56, 56),
         "sipral_video_event_t" to intArrayOf(24, 20, 24),
     )
 
@@ -14475,7 +14493,8 @@ object Sipral {
      * `sipral_call_place` with video offered beside the audio.
      *
      * `config.media_address` is required. A far end without video takes the
-     * call without it (`SIPRAL_VIDEO_CHANGE_REFUSED`).
+     * call without it (`SIPRAL_VIDEO_CHANGE_REFUSED`), and the call keeps the
+     * offer until `sipral_call_remove_video` or its end.
      *
      * Safety
      *
@@ -14499,10 +14518,37 @@ object Sipral {
     }
 
     /**
+     * `sipral_call_ring_media`, describing the video too, for a call answered
+     * with `sipral_call_answer_with_video` afterwards.
+     *
+     * Safety
+     *
+     * `config` as for `sipral_call_ring_media`, and `video` as for
+     * `sipral_call_place_with_video`.
+     */
+    fun callRingMediaWithVideo(stack: Long, call: Long, config: SipralCallConfig, video: SipralVideoConfig, nowMs: Long) {
+        val configTarget = config.target?.toByteArray(Charsets.UTF_8)
+        val configDestination = config.destination?.toByteArray(Charsets.UTF_8)
+        val configMediaAddress = config.mediaAddress?.toByteArray(Charsets.UTF_8)
+        val (configHeadersBytes, configHeadersLengths) = SipralHeader.packed(config.headers)
+        val configCodecs = config.codecs?.toByteArray(Charsets.UTF_8)
+        val configTextAddress = config.textAddress?.toByteArray(Charsets.UTF_8)
+        val configCaller = config.caller?.toByteArray(Charsets.UTF_8)
+        val videoAddress = video.address?.toByteArray(Charsets.UTF_8)
+        val videoCodecs = video.codecs?.toByteArray(Charsets.UTF_8)
+        check(SipralNative.sipral_call_ring_media_with_video(stack, call, configTarget, config.sdp, configDestination, config.keepAllForks, configMediaAddress, configHeadersBytes, configHeadersLengths, config.srtp, config.transport, configCodecs, config.ice, configTextAddress, config.feedback, config.focus, config.followRedirects, config.reserved, config.iceTrickle, config.reserved14, configCaller, config.privacy, config.reserved115, videoAddress, videoCodecs, video.h264ProfileLevelId, video.h264Input, video.direction, video.reserved, nowMs))
+    }
+
+    /**
      * `sipral_call_answer_with`, answering the video the far end offers too.
      *
      * A call without video in its offer is answered without, and video the far
      * end adds later is then answered with `video`.
+     *
+     * `SIPRAL_STATUS_WRONG_STATE`, with nothing sent, for a call rung with
+     * media and no video: what it was told stands, so answer without and call
+     * `sipral_call_add_video`. One rung with video keeps the video it rang
+     * with.
      *
      * Safety
      *
@@ -14523,7 +14569,9 @@ object Sipral {
     }
 
     /**
-     * Whether the far end's description has video this end has not refused.
+     * Whether the far end's last description has video: for a call that came
+     * in, whether to answer it with some, and for a running one without video,
+     * whether the far end wanted it.
      *
      * Safety
      *
@@ -14552,7 +14600,9 @@ object Sipral {
     }
 
     /**
-     * Take the video out of a call and leave its audio.
+     * Take the video out of a call and leave its audio. For a call whose video
+     * the far end refused, take back what it was offered: video the far end
+     * adds later is then `SIPRAL_VIDEO_CHANGE_OFFERED`.
      *
      * Safety
      *
@@ -14578,7 +14628,7 @@ object Sipral {
     /**
      * Give a call's video another socket, before the
      * `sipral_call_media_readdress` that tells the far end of both.
-     * `public_address` is that socket as seen from outside, or null.
+     * `public_address` is that socket as seen from outside, or empty.
      *
      * Safety
      *
@@ -14628,7 +14678,9 @@ object Sipral {
      * `SIPRAL_VIDEO_CHANGE_STARTED` says when there is one. Any thread may use
      * it: no `sipral_video_` entry point takes the stack's lock or the audio's.
      * Holds and changes keep it valid; once the video ends they answer
-     * `SIPRAL_STATUS_WRONG_STATE`. Release each with `sipral_video_release`.
+     * `SIPRAL_STATUS_WRONG_STATE`. Several handles on one call are the same
+     * video, and what one reads the others do not. Release each with
+     * `sipral_video_release`.
      *
      * `SIPRAL_STATUS_WRONG_STATE` for a call without video.
      *
@@ -14691,10 +14743,17 @@ object Sipral {
      * other call here is given. `out_packets`, when not null, gets how many
      * packets it made; `sipral_video_poll_transmit` gives them.
      *
+     * H.264 parameter sets go in front of the first keyframe, in the same
+     * form, and of any keyframe they changed at; the ones after it carry them
+     * whether the encoder repeats them or not.
+     *
      * `SIPRAL_STATUS_WRONG_STATE` while the video is not sending;
      * `SIPRAL_STATUS_EXHAUSTED` when the encoder writes faster than the rate
-     * set, with nothing of the frame queued; `SIPRAL_STATUS_INVALID_ARGUMENT`
-     * for bytes that are no frame.
+     * set, with nothing of the frame queued: the next to send is a keyframe,
+     * since the ones that refer to this one no longer decode, and
+     * `SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED` asks for it;
+     * `SIPRAL_STATUS_INVALID_ARGUMENT` for bytes that are no frame, and for a
+     * keyframe with no parameter sets in it or before it on this video.
      *
      * Safety
      *
@@ -14708,7 +14767,23 @@ object Sipral {
     }
 
     /**
-     * The bit rate the encoder was set to, which paces the packets.
+     * Have the far end's reports settle the encoder's bit rate, up to `most`:
+     * `SIPRAL_VIDEO_NEWS_BIT_RATE` says what to aim for, now and whenever it
+     * moves. It starts at 300 kbit/s, or at `most` if that is less, falls when
+     * packets are lost or pile up on the way, and rises again after; for a far
+     * end that sends no reports it stays where it starts.
+     *
+     * Safety
+     *
+     * Safe to call with any handle value.
+     */
+    fun videoAdaptBitRate(video: Long, most: Long, nowMs: Long) {
+        check(SipralNative.sipral_video_adapt_bit_rate(video, most, nowMs))
+    }
+
+    /**
+     * The bit rate the encoder was set to, which paces the packets, whatever
+     * the way to the far end carries.
      *
      * Safety
      *
@@ -14737,8 +14812,9 @@ object Sipral {
     /**
      * The next datagram the video has to send, from its socket, or from the
      * port after it when `control` is one. Loop until `len` is zero, then again
-     * when `next_poll_in_ms` has passed or a frame or datagram went in. One
-     * thread at a time, so that packets leave in order.
+     * when `next_poll_in_ms` has passed, a frame or datagram went in, or the
+     * rate or a keyframe was asked for. Read `has_news` and `poll_stack` every
+     * time. One thread at a time, so that packets leave in order.
      *
      * Safety
      *
@@ -14751,12 +14827,14 @@ object Sipral {
     }
 
     /**
-     * The next frame for the decoder, or word that the far end needs a
-     * keyframe. Loop until `kind` is `SIPRAL_VIDEO_NEWS_NONE`, after every
-     * datagram taken in. H.264 comes as an Annex B stream.
+     * The next frame for the decoder, or word for the encoder: a keyframe the
+     * far end needs, or another bit rate. Loop until `kind` is
+     * `SIPRAL_VIDEO_NEWS_NONE`: once the video starts or changes, after every
+     * datagram taken in, and when `sipral_video_poll_transmit` sets
+     * `has_news`. H.264 comes as an Annex B stream.
      *
      * `SIPRAL_STATUS_BUFFER_TOO_SMALL` writes `len`, and the frame waits for a
-     * call with room for it.
+     * call with room for it, on this handle or another of the same call.
      *
      * Safety
      *
@@ -14770,6 +14848,8 @@ object Sipral {
 
     /**
      * The decoder cannot go on without a keyframe: ask the far end for one.
+     * `sipral_video_poll_transmit` has the packet that does, or says that the
+     * stack does it.
      *
      * Safety
      *

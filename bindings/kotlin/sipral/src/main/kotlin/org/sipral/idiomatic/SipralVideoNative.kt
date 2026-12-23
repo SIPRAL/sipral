@@ -18,10 +18,11 @@ internal object SipralVideoNative {
     }
 
     /** How many numbers [pollTransmit], [pollFarewell] and [next] hand back. */
-    const val NUMBERS = 6
+    const val NUMBERS = 9
 
     /** `sipral_video_poll_transmit`; [out] comes back as `[len,
-     * destination_len, next_poll_in_ms, has_deadline, control, 0]`. */
+     * destination_len, next_poll_in_ms, has_deadline, control, has_news,
+     * poll_stack, 0]`. */
     external fun pollTransmit(
         video: Long,
         nowMs: Long,
@@ -35,7 +36,7 @@ internal object SipralVideoNative {
     external fun pollFarewell(stack: Long, outData: ByteBuffer, outDestination: ByteArray, out: LongArray): Int
 
     /** `sipral_video_next`; [out] comes back as `[len, kind, keyframe,
-     * timestamp, arrived_ms, after_loss]`. */
+     * timestamp, arrived_ms, after_loss, show_at_ms, codec, bit_rate]`. */
     external fun next(video: Long, outData: ByteBuffer, out: LongArray): Int
 
     /** `sipral_video_send_frame`, of the [length] bytes at [offset]. */
@@ -44,8 +45,4 @@ internal object SipralVideoNative {
     /** `sipral_video_receive`, of the first [length] bytes; [from] is
      * `host:port`. */
     external fun receive(video: Long, data: ByteBuffer, length: Int, from: ByteArray, nowMs: Long): Int
-
-    /** `sipral_call_move_video`; [publicAddress] is null for a socket seen
-     * from outside as it is. */
-    external fun moveVideo(stack: Long, call: Long, address: ByteArray, publicAddress: ByteArray?): Int
 }

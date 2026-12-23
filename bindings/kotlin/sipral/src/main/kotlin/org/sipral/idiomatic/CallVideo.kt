@@ -23,6 +23,7 @@ import org.sipral.SipralH264Input
 import org.sipral.SipralMediaFault
 import org.sipral.SipralStatus
 import org.sipral.SipralVideoChange
+import org.sipral.SipralVideoCodec
 import org.sipral.SipralVideoConfig
 import org.sipral.SipralVideoInfo
 import org.sipral.SipralVideoNews
@@ -64,13 +65,17 @@ data class VideoOptions(
 
 /** What became of a call's video ([SipralCall.videoChanges]):
  * `STARTED` with [SipralCall.video] to use, `CHANGED` with its
- * [CallVideo.info] to read again, `ENDED`, `REFUSED` by the far end,
+ * [CallVideo.info] to read again, `ENDED`, `REFUSED` by the far end, which
+ * may still take it later unless [SipralCall.removeVideo] takes it back,
  * `OFFERED` by it to a call given none ([SipralCall.addVideo] takes it), or
  * `FAILED` for [fault]. */
 data class VideoNews(val change: SipralVideoChange, val fault: SipralMediaFault? = null)
 
-/** One frame from the far end.H.264 comes as Annex B, one access unit. */
+/** One frame from the far end. H.264 comes as Annex B, one access unit. */
 class VideoFrame internal constructor(
+    /** What it is encoded in: where the ends agreed several codecs, the far
+     * end may change from one frame to the next. */
+    val codec: SipralVideoCodec,
     /** The frame, from position to limit, in a direct buffer the next frame
      * is written over: valid until [CallVideoListener.onFrame] returns. */
     val data: ByteBuffer,
@@ -83,6 +88,9 @@ class VideoFrame internal constructor(
     val timestamp: Long,
     /** When its last packet arrived, on [SipralClient.nowMs]'s clock. */
     val arrivedMs: Long,
+    /** When to show it for the picture to match the sound, on the same clock:
+     * [arrivedMs] or later. The sound does not wait for a later one. */
+    val showAtMs: Long,
 )
 
 /** What a [CallVideo] says, on its own thread: a call that takes long here
@@ -92,8 +100,12 @@ interface CallVideoListener {
     fun onFrame(video: CallVideo, frame: VideoFrame)
 
     /** The far end needs a keyframe: the encoder's next frame should be one.
-     * Said once when a video starts too. */
+     * Said once when a video starts too, and after [VideoSent.TOO_FAST]. */
     fun onKeyframeWanted(video: CallVideo)
+
+    /** The encoder is to aim for [bitsPerSecond] from now on: said once
+     * [CallVideo.adaptBitRate] was called, then whenever it moves. */
+    fun onBitRate(video: CallVideo, bitsPerSecond: Long) = Unit
 }
 
 /** What became of a frame given to [CallVideo.sendFrame]. */
@@ -101,9 +113,9 @@ enum class VideoSent {
     /** On its way, paced. */
     QUEUED,
 
-    /** Dropped: more waits already than leaves at [CallVideo.setBitRate]'s
-     * rate. The frames that depend on it are of no use, so the next should be
-     * a keyframe. */
+    /** Dropped: more waits already than leaves at the encoder's bit rate. The
+     * frames that depend on it are of no use, so
+     * [CallVideoListener.onKeyframeWanted] asks for one that does not. */
     TOO_FAST,
 
     /** Dropped: the call is held, its direction does not send, or the video
@@ -236,7 +248,7 @@ class CallVideo internal constructor(
     /**
      * Who takes the frames. Those that come with none set are dropped, and a
      * keyframe is asked for once one is; a keyframe the far end wanted
-     * meanwhile is passed on then.
+     * meanwhile is passed on then, and the bit rate.
      */
     @Volatile
     var listener: CallVideoListener? = null
@@ -252,6 +264,9 @@ class CallVideo internal constructor(
 
     /** Whether a frame arrived with nobody to take it. */
     private var frameMissed = false
+
+    /** The bit rate nobody was told of, or zero. */
+    private var rateOwed = 0L
 
     private val datagram: ByteBuffer = ByteBuffer.allocateDirect(DATAGRAM_BYTES)
     private val destination = ByteArray(ADDRESS_BYTES)
@@ -296,6 +311,9 @@ class CallVideo internal constructor(
      * `sipral_video_send_frame`: one encoded frame, from [data]'s position to
      * its limit, captured at [capturedMs] on [SipralClient.nowMs]'s clock. A
      * direct buffer is read where it is. Any thread, one frame at a time.
+     *
+     * The first H.264 keyframe carries its parameter sets, and any keyframe
+     * they changed at: one without any before it is `INVALID_ARGUMENT`.
      */
     fun sendFrame(data: ByteBuffer, capturedMs: Long = client.nowMs()): VideoSent {
         val source = if (data.isDirect) {
@@ -310,17 +328,23 @@ class CallVideo internal constructor(
             SipralStatus.WRONG_STATE, SipralStatus.STALE_HANDLE -> VideoSent.NOT_SENDING
             else -> throw failed(status)
         }
-        if (sent == VideoSent.QUEUED) {
-            framesSent.incrementAndGet()
-            selector.wakeup()
-        } else {
-            framesDropped.incrementAndGet()
+        (if (sent == VideoSent.QUEUED) framesSent else framesDropped).incrementAndGet()
+        if (sent != VideoSent.NOT_SENDING) {
+            wake()
         }
         return sent
     }
 
-    /** `sipral_video_set_bit_rate`: what the encoder is set to, so that its
-     * frames are paced to match. */
+    /** `sipral_video_adapt_bit_rate`: have the far end's reports settle the
+     * encoder's bit rate, up to [most]. [CallVideoListener.onBitRate] says
+     * what to aim for, 300 kbit/s to begin with. */
+    fun adaptBitRate(most: Long) {
+        Sipral.videoAdaptBitRate(handle, most, client.nowMs())
+        wake()
+    }
+
+    /** `sipral_video_set_bit_rate`: what an encoder that does not follow
+     * [adaptBitRate] is set to, so that its frames are paced to match. */
     fun setBitRate(bitsPerSecond: Long) {
         Sipral.videoSetBitRate(handle, bitsPerSecond, client.nowMs())
     }
@@ -337,6 +361,12 @@ class CallVideo internal constructor(
             return
         }
         keyframesRequested.incrementAndGet()
+        wake()
+    }
+
+    /** Have the thread look at once: something changed that no datagram of
+     * the video's says. */
+    internal fun wake() {
         selector.wakeup()
     }
 
@@ -385,7 +415,7 @@ class CallVideo internal constructor(
                 return
             }
             try {
-                selector.select(wait)
+                if (wait == 0L) selector.selectNow() else selector.select(wait)
                 selector.selectedKeys().clear()
             } catch (gone: IOException) {
                 return
@@ -428,6 +458,9 @@ class CallVideo internal constructor(
     private fun news(into: ByteBuffer): ByteBuffer? {
         var picture = into
         if (listener != null) {
+            if (rateOwed != 0L) {
+                aimFor(rateOwed)
+            }
             if (keyframeOwed) {
                 wantKeyframe()
             }
@@ -451,19 +484,24 @@ class CallVideo internal constructor(
                     picture.limit(numbers[0].toInt())
                     deliver(
                         VideoFrame(
+                            SipralVideoCodec.of(numbers[7].toInt()) ?: SipralVideoCodec.UNKNOWN,
                             picture,
                             keyframe = numbers[2] != 0L,
                             afterLoss = numbers[5] != 0L,
                             timestamp = numbers[3],
                             arrivedMs = numbers[4],
+                            showAtMs = numbers[6],
                         ),
                     )
                 }
+                SipralVideoNews.BIT_RATE -> aimFor(numbers[8])
                 SipralVideoNews.KEYFRAME_REQUESTED -> {
                     keyframesWanted.incrementAndGet()
                     wantKeyframe()
                 }
-                else -> return picture
+                SipralVideoNews.NONE -> return picture
+                // of a kind a later library has
+                null -> {}
             }
         }
     }
@@ -487,8 +525,15 @@ class CallVideo internal constructor(
         to?.onKeyframeWanted(this)
     }
 
-    /** Send what is due: milliseconds until more may be, or -1 once the video
-     * is over. */
+    private fun aimFor(bitsPerSecond: Long) {
+        val to = listener
+        rateOwed = if (to == null) bitsPerSecond else 0
+        to?.onBitRate(this, bitsPerSecond)
+    }
+
+    /** Send what is due: milliseconds until more may be, zero with news to
+     * read first, or -1 once the video is over. `poll_stack` asks for nothing
+     * more: the client polls the stack every 20 ms as it is. */
     private fun transmit(sockets: VideoSockets): Long {
         while (true) {
             datagram.clear()
@@ -498,7 +543,11 @@ class CallVideo internal constructor(
             }
             val length = numbers[0].toInt()
             if (length == 0) {
-                return if (numbers[3] != 0L) numbers[2].coerceIn(1, IDLE_MS) else IDLE_MS
+                return when {
+                    numbers[5] != 0L -> 0
+                    numbers[3] != 0L -> numbers[2].coerceIn(1, IDLE_MS)
+                    else -> IDLE_MS
+                }
             }
             datagram.limit(length)
             if (sockets.send(numbers[4] != 0L, datagram, addressOf(numbers[1].toInt()))) {

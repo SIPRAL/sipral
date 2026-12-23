@@ -6533,6 +6533,114 @@ Java_org_sipral_SipralNative_sipral_1call_1place_1with_1video(JNIEnv *env, jobje
 }
 
 JNIEXPORT jint JNICALL
+Java_org_sipral_SipralNative_sipral_1call_1ring_1media_1with_1video(JNIEnv *env, jobject self, jlong stack, jlong call, jbyteArray configTarget, jbyteArray configSdp, jbyteArray configDestination, jlong configKeepAllForks, jbyteArray configMediaAddress, jbyteArray configHeadersBytes, jlongArray configHeadersLengths, jlong configSrtp, jlong configTransport, jbyteArray configCodecs, jlong configIce, jbyteArray configTextAddress, jlong configFeedback, jlong configFocus, jlong configFollowRedirects, jlong configReserved, jlong configIceTrickle, jlong configReserved14, jbyteArray configCaller, jlong configPrivacy, jlong configReserved115, jbyteArray videoAddress, jbyteArray videoCodecs, jlong videoH264ProfileLevelId, jlong videoH264Input, jlong videoDirection, jlong videoReserved, jlong nowMs)
+{
+    (void)env;
+    (void)self;
+    sipral_call_config_t config_value;
+    memset(&config_value, 0, sizeof config_value);
+    config_value.size = sizeof config_value;
+    jbyte *configTarget_data = configTarget ? (*env)->GetByteArrayElements(env, configTarget, NULL) : NULL;
+    jsize configTarget_size = configTarget ? (*env)->GetArrayLength(env, configTarget) : 0;
+    config_value.target = (const char *)configTarget_data;
+    config_value.target_len = (size_t)configTarget_size;
+    jbyte *configSdp_data = configSdp ? (*env)->GetByteArrayElements(env, configSdp, NULL) : NULL;
+    jsize configSdp_size = configSdp ? (*env)->GetArrayLength(env, configSdp) : 0;
+    config_value.sdp = (const uint8_t *)configSdp_data;
+    config_value.sdp_len = (size_t)configSdp_size;
+    jbyte *configDestination_data = configDestination ? (*env)->GetByteArrayElements(env, configDestination, NULL) : NULL;
+    jsize configDestination_size = configDestination ? (*env)->GetArrayLength(env, configDestination) : 0;
+    config_value.destination = (const char *)configDestination_data;
+    config_value.destination_len = (size_t)configDestination_size;
+    config_value.keep_all_forks = (uint32_t)configKeepAllForks;
+    jbyte *configMediaAddress_data = configMediaAddress ? (*env)->GetByteArrayElements(env, configMediaAddress, NULL) : NULL;
+    jsize configMediaAddress_size = configMediaAddress ? (*env)->GetArrayLength(env, configMediaAddress) : 0;
+    config_value.media_address = (const char *)configMediaAddress_data;
+    config_value.media_address_len = (size_t)configMediaAddress_size;
+    config_value.srtp = (sipral_srtp_t)configSrtp;
+    config_value.transport = (uint32_t)configTransport;
+    jbyte *configCodecs_data = configCodecs ? (*env)->GetByteArrayElements(env, configCodecs, NULL) : NULL;
+    jsize configCodecs_size = configCodecs ? (*env)->GetArrayLength(env, configCodecs) : 0;
+    config_value.codecs = (const char *)configCodecs_data;
+    config_value.codecs_len = (size_t)configCodecs_size;
+    config_value.ice = (sipral_ice_t)configIce;
+    jbyte *configTextAddress_data = configTextAddress ? (*env)->GetByteArrayElements(env, configTextAddress, NULL) : NULL;
+    jsize configTextAddress_size = configTextAddress ? (*env)->GetArrayLength(env, configTextAddress) : 0;
+    config_value.text_address = (const char *)configTextAddress_data;
+    config_value.text_address_len = (size_t)configTextAddress_size;
+    config_value.feedback = (sipral_toggle_t)configFeedback;
+    config_value.focus = (uint32_t)configFocus;
+    config_value.follow_redirects = (uint32_t)configFollowRedirects;
+    config_value.reserved = (uint32_t)configReserved;
+    config_value.ice_trickle = (sipral_ice_trickle_t)configIceTrickle;
+    config_value.reserved_1_4 = (uint32_t)configReserved14;
+    jbyte *configCaller_data = configCaller ? (*env)->GetByteArrayElements(env, configCaller, NULL) : NULL;
+    jsize configCaller_size = configCaller ? (*env)->GetArrayLength(env, configCaller) : 0;
+    config_value.caller = (const char *)configCaller_data;
+    config_value.caller_len = (size_t)configCaller_size;
+    config_value.privacy = (uint32_t)configPrivacy;
+    config_value.reserved_1_15 = (uint32_t)configReserved115;
+    sipral_video_config_t video_value;
+    memset(&video_value, 0, sizeof video_value);
+    video_value.size = sizeof video_value;
+    jbyte *videoAddress_data = videoAddress ? (*env)->GetByteArrayElements(env, videoAddress, NULL) : NULL;
+    jsize videoAddress_size = videoAddress ? (*env)->GetArrayLength(env, videoAddress) : 0;
+    video_value.address = (const char *)videoAddress_data;
+    video_value.address_len = (size_t)videoAddress_size;
+    jbyte *videoCodecs_data = videoCodecs ? (*env)->GetByteArrayElements(env, videoCodecs, NULL) : NULL;
+    jsize videoCodecs_size = videoCodecs ? (*env)->GetArrayLength(env, videoCodecs) : 0;
+    video_value.codecs = (const char *)videoCodecs_data;
+    video_value.codecs_len = (size_t)videoCodecs_size;
+    video_value.h264_profile_level_id = (uint32_t)videoH264ProfileLevelId;
+    video_value.h264_input = (sipral_h264_input_t)videoH264Input;
+    video_value.direction = (sipral_direction_t)videoDirection;
+    video_value.reserved = (uint32_t)videoReserved;
+    int ready = 1;
+    jbyte *configHeaders_pinned = NULL;
+    sipral_header_t *configHeaders_array = NULL;
+    size_t configHeaders_count = 0;
+    ready = ready && jni_header_array(env, configHeadersBytes, configHeadersLengths, &configHeaders_pinned, &configHeaders_array, &configHeaders_count);
+    config_value.headers = configHeaders_array;
+    config_value.headers_len = configHeaders_count;
+    /* -1 is no status the library answers with, and it is never read: a list
+     * that did not make an array left an exception pending, and the JVM
+     * throws that instead */
+    sipral_status_t status = -1;
+    if (ready) {
+        status = sipral_call_ring_media_with_video((sipral_handle_t)stack, (sipral_handle_t)call, &config_value, &video_value, (uint64_t)nowMs);
+    }
+    if (configTarget) {
+        (*env)->ReleaseByteArrayElements(env, configTarget, configTarget_data, JNI_ABORT);
+    }
+    if (configSdp) {
+        (*env)->ReleaseByteArrayElements(env, configSdp, configSdp_data, JNI_ABORT);
+    }
+    if (configDestination) {
+        (*env)->ReleaseByteArrayElements(env, configDestination, configDestination_data, JNI_ABORT);
+    }
+    if (configMediaAddress) {
+        (*env)->ReleaseByteArrayElements(env, configMediaAddress, configMediaAddress_data, JNI_ABORT);
+    }
+    jni_header_release(env, configHeadersBytes, configHeaders_pinned, configHeaders_array);
+    if (configCodecs) {
+        (*env)->ReleaseByteArrayElements(env, configCodecs, configCodecs_data, JNI_ABORT);
+    }
+    if (configTextAddress) {
+        (*env)->ReleaseByteArrayElements(env, configTextAddress, configTextAddress_data, JNI_ABORT);
+    }
+    if (configCaller) {
+        (*env)->ReleaseByteArrayElements(env, configCaller, configCaller_data, JNI_ABORT);
+    }
+    if (videoAddress) {
+        (*env)->ReleaseByteArrayElements(env, videoAddress, videoAddress_data, JNI_ABORT);
+    }
+    if (videoCodecs) {
+        (*env)->ReleaseByteArrayElements(env, videoCodecs, videoCodecs_data, JNI_ABORT);
+    }
+    return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
 Java_org_sipral_SipralNative_sipral_1call_1answer_1with_1video(JNIEnv *env, jobject self, jlong stack, jlong call, jbyteArray configTarget, jbyteArray configSdp, jbyteArray configDestination, jlong configKeepAllForks, jbyteArray configMediaAddress, jbyteArray configHeadersBytes, jlongArray configHeadersLengths, jlong configSrtp, jlong configTransport, jbyteArray configCodecs, jlong configIce, jbyteArray configTextAddress, jlong configFeedback, jlong configFocus, jlong configFollowRedirects, jlong configReserved, jlong configIceTrickle, jlong configReserved14, jbyteArray configCaller, jlong configPrivacy, jlong configReserved115, jbyteArray videoAddress, jbyteArray videoCodecs, jlong videoH264ProfileLevelId, jlong videoH264Input, jlong videoDirection, jlong videoReserved, jlong nowMs)
 {
     (void)env;
@@ -6841,6 +6949,15 @@ Java_org_sipral_SipralNative_sipral_1video_1send_1frame(JNIEnv *env, jobject sel
         jlong slot = (jlong)packets_value;
         (*env)->SetLongArrayRegion(env, packets, 0, 1, &slot);
     }
+    return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_sipral_SipralNative_sipral_1video_1adapt_1bit_1rate(JNIEnv *env, jobject self, jlong video, jlong most, jlong nowMs)
+{
+    (void)env;
+    (void)self;
+    sipral_status_t status = sipral_video_adapt_bit_rate((sipral_handle_t)video, (uint32_t)most, (uint64_t)nowMs);
     return (jint)status;
 }
 

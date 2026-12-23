@@ -1382,7 +1382,9 @@ class SipralClient private constructor(
      *
      * [video] takes the video the far end offers ([offersVideo]), or adds
      * later (`sipral_call_answer_with_video`); without it an offered video is
-     * refused and the call goes on with its audio.
+     * refused and the call goes on with its audio. `WRONG_STATE` with [video]
+     * for a call rung with media and none: answer it without, then
+     * [SipralCall.addVideo].
      */
     fun answerCall(
         event: SipralEvent,
@@ -1414,9 +1416,9 @@ class SipralClient private constructor(
     ): SipralCall =
         answerCall(callHandle, mediaHostFor(mediaHost, null, null), mediaPort, null, Answered(video = video))
 
-    /** `sipral_call_offers_video`: whether the far end of [callHandle], as an
-     * incoming call nobody has answered, has video in its description that
-     * this end has not refused. */
+    /** `sipral_call_offers_video`: whether the last description from the far
+     * end of [callHandle] has video, in an incoming call nobody has answered
+     * or in a running one without any. */
     fun offersVideo(callHandle: Long): Boolean = retryBusy { Sipral.callOffersVideo(handle, callHandle) } != 0L
 
     /** What `sipral_call_answer_with` takes beyond the media socket; nothing
@@ -1487,11 +1489,16 @@ class SipralClient private constructor(
         mediaSocketTaken(sockets.address)
     }
 
-    /** Close a video's sockets and give their port back to the range, which
-     * the stack does by itself only for an audio port. */
-    internal fun giveBackVideo(sockets: VideoSockets) {
+    /** Close the sockets of a video a call had. Their port comes back to the
+     * range by itself, and may be another call's by now. */
+    internal fun closeVideo(sockets: VideoSockets) {
         videoTaken(sockets)
         sockets.close()
+    }
+
+    /** Close sockets no call was described with, and give their port back. */
+    internal fun giveBackVideo(sockets: VideoSockets) {
+        closeVideo(sockets)
         giveBackPort(sockets.port)
     }
 
@@ -1527,7 +1534,7 @@ class SipralClient private constructor(
             }
             farewell.limit(length)
             val to = parseHostPort(String(farewellTo, 0, farewellNumbers[1].toInt(), Charsets.UTF_8))
-            calls[farewellNumbers[5]]?.sendVideoFarewell(farewellNumbers[4] != 0L, farewell, to)
+            calls[farewellNumbers[7]]?.sendVideoFarewell(farewellNumbers[4] != 0L, farewell, to)
         }
     }
 

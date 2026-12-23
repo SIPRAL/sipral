@@ -113,6 +113,10 @@ class SipralCall internal constructor(
      * far end that refused it may still add it. Guarded by [mediaLock]. */
     private var videoSockets: VideoSockets? = videoSockets
 
+    /** Whether the far end refused what [videoSockets] offered. Guarded by
+     * [mediaLock]. */
+    private var videoRefused = false
+
     private val videoFlow = MutableSharedFlow<VideoNews>(
         replay = 0,
         extraBufferCapacity = 64,
@@ -269,7 +273,10 @@ class SipralCall internal constructor(
         try {
             client.mapVideo(fresh)
             // in place first: the far end's answer may start the video before this returns
-            before = synchronized(mediaLock) { videoSockets.also { videoSockets = fresh } }
+            before = synchronized(mediaLock) {
+                videoRefused = false
+                videoSockets.also { videoSockets = fresh }
+            }
             retryBusy { Sipral.callAddVideo(client.handle, handle, options.config(fresh.address), client.nowMs()) }
         } catch (refused: Exception) {
             synchronized(mediaLock) {
@@ -280,13 +287,20 @@ class SipralCall internal constructor(
             client.giveBackVideo(fresh)
             throw refused
         }
-        before?.let { client.giveBackVideo(it) }
+        before?.let { client.closeVideo(it) }
     }
 
     /** `sipral_call_remove_video`: take the video out and leave the audio;
-     * `SIPRAL_VIDEO_CHANGE_ENDED` once the far end agrees. */
+     * `SIPRAL_VIDEO_CHANGE_ENDED` once the far end agrees. After
+     * `SIPRAL_VIDEO_CHANGE_REFUSED` it takes back the offer, which stands
+     * until then: the far end is told nothing and [videoChanges] neither, and
+     * video it adds later is `SIPRAL_VIDEO_CHANGE_OFFERED`. */
     fun removeVideo() {
         retryBusy { Sipral.callRemoveVideo(client.handle, handle, client.nowMs()) }
+        val refused = synchronized(mediaLock) {
+            if (videoRefused) videoSockets.also { videoSockets = null } else null
+        }
+        refused?.let { client.closeVideo(it) }
     }
 
     /** `sipral_call_direct_video`: which way pictures may flow.
@@ -304,6 +318,13 @@ class SipralCall internal constructor(
                 startVideo()
             }
             SipralVideoChange.ENDED, SipralVideoChange.FAILED -> endVideo()
+            SipralVideoChange.REFUSED -> synchronized(mediaLock) { videoRefused = video == null }
+            SipralVideoChange.CHANGED -> video?.wake()
+            // told by [CallVideoListener.onKeyframeWanted], like one the far end asks for by RTCP
+            SipralVideoChange.KEYFRAME_REQUESTED -> {
+                video?.wake()
+                return
+            }
             else -> {}
         }
         if (change == SipralVideoChange.ENDED) {
@@ -315,6 +336,7 @@ class SipralCall internal constructor(
     private fun startVideo() {
         videoOver = null
         synchronized(mediaLock) {
+            videoRefused = false
             val sockets = videoSockets
             if (closing || sockets == null) {
                 return
@@ -351,7 +373,7 @@ class SipralCall internal constructor(
             (videoSockets === over).also { if (it) videoSockets = null }
         }
         if (held) {
-            client.giveBackVideo(over)
+            client.closeVideo(over)
         }
     }
 
@@ -375,18 +397,19 @@ class SipralCall internal constructor(
         // the far end refused the video, or it is over
         client.giveBackVideo(fresh)
         synchronized(mediaLock) { if (videoSockets === old) videoSockets = null }
-        client.giveBackVideo(old)
+        client.closeVideo(old)
         return null
     }
 
     /** `sipral_call_move_video`: false for a call that has no video. */
-    private fun tellVideoAt(address: String, public: String?): Boolean = retryBusy {
-        val status = SipralVideoNative.moveVideo(client.handle, handle, address.toByteArray(), public?.toByteArray())
-        when (SipralStatus.of(status)) {
-            SipralStatus.OK -> true
-            SipralStatus.WRONG_STATE -> false
-            else -> throw SipralException(SipralStatus.of(status), Sipral.lastErrorMessage())
+    private fun tellVideoAt(address: String, public: String?): Boolean = try {
+        retryBusy { Sipral.callMoveVideo(client.handle, handle, address, public ?: "") }
+        true
+    } catch (refused: SipralException) {
+        if (refused.status != SipralStatus.WRONG_STATE) {
+            throw refused
         }
+        false
     }
 
     // Conferences
@@ -579,7 +602,7 @@ class SipralCall internal constructor(
             client.videoTaken(fresh)
             running.moveTo(fresh)
         }
-        old?.let { client.giveBackVideo(it) }
+        old?.let { client.closeVideo(it) }
     }
 
     /** `sipral_call_hold`. */
@@ -808,7 +831,7 @@ class SipralCall internal constructor(
             textSocket?.close()
         }
         endVideo()
-        synchronized(mediaLock) { videoSockets.also { videoSockets = null } }?.let { client.giveBackVideo(it) }
+        synchronized(mediaLock) { videoSockets.also { videoSockets = null } }?.let { client.closeVideo(it) }
         client.forgetCall(handle)
     }
 

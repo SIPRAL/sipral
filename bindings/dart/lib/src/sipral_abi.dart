@@ -2570,7 +2570,8 @@ abstract final class SipralH264Input {
   static const int annexB = 1;
 
   /// Each NAL unit behind its length in four bytes, big-endian, as
-  /// VideoToolbox writes them.
+  /// VideoToolbox writes them. It leaves the parameter sets in the format
+  /// description: put them in front of the keyframes, in the same form.
   static const int lengthPrefixed = 2;
 }
 
@@ -2584,6 +2585,10 @@ abstract final class SipralVideoNews {
 
   /// The far end needs a keyframe: the encoder's next frame should be one.
   static const int keyframeRequested = 2;
+
+  /// The encoder is to aim for `bit_rate` from now on
+  /// (sipral_video_adapt_bit_rate).
+  static const int bitRate = 3;
 }
 
 /// What became of a call's video (sipral_stack_poll_video_event).
@@ -2602,6 +2607,10 @@ abstract final class SipralVideoChange {
   static const int ended = 3;
 
   /// The far end took the call, or the change, without the video offered.
+  /// The offer stands: should the far end add its video later, it is
+  /// answered with this one, at the same socket. An application that
+  /// closes the socket or gives the camera up says so with
+  /// sipral_call_remove_video.
   static const int refused = 4;
 
   /// The far end added video to a call this end gave none.
@@ -2610,6 +2619,10 @@ abstract final class SipralVideoChange {
 
   /// The video could not start or go on; `fault` says why.
   static const int failed = 6;
+
+  /// The far end asked for a keyframe by SIP: sipral_video_next says
+  /// it, and no datagram of the video's came to wake its thread.
+  static const int keyframeRequested = 7;
 }
 
 /// The version of the ABI this library provides.
@@ -7133,7 +7146,8 @@ final class SipralVideoInfo extends ffi.Struct {
   @ffi.Size()
   external int size;
 
-  /// The codec both ways.
+  /// The codec to send. The far end may send any other the two agreed:
+  /// each frame of its says which.
   @ffi.Uint32()
   external int codec;
 
@@ -7226,6 +7240,17 @@ final class SipralVideoPacket extends ffi.Struct {
   /// RTCP, where the ends did not agree to share the port.
   @ffi.Uint32()
   external int control;
+
+  /// One when sipral_video_next has something to say. Not all of it
+  /// comes with a datagram.
+  @ffi.Uint32()
+  external int hasNews;
+
+  /// One when the stack is to be polled at once, whatever its own time
+  /// says: the far end takes keyframe requests by SIP alone, and there is
+  /// one to send. Said once.
+  @ffi.Uint32()
+  external int pollStack;
 }
 
 /// What sipral_video_next hands over: a frame, or word of the far end.
@@ -7251,9 +7276,22 @@ final class SipralVideoFrame extends ffi.Struct {
   @ffi.Uint64()
   external int arrivedMs;
 
-  /// What this is. The members below are a frame's.
+  /// When to show it for the picture to match the sound, on the same
+  /// clock: as long after it arrived as audio takes to be heard, set
+  /// right by the far end's reports. Never before `arrived_ms`; the audio
+  /// does not wait for a picture shown later.
+  @ffi.Uint64()
+  external int showAtMs;
+
+  /// What this is. `bit_rate` is SipralVideoNews.bitRate's, and the
+  /// other members a frame's.
   @ffi.Uint32()
   external int kind;
+
+  /// The codec it is in, which may change from one to the next where the
+  /// ends agreed several.
+  @ffi.Uint32()
+  external int codec;
 
   /// Whether it decodes on its own.
   @ffi.Uint32()
@@ -7267,6 +7305,10 @@ final class SipralVideoFrame extends ffi.Struct {
   /// what this one depends on may never have arrived.
   @ffi.Uint32()
   external int afterLoss;
+
+  /// What the encoder is to aim for, in bits a second.
+  @ffi.Uint32()
+  external int bitRate;
 }
 
 /// What became of one call's video. Set `size` first.
@@ -7723,8 +7765,8 @@ final class Sipral {
         'sipral_network_config_t': [ffi.sizeOf<SipralNetworkConfig>(), 216, 124, 124],
         'sipral_video_config_t': [ffi.sizeOf<SipralVideoConfig>(), 56, 36, 36],
         'sipral_video_info_t': [ffi.sizeOf<SipralVideoInfo>(), 56, 52, 56],
-        'sipral_video_packet_t': [ffi.sizeOf<SipralVideoPacket>(), 72, 44, 48],
-        'sipral_video_frame_t': [ffi.sizeOf<SipralVideoFrame>(), 56, 40, 40],
+        'sipral_video_packet_t': [ffi.sizeOf<SipralVideoPacket>(), 80, 52, 56],
+        'sipral_video_frame_t': [ffi.sizeOf<SipralVideoFrame>(), 72, 56, 56],
         'sipral_video_event_t': [ffi.sizeOf<SipralVideoEvent>(), 24, 20, 24],
       };
 
@@ -11135,7 +11177,8 @@ final class Sipral {
   /// `sipral_call_place` with video offered beside the audio.
   ///
   /// `config.media_address` is required. A far end without video takes the
-  /// call without it (`SIPRAL_VIDEO_CHANGE_REFUSED`).
+  /// call without it (`SIPRAL_VIDEO_CHANGE_REFUSED`), and the call keeps the
+  /// offer until `sipral_call_remove_video` or its end.
   ///
   /// Safety
   ///
@@ -11146,10 +11189,26 @@ final class Sipral {
       ffi.Int32 Function(SipralHandle stack, SipralHandle account, ffi.Pointer<SipralCallConfig> config, ffi.Pointer<SipralVideoConfig> video, ffi.Pointer<SipralHandle> outCall, ffi.Uint64 nowMs),
       int Function(int stack, int account, ffi.Pointer<SipralCallConfig> config, ffi.Pointer<SipralVideoConfig> video, ffi.Pointer<SipralHandle> outCall, int nowMs)>('sipral_call_place_with_video');
 
+  /// `sipral_call_ring_media`, describing the video too, for a call answered
+  /// with `sipral_call_answer_with_video` afterwards.
+  ///
+  /// Safety
+  ///
+  /// `config` as for `sipral_call_ring_media`, and `video` as for
+  /// `sipral_call_place_with_video`.
+  late final int Function(int stack, int call, ffi.Pointer<SipralCallConfig> config, ffi.Pointer<SipralVideoConfig> video, int nowMs) callRingMediaWithVideo = library.lookupFunction<
+      ffi.Int32 Function(SipralHandle stack, SipralHandle call, ffi.Pointer<SipralCallConfig> config, ffi.Pointer<SipralVideoConfig> video, ffi.Uint64 nowMs),
+      int Function(int stack, int call, ffi.Pointer<SipralCallConfig> config, ffi.Pointer<SipralVideoConfig> video, int nowMs)>('sipral_call_ring_media_with_video');
+
   /// `sipral_call_answer_with`, answering the video the far end offers too.
   ///
   /// A call without video in its offer is answered without, and video the far
   /// end adds later is then answered with `video`.
+  ///
+  /// `SIPRAL_STATUS_WRONG_STATE`, with nothing sent, for a call rung with
+  /// media and no video: what it was told stands, so answer without and call
+  /// `sipral_call_add_video`. One rung with video keeps the video it rang
+  /// with.
   ///
   /// Safety
   ///
@@ -11159,7 +11218,9 @@ final class Sipral {
       ffi.Int32 Function(SipralHandle stack, SipralHandle call, ffi.Pointer<SipralCallConfig> config, ffi.Pointer<SipralVideoConfig> video, ffi.Uint64 nowMs),
       int Function(int stack, int call, ffi.Pointer<SipralCallConfig> config, ffi.Pointer<SipralVideoConfig> video, int nowMs)>('sipral_call_answer_with_video');
 
-  /// Whether the far end's description has video this end has not refused.
+  /// Whether the far end's last description has video: for a call that came
+  /// in, whether to answer it with some, and for a running one without video,
+  /// whether the far end wanted it.
   ///
   /// Safety
   ///
@@ -11180,7 +11241,9 @@ final class Sipral {
       ffi.Int32 Function(SipralHandle stack, SipralHandle call, ffi.Pointer<SipralVideoConfig> video, ffi.Uint64 nowMs),
       int Function(int stack, int call, ffi.Pointer<SipralVideoConfig> video, int nowMs)>('sipral_call_add_video');
 
-  /// Take the video out of a call and leave its audio.
+  /// Take the video out of a call and leave its audio. For a call whose video
+  /// the far end refused, take back what it was offered: video the far end
+  /// adds later is then `SIPRAL_VIDEO_CHANGE_OFFERED`.
   ///
   /// Safety
   ///
@@ -11202,7 +11265,7 @@ final class Sipral {
 
   /// Give a call's video another socket, before the
   /// `sipral_call_media_readdress` that tells the far end of both.
-  /// `public_address` is that socket as seen from outside, or null.
+  /// `public_address` is that socket as seen from outside, or empty.
   ///
   /// Safety
   ///
@@ -11240,7 +11303,9 @@ final class Sipral {
   /// `SIPRAL_VIDEO_CHANGE_STARTED` says when there is one. Any thread may use
   /// it: no `sipral_video_` entry point takes the stack's lock or the audio's.
   /// Holds and changes keep it valid; once the video ends they answer
-  /// `SIPRAL_STATUS_WRONG_STATE`. Release each with `sipral_video_release`.
+  /// `SIPRAL_STATUS_WRONG_STATE`. Several handles on one call are the same
+  /// video, and what one reads the others do not. Release each with
+  /// `sipral_video_release`.
   ///
   /// `SIPRAL_STATUS_WRONG_STATE` for a call without video.
   ///
@@ -11289,10 +11354,17 @@ final class Sipral {
   /// other call here is given. `out_packets`, when not null, gets how many
   /// packets it made; `sipral_video_poll_transmit` gives them.
   ///
+  /// H.264 parameter sets go in front of the first keyframe, in the same
+  /// form, and of any keyframe they changed at; the ones after it carry them
+  /// whether the encoder repeats them or not.
+  ///
   /// `SIPRAL_STATUS_WRONG_STATE` while the video is not sending;
   /// `SIPRAL_STATUS_EXHAUSTED` when the encoder writes faster than the rate
-  /// set, with nothing of the frame queued; `SIPRAL_STATUS_INVALID_ARGUMENT`
-  /// for bytes that are no frame.
+  /// set, with nothing of the frame queued: the next to send is a keyframe,
+  /// since the ones that refer to this one no longer decode, and
+  /// `SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED` asks for it;
+  /// `SIPRAL_STATUS_INVALID_ARGUMENT` for bytes that are no frame, and for a
+  /// keyframe with no parameter sets in it or before it on this video.
   ///
   /// Safety
   ///
@@ -11302,7 +11374,21 @@ final class Sipral {
       ffi.Int32 Function(SipralHandle video, ffi.Pointer<ffi.Uint8> data, ffi.Size len, ffi.Uint64 capturedMs, ffi.Pointer<ffi.Uint32> outPackets),
       int Function(int video, ffi.Pointer<ffi.Uint8> data, int len, int capturedMs, ffi.Pointer<ffi.Uint32> outPackets)>('sipral_video_send_frame');
 
-  /// The bit rate the encoder was set to, which paces the packets.
+  /// Have the far end's reports settle the encoder's bit rate, up to `most`:
+  /// `SIPRAL_VIDEO_NEWS_BIT_RATE` says what to aim for, now and whenever it
+  /// moves. It starts at 300 kbit/s, or at `most` if that is less, falls when
+  /// packets are lost or pile up on the way, and rises again after; for a far
+  /// end that sends no reports it stays where it starts.
+  ///
+  /// Safety
+  ///
+  /// Safe to call with any handle value.
+  late final int Function(int video, int most, int nowMs) videoAdaptBitRate = library.lookupFunction<
+      ffi.Int32 Function(SipralHandle video, ffi.Uint32 most, ffi.Uint64 nowMs),
+      int Function(int video, int most, int nowMs)>('sipral_video_adapt_bit_rate');
+
+  /// The bit rate the encoder was set to, which paces the packets, whatever
+  /// the way to the far end carries.
   ///
   /// Safety
   ///
@@ -11324,8 +11410,9 @@ final class Sipral {
 
   /// The next datagram the video has to send, from its socket, or from the
   /// port after it when `control` is one. Loop until `len` is zero, then again
-  /// when `next_poll_in_ms` has passed or a frame or datagram went in. One
-  /// thread at a time, so that packets leave in order.
+  /// when `next_poll_in_ms` has passed, a frame or datagram went in, or the
+  /// rate or a keyframe was asked for. Read `has_news` and `poll_stack` every
+  /// time. One thread at a time, so that packets leave in order.
   ///
   /// Safety
   ///
@@ -11336,12 +11423,14 @@ final class Sipral {
       ffi.Int32 Function(SipralHandle video, ffi.Uint64 nowMs, ffi.Pointer<SipralVideoPacket> packet),
       int Function(int video, int nowMs, ffi.Pointer<SipralVideoPacket> packet)>('sipral_video_poll_transmit');
 
-  /// The next frame for the decoder, or word that the far end needs a
-  /// keyframe. Loop until `kind` is `SIPRAL_VIDEO_NEWS_NONE`, after every
-  /// datagram taken in. H.264 comes as an Annex B stream.
+  /// The next frame for the decoder, or word for the encoder: a keyframe the
+  /// far end needs, or another bit rate. Loop until `kind` is
+  /// `SIPRAL_VIDEO_NEWS_NONE`: once the video starts or changes, after every
+  /// datagram taken in, and when `sipral_video_poll_transmit` sets
+  /// `has_news`. H.264 comes as an Annex B stream.
   ///
   /// `SIPRAL_STATUS_BUFFER_TOO_SMALL` writes `len`, and the frame waits for a
-  /// call with room for it.
+  /// call with room for it, on this handle or another of the same call.
   ///
   /// Safety
   ///
@@ -11353,6 +11442,8 @@ final class Sipral {
       int Function(int video, ffi.Pointer<SipralVideoFrame> frame)>('sipral_video_next');
 
   /// The decoder cannot go on without a keyframe: ask the far end for one.
+  /// `sipral_video_poll_transmit` has the packet that does, or says that the
+  /// stack does it.
   ///
   /// Safety
   ///

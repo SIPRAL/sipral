@@ -577,7 +577,7 @@ direct_octets(JNIEnv *env, jobject buffer, jlong offset, jlong room)
 /* One sipral_video_packet_t over `outData` and `outDestination`, filled by
  * the video at `video`, or by the stack at `stack` when that is not zero.
  * `out` comes back as [len, destination_len, next_poll_in_ms, has_deadline,
- * control, call]. */
+ * control, has_news, poll_stack, call]. */
 static jint
 video_packet(JNIEnv *env, jlong stack, jlong video, jlong now_ms, jobject outData,
     jbyteArray outDestination, jlongArray out)
@@ -586,7 +586,7 @@ video_packet(JNIEnv *env, jlong stack, jlong video, jlong now_ms, jobject outDat
     sipral_handle_t call = 0;
     sipral_status_t status;
     jbyte *destination;
-    jlong said[6];
+    jlong said[8];
 
     memset(&packet, 0, sizeof packet);
     packet.size = sizeof packet;
@@ -614,8 +614,10 @@ video_packet(JNIEnv *env, jlong stack, jlong video, jlong now_ms, jobject outDat
     said[2] = (jlong)packet.next_poll_in_ms;
     said[3] = (jlong)packet.has_deadline;
     said[4] = (jlong)packet.control;
-    said[5] = (jlong)call;
-    (*env)->SetLongArrayRegion(env, out, 0, 6, said);
+    said[5] = (jlong)packet.has_news;
+    said[6] = (jlong)packet.poll_stack;
+    said[7] = (jlong)call;
+    (*env)->SetLongArrayRegion(env, out, 0, 8, said);
     return (jint)status;
 }
 
@@ -636,14 +638,14 @@ Java_org_sipral_idiomatic_SipralVideoNative_pollFarewell(JNIEnv *env, jclass cls
 }
 
 /* sipral_video_next: `out` comes back as [len, kind, keyframe, timestamp,
- * arrived_ms, after_loss]. */
+ * arrived_ms, after_loss, show_at_ms, codec, bit_rate]. */
 JNIEXPORT jint JNICALL
 Java_org_sipral_idiomatic_SipralVideoNative_next(JNIEnv *env, jclass cls, jlong video,
     jobject outData, jlongArray out)
 {
     sipral_video_frame_t frame;
     sipral_status_t status;
-    jlong said[6];
+    jlong said[9];
 
     (void)cls;
     memset(&frame, 0, sizeof frame);
@@ -660,7 +662,10 @@ Java_org_sipral_idiomatic_SipralVideoNative_next(JNIEnv *env, jclass cls, jlong 
     said[3] = (jlong)frame.timestamp;
     said[4] = (jlong)frame.arrived_ms;
     said[5] = (jlong)frame.after_loss;
-    (*env)->SetLongArrayRegion(env, out, 0, 6, said);
+    said[6] = (jlong)frame.show_at_ms;
+    said[7] = (jlong)frame.codec;
+    said[8] = (jlong)frame.bit_rate;
+    (*env)->SetLongArrayRegion(env, out, 0, 9, said);
     return (jint)status;
 }
 
@@ -702,39 +707,5 @@ Java_org_sipral_idiomatic_SipralVideoNative_receive(JNIEnv *env, jclass cls, jlo
         (const char *)from_buf, (size_t)(*env)->GetArrayLength(env, from), (uint64_t)nowMs,
         &taken);
     (*env)->ReleaseByteArrayElements(env, from, from_buf, JNI_ABORT);
-    return (jint)status;
-}
-
-/* sipral_call_move_video. `publicAddress` is null for a socket seen from
- * outside as it is: the generated shim has no way to say so. */
-JNIEXPORT jint JNICALL
-Java_org_sipral_idiomatic_SipralVideoNative_moveVideo(JNIEnv *env, jclass cls, jlong stack,
-    jlong call, jbyteArray address, jbyteArray publicAddress)
-{
-    jbyte *address_buf;
-    jbyte *public_buf = NULL;
-    jsize public_len = 0;
-    sipral_status_t status;
-
-    (void)cls;
-    address_buf = (*env)->GetByteArrayElements(env, address, NULL);
-    if (address_buf == NULL) {
-        return (jint)-1;
-    }
-    if (publicAddress != NULL) {
-        public_len = (*env)->GetArrayLength(env, publicAddress);
-        public_buf = (*env)->GetByteArrayElements(env, publicAddress, NULL);
-        if (public_buf == NULL) {
-            (*env)->ReleaseByteArrayElements(env, address, address_buf, JNI_ABORT);
-            return (jint)-1;
-        }
-    }
-    status = sipral_call_move_video((sipral_handle_t)stack, (sipral_handle_t)call,
-        (const char *)address_buf, (size_t)(*env)->GetArrayLength(env, address),
-        (const char *)public_buf, (size_t)public_len);
-    if (public_buf != NULL) {
-        (*env)->ReleaseByteArrayElements(env, publicAddress, public_buf, JNI_ABORT);
-    }
-    (*env)->ReleaseByteArrayElements(env, address, address_buf, JNI_ABORT);
     return (jint)status;
 }
