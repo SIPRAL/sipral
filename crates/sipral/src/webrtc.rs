@@ -116,6 +116,35 @@ pub(crate) fn offer(description: &mut SessionDescription, source: &Source<'_>) {
         .insert(0, Attribute::with_value("group", &format!("BUNDLE {TAG}")));
 }
 
+/// Give the video line of an offer what the audio line beside it has: a tag, `tag`, which no BUNDLE
+/// group names; `a=rtcp-mux-only`; and [`name_beside`].
+#[cfg(feature = "video")]
+pub(crate) fn offer_beside(audio: &MediaDescription, video: &mut MediaDescription, tag: &str) {
+    if audio.mid().is_some() {
+        video
+            .attributes
+            .insert(0, Attribute::with_value("mid", tag));
+    }
+    if audio.has_rtcp_mux_only() {
+        add_mux_only(video);
+    }
+    name_beside(audio, video);
+}
+
+/// Put a video line in the media stream the audio beside it names in its `a=msid`, so that a
+/// browser plays the two together (RFC 8830 §2).
+#[cfg(feature = "video")]
+pub(crate) fn name_beside(audio: &MediaDescription, video: &mut MediaDescription) {
+    let stream = audio
+        .attribute("msid")
+        .and_then(|named| named.value.as_deref()?.split(' ').next());
+    if let Some(stream) = stream {
+        let at = before_direction(video);
+        let named = Attribute::with_value("msid", &format!("{stream} video"));
+        video.attributes.insert(at, named);
+    }
+}
+
 /// Whether `offered`, a stream of `offer`, is in the offer's BUNDLE group.
 pub(crate) fn bundled(offer: &SessionDescription, offered: &MediaDescription) -> bool {
     offered

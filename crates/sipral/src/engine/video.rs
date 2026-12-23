@@ -26,12 +26,54 @@ use crate::capabilities::SrtpKeying;
 use crate::codec::{CodecCatalog, Keyed};
 use crate::error::MediaError;
 use crate::event::MediaEvent;
+use crate::ice::LocalIce;
 use crate::keying::{self, Shape};
 use crate::session::{StreamEncryption, StreamIdentity};
 use crate::share;
 use crate::video::{
     self, CallVideo, Given, Keys, Opening, Settled, VideoDatagram, VideoShare, VideoStream,
 };
+
+#[cfg(feature = "ice")]
+mod ice;
+
+/// What the call's audio line was written with, for the video to have the like of its own.
+#[derive(Clone, Copy)]
+pub(super) struct Beside<'a> {
+    /// What it names, where the call has a handshake.
+    dtls: Option<Keyed<'a>>,
+    #[cfg_attr(not(feature = "ice"), allow(dead_code))]
+    ice: Option<&'a LocalIce>,
+    #[cfg_attr(not(feature = "ice"), allow(dead_code))]
+    now: Instant,
+}
+
+impl<'a> Beside<'a> {
+    pub(super) fn of(
+        dtls: Option<&'a (String, String)>,
+        ice: Option<&'a LocalIce>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            dtls: keyed(dtls),
+            ice,
+            now,
+        }
+    }
+}
+
+/// What the answer to a video line says of ICE.
+#[derive(Debug, Default)]
+struct LineIce {
+    /// What the video has for its later descriptions, and for its agent.
+    local: Option<LocalIce>,
+    /// Whether the line has it.
+    #[cfg_attr(not(feature = "ice"), allow(dead_code))]
+    said: bool,
+    /// Whether the offer's own addresses contradict each other.
+    #[cfg_attr(not(feature = "ice"), allow(dead_code))]
+    mismatched: bool,
+}
 
 /// What a call was given for video, and a change to it on its way to the far end.
 ///
@@ -47,22 +89,43 @@ pub(super) struct CallsVideo {
     offered: bool,
     /// What the INVITE offered. Every phone a proxy sent it to answers that offer, whatever became
     /// of the first one's video.
-    invited: Option<CallVideo>,
+    invited: Option<(CallVideo, Option<LocalIce>)>,
+    /// Whether this is a branch whose far end has described nothing yet: the call it was forked
+    /// from handed it that one's description, and the video of it is another phone's.
+    unheard: bool,
+    /// The credentials and candidates of its descriptions, `None` where they say nothing of ICE.
+    ice: Option<LocalIce>,
+    /// Those of a restart this end offered.
+    #[cfg(feature = "ice")]
+    restarting: Option<LocalIce>,
+    /// What the far end trickled for the video.
+    #[cfg(feature = "ice")]
+    heard: crate::ice::Heard,
 }
 
 impl CallsVideo {
     /// For another branch of a forked call: the INVITE's offer, not answered yet, for a stream with
-    /// numbers of its own.
+    /// numbers of its own, and an agent of its own under the credentials offered.
     pub(super) fn for_branch(&self, agent: &mut UserAgent) -> Self {
+        let Some((video, ice)) = self.invited.clone() else {
+            return Self::default();
+        };
         Self {
-            given: self.invited.clone().map(|video| Given {
-                video,
+            given: Some(Given {
+                video: video.clone(),
                 identity: numbers(agent),
             }),
-            asked: None,
-            offered: self.invited.is_some(),
-            invited: self.invited.clone(),
+            offered: true,
+            ice: ice.clone(),
+            invited: Some((video, ice)),
+            unheard: true,
+            ..Self::default()
         }
+    }
+
+    /// The far end of this very call described the session.
+    pub(super) const fn hear(&mut self) {
+        self.unheard = false;
     }
 
     fn forget(&mut self) {
@@ -75,11 +138,29 @@ impl CallsVideo {
     fn video_mut(&mut self) -> Option<&mut CallVideo> {
         self.given.as_mut().map(|given| &mut given.video)
     }
+
+    /// Whether `local` is the call's video socket, or the port after it.
+    fn is_at(&self, local: SocketAddr) -> bool {
+        self.given.as_ref().is_some_and(|given| {
+            let rtp = given.video.address;
+            rtp == local
+                || (rtp.ip() == local.ip() && rtp.port().checked_add(1) == Some(local.port()))
+        })
+    }
 }
 
 /// The starting numbers of a call's video.
 fn numbers(agent: &mut UserAgent) -> StreamIdentity {
     draw(agent).0
+}
+
+/// A tag no stream of an offer has yet, for its video line; the audio's is zero.
+fn free_tag(offer: &SessionDescription) -> String {
+    let taken = |tag: &str| offer.media.iter().any(|stream| stream.mid() == Some(tag));
+    (1..=offer.media.len() + 1)
+        .map(|tag| tag.to_string())
+        .find(|tag| !taken(tag))
+        .unwrap_or_default()
 }
 
 /// How a description this end wrote keys its live audio: by the handshake only where it wrote no
@@ -142,46 +223,55 @@ impl InForce {
 }
 
 impl MediaEngine {
-    /// Add the call's video to an offer this end is about to send, after its audio. `dtls` is what
-    /// the audio's line names, where the call offers a handshake.
+    /// Add the call's video to an offer this end is about to send, after its audio.
+    ///
+    /// # Errors
+    ///
+    /// As [`MediaEngine::video_line`].
     pub(super) fn offer_video(
         &mut self,
         agent: &mut UserAgent,
         catalog: &CodecCatalog,
         video: Option<CallVideo>,
-        dtls: Option<Keyed<'_>>,
+        beside: Beside<'_>,
         offer: &mut SessionDescription,
-    ) -> CallsVideo {
-        let Some(video) = video.filter(|_| video::allowed_under(catalog)) else {
-            return CallsVideo::default();
+    ) -> Result<CallsVideo, MediaError> {
+        let Some(video) = video else {
+            return Ok(CallsVideo::default());
         };
         let given = Given {
             video,
             identity: numbers(agent),
         };
-        let line = self.video_line(catalog, &given.video, dtls, offer);
+        let (line, ice) = self.video_line(catalog, &given.video, beside, offer)?;
         let at = offer
             .media
             .iter()
             .position(|stream| stream.media == AUDIO)
             .map_or(offer.media.len(), |audio| audio + 1);
         offer.media.insert(at, line);
-        CallsVideo {
-            invited: Some(given.video.clone()),
+        Ok(CallsVideo {
+            invited: Some((given.video.clone(), ice.clone())),
             given: Some(given),
-            asked: None,
             offered: true,
-        }
+            ice,
+            ..CallsVideo::default()
+        })
     }
 
-    /// The video line of an offer, keyed where the call's audio is.
+    /// The video line of an offer, keyed where the call's audio is and running ICE where it does.
+    ///
+    /// # Errors
+    ///
+    /// [`MediaError::Ice`] for a socket ICE has no candidate for, as for the audio's.
     fn video_line(
         &mut self,
         catalog: &CodecCatalog,
         video: &CallVideo,
-        dtls: Option<Keyed<'_>>,
+        beside: Beside<'_>,
         offer: &SessionDescription,
-    ) -> MediaDescription {
+    ) -> Result<(MediaDescription, Option<LocalIce>), MediaError> {
+        let dtls = beside.dtls;
         let policy = catalog.srtp();
         let (srtp, mux) = if policy.offers() {
             let keys = (!policy.wants_dtls() || policy.falls_back())
@@ -198,56 +288,79 @@ impl MediaEngine {
             (srtp, catalog.capabilities().rtcp_mux)
         };
         let line = video::offer(video, catalog, (srtp, mux), offer.connection.as_ref());
-        super::fall_back(line, catalog, dtls)
+        let mut line = super::fall_back(line, catalog, dtls);
+        if let Some(audio) = live_stream(offer) {
+            crate::webrtc::offer_beside(audio, &mut line, &free_tag(offer));
+        }
+        let ice = self.offer_video_ice(video, beside, offer, &mut line)?;
+        Ok((line, ice))
     }
 
     /// Answer the offer's video, if this call was given a socket for it, in the place the answer
-    /// refused it. `dtls` as in [`MediaEngine::offer_video`].
+    /// refused it.
+    ///
+    /// # Errors
+    ///
+    /// As [`MediaEngine::video_line`].
     pub(super) fn answer_video(
         &mut self,
         agent: &mut UserAgent,
         (call, catalog): (CallHandle, &CodecCatalog),
         video: Option<CallVideo>,
-        dtls: Option<Keyed<'_>>,
+        beside: Beside<'_>,
         offer: &SessionDescription,
         answer: &mut SessionDescription,
-    ) -> CallsVideo {
-        let given = video.map(|video| Given {
-            video,
-            identity: numbers(agent),
-        });
-        let in_force = InForce::default();
-        if let Some(given) = given.as_ref()
-            && let Some(index) =
-                self.answer_video_line(catalog, &given.video, (&in_force, dtls), offer, answer)
-        {
-            allow(agent, call, index, given.video.direction);
+    ) -> Result<CallsVideo, MediaError> {
+        let Some(video) = video else {
+            return Ok(CallsVideo::default());
+        };
+        let numbered = (call, catalog);
+        let line = self.answer_video_line(numbered, &video, beside, offer, answer)?;
+        if let Some((index, _)) = line {
+            allow(agent, call, index, video.direction);
         }
-        CallsVideo {
-            given,
+        Ok(CallsVideo {
+            given: Some(Given {
+                video,
+                identity: numbers(agent),
+            }),
+            ice: line.and_then(|(_, ice)| ice),
+            // a far end may trickle before it is answered
+            #[cfg(feature = "ice")]
+            heard: self
+                .calls
+                .get(&call)
+                .map(|managed| managed.video.heard.clone())
+                .unwrap_or_default(),
             ..CallsVideo::default()
-        }
+        })
     }
 
     /// The same for a re-offer in a call: what it was given stands, and a running stream repeats
     /// its key. A far end that starts its video on a call given none is reported, for the
     /// application to add its own ([`MediaEngine::add_video`]).
+    ///
+    /// What the video has of ICE once the answer is sent ([`MediaEngine::answered_video_ice`]).
     pub(super) fn answer_video_again(
         &mut self,
         agent: &mut UserAgent,
         (call, catalog): (CallHandle, &CodecCatalog),
-        dtls: Option<Keyed<'_>>,
+        beside: Beside<'_>,
         offer: &SessionDescription,
         answer: &mut SessionDescription,
-    ) {
-        let Some(offered) = video::position(offer) else {
-            return;
-        };
-        let given = self
+    ) -> Option<LocalIce> {
+        let (given, ice) = self
             .calls
             .get(&call)
-            .and_then(|managed| managed.video.given.as_ref())
-            .map(|given| given.video.clone());
+            .map(|managed| {
+                let video = &managed.video;
+                let given = video.given.as_ref().map(|given| given.video.clone());
+                (given, video.ice.clone())
+            })
+            .unwrap_or_default();
+        let Some(offered) = video::position(offer) else {
+            return ice;
+        };
         let Some(video) = given else {
             let had = self
                 .calls
@@ -258,36 +371,74 @@ impl MediaEngine {
             if !had {
                 self.events.push_back((call, MediaEvent::VideoOffered));
             }
+            return None;
+        };
+        match self.answer_video_line((call, catalog), &video, beside, offer, answer) {
+            Ok(Some((index, ice))) => {
+                allow(agent, call, index, video.direction);
+                ice
+            }
+            Ok(None) => None,
+            // the line stays refused, and the rest of the answer stands
+            Err(error) => {
+                self.events
+                    .push_back((call, MediaEvent::VideoFailed(error)));
+                None
+            }
+        }
+    }
+
+    /// The answer to a re-offer has gone out with `ice` on its video. A far end that restarted may
+    /// check under the new credentials before the exchange is complete here, so the running agent
+    /// keeps those checks.
+    pub(super) fn answered_video_ice(&mut self, call: CallHandle, ice: Option<LocalIce>) {
+        let Some(managed) = self.calls.get_mut(&call) else {
             return;
         };
+        #[cfg(feature = "ice")]
+        if let (Some(before), Some(after)) = (&managed.video.ice, &ice)
+            && before.credentials() != after.credentials()
+            && let Some(held) = self.videos.get(&call)
+        {
+            video::lock(held).stream.expect_ice_restart(Some(after));
+        }
+        managed.video.ice = ice;
+    }
+
+    /// Answer the first of the offer's video lines this end can take, and say which, and its ICE;
+    /// the others stay refused, an RTP/SAVPF line beside its RTP/AVP twin among them.
+    ///
+    /// # Errors
+    ///
+    /// As [`MediaEngine::video_line`].
+    fn answer_video_line(
+        &mut self,
+        (call, catalog): (CallHandle, &CodecCatalog),
+        video: &CallVideo,
+        beside: Beside<'_>,
+        offer: &SessionDescription,
+        answer: &mut SessionDescription,
+    ) -> Result<Option<(usize, Option<LocalIce>)>, MediaError> {
+        // a call without audio is not one this engine runs
+        let Some(beside_it) = live_stream(answer).cloned() else {
+            return Ok(None);
+        };
+        let audio = audio_shape(answer);
         let moved = self.video_moved(call);
         let in_force = self
             .videos
             .get(&call)
             .map(|held| InForce::of(&video::lock(held).stream, moved))
             .unwrap_or_default();
-        let line = self.answer_video_line(catalog, &video, (&in_force, dtls), offer, answer);
-        if let Some(index) = line {
-            allow(agent, call, index, video.direction);
-        }
-    }
-
-    /// Answer the first of the offer's video lines this end can take, and say which; the others
-    /// stay refused, an RTP/SAVPF line beside its RTP/AVP twin among them.
-    fn answer_video_line(
-        &mut self,
-        catalog: &CodecCatalog,
-        video: &CallVideo,
-        keyed: (&InForce, Option<Keyed<'_>>),
-        offer: &SessionDescription,
-        answer: &mut SessionDescription,
-    ) -> Option<usize> {
-        // a call without audio is not one this engine runs
-        live_stream(answer)?;
-        let audio = audio_shape(answer);
         let lines = offer.media.iter().enumerate();
         for (index, offered) in lines.filter(|(_, stream)| video::is_live(stream)) {
+            let keyed = (&in_force, beside.dtls);
             let Some(keys) = self.video_keys(catalog, keyed, (offer, offered)) else {
+                continue;
+            };
+            let here = (offer, offered, index);
+            let Some(ice) = self.answer_video_ice((call, catalog), video, beside, here, answer)?
+            else {
                 continue;
             };
             let line = video::answer(
@@ -295,15 +446,18 @@ impl MediaEngine {
                 catalog,
                 (offer, offered),
                 audio,
-                &keys,
+                (&keys, ice.said),
                 answer.connection.as_ref(),
             );
-            if let (Some(line), Some(refused)) = (line, answer.media.get_mut(index)) {
+            if let (Some(mut line), Some(refused)) = (line, answer.media.get_mut(index)) {
+                crate::webrtc::name_beside(&beside_it, &mut line);
+                #[cfg(feature = "ice")]
+                ice.describe(&mut line, offer, offered);
                 *refused = line;
-                return Some(index);
+                return Ok(Some((index, ice.local)));
             }
         }
-        None
+        Ok(None)
     }
 
     /// What to key the answer to `offered` with, `None` where its keys are ones this end cannot
@@ -339,6 +493,33 @@ impl MediaEngine {
         Some(crypto.map_or(Keys::Plain, Keys::Sdes))
     }
 
+    /// Without the feature no line says anything of ICE.
+    #[cfg(not(feature = "ice"))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    fn offer_video_ice(
+        &self,
+        _video: &CallVideo,
+        _beside: Beside<'_>,
+        _offer: &SessionDescription,
+        _line: &mut MediaDescription,
+    ) -> Result<Option<LocalIce>, MediaError> {
+        Ok(None)
+    }
+
+    /// Without the feature no line says anything of ICE.
+    #[cfg(not(feature = "ice"))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    fn answer_video_ice(
+        &self,
+        _call: (CallHandle, &CodecCatalog),
+        _video: &CallVideo,
+        _beside: Beside<'_>,
+        _offered: (&SessionDescription, &MediaDescription, usize),
+        _answer: &SessionDescription,
+    ) -> Result<Option<LineIce>, MediaError> {
+        Ok(Some(LineIce::default()))
+    }
+
     /// Whether the call's video has an address its last description does not say
     /// ([`MediaEngine::move_video`]).
     pub(super) fn video_moved(&self, call: CallHandle) -> bool {
@@ -360,7 +541,11 @@ impl MediaEngine {
             return;
         };
         let audio = Shape::of(share::lock(audio).session.plan().keying.as_ref());
-        let Some(managed) = self.calls.get(&call) else {
+        let Some(managed) = self
+            .calls
+            .get(&call)
+            .filter(|managed| !managed.video.unheard)
+        else {
             return;
         };
         let (Some(local), Some(remote), Some(given)) = (
@@ -417,13 +602,22 @@ impl MediaEngine {
             .filter_map(|(call, held)| Some((*call, video::lock(held).stream.take_failure()?)))
             .collect();
         for (call, error) in failed {
-            self.fail_video(call, error, now);
+            match error {
+                // the stream has stopped sending by itself, and a restart may find it a path again
+                #[cfg(feature = "ice")]
+                MediaError::IcePathLost => self
+                    .events
+                    .push_back((call, MediaEvent::VideoFailed(error))),
+                _ => self.fail_video(call, error, now),
+            }
         }
     }
 
     /// Open the call's video on what was settled, or have the running stream follow it.
     fn follow_video(&mut self, call: CallHandle, given: &Given, settled: Settled, now: Instant) {
         let direction = settled.plan.direction;
+        #[cfg(feature = "ice")]
+        self.follow_video_ice(call, settled.index, now);
         let running = self.videos.get(&call).map(Arc::clone);
         let followed = running.and_then(|held| {
             let mut slot = video::lock(&held);
@@ -443,32 +637,38 @@ impl MediaEngine {
             None => {
                 // a stream that moves between plain and keyed, or to another association, is another
                 // one: the shares of the old one ended, and the application takes a new one
-                if self.close_video(call, now) {
+                let replaced = self.end_video(call, now);
+                if replaced.is_some() {
                     self.events.push_back((call, MediaEvent::VideoEnded));
                 }
-                self.open_video(call, given, settled, now)
+                self.open_video(call, given, settled, replaced.as_ref(), now)
                     .map(|()| MediaEvent::VideoStarted { direction })
             }
         };
         match event {
             Ok(event) => self.events.push_back((call, event)),
-            Err(error) => {
-                self.close_video(call, now);
-                self.events
-                    .push_back((call, MediaEvent::VideoFailed(error)));
-            }
+            Err(error) => self.fail_video(call, error, now),
         }
     }
 
+    /// Open the call's video, in place of `replaced` where one ran: its path goes on, since ICE
+    /// restarts only when a description says so.
+    #[cfg_attr(not(feature = "ice"), allow(unused_variables))]
     fn open_video(
         &mut self,
         call: CallHandle,
         given: &Given,
         settled: Settled,
+        replaced: Option<&video::Held>,
         now: Instant,
     ) -> Result<(), MediaError> {
         #[cfg(feature = "dtls")]
         let handshake = self.video_handshake(call, &settled, now)?;
+        #[cfg(feature = "ice")]
+        let ice = match replaced.and_then(|held| video::lock(held).stream.take_agent()) {
+            Some(agent) => Some(agent),
+            None => self.video_agent(call, given, &settled, now)?,
+        };
         let managed = self.calls.get(&call).ok_or(MediaError::NoSuchCall)?;
         // the audio's own name, which is what lets a far end pair the two (RFC 3550 §6.5.1)
         let at = managed
@@ -479,12 +679,16 @@ impl MediaEngine {
         let opening = Opening {
             cname: &cname,
             clock: self.clock,
+            #[cfg(feature = "ice")]
+            ice,
             #[cfg(feature = "dtls")]
             handshake,
             now,
         };
         let stream = VideoStream::open(given, settled, opening)?;
         self.videos.insert(call, video::hold(stream));
+        #[cfg(feature = "ice")]
+        self.replay_video_checks(call, given.video.address, now);
         Ok(())
     }
 
@@ -513,9 +717,12 @@ impl MediaEngine {
     /// Close the call's video, if it runs, saying so to the far end ([`VideoStream::goodbye`]).
     /// Whether it ran.
     pub(super) fn close_video(&mut self, call: CallHandle, now: Instant) -> bool {
-        let Some(held) = self.videos.remove(&call) else {
-            return false;
-        };
+        self.end_video(call, now).is_some()
+    }
+
+    /// The same, for the stream that takes its place.
+    fn end_video(&mut self, call: CallHandle, now: Instant) -> Option<video::Held> {
+        let held = self.videos.remove(&call)?;
         let mut slot = video::lock(&held);
         // ended first, under the lock, so that a waiting share sends nothing after the BYE
         slot.ended = true;
@@ -525,7 +732,8 @@ impl MediaEngine {
             }
             self.video_farewells.push_back((call, bye));
         }
-        true
+        drop(slot);
+        Some(held)
     }
 
     /// Tell the call's video whether this end holds the call.
@@ -537,6 +745,8 @@ impl MediaEngine {
 
     /// The far end refused the offer that changed the call's video.
     pub(super) fn video_change_refused(&mut self, call: CallHandle) {
+        #[cfg(feature = "ice")]
+        self.video_restart_refused(call);
         let mut refused = false;
         managed_video(&mut self.calls, call, |video| {
             refused = core::mem::take(&mut video.offered);
@@ -715,9 +925,9 @@ impl MediaEngine {
     /// # Errors
     ///
     /// [`MediaError::NoSuchCall`]; [`MediaError::NoDescription`] before the call is described;
-    /// [`MediaError::NoVideo`] for a call that runs ICE, and
-    /// [`MediaError::VideoRunning`] for one that has video; [`MediaError::KeysWouldTravelInClear`]
-    /// as for the call itself; [`MediaError::Signalling`], mainly
+    /// [`MediaError::VideoRunning`] for one that has video; `MediaError::Ice` for a socket ICE has
+    /// no candidate for, in a call that runs it; [`MediaError::KeysWouldTravelInClear`] as for the
+    /// call itself; [`MediaError::Signalling`], mainly
     /// [`UaError::ChangeInProgress`](crate::UaError::ChangeInProgress).
     pub fn add_video(
         &mut self,
@@ -732,12 +942,14 @@ impl MediaEngine {
         if self.videos.contains_key(&call) || video::position(&offer).is_some() {
             return Err(MediaError::VideoRunning);
         }
-        if !video::allowed_under(&catalog) {
-            return Err(MediaError::NoVideo);
-        }
+        #[cfg(feature = "ice")]
+        let audio_ice = managed.ice.clone();
+        #[cfg(not(feature = "ice"))]
+        let audio_ice = None;
         let direction = video.direction;
         let dtls = self.dtls_lines(&catalog, Side::Offering, None, Some(call), now)?;
-        let line = self.video_line(&catalog, &video, keyed(dtls.as_ref()), &offer);
+        let beside = Beside::of(dtls.as_ref(), audio_ice.as_ref(), now);
+        let (line, ice) = self.video_line(&catalog, &video, beside, &offer)?;
         // RFC 3264 §8.1: the slot of a stream refused or removed before is used again
         let index = offer
             .media
@@ -759,6 +971,7 @@ impl MediaEngine {
             was.forget();
             was.given = Some(Given { video, identity });
             was.offered = true;
+            was.ice = ice;
         });
         Ok(())
     }
@@ -861,13 +1074,18 @@ impl MediaEngine {
     ///
     /// # Errors
     ///
-    /// [`MediaError::NoSuchCall`], and [`MediaError::NoVideo`] for a call without video.
+    /// [`MediaError::NoSuchCall`], [`MediaError::NoVideo`] for a call without video, and
+    /// `MediaError::MovesWithIce` for one whose video runs ICE, as for the call.
     pub fn move_video(
         &mut self,
         call: CallHandle,
         address: SocketAddr,
         public: Option<SocketAddr>,
     ) -> Result<(), MediaError> {
+        #[cfg(feature = "ice")]
+        if self.video_runs_ice(call) {
+            return Err(MediaError::MovesWithIce);
+        }
         let managed = self.calls.get_mut(&call).ok_or(MediaError::NoSuchCall)?;
         let video = managed.video.video_mut().ok_or(MediaError::NoVideo)?;
         video.address = address;
@@ -881,6 +1099,9 @@ impl MediaEngine {
     /// Hand in a datagram that arrived on `local`, a call's video socket or the port after it.
     /// `false` when no call's video took it.
     ///
+    /// Where a proxy forked the call, the branches share the socket and each takes its own far
+    /// end's. A check that arrives before the answer it belongs to is kept for the stream to come.
+    ///
     /// A thread that holds the call's [`VideoShare`] can hand it to the stream itself.
     pub fn receive_video(
         &mut self,
@@ -889,20 +1110,25 @@ impl MediaEngine {
         datagram: &[u8],
         now: Instant,
     ) -> bool {
-        let here = |managed: &Managed| {
-            managed.video.given.as_ref().is_some_and(|given| {
-                let rtp = given.video.address;
-                rtp == local
-                    || (rtp.ip() == local.ip() && rtp.port().checked_add(1) == Some(local.port()))
-            })
-        };
         // the branches of a forked call share a socket: the one whose far end this comes from
-        let ours = self
+        let nearest = self
             .videos
             .iter()
-            .filter(|(call, _)| self.calls.get(call).is_some_and(here))
-            .min_by_key(|(_, held)| video::lock(held).stream.distance_of(from));
-        ours.is_some_and(|(_, held)| video::lock(held).stream.receive(datagram, from, now))
+            .filter(|(call, _)| {
+                self.calls
+                    .get(call)
+                    .is_some_and(|managed| managed.video.is_at(local))
+            })
+            .map(|(_, held)| (video::lock(held).stream.distance_of(from, datagram), held))
+            .min_by_key(|(distance, _)| *distance)
+            .map(|(distance, held)| (distance, Arc::clone(held)));
+        #[cfg(feature = "ice")]
+        if nearest.as_ref().is_none_or(|(distance, _)| *distance > 0)
+            && self.keep_video_check((local, from), nearest.is_none(), datagram, now)
+        {
+            return true;
+        }
+        nearest.is_some_and(|(_, held)| video::lock(&held).stream.receive(datagram, from, now))
     }
 
     /// The next datagram any call's video has to send, and from which call. Loop until `None`, at

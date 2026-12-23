@@ -450,6 +450,62 @@ fn while_its_keys_are_awaited_a_stream_asks_to_be_woken_for_nothing() {
     }
 }
 
+/// ICE found no path yet, or lost it: nothing leaves, nothing is owed, and what waited is not sent
+/// late.
+#[test]
+fn a_suspended_stream_sends_nothing_and_still_listens() {
+    let start = Instant::now();
+    let later = start + Duration::from_secs(10);
+    let (mut alice_end, _) = pair(VideoFormat::Vp8, start);
+    alice_end.send_frame(&vp8_keyframe(5000), start).unwrap();
+    alice_end.poll_transmit(start).unwrap();
+    alice_end.set_suspended(true);
+    assert_eq!(alice_end.queued(), 0);
+    assert_eq!(alice_end.poll_transmit(later), None);
+    assert_eq!(
+        alice_end.send_frame(&vp8_keyframe(100), later),
+        Err(VideoSendError::NoPath)
+    );
+    assert_eq!(alice_end.poll_timeout(), None);
+    assert!(reports(&mut alice_end, start, later, 5).is_empty());
+    for sequence in 1..=2 {
+        alice_end.receive(&one(7, sequence, KEY), bob(), later);
+    }
+    assert_eq!(numbers(&mut alice_end), [1, 2]);
+
+    alice_end.set_suspended(false);
+    assert_eq!(reports(&mut alice_end, start, later, 5).len(), 1);
+    alice_end.send_frame(&vp8_keyframe(100), later).unwrap();
+    assert!(alice_end.poll_transmit(later).is_some());
+    alice_end.set_suspended(true);
+    assert_eq!(alice_end.goodbye(later, ntp(start, later)), None);
+}
+
+/// RFC 8445 §12.1: before a pair is selected the far end sends on whichever is valid.
+#[test]
+fn a_stream_that_follows_takes_its_source_from_one_address_to_the_next() {
+    let start = Instant::now();
+    let mut bob_end = session(&vp8_bob(PLI), start);
+    bob_end.set_following(true);
+    let other: SocketAddr = "203.0.113.7:6000".parse().unwrap();
+    for (sequence, from) in [
+        (1, alice()),
+        (2, alice()),
+        (3, other),
+        (4, alice()),
+        (5, other),
+    ] {
+        bob_end.receive(&one(7, sequence, KEY), from, start);
+    }
+    assert_eq!(numbers(&mut bob_end), [1, 2, 3, 4, 5]);
+    assert_eq!(bob_end.destination(), other);
+    bob_end.set_following(false);
+    assert_eq!(
+        bob_end.receive(&one(7, 6, KEY), alice(), start),
+        VideoReceived::Dropped(VideoDiscard::ForeignAddress)
+    );
+}
+
 #[test]
 fn a_far_end_that_takes_no_rtcp_is_sent_none() {
     let start = Instant::now();

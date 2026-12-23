@@ -26,6 +26,8 @@ use crate::{
 
 #[cfg(feature = "dtls")]
 mod dtls_tests;
+#[cfg(feature = "ice")]
+mod ice_tests;
 
 const UDP: TransportId = TransportId(1);
 
@@ -298,6 +300,56 @@ fn assert_pictures_cross(call: &mut Call, ends: (CallHandle, CallHandle)) {
     let (here, _) = heard(&call.pair.caller, ends.0);
     assert_eq!(there.last(), Some(&one), "the caller's picture");
     assert_eq!(here.last(), Some(&other), "the callee's picture");
+}
+
+/// A call under `placing` and `answering`, connected, with nothing of its video crossed yet.
+#[cfg(any(feature = "dtls", feature = "ice"))]
+fn connected(placing: CodecCatalog, answering: CodecCatalog) -> (Call, (CallHandle, CallHandle)) {
+    let mut call = Call::new(placing.clone(), Some(callers()), Some(callees()));
+    call.pair = between(placing, answering);
+    let ends = call.connect();
+    (call, ends)
+}
+
+/// The answer the callee gives an INVITE whose body `change` rewrote on its way.
+#[cfg(any(feature = "dtls", feature = "ice"))]
+fn answer_to(
+    catalog: &CodecCatalog,
+    change: impl FnOnce(&str) -> String,
+) -> (Call, SessionDescription) {
+    let mut call = Call::new(catalog.clone(), Some(callers()), Some(callees()));
+    let account = call.pair.caller.account("alice", callee_sip());
+    let _ = call.pair.callee.account("bob", caller_sip());
+    let given = media(&call.pair.caller, call.placing.take());
+    let now = call.pair.now;
+    let (engine, agent) = halves(&mut call.pair.caller);
+    let to = OutgoingCall::new(uri("sip:bob@example.com")).to_address(UDP, callee_sip());
+    engine
+        .place_with(agent, account, to, caller_media(), given, now)
+        .expect("the INVITE goes");
+    call.pair.caller.drain(now, false);
+    let invite = call.pair.caller.outbound().pop().expect("an INVITE");
+    let changed = rewritten(&invite, change);
+    call.pair.callee.deliver(&changed, caller_sip(), now);
+    call.settle();
+    let answer = described(&call.wire).next().expect("an answer");
+    (call, answer)
+}
+
+/// `body` with only the video line's own lines through `change`.
+#[cfg(any(feature = "dtls", feature = "ice"))]
+fn on_the_video(body: &str, change: impl Fn(&str) -> Option<String>) -> String {
+    let (audio, video) = body.split_once("m=video").expect("a video line");
+    let video: String = format!("m=video{video}")
+        .split_inclusive("\r\n")
+        .filter_map(change)
+        .collect();
+    format!("{audio}{video}")
+}
+
+#[cfg(any(feature = "dtls", feature = "ice"))]
+fn value(stream: &MediaDescription, name: &str) -> Option<String> {
+    stream.attribute(name).and_then(|line| line.value.clone())
 }
 
 /// The two halves of a stack, for a call that wants both.
@@ -1103,10 +1155,11 @@ fn forked(catalog: &CodecCatalog, phones: [(&str, Option<CallVideo>); 2]) -> For
         let call = phone.call().expect("the INVITE");
         let given = media(&phone, video);
         let (engine, agent) = halves(&mut phone);
-        if status == "183" {
-            engine.ring_with(agent, call, callee_media(), given, now)
-        } else {
-            engine.answer_with(agent, call, callee_media(), given, now)
+        match status {
+            // it only rings, and has still to answer
+            "180" => agent.ring(call, None, now).map_err(MediaError::Signalling),
+            "183" => engine.ring_with(agent, call, callee_media(), given, now),
+            _ => engine.answer_with(agent, call, callee_media(), given, now),
         }
         .expect("the answer goes");
         for answer in phone.outbound() {
@@ -1241,25 +1294,4 @@ fn two_branches_behind_one_address_each_get_their_own_picture() {
             assert_eq!(&heard(&fork.caller, branch).0, std::slice::from_ref(frame));
         }
     }
-}
-
-#[cfg(feature = "ice")]
-#[test]
-fn a_catalogue_with_ice_leaves_the_video_out() {
-    let mut call = Call::new(
-        pcmu().with_ice(crate::IcePolicy::Offered),
-        Some(callers()),
-        Some(callees()),
-    );
-    let ends = call.connect();
-    let (offer, _) = call.last_exchange();
-    assert_eq!(offer.media.len(), 1);
-    let now = call.pair.now;
-    let caller = &mut call.pair.caller;
-    assert!(matches!(
-        caller
-            .engine
-            .add_video(&mut caller.agent, ends.0, callers(), now),
-        Err(MediaError::NoVideo)
-    ));
 }

@@ -21,11 +21,16 @@
 //! The video line has keys of its own, under the call's own policy and suites: an SDES line (RFC
 //! 4568 §7.1.2: a master key is one stream's), or a DTLS association run on its own socket with the
 //! certificate the call's audio names. It is never less protected than the audio beside it
-//! ([`protected_enough`]). A call that offers ICE has its video refused.
+//! ([`protected_enough`]).
 //!
 //! # A transport of its own
 //!
-//! The video has its socket and nothing bundled with the audio's: an offer from here never puts it
+//! The video has its socket and, in a call that runs ICE, an agent of its own there, with its own
+//! credentials and candidates and the audio's role and tiebreaker
+//! ([`LocalIce::beside`](crate::ice::LocalIce)). No picture, report or handshake record leaves
+//! before that agent has a path, and losing it stops the video alone.
+//!
+//! Nothing of it is bundled with the audio's: an offer from here never puts it
 //! in a BUNDLE group, and one that does is answered with the video outside the group, which RFC 9143
 //! §7.3.2 lets an answerer do where the line has an address of its own. One that has none
 //! ([`stands_alone`]) is refused.
@@ -58,7 +63,7 @@ use crate::keying::{self, Shape};
 use crate::session::{Draws, Rekey, StreamIdentity};
 use crate::share::SessionUnavailable;
 
-#[cfg(feature = "dtls")]
+#[cfg(any(feature = "dtls", feature = "ice"))]
 mod transport;
 
 /// How much faster than the picture's own bit rate its packets leave, as a fraction: a frame is out
@@ -74,7 +79,10 @@ const ASK_SPACING: Duration = Duration::from_secs(1);
 pub struct CallVideo {
     /// The socket video arrives at: one of its own, never the audio's.
     pub address: SocketAddr,
-    /// That socket's address as seen from outside, written in the description instead.
+    /// That socket's address as seen from outside, written in the description instead. In a call
+    /// that runs ICE it is the video's server-reflexive candidate as well, or a lite end's one
+    /// host candidate, and has to be known by now: the video's description has every candidate
+    /// there is, even in a call that trickles the audio's.
     pub public: Option<SocketAddr>,
     /// What this end encodes and decodes, most preferred first. Keys and multiplexing are the
     /// call's own and are not read from here.
@@ -143,11 +151,6 @@ impl CallVideo {
 pub(crate) struct Given {
     pub(crate) video: CallVideo,
     pub(crate) identity: StreamIdentity,
-}
-
-/// Whether a call under `catalog` may have video at all: not beside ICE.
-pub(crate) fn allowed_under(catalog: &CodecCatalog) -> bool {
-    !catalog.ice().offers()
 }
 
 /// Whether video keyed as `video` may stand beside audio keyed as `audio` under the call's policy:
@@ -281,22 +284,22 @@ impl Keys {
 
 /// The answer to `offered`, one video stream of `offer`, or `None` to leave it refused: no format
 /// in common, a transport this stream does not run on, or no keys where the call's audio or policy
-/// has them. `audio` is how the answer keys the call's audio.
+/// has them. `audio` is how the answer keys the call's audio, and `ice` whether an agent is to find
+/// the stream's path.
 pub(crate) fn answer(
     video: &CallVideo,
     catalog: &CodecCatalog,
     (offer, offered): (&SessionDescription, &MediaDescription),
     audio: Shape,
-    keys: &Keys,
+    (keys, ice): (&Keys, bool),
     session: Option<&Connection>,
 ) -> Option<MediaDescription> {
     let shape = keys.shape();
-    // one association keys RTP and RTCP both (RFC 5764 §4.2), and an offer that says so leaves no
-    // other way (RFC 8858 §4.3)
+    // one association keys RTP and RTCP both (RFC 5764 §4.2), the agent here has the one component,
+    // and an offer that says so leaves no other way (RFC 8858 §4.3)
     let mux_only = offered.has_rtcp_mux_only();
-    let must_mux = shape == Shape::Dtls || mux_only;
+    let must_mux = shape == Shape::Dtls || ice || mux_only;
     if !protected_enough(catalog, audio, shape)
-        || !allowed_under(catalog)
         || !stands_alone(offer, offered)
         || (must_mux && !offered.has_rtcp_mux())
     {
@@ -356,6 +359,8 @@ pub(crate) fn answer(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Settled {
     pub(crate) plan: VideoPlan,
+    /// Where the stream stands in both descriptions.
+    pub(crate) index: usize,
     feedback: PictureFeedbackSupport,
     /// This end's role in the DTLS association the two agreed; `None` where they agreed none, or
     /// put it off (`holdconn`).
@@ -486,6 +491,7 @@ pub(crate) fn settle(
         });
     Ok(Some(Settled {
         plan,
+        index,
         feedback,
         #[cfg(feature = "dtls")]
         role,
@@ -541,6 +547,10 @@ pub struct VideoStream {
     /// sends it, no sooner than `ask_after`.
     ask_by_info: bool,
     ask_after: Instant,
+    /// The agent that finds the stream's path; without one it goes where the descriptions say, or
+    /// where the far end is heard from.
+    #[cfg(feature = "ice")]
+    ice: Option<crate::ice::Ice>,
     #[cfg(feature = "dtls")]
     dtls: Option<crate::dtls::Association>,
     /// The suite a handshake agreed.
@@ -551,10 +561,12 @@ pub struct VideoStream {
 
 /// What a stream opens with beside what it was given and what was settled.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "dtls"), derive(Clone, Copy))]
+#[cfg_attr(not(any(feature = "dtls", feature = "ice")), derive(Clone, Copy))]
 pub(crate) struct Opening<'a> {
     pub(crate) cname: &'a str,
     pub(crate) clock: WallClock,
+    #[cfg(feature = "ice")]
+    pub(crate) ice: Option<crate::ice::Ice>,
     #[cfg(feature = "dtls")]
     pub(crate) handshake: Option<crate::dtls::Handshake>,
     pub(crate) now: Instant,
@@ -602,6 +614,13 @@ impl VideoStream {
             Some(Keying::Dtls { .. }) => return Err(MediaError::NoDtlsSrtp),
         }
         session.set_receiving(settled.receives());
+        #[cfg(feature = "ice")]
+        session.set_suspended(
+            opening
+                .ice
+                .as_ref()
+                .is_some_and(|ice| ice.route().is_none()),
+        );
         let mut stream = Self {
             session,
             settled,
@@ -611,6 +630,8 @@ impl VideoStream {
             draws,
             ask_by_info: false,
             ask_after: now,
+            #[cfg(feature = "ice")]
+            ice: opening.ice,
             #[cfg(feature = "dtls")]
             dtls: opening.handshake.map(crate::dtls::Association::new),
             suite: None,
@@ -681,7 +702,12 @@ impl VideoStream {
             settled.accepted(),
             now,
         );
-        if was.remote != settled.plan.remote {
+        // where an agent runs, a description's address is its default candidate and no more
+        #[cfg(feature = "ice")]
+        let signalled = self.ice.is_none();
+        #[cfg(not(feature = "ice"))]
+        let signalled = true;
+        if signalled && was.remote != settled.plan.remote {
             self.session.relocate(settled.plan.remote);
             #[cfg(feature = "dtls")]
             if let Some(dtls) = self.dtls.as_mut() {
@@ -730,10 +756,10 @@ impl VideoStream {
         }
     }
 
-    /// Ask the encoder for a keyframe, if its frames can leave: one that waits for keys is asked
-    /// when they arrive, for a picture that is new then.
+    /// Ask the encoder for a keyframe, if its frames can leave: one that waits for keys or a path
+    /// is asked when they are there, for a picture that is new then.
     fn ask_encoder(&mut self, now: Instant) {
-        if self.is_sending() && !self.is_awaiting_keys() {
+        if self.is_sending() && !self.is_awaiting_keys() && !self.session.is_suspended() {
             self.session.keyframe_requested(now);
         }
     }
@@ -794,14 +820,14 @@ impl VideoStream {
     /// Send one encoded frame, captured at `captured`: the instant on the same clock every other
     /// call here is given, and what lines the picture up with the audio. How many packets it made.
     ///
-    /// The first frame of a call, and the first after a hold, has to be a keyframe; the stream asks
-    /// for it with [`VideoEvent::KeyframeRequested`].
+    /// The first frame of a call, and the first after a hold or a lost path, has to be a keyframe;
+    /// the stream asks for it with [`VideoEvent::KeyframeRequested`].
     ///
     /// # Errors
     ///
-    /// [`VideoFrameRefused::NotSending`] while held or `recvonly`, and what the stream refuses: a
-    /// full queue says the encoder writes faster than the rate set with
-    /// [`VideoStream::set_bit_rate`].
+    /// [`VideoFrameRefused::NotSending`] while held or `recvonly`, and what the stream refuses:
+    /// everything until it has its keys and ICE has found it a path, and a full queue, which says
+    /// the encoder writes faster than the rate set with [`VideoStream::set_bit_rate`].
     pub fn send_frame(
         &mut self,
         frame: &[u8],
@@ -826,6 +852,11 @@ impl VideoStream {
     /// Take a datagram that arrived on the video socket, or on the RTCP port after it. `false` when
     /// it was not this stream's.
     pub fn receive(&mut self, datagram: &[u8], from: SocketAddr, now: Instant) -> bool {
+        #[cfg(feature = "ice")]
+        let datagram = match self.receive_check(datagram, from, now) {
+            Ok(payload) => payload,
+            Err(ours) => return ours,
+        };
         #[cfg(feature = "dtls")]
         if sipral_nat::classify(datagram) == sipral_nat::Demux::Dtls {
             return self.receive_record(datagram, from, now);
@@ -845,38 +876,68 @@ impl VideoStream {
         }
     }
 
-    /// The next datagram due out: a handshake record, a packet the pacer lets go, or an RTCP
-    /// report. Loop until `None`, after every [`VideoStream::receive`] too, or a handshake stands
-    /// still.
+    /// The next datagram due out: an ICE check, a handshake record, a packet the pacer lets go, or
+    /// an RTCP report. Loop until `None`, after every [`VideoStream::receive`] too, or the checks
+    /// and the handshake stand still.
     pub fn poll_transmit(&mut self, now: Instant) -> Option<VideoDatagram> {
+        #[cfg(feature = "ice")]
+        if let Some(check) = self.poll_check() {
+            return Some(check);
+        }
         #[cfg(feature = "dtls")]
-        if let Some(record) = self.poll_record() {
+        if let Some(record) = self.poll_record(now) {
             return Some(record);
         }
         if let Some(packet) = self.session.poll_transmit(now) {
-            return Some(VideoDatagram {
+            let packet = VideoDatagram {
                 local: self.local,
                 destination: packet.to,
                 payload: packet.datagram,
-            });
+            };
+            return self.on_path(packet, now);
         }
         let unit = self.draws.unit();
         let report = self.session.poll_rtcp(now, self.clock.at(now), unit)?;
-        Some(self.control(report))
+        self.on_path(self.control(report), now)
+    }
+
+    /// Send a datagram of the stream's own the way ICE chose, where an agent runs, telling it that
+    /// the path is in use.
+    #[cfg(feature = "ice")]
+    fn on_path(&mut self, datagram: VideoDatagram, now: Instant) -> Option<VideoDatagram> {
+        let Some(ice) = self.ice.as_mut() else {
+            return Some(datagram);
+        };
+        ice.top_up();
+        let (destination, _, payload) = ice.send(&datagram.payload, now).ok()?;
+        Some(VideoDatagram {
+            local: self.local,
+            destination,
+            payload: payload.to_vec(),
+        })
+    }
+
+    #[cfg(not(feature = "ice"))]
+    #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
+    const fn on_path(&self, datagram: VideoDatagram, _now: Instant) -> Option<VideoDatagram> {
+        Some(datagram)
     }
 
     /// What the stream ends with: its RTCP BYE (RFC 3550 §6.6), and the handshake's `close_notify`
     /// (RFC 6347 §4.2.8).
     pub(crate) fn goodbye(&mut self, now: Instant) -> Vec<VideoDatagram> {
-        let bye = self.session.goodbye(now, self.clock.at(now));
+        let bye = self
+            .session
+            .goodbye(now, self.clock.at(now))
+            .and_then(|bye| self.on_path(self.control(bye), now));
         #[cfg_attr(not(feature = "dtls"), allow(unused_mut))]
-        let mut said: Vec<VideoDatagram> = bye.map(|bye| self.control(bye)).into_iter().collect();
+        let mut said: Vec<VideoDatagram> = bye.into_iter().collect();
         #[cfg(feature = "dtls")]
         {
             if let Some(dtls) = self.dtls.as_mut() {
                 dtls.close();
             }
-            said.extend(core::iter::from_fn(|| self.poll_record()));
+            said.extend(core::iter::from_fn(|| self.poll_record(now)));
         }
         said
     }
@@ -955,7 +1016,11 @@ impl VideoStream {
             .and_then(crate::dtls::Association::poll_timeout);
         #[cfg(not(feature = "dtls"))]
         let handshake = None;
-        [self.session.poll_timeout(), handshake]
+        #[cfg(feature = "ice")]
+        let check = self.ice.as_ref().and_then(crate::ice::Ice::deadline);
+        #[cfg(not(feature = "ice"))]
+        let check = None;
+        [self.session.poll_timeout(), handshake, check]
             .into_iter()
             .flatten()
             .min()
@@ -963,6 +1028,8 @@ impl VideoStream {
 
     /// Act on the time.
     pub fn handle_timeout(&mut self, now: Instant) {
+        #[cfg(feature = "ice")]
+        self.check_timeout(now);
         #[cfg(feature = "dtls")]
         self.handshake_timeout(now);
         self.session.handle_timeout(now);
@@ -978,10 +1045,16 @@ impl VideoStream {
             .min()
     }
 
-    /// How near a datagram from `from` is to this stream, for the streams that share a socket: the
-    /// nearest takes it. The address this one sends to, then its host, on which a stream that has
-    /// heard its far end stands behind one that has not.
-    pub(crate) fn distance_of(&self, from: SocketAddr) -> u8 {
+    /// How near `datagram` from `from` is to this stream, for the streams that share a socket: the
+    /// nearest takes it, and at zero it is this one's and no other's. Where ICE runs that is the
+    /// agent's to say; otherwise the address this one sends to, then its host, on which a stream
+    /// that has heard its far end stands behind one that has not.
+    #[cfg_attr(not(feature = "ice"), allow(unused_variables))]
+    pub(crate) fn distance_of(&self, from: SocketAddr, datagram: &[u8]) -> u8 {
+        #[cfg(feature = "ice")]
+        if let Some(claimed) = self.claims(from, datagram) {
+            return if claimed { 0 } else { 4 };
+        }
         let to = self.session.destination();
         let control = match self.settled.plan.rtcp {
             RtcpPlan::SeparatePort { remote, .. } => Some(remote),

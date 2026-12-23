@@ -238,6 +238,9 @@ pub enum VideoSendError {
     /// The stream agreed to be secured and its keys have not arrived:
     /// nothing is ever sent in the clear.
     NotKeyed,
+    /// There is nowhere to send: ICE has found no path yet, or lost the one
+    /// it had ([`VideoSession::set_suspended`](super::VideoSession::set_suspended)).
+    NoPath,
     /// The pacer has more waiting than [`VideoStreamConfig::max_queue_delay`]
     /// carries: nothing of the frame was queued.
     QueueFull {
@@ -257,6 +260,7 @@ impl fmt::Display for VideoSendError {
             Self::Malformed => f.write_str("a length-prefixed access unit runs past its end"),
             Self::Build(error) => write!(f, "a packet could not be written: {error}"),
             Self::NotKeyed => f.write_str("the stream has no keys yet"),
+            Self::NoPath => f.write_str("the stream has no path to the far end"),
             Self::QueueFull {
                 queued,
                 frame,

@@ -13,24 +13,12 @@ fn keyed_by_handshake() -> CodecCatalog {
     pcmu().with_srtp(SrtpPolicy::DtlsRequired)
 }
 
-/// A call under `placing` and `answering`, connected and not keyed yet.
-fn connected(placing: CodecCatalog, answering: CodecCatalog) -> (Call, (CallHandle, CallHandle)) {
-    let mut call = Call::new(placing.clone(), Some(callers()), Some(callees()));
-    call.pair = between(placing, answering);
-    let ends = call.connect();
-    (call, ends)
-}
-
-/// The same between two ends that key by the handshake alone, the video keyed.
+/// A call between two ends that key by the handshake alone, the video keyed.
 fn keyed_call() -> (Call, (CallHandle, CallHandle)) {
     let (mut call, ends) = connected(keyed_by_handshake(), keyed_by_handshake());
     call.carry(Duration::from_millis(50));
     assert_pictures_cross(&mut call, ends);
     (call, ends)
-}
-
-fn value(stream: &MediaDescription, name: &str) -> Option<String> {
-    stream.attribute(name).and_then(|line| line.value.clone())
 }
 
 /// How the call's video is protected, as the encryption report has it.
@@ -49,40 +37,6 @@ fn protection(stack: &Stack, call: CallHandle) -> (bool, Option<SrtpKeying>, boo
 
 fn is_record(datagram: &VideoDatagram) -> bool {
     (20..=63).contains(&datagram.payload[0])
-}
-
-/// The answer the callee gives an INVITE whose body `change` rewrote on its way.
-fn answer_to(
-    catalog: &CodecCatalog,
-    change: impl FnOnce(&str) -> String,
-) -> (Call, SessionDescription) {
-    let mut call = Call::new(catalog.clone(), Some(callers()), Some(callees()));
-    let account = call.pair.caller.account("alice", callee_sip());
-    let _ = call.pair.callee.account("bob", caller_sip());
-    let given = media(&call.pair.caller, call.placing.take());
-    let now = call.pair.now;
-    let (engine, agent) = halves(&mut call.pair.caller);
-    let to = OutgoingCall::new(uri("sip:bob@example.com")).to_address(UDP, callee_sip());
-    engine
-        .place_with(agent, account, to, caller_media(), given, now)
-        .expect("the INVITE goes");
-    call.pair.caller.drain(now, false);
-    let invite = call.pair.caller.outbound().pop().expect("an INVITE");
-    let changed = rewritten(&invite, change);
-    call.pair.callee.deliver(&changed, caller_sip(), now);
-    call.settle();
-    let answer = described(&call.wire).next().expect("an answer");
-    (call, answer)
-}
-
-/// `body` with only the video line's own lines through `change`.
-fn on_the_video(body: &str, change: impl Fn(&str) -> Option<String>) -> String {
-    let (audio, video) = body.split_once("m=video").expect("a video line");
-    let video: String = format!("m=video{video}")
-        .split_inclusive("\r\n")
-        .filter_map(change)
-        .collect();
-    format!("{audio}{video}")
 }
 
 #[test]

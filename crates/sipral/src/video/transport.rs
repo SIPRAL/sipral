@@ -1,17 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! What a call's video runs on its own socket beside its packets: the DTLS association that keys it
-//! ([`crate::dtls`]), as [`MediaSession`](crate::MediaSession) runs the audio's.
+//! What a call's video runs on its own socket beside its packets, as
+//! [`MediaSession`](crate::MediaSession) runs the audio's: the ICE agent that finds its path
+//! ([`crate::ice`]) and the DTLS association that keys it ([`crate::dtls`]).
 
 use std::net::SocketAddr;
 use std::time::Instant;
 
+#[cfg(feature = "ice")]
+use sipral_nat::ice::{Candidate, Claim, RemoteIce};
+#[cfg(feature = "dtls")]
 use sipral_rtp::srtp::Rekeyed;
 
 use super::{VideoDatagram, VideoStream};
+#[cfg(feature = "dtls")]
 use crate::dtls::Outcome;
+#[cfg(feature = "ice")]
+use crate::error::MediaError;
+#[cfg(feature = "ice")]
+use crate::ice::{Ice, LocalIce, PathNews, Taken};
 
+#[cfg(feature = "dtls")]
 impl VideoStream {
     /// Take a DTLS record, unless there is no association or it is not the far end's.
     pub(super) fn receive_record(
@@ -20,7 +30,12 @@ impl VideoStream {
         from: SocketAddr,
         now: Instant,
     ) -> bool {
-        let possible = from.ip() == self.session.destination().ip();
+        // the far end may shake hands on any pair that proved itself, not only the signalled host
+        #[cfg(feature = "ice")]
+        let anywhere = self.ice.is_some();
+        #[cfg(not(feature = "ice"))]
+        let anywhere = false;
+        let possible = anywhere || from.ip() == self.session.destination().ip();
         let taken = self
             .dtls
             .as_mut()
@@ -60,19 +75,23 @@ impl VideoStream {
     }
 
     /// The next handshake record owed to the far end: to where its media was heard from, or its own
-    /// records before there was any.
-    pub(super) fn poll_record(&mut self) -> Option<VideoDatagram> {
+    /// records before there was any. None while there is no path: one taken could not be put back.
+    pub(super) fn poll_record(&mut self, now: Instant) -> Option<VideoDatagram> {
+        if self.session.is_suspended() {
+            return None;
+        }
         let dtls = self.dtls.as_mut()?;
         let payload = dtls.take_outbound()?;
         let destination = dtls
             .peer()
             .filter(|_| !self.session.has_latched())
             .unwrap_or_else(|| self.session.destination());
-        Some(VideoDatagram {
+        let record = VideoDatagram {
             local: self.local,
             destination,
             payload,
-        })
+        };
+        self.on_path(record, now)
     }
 
     pub(super) fn handshake_timeout(&mut self, now: Instant) {
@@ -86,5 +105,172 @@ impl VideoStream {
     #[cfg(test)]
     pub(crate) fn start_the_handshake_over(&mut self, now: Instant) -> bool {
         self.dtls.as_mut().is_some_and(|dtls| dtls.start_over(now))
+    }
+}
+
+#[cfg(feature = "ice")]
+impl VideoStream {
+    /// The pair ICE chose for the call's video, as local and remote address: `None` until it has
+    /// one, and in a call whose video runs without ICE.
+    #[must_use]
+    pub fn ice_path(&self) -> Option<(SocketAddr, SocketAddr)> {
+        self.ice
+            .as_ref()
+            .and_then(Ice::selected_pair)
+            .map(|pair| (pair.local, pair.remote))
+    }
+
+    /// Give the agent, if there is one, the datagram first. `Ok` is the part of it that is the
+    /// stream's; `Err` says the agent was done with it, and whether it was the call's at all.
+    pub(super) fn receive_check<'a>(
+        &mut self,
+        datagram: &'a [u8],
+        from: SocketAddr,
+        now: Instant,
+    ) -> Result<&'a [u8], bool> {
+        let Some(ice) = self.ice.as_mut() else {
+            return Ok(datagram);
+        };
+        // without a transaction id in the pool the agent can answer no check
+        ice.top_up();
+        let taken = ice.handle_datagram(from, datagram, now);
+        self.follow_path(now);
+        match taken {
+            Taken::Consumed => Err(true),
+            Taken::Foreign => Err(false),
+            Taken::Data(range) => {
+                self.follow_source();
+                datagram.get(range).ok_or(false)
+            }
+        }
+    }
+
+    /// Let the latch follow the far end to the pair ICE selected: before there is one it may send
+    /// on any pair that proved itself (RFC 8445 §12.1), and it hears of the choice a round trip
+    /// after this end or before it.
+    fn follow_source(&mut self) {
+        let selected = self.ice.as_ref().and_then(Ice::selected_pair);
+        let settled = selected.is_some_and(|pair| {
+            self.session.has_latched() && self.session.destination() == pair.remote
+        });
+        self.session.set_following(!settled);
+    }
+
+    /// Act on what the agent has to say: sending starts with a path and stops without one, and a
+    /// lost one is the engine's to report.
+    fn follow_path(&mut self, now: Instant) {
+        let Some(ice) = self.ice.as_mut() else {
+            return;
+        };
+        while let Some(news) = ice.poll_news() {
+            match news {
+                #[cfg(feature = "dtls")]
+                PathNews::Selected(pair) => {
+                    if let Some(dtls) = self.dtls.as_mut() {
+                        dtls.follow(pair.remote);
+                    }
+                }
+                #[cfg(not(feature = "dtls"))]
+                PathNews::Selected(_) => {}
+                // the agent stays: a restart brings the path back, and without an agent the stream
+                // would send where nobody agreed to be sent to (RFC 7675 §5.1)
+                PathNews::Lost => {
+                    self.failed.get_or_insert((MediaError::IcePathLost, now));
+                }
+            }
+        }
+        let routed = ice.route().is_some();
+        if routed == self.session.is_suspended() {
+            self.session.set_suspended(!routed);
+            // whatever the encoder wrote meanwhile went nowhere
+            if routed {
+                self.ask_encoder(now);
+            }
+        }
+    }
+
+    /// The agent's next datagram: a check, an answer to one, or a keepalive.
+    pub(super) fn poll_check(&mut self) -> Option<VideoDatagram> {
+        let ice = self.ice.as_mut()?;
+        ice.top_up();
+        // over UDP whatever the transport says: the video's agent holds no relay to say another
+        let (destination, _) = ice.take_probe()?;
+        Some(VideoDatagram {
+            local: self.local,
+            destination,
+            payload: ice.probe().to_vec(),
+        })
+    }
+
+    pub(super) fn check_timeout(&mut self, now: Instant) {
+        if let Some(ice) = self.ice.as_mut() {
+            ice.top_up();
+            ice.handle_timeout(now);
+            self.follow_path(now);
+        }
+    }
+
+    /// The agent of a stream that is over, for the one that takes its place.
+    pub(crate) const fn take_agent(&mut self) -> Option<Ice> {
+        self.ice.take()
+    }
+
+    /// Whether the stream runs an ICE agent.
+    pub(crate) const fn runs_ice(&self) -> bool {
+        self.ice.is_some()
+    }
+
+    /// Take up a restart both ends described, if there was one ([`Ice::follow`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Ice::follow`].
+    pub(crate) fn follow_ice(
+        &mut self,
+        local: &LocalIce,
+        remote: Option<&RemoteIce>,
+        now: Instant,
+    ) -> Result<(), MediaError> {
+        let Some(ice) = self.ice.as_mut() else {
+            return Ok(());
+        };
+        let followed = ice.follow(local, remote, now);
+        self.follow_path(now);
+        followed
+    }
+
+    /// The credentials of a restart offered or answered, `None` for one that will not happen
+    /// ([`Ice::expect_restart`]).
+    pub(crate) fn expect_ice_restart(&mut self, restarting: Option<&LocalIce>) {
+        if let Some(ice) = self.ice.as_mut() {
+            ice.expect_restart(restarting);
+        }
+    }
+
+    /// The candidates the agent holds, for a restart to offer again ([`Ice::gathered`]).
+    pub(crate) fn ice_candidates(&self) -> Option<Vec<Candidate>> {
+        self.ice.as_ref().and_then(Ice::gathered)
+    }
+
+    /// Candidates the far end trickled for the stream; those of another generation are dropped
+    /// (RFC 8838 §9).
+    pub(crate) fn trickle_ice_remote(
+        &mut self,
+        generation: (&str, &str),
+        candidates: &[Candidate],
+        ended: bool,
+        now: Instant,
+    ) {
+        if let Some(ice) = self.ice.as_mut() {
+            ice.trickle_remote(generation, candidates, ended, now).ok();
+            self.follow_path(now);
+        }
+    }
+
+    /// Whether a datagram is this stream's by its ICE, among streams that share a socket (RFC 8839
+    /// §7.3); `None` for a stream that runs none.
+    pub(super) fn claims(&self, from: SocketAddr, datagram: &[u8]) -> Option<bool> {
+        let ice = self.ice.as_ref()?;
+        Some(ice.claims(from, datagram) == Claim::Mine)
     }
 }

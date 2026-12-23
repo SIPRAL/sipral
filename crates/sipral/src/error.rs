@@ -308,7 +308,7 @@ pub enum MediaError {
         /// Characters there is still room for.
         room: usize,
     },
-    /// Video on a call that has none, or that can have none: one that runs ICE.
+    /// A change to the video of a call that has none.
     #[cfg(feature = "video")]
     NoVideo,
     /// [`MediaEngine::add_video`](crate::MediaEngine::add_video) on a call whose video runs, or is
@@ -486,7 +486,7 @@ impl MediaError {
             }
             Self::UnusableKeying => "the crypto line asks for terms this build will not be held to",
             #[cfg(feature = "video")]
-            Self::NoVideo => "the call has no video, or runs ICE and can have none",
+            Self::NoVideo => "the call has no video",
             #[cfg(feature = "video")]
             Self::VideoRunning => "the call has video already",
             _ => return None,

@@ -191,11 +191,14 @@ impl VideoSession {
     ///
     /// # Errors
     /// [`VideoSendError`]: a frame the format cannot carry, a malformed
-    /// length-prefixed access unit, or a queue with no room for it; nothing of
-    /// the frame is queued then.
+    /// length-prefixed access unit, a stream without its keys or a path, or a
+    /// queue with no room for it; nothing of the frame is queued then.
     pub fn send_frame(&mut self, frame: &[u8], captured: Instant) -> Result<usize, VideoSendError> {
         if matches!(self.protection, Protection::Awaited(_)) {
             return Err(VideoSendError::NotKeyed);
+        }
+        if self.suspended {
+            return Err(VideoSendError::NoPath);
         }
         let budget = self
             .out
