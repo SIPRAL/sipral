@@ -11,7 +11,19 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-23
+
+### Added
+
+- **`npm install sipral` is ready to run.** The native library comes with it, in a package for each platform that npm picks by itself: `sipral-darwin-arm64`, `sipral-darwin-x64`, `sipral-linux-arm64`, `sipral-linux-x64`, `sipral-win32-arm64` and `sipral-win32-x64`. `SIPRAL_LIBRARY` still names another library, and comes first.
+
+- **`dart pub add sipral` is ready to run.** The package carries the native library for macOS, Linux and Windows on x64 and arm64, and `Sipral.open()` finds it. `dart run sipral:library DIR` puts it beside a compiled program, and `Sipral.packagedLibrary()` says where it is. An application that brings its own library keeps using it.
+
+- **Each packaging script installs what it made and runs it.** `node.sh` and `pub.sh`, like `nuget.sh`, add the package to a new project outside the checkout and start it with nothing set. Both take their native libraries from the wheels of the same version, each of them put through the Python suite on its own platform.
+
 ### Changed
+
+- **The provenance record names two readings of GPL programs.** A reader who writes none of Sipral's code read the application code of MicroSIP, for a list of needs, and Asterisk, for a fault in a lab PBX; `CLEANROOM_AUDIT.md` says when, why and what was handed back.
 
 - **The documentation opens with what Sipral does for an application.** Every page of the repository was rewritten around it, each figure with its date and its method, and every first example was compiled and run where the machine allowed; the provenance record (`CLEANROOM_AUDIT.md`) has a row for ICE, DTLS, STIR/SHAKEN, SIP-I, the networking component and the devices of Android and Linux.
 

@@ -5,12 +5,12 @@ Copyright (c) 2026 Sipral
 
 # Roadmap
 
-Sipral shipped eleven releases in its first twelve weeks, from 1.0.0 on
-2 October 2026 to 1.4.1 on 23 December, and an application built on 1.0 runs
+Sipral shipped twelve releases in its first twelve weeks, from 1.0.0 on
+2 October 2026 to 1.4.2 on 23 December, and an application built on 1.0 runs
 with every one of them, unchanged. This page lists what each release brought,
 what the next ones bring, and the test each part of the work had to pass.
 
-The current release is **1.4.1** (23 December 2026), at C ABI 1.17. Next is
+The current release is **1.4.2** (23 December 2026), at C ABI 1.17. Next is
 1.5, early in 2027: every situation a phone meets, measured on real phones.
 2.0, in mid 2027, brings video and ZRTP.
 
@@ -30,6 +30,7 @@ The current release is **1.4.1** (23 December 2026), at C ABI 1.17. Next is
 
 | Release | Date | C ABI | What it brought |
 |---|---|---|---|
+| 1.4.2 | 23 December 2026 | 1.17 | Node.js and Dart packages with the native library in them, ready to run once installed; a .NET application that starts with nothing to set |
 | 1.4.1 | 23 December 2026 | 1.17 | Two security fixes for calls that run ICE; a call with ICE that follows its phone to another network; calls that outlive the connection they were set up over; post-quantum key exchange in the networking component |
 | 1.4.0 | 17 December 2026 | 1.17 | One push that wakes a phone with several accounts; voice agents that call the application's functions and report on every call; Sipral Phone; calls that keep their audio through a NAT that forgets or moves them; MOS for G.722 |
 | 1.3.2 | 16 November 2026 | 1.13 | On iOS, a stack replaced while the application runs, carried safely into the background |
@@ -124,6 +125,7 @@ December 2026, released.
 - A call that keeps its audio when a NAT forgets its mappings or moves it to another port *(done)*
 - A call with ICE that follows its phone to another network, its TURN relay among the new candidates (1.4.1) *(done)*
 - Post-quantum key exchange for SIP over TLS, X25519MLKEM768, in the networking component (1.4.1) *(done)*
+- Node.js and Dart packages with the native library in them, ready to run once installed (1.4.2) *(done)*
 - A TURN credential that expires, replaced without recreating the stack *(done)*
 - A call that shows another number of its line, or withholds or shows the number, by itself *(done)*
 - MOS and R factor for G.722 calls, by the wideband E-model *(done)*

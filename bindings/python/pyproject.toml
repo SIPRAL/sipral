@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sipral"
-version = "1.4.1"
+version = "1.4.2"
 description = "Sipral - Session Initiation Protocol Rust Audio Layer. A complete SIP phone or a voice agent's phone line in Python: calls, PCM audio, SRTP, ICE and transfer, the native library inside the wheel."
 readme = "README.md"
 requires-python = ">=3.9"

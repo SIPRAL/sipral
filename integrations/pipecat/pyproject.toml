@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sipral-pipecat"
-version = "1.4.1"
+version = "1.4.2"
 description = "Put your Pipecat agent on a phone line: each SIP call a Pipecat transport, on any PBX, trunk or registrar, with no media server in between."
 readme = "README.md"
 # Pipecat itself needs 3.11

@@ -1433,9 +1433,15 @@ uploads anything.
 | `sipral`, `sipral-opus` wheels | PyPI | `wheels.sh` | the Mac (`macosx_12_0_arm64`), an Intel Mac (`macosx_12_0_x86_64`), Windows under Git Bash (`win_amd64`, and `win_arm64` with `--windows-arm64`, whose import and tests run on a Windows on Arm machine), a Docker host (`--manylinux`, `--linux-arm64`) |
 | `sipral.aar`, `sipral-opus.aar`, `sipral-telecom.aar`, their POMs and sources jars | Maven | `android.sh`, whose image runs `aar.sh` | a Docker host |
 | `sipral-jvm`, `sipral-jvm-opus`, their POM and sources jar | Maven | `jvm.sh` | a Linux host with Docker, Maven and a JDK |
-| `sipral` (Dart and Flutter) | pub.dev | `pub.sh` | any host with the Dart SDK |
+| `sipral` (Dart and Flutter) | pub.dev | `pub.sh --wheels DIR` | any host with the Dart SDK and the six `sipral` wheels |
 | `sipral-react-native` | npm | `npm.sh` | any host with npm |
-| `sipral` (Node.js) | npm | `node.sh` | any host with npm and `bindings/node/node_modules` |
+| `sipral` (Node.js) and its six platform packages, `sipral-darwin-arm64` and the like | npm | `node.sh --wheels DIR` | any host with npm, `bindings/node/node_modules` and the six `sipral` wheels |
+
+The npm and Dart packages carry the libraries of the wheels rather than ones
+of their own: `wheel-natives.sh` takes each out of its wheel, already built for
+the registry's floor and put through the whole Python suite on its platform.
+`nuget.sh pack`, `node.sh` and `pub.sh` then add the package they made to a new
+project outside the checkout and run it, as a developer would.
 
 Sipral Phone, the free phone in `apps/phone` (its README), is not a
 registry artefact and goes to the stores on its own schedule.
@@ -1506,8 +1512,8 @@ live, so that no package is ever published naming one that is not there yet:
    beside it), and the Maven artefacts, signed.
 2. What resolves those by name: `sipral-react-native` on npm, whose Android
    half asks Maven for the AAR and whose iOS half asks for the Swift
-   package; and the Dart package on pub.dev and `sipral` for Node.js on npm,
-   which carry no native and can go at any point in this step.
+   package; the Dart package on pub.dev; and for Node.js the six platform
+   packages on npm, then `sipral`, which names them.
 
 What a registry will not take back -- a version, once uploaded, can be
 yanked or unlisted but never replaced -- is why the gate, the lab and every

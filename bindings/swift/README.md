@@ -16,7 +16,7 @@ Add the package by this repository's URL (iOS 15 or macOS 12, and later), in
 Xcode or in `Package.swift`, and its product to your target:
 
 ```swift
-.package(url: "https://github.com/SIPRAL/sipral", from: "1.4.1")
+.package(url: "https://github.com/SIPRAL/sipral", from: "1.4.2")
 // in the target's dependencies:
 .product(name: "Sipral", package: "sipral")
 ```
@@ -364,7 +364,7 @@ ran on the iOS simulator, against a peer on the same Mac and through
 the lab's Asterisk.
 
 Opus is a package trait, for releases from 1.3 on:
-`.package(url: "https://github.com/SIPRAL/sipral", exact: "1.4.1",
+`.package(url: "https://github.com/SIPRAL/sipral", exact: "1.4.2",
 traits: ["Opus"])` links the variant that carries it,
 `CSipral-opus.xcframework.zip`, and needs Swift 6.1 (Xcode 16.3) or later.
 The default variant is the smaller one, without Opus. `docs/15-mobile.md`,

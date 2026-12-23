@@ -15,7 +15,7 @@ name = "abi-gen"
 path = "src/main.rs"
 
 [dependencies]
-sipral-ffi = { path = "../../crates/sipral-ffi", version = "=1.4.1" }
+sipral-ffi = { path = "../../crates/sipral-ffi", version = "=1.4.2" }
 
 [features]
 video = ["sipral-ffi/video"]

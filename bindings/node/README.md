@@ -14,16 +14,9 @@ library runs itself.
 npm install sipral
 ```
 
-The package needs Node.js 20 or later and the Sipral native library, which the
-Python wheel carries ready built for macOS, Windows and Linux on x64 and arm64.
-Two commands fetch it and name it:
-
-```bash
-python3 -m pip install --no-deps --target native sipral   # or sipral-opus, with Opus
-export SIPRAL_LIBRARY="$PWD/native/sipral"                # PowerShell: $env:SIPRAL_LIBRARY = "$PWD\native\sipral"
-```
-
-[The library](#the-library) says how to build it yourself.
+With Node.js 20 or later it is ready to run: npm brings the native library for
+your machine with it, for macOS, Windows and Linux on x64 and arm64, and
+nothing is compiled.
 
 - **Calls as promises and events.** Register, place, answer, hold, transfer,
   DTMF, conferences, recording, presence and messages, typed throughout.
@@ -84,7 +77,21 @@ header's member names in `camelCase` (`event.fields.authzServer`,
 
 ## The library
 
-To build the native library yourself, from a checkout of
+The native library comes in a package of its own for each platform,
+`sipral-darwin-arm64`, `sipral-darwin-x64`, `sipral-linux-arm64`,
+`sipral-linux-x64`, `sipral-win32-arm64` and `sipral-win32-x64`, and npm
+installs the one your machine needs. On Linux it runs with glibc 2.28 or later,
+on macOS from version 12.
+
+`SIPRAL_LIBRARY` names another one, as the file or its directory. The build
+with Opus, for example, is in the Python wheel `sipral-opus`:
+
+```bash
+python3 -m pip install --no-deps --target native sipral-opus
+export SIPRAL_LIBRARY="$PWD/native/sipral"                # PowerShell: $env:SIPRAL_LIBRARY = "$PWD\native\sipral"
+```
+
+Or build it from a checkout of
 [the repository](https://github.com/SIPRAL/sipral), with the Rust toolchain and
 CMake (for libopus):
 
@@ -93,8 +100,8 @@ cargo build --release -p sipral-ffi
 ```
 
 The package looks for `libsipral_ffi` (`.dylib`, `.so` or `sipral_ffi.dll`)
-in this order: `SIPRAL_LIBRARY` (the file or its directory), beside the
-package, then a checkout's `target/release` and `target/debug`. It loads it
+in this order: `SIPRAL_LIBRARY`, beside the package, the platform's package,
+then a checkout's `target/release` and `target/debug`. It loads it
 through [koffi](https://koffi.dev/) (MIT), whose module is prebuilt, so
 `npm install` compiles nothing. The raw layer, `src/sipral_abi.ts`
 (`sipral/abi`), is printed from the ABI's declarations by `tools/abi-gen`, and

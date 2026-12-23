@@ -15,7 +15,7 @@ implementation("org.sipral:sipral-jvm:1.4.0")   // org.sipral:sipral-jvm-opus wi
 
 One jar with the native library inside, for a JVM of Java 17 or later on Linux,
 x64 or arm64, with glibc 2.28 or later. Maven Central has 1.4.0 until early
-January 2027, when 1.4.1 follows. A first call from Java is under
+January 2027, when 1.4.2 follows. A first call from Java is under
 [From Java](#from-java); from Kotlin the API is the one in
 [`../kotlin/README.md`](../kotlin/README.md).
 

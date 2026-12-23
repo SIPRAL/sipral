@@ -1944,7 +1944,7 @@ an application adds for each:
 | `org.sipral:sipral`, `org.sipral:sipral-opus` (AAR) | Maven Central | 1.1.0, 1.2.0, 1.3.0, 1.3.1, 1.3.2, 1.4.0 |
 | `org.sipral:sipral-jvm`, `org.sipral:sipral-jvm-opus` | Maven Central | 1.1.0, 1.2.0, 1.3.0, 1.3.1, 1.3.2, 1.4.0 |
 | `org.sipral:sipral-telecom` (the telecom helper) | Maven Central | 1.3.0, 1.3.1, 1.3.2, 1.4.0 |
-| `Sipral.Maui` | NuGet | 1.2.0, 1.3.0, 1.3.1, 1.3.2, 1.4.0, 1.4.1 |
+| `Sipral.Maui` | NuGet | 1.2.0, 1.3.0, 1.3.1, 1.3.2, 1.4.0, 1.4.1, 1.4.2 |
 
 Opus is a variant of its own (`docs/05-media.md`,
 THIRD-PARTY-NOTICES.md): an application that wants it names it.
@@ -1952,7 +1952,7 @@ THIRD-PARTY-NOTICES.md): an application that wants it names it.
 **SwiftPM, default.** An application adds the repository:
 
 ```swift
-.package(url: "https://github.com/SIPRAL/sipral", exact: "1.4.1"),
+.package(url: "https://github.com/SIPRAL/sipral", exact: "1.4.2"),
 // target: .product(name: "Sipral", package: "sipral")
 ```
 
@@ -1962,7 +1962,7 @@ THIRD-PARTY-NOTICES.md): an application that wants it names it.
 library is linked; it needs Swift 6.1 (Xcode 16.3) or later:
 
 ```swift
-.package(url: "https://github.com/SIPRAL/sipral", exact: "1.4.1", traits: ["Opus"]),
+.package(url: "https://github.com/SIPRAL/sipral", exact: "1.4.2", traits: ["Opus"]),
 // target: .product(name: "Sipral", package: "sipral")
 ```
 
@@ -1978,7 +1978,7 @@ dependencies {
 }
 ```
 
-1.4.1 follows on Maven Central in early January 2027.
+1.4.2 follows on Maven Central in early January 2027.
 
 For a version built from this tree, `scripts/package/android.sh --out DIR`
 writes `DIR/maven`, a local Maven repository with `org.sipral:sipral` and

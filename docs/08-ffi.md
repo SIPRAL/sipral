@@ -29,7 +29,7 @@ What stands behind that:
 - **A crash-safe boundary.** Every entry point catches unwinding, checks every
   handle for its stack, its kind and its age, and answers with a status.
 
-The C ABI is at 1.17, in release 1.4.1. How to read this page: "The shape" and
+The C ABI is at 1.17, in release 1.4.2. How to read this page: "The shape" and
 "Handles" are the rules every caller follows, the sections after them take the
 surface by subject, then come the languages, the versioning rules, and what
 each minor added. Codes such as B7, D5 or D6 are requirements in
@@ -2654,7 +2654,9 @@ type, and every entry point is a method of `Sipral`, looked up in the library
 from. A name that is a reserved word in Dart is printed with a `$` after it.
 `Sipral.recordSizes()` lists every record with its `dart:ffi` length, which
 `bindings/dart/test/abi_test.dart` holds to what `sipral_abi_struct_size`
-reports.
+reports. The published package carries the library for each desktop platform in
+`lib/native/`, which `Sipral.packagedLibrary()` finds for a program run by
+`dart run`; `dart run sipral:library` copies it beside a compiled one.
 
 `SipralStack`, `SipralAccount`, `SipralCall` and `SipralMedia`, in
 `bindings/dart/lib/src/`, are written by hand against it. Everything runs on
@@ -2696,7 +2698,10 @@ object of its codes (`SipralStatus.BufferTooSmall`), each record an interface
 of its members as koffi decodes them, a 64-bit integer `number | bigint`.
 `RECORD_LAYOUTS` lists every record's three lengths, and
 `bindings/node/src/test/abi.test.ts` holds `koffi.sizeof` of each to the
-64-bit one.
+64-bit one. The published package names one package per platform as an optional
+dependency, with the native library in it, and `libraryCandidates()` lists
+where the library is looked for: `SIPRAL_LIBRARY`, beside the package, the
+platform's package, a checkout's `target/`.
 
 `Stack`, `Account`, `Call`, `Media`, `Subscription`, `LocalConference` and
 `Audio`, in `bindings/node/src/`, are written by hand against it, with

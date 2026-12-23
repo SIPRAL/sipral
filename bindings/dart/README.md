@@ -14,15 +14,10 @@ wants.
 dart pub add sipral
 ```
 
-The package needs Dart 3.7 or later and the Sipral native library, which the
-application brings ([The library](#the-library)). For a Dart program on macOS,
-Windows or Linux, the Python wheel carries it ready built; two commands fetch
-it and name it:
-
-```sh
-python3 -m pip install --no-deps --target native sipral   # or sipral-opus, with Opus
-export SIPRAL_LIBRARY="$PWD/native/sipral"                # PowerShell: $env:SIPRAL_LIBRARY = "$PWD\native\sipral"
-```
+With Dart 3.7 or later a Dart program is ready to run: the package carries the
+native library for macOS, Windows and Linux on x64 and arm64. A Flutter
+application takes it from the AAR on Android and from the XCFramework on iOS
+([The library](#the-library)).
 
 A first call, as `bin/call.dart`, run with `dart run bin/call.dart`:
 
@@ -268,11 +263,21 @@ library as `sipral_stack_config_t` takes them.
 without one it reads `SIPRAL_LIBRARY`, and without that it opens the library
 by name where the platform looks for libraries (the application's own
 `jniLibs` on Android), or finds it in the process on iOS, where the
-xcframework links it in.
+xcframework links it in; then beside the program, and last the one the package
+carries for macOS 12 and later, Windows, and Linux with glibc 2.28 or later.
 
-For macOS, Windows or Linux, build it from a checkout of
-[the repository](https://github.com/SIPRAL/sipral) with
-`cargo build --release -p sipral-ffi`. For Android the AAR on Maven Central
+A compiled program has no packages to look in, so give it a copy beside it:
+
+```sh
+dart run sipral:library build     # the library for this machine, into build/
+dart compile exe bin/call.dart -o build/call
+```
+
+A Flutter application for the desktop bundles the same file. The build with
+Opus is in the Python wheel `sipral-opus`: `python3 -m pip install --no-deps
+--target native sipral-opus`, and `SIPRAL_LIBRARY` set to `native/sipral`. To
+build one yourself, run `cargo build --release -p sipral-ffi` in a checkout of
+[the repository](https://github.com/SIPRAL/sipral). For Android the AAR on Maven Central
 (`org.sipral:sipral`) carries it for arm64-v8a, armeabi-v7a and x86_64, and for
 iOS `CSipral.xcframework` is an asset of each release.
 

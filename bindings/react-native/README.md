@@ -45,7 +45,7 @@ What comes with it:
   one price per company, with no royalties, app stores included
   ([`LICENSING.md`](https://github.com/SIPRAL/sipral/blob/main/LICENSING.md)).
 
-npm has 1.4.0 until early January 2027, when 1.4.1 follows with the Android
+npm has 1.4.0 until early January 2027, when 1.4.2 follows with the Android
 library it resolves on Maven Central. The package is written against React
 Native 0.87.1 and needs the New Architecture, iOS 16, and Android 9 (API level
 28) for calls.

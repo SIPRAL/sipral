@@ -5,7 +5,7 @@
          null pointer, so the nullable annotations have to mean something -->
     <Nullable>enable</Nullable>
     <PackageId>Sipral</PackageId>
-    <Version>1.4.1</Version>
+    <Version>1.4.2</Version>
     <Authors>Sipral</Authors>
     <Copyright>Copyright (c) 2026 Sipral</Copyright>
     <Description>Sipral - Session Initiation Protocol Rust Audio Layer. A complete SIP stack for .NET, for a softphone or a voice agent: calls, audio on the machine's devices or as PCM, SRTP and DTLS-SRTP, ICE, transfer and conferences, with the native library for Windows, macOS and Linux inside the package. Licensed under AGPL-3.0-only, or under the Sipral commercial licence for closed-source products: https://sipral.org/terms/</Description>

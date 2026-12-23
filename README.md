@@ -77,19 +77,11 @@ cargo add sipral
 dart pub add sipral
 ```
 
-The npm and Dart packages load the native library that `SIPRAL_LIBRARY` names.
-The Python wheel carries it ready built, for macOS, Windows and Linux:
-
-```sh
-python3 -m pip install --no-deps --target native sipral
-export SIPRAL_LIBRARY="$PWD/native/sipral"
-```
-
-`cargo add sipral` builds libopus too, and needs CMake for it. A .NET project
-sets `<UseCurrentRuntimeIdentifier>true</UseCurrentRuntimeIdentifier>`
-([`bindings/dotnet`](bindings/dotnet/README.md)).
-A Flutter application takes the library from the AAR on Android and
-from the release's XCFramework on iOS ([`bindings/dart`](bindings/dart/README.md)).
+The Python, .NET, Node.js and Dart packages carry the library ready built for
+macOS, Windows and Linux, on x64 and arm64: installed is ready to run.
+`cargo add sipral` builds libopus too, and needs CMake for it. A Flutter
+application takes the library from the AAR on Android and from the release's
+XCFramework on iOS ([`bindings/dart`](bindings/dart/README.md)).
 
 Android and the JVM: `org.sipral:sipral` and `org.sipral:sipral-jvm` on Maven
 Central (`-opus` for the variants with Opus). Swift: add this repository's URL
@@ -165,8 +157,8 @@ both.
 
 ## Status
 
-**1.4.1, released on 23 December 2026, at C ABI 1.17.** On Maven Central and
-for React Native the newest is 1.4.0, with 1.4.1 following in early January
+**1.4.2, released on 23 December 2026, at C ABI 1.17.** On Maven Central and
+for React Native the newest is 1.4.0, with 1.4.2 following in early January
 2027.
 
 What every 1.x release promises:
@@ -180,6 +172,7 @@ The release and the C ABI are two numbers, each moved by its own rule
 
 ## Roadmap
 
+- **1.4.2, December 2026, released:** the Node.js and Dart packages carry the native library, so installed is ready to run, and a .NET application starts with nothing to set.
 - **1.4.1, December 2026, released:** a call under ICE that follows its phone to another network, post-quantum key exchange in the networking component, and security fixes.
 - **1.4, December 2026, released:** a push that wakes a phone with several accounts; voice agents that call functions, transfer to a person, keep signed call records and report metrics; Sipral Phone; calls that keep their audio when a NAT forgets or moves them; MOS for G.722; Firefox and WebKit proven in the lab.
 - **1.3, November 2026, released:** calls with browsers and on a PBX WebRTC line, trickle ICE, SIP-T and SIP-I, client certificates held by the platform, networking for Rust and C, the C++ API and the message hook.

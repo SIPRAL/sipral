@@ -21,7 +21,7 @@ dependencies {
 }
 ```
 
-1.4.0 is the version on Maven Central until early January 2027, when 1.4.1
+1.4.0 is the version on Maven Central until early January 2027, when 1.4.2
 follows. The library runs from API level 21, the telecom helper from 26, and
 device mode, the library's own microphone and loudspeaker, from 28; an
 application asks for `INTERNET` and `RECORD_AUDIO`. For a server JVM on Linux,

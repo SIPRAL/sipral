@@ -9,13 +9,8 @@ traversal in one package, over a client stack written in memory-safe Rust.
 dotnet add package Sipral
 ```
 
-In the project file's `PropertyGroup`, have the build put this machine's native
-library beside the program (a project that names a `RuntimeIdentifier` has it
-there already):
-
-```xml
-<UseCurrentRuntimeIdentifier>true</UseCurrentRuntimeIdentifier>
-```
+The package carries the native library for Windows, macOS and Linux, on x64 and
+arm64.
 
 ```csharp
 using Sipral;

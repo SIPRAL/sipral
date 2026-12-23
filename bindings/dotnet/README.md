@@ -15,15 +15,8 @@ call's PCM.
 dotnet add package Sipral         # Sipral.Opus with Opus, Sipral.Maui for iOS and Android
 ```
 
-In the project file's `PropertyGroup`, have the build put this machine's native
-library beside the program:
-
-```xml
-<UseCurrentRuntimeIdentifier>true</UseCurrentRuntimeIdentifier>
-```
-
-A project that names a `RuntimeIdentifier`, or is published with `-r`, has it
-there already. A first call:
+The package carries the native library for Windows, macOS and Linux, on x64 and
+arm64. A first call:
 
 ```csharp
 using Sipral;
@@ -790,7 +783,7 @@ the Android NDK and the `maui-ios` and `maui-android` workloads (.NET MAUI
 
 ```sh
 dotnet workload install maui-ios maui-android
-scripts/package/maui.sh            # target/maui/Sipral.Maui.1.4.1.nupkg
+scripts/package/maui.sh            # target/maui/Sipral.Maui.1.4.2.nupkg
 scripts/package/maui.sh --natives-only   # only target/maui/natives
 ```
 
@@ -861,7 +854,7 @@ background with `SipralAppLifecycle`. `net10.0-ios` and `net10.0-android`,
 after `scripts/package/maui.sh --natives-only`:
 `dotnet build -f net10.0-ios -p:RuntimeIdentifier=iossimulator-arm64` or
 `dotnet build -c Release -f net10.0-android`; with
-`-p:SipralMauiVersion=1.4.1` it takes the `Sipral.Maui` package of that
+`-p:SipralMauiVersion=1.4.2` it takes the `Sipral.Maui` package of that
 version, from whatever feed restore is given, instead of the project. Its
 fields can be filled at launch and its buttons pressed in order from
 `SIPRAL_SAMPLE_*` (the environment on iOS, the intent's extras on Android),
