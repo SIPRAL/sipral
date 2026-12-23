@@ -20,7 +20,8 @@ use sipral_dtls::setup::{Party, Setup};
 use sipral_ua::{CallHandle, PictureRequest, UaError, UserAgent};
 
 use super::{
-    AUDIO, FAREWELL_CEILING, Managed, MediaEngine, Side, draw, draw_key_for, keyed, live_stream,
+    AUDIO, FAREWELL_CEILING, Handed, Managed, MediaEngine, Side, draw, draw_key_for, keyed,
+    live_stream,
 };
 use crate::capabilities::SrtpKeying;
 use crate::codec::{CodecCatalog, Keyed};
@@ -36,6 +37,8 @@ use crate::video::{
 
 #[cfg(feature = "ice")]
 mod ice;
+#[cfg(feature = "ice")]
+pub(super) use ice::HandedVideo;
 
 /// What the call's audio line was written with, for the video to have the like of its own.
 #[derive(Clone, Copy)]
@@ -237,7 +240,7 @@ impl MediaEngine {
         &mut self,
         agent: &mut UserAgent,
         catalog: &CodecCatalog,
-        video: Option<CallVideo>,
+        (video, handed): (Option<CallVideo>, &mut Handed),
         beside: Beside<'_>,
         offer: &mut SessionDescription,
     ) -> Result<CallsVideo, MediaError> {
@@ -248,7 +251,7 @@ impl MediaEngine {
             video,
             identity: numbers(agent),
         };
-        let (line, ice) = self.video_line(catalog, &given.video, beside, offer)?;
+        let (line, ice) = self.video_line(catalog, (&given.video, handed), beside, offer)?;
         let at = offer
             .media
             .iter()
@@ -272,7 +275,7 @@ impl MediaEngine {
     fn video_line(
         &mut self,
         catalog: &CodecCatalog,
-        video: &CallVideo,
+        (video, handed): (&CallVideo, &mut Handed),
         beside: Beside<'_>,
         offer: &SessionDescription,
     ) -> Result<(MediaDescription, Option<LocalIce>), MediaError> {
@@ -297,8 +300,31 @@ impl MediaEngine {
         if let Some(audio) = live_stream(offer) {
             crate::webrtc::offer_beside(audio, &mut line, &free_tag(offer));
         }
-        let ice = self.offer_video_ice(video, beside, offer, &mut line)?;
+        let ice = self.offer_video_ice((video, handed), beside, offer, &mut line)?;
         Ok((line, ice))
+    }
+
+    /// Add the video of a call that came in to what it is answered with: the answer to its offer,
+    /// or, when it brought none, an offer.
+    ///
+    /// # Errors
+    ///
+    /// As [`MediaEngine::video_line`].
+    pub(super) fn first_video(
+        &mut self,
+        agent: &mut UserAgent,
+        (call, catalog): (CallHandle, &CodecCatalog),
+        given: (Option<CallVideo>, &mut Handed),
+        beside: Beside<'_>,
+        offered: Option<&SessionDescription>,
+        description: &mut SessionDescription,
+    ) -> Result<CallsVideo, MediaError> {
+        match offered {
+            Some(offer) => {
+                self.answer_video(agent, (call, catalog), given, beside, offer, description)
+            }
+            None => self.offer_video(agent, catalog, given, beside, description),
+        }
     }
 
     /// Answer the offer's video, if this call was given a socket for it, in the place the answer
@@ -311,7 +337,7 @@ impl MediaEngine {
         &mut self,
         agent: &mut UserAgent,
         (call, catalog): (CallHandle, &CodecCatalog),
-        video: Option<CallVideo>,
+        (video, handed): (Option<CallVideo>, &mut Handed),
         beside: Beside<'_>,
         offer: &SessionDescription,
         answer: &mut SessionDescription,
@@ -320,9 +346,13 @@ impl MediaEngine {
             return Ok(CallsVideo::default());
         };
         let numbered = (call, catalog);
-        let line = self.answer_video_line(numbered, &video, beside, offer, answer)?;
+        let taken = (&video, &mut *handed);
+        let line = self.answer_video_line(numbered, taken, beside, offer, answer)?;
         if let Some((index, _)) = line {
             allow(agent, call, index, video.direction);
+        } else {
+            #[cfg(feature = "ice")]
+            handed.video.undraw();
         }
         Ok(CallsVideo {
             given: Some(Given {
@@ -378,7 +408,9 @@ impl MediaEngine {
             }
             return None;
         };
-        match self.answer_video_line((call, catalog), &video, beside, offer, answer) {
+        // a relay comes with a socket, and this one's was handed over with it, if at all
+        let given = (&video, &mut Handed::nothing());
+        match self.answer_video_line((call, catalog), given, beside, offer, answer) {
             Ok(Some((index, ice))) => {
                 allow(agent, call, index, video.direction);
                 ice
@@ -419,7 +451,7 @@ impl MediaEngine {
     fn answer_video_line(
         &mut self,
         (call, catalog): (CallHandle, &CodecCatalog),
-        video: &CallVideo,
+        (video, handed): (&CallVideo, &mut Handed),
         beside: Beside<'_>,
         offer: &SessionDescription,
         answer: &mut SessionDescription,
@@ -442,7 +474,8 @@ impl MediaEngine {
                 continue;
             };
             let here = (offer, offered, index);
-            let Some(ice) = self.answer_video_ice((call, catalog), video, beside, here, answer)?
+            let given = (video, &mut *handed);
+            let Some(ice) = self.answer_video_ice((call, catalog), given, beside, here, answer)?
             else {
                 continue;
             };
@@ -503,7 +536,7 @@ impl MediaEngine {
     #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
     fn offer_video_ice(
         &self,
-        _video: &CallVideo,
+        _video: (&CallVideo, &mut Handed),
         _beside: Beside<'_>,
         _offer: &SessionDescription,
         _line: &mut MediaDescription,
@@ -517,7 +550,7 @@ impl MediaEngine {
     fn answer_video_ice(
         &self,
         _call: (CallHandle, &CodecCatalog),
-        _video: &CallVideo,
+        _video: (&CallVideo, &mut Handed),
         _beside: Beside<'_>,
         _offered: (&SessionDescription, &MediaDescription, usize),
         _answer: &SessionDescription,
@@ -565,6 +598,8 @@ impl MediaEngine {
         };
         // an offer of the far end's own, agreed while this end's is on its way, says nothing of it
         let offered = managed.video.offered && video::position(local).is_some();
+        #[cfg(feature = "ice")]
+        let coming = managed.video.offered && !offered;
         let version = local.origin.version;
         match video::settle(&managed.catalog, local, remote, audio) {
             Ok(Some(settled)) => {
@@ -582,6 +617,10 @@ impl MediaEngine {
                 }
             }
             Ok(None) => {
+                #[cfg(feature = "ice")]
+                if !coming {
+                    self.let_go_video(call, now);
+                }
                 if self.close_video(call, now) {
                     // it does not come back by itself at the next offer with video in it
                     managed_video(&mut self.calls, call, CallsVideo::forget);
@@ -599,6 +638,8 @@ impl MediaEngine {
     /// re-offer brings it back unasked, and say so. The audio goes on.
     fn fail_video(&mut self, call: CallHandle, error: MediaError, now: Instant) {
         self.close_video(call, now);
+        #[cfg(feature = "ice")]
+        self.let_go_video(call, now);
         managed_video(&mut self.calls, call, CallsVideo::forget);
         self.events
             .push_back((call, MediaEvent::VideoFailed(error)));
@@ -652,8 +693,12 @@ impl MediaEngine {
                 if replaced.is_some() {
                     self.events.push_back((call, MediaEvent::VideoEnded));
                 }
-                self.open_video(call, given, settled, replaced.as_ref(), now)
-                    .map(|()| MediaEvent::VideoStarted { direction })
+                let opened = self.open_video(call, given, settled, replaced.as_ref(), now);
+                #[cfg(feature = "ice")]
+                if let Some(held) = replaced {
+                    self.release_agent_of(call, &held, now);
+                }
+                opened.map(|()| MediaEvent::VideoStarted { direction })
             }
         };
         match event {
@@ -690,13 +735,23 @@ impl MediaEngine {
         let opening = Opening {
             cname: &cname,
             clock: self.clock,
-            #[cfg(feature = "ice")]
-            ice,
             #[cfg(feature = "dtls")]
             handshake,
             now,
         };
-        let stream = VideoStream::open(given, settled, opening)?;
+        let mut stream = match VideoStream::open(given, settled, opening) {
+            Ok(stream) => stream,
+            Err(error) => {
+                #[cfg(feature = "ice")]
+                if let Some(agent) = ice {
+                    self.release_video_ice(call, agent, now);
+                }
+                return Err(error);
+            }
+        };
+        #[cfg(feature = "ice")]
+        stream.run_ice(ice);
+        stream.start(now);
         self.videos.insert(call, video::hold(stream));
         #[cfg(feature = "ice")]
         self.replay_video_checks(call, given.video.address, now);
@@ -725,10 +780,16 @@ impl MediaEngine {
             .map(Some)
     }
 
-    /// Close the call's video, if it runs, saying so to the far end ([`VideoStream::goodbye`]).
-    /// Whether it ran.
+    /// Close the call's video, if it runs, saying so to the far end ([`VideoStream::goodbye`]) and
+    /// giving its relay back. Whether it ran.
     pub(super) fn close_video(&mut self, call: CallHandle, now: Instant) -> bool {
-        self.end_video(call, now).is_some()
+        let ended = self.end_video(call, now);
+        // last, since the goodbyes may have used the relay
+        #[cfg(feature = "ice")]
+        if let Some(held) = &ended {
+            self.release_agent_of(call, held, now);
+        }
+        ended.is_some()
     }
 
     /// The same, for the stream that takes its place.
@@ -738,13 +799,19 @@ impl MediaEngine {
         // ended first, under the lock, so that a waiting share sends nothing after the BYE
         slot.ended = true;
         for bye in slot.stream.goodbye(now) {
-            if self.video_farewells.len() >= FAREWELL_CEILING {
-                self.video_farewells.pop_front();
-            }
-            self.video_farewells.push_back((call, bye));
+            self.video_farewell(call, bye);
         }
         drop(slot);
         Some(held)
+    }
+
+    /// Queue one of the last datagrams of a call's video for [`MediaEngine::poll_video`], dropping
+    /// the oldest past [`FAREWELL_CEILING`].
+    fn video_farewell(&mut self, call: CallHandle, datagram: VideoDatagram) {
+        if self.video_farewells.len() >= FAREWELL_CEILING {
+            self.video_farewells.pop_front();
+        }
+        self.video_farewells.push_back((call, datagram));
     }
 
     /// Tell the call's video whether this end holds the call.
@@ -755,15 +822,19 @@ impl MediaEngine {
     }
 
     /// The far end refused the offer that changed the call's video.
-    pub(super) fn video_change_refused(&mut self, call: CallHandle) {
+    pub(super) fn video_change_refused(&mut self, call: CallHandle, now: Instant) {
         #[cfg(feature = "ice")]
         self.video_restart_refused(call);
+        #[cfg(not(feature = "ice"))]
+        let _ = now;
         let mut refused = false;
         managed_video(&mut self.calls, call, |video| {
             refused = core::mem::take(&mut video.offered);
             video.asked = None;
         });
         if refused {
+            #[cfg(feature = "ice")]
+            self.let_go_video(call, now);
             self.events.push_back((call, MediaEvent::VideoRefused));
         }
     }
@@ -929,7 +1000,8 @@ impl MediaEngine {
     /// [`VideoStream::poll_transmit`](crate::VideoStream::poll_transmit) themselves, at the times
     /// [`VideoStream::poll_timeout`](crate::VideoStream::poll_timeout) gives. The engine's own
     /// timers no longer wake for a stream's packets, and [`MediaEngine::poll_video`] gives only the
-    /// RTCP BYEs of videos that ended.
+    /// last datagrams of videos that ended. A relay whose call waits for its answer is kept alive
+    /// through `MediaEngine::poll_waiting_transmit`, as the audio's is.
     pub const fn drive_video_by_share(&mut self) {
         self.videos_by_share = true;
     }
@@ -964,6 +1036,41 @@ impl MediaEngine {
         video: CallVideo,
         now: Instant,
     ) -> Result<(), MediaError> {
+        self.add_video_handed(agent, call, (video, &mut Handed::nothing()), now)
+    }
+
+    /// Like [`MediaEngine::add_video`], with a TURN relay for the video as
+    /// [`CallMedia::video_relay`](crate::CallMedia::video_relay). One that was not used comes back
+    /// from [`MediaEngine::poll_returned_relay`], after an error too.
+    ///
+    /// # Errors
+    ///
+    /// As [`MediaEngine::add_video`].
+    #[cfg(feature = "ice")]
+    pub fn add_video_with_relay(
+        &mut self,
+        agent: &mut UserAgent,
+        call: CallHandle,
+        mut video: CallVideo,
+        relay: crate::Relay,
+        now: Instant,
+    ) -> Result<(), MediaError> {
+        let mut handed = Handed {
+            video: HandedVideo::of(Some(&mut video), Some(relay)),
+            ..Handed::nothing()
+        };
+        let added = self.add_video_handed(agent, call, (video, &mut handed), now);
+        self.hand_back(handed);
+        added
+    }
+
+    fn add_video_handed(
+        &mut self,
+        agent: &mut UserAgent,
+        call: CallHandle,
+        (video, handed): (CallVideo, &mut Handed),
+        now: Instant,
+    ) -> Result<(), MediaError> {
         let managed = self.calls.get(&call).ok_or(MediaError::NoSuchCall)?;
         let catalog = managed.catalog.clone();
         let mut offer = managed.offer_again()?;
@@ -977,7 +1084,8 @@ impl MediaEngine {
         let direction = video.direction;
         let dtls = self.dtls_lines(&catalog, Side::Offering, None, Some(call), now)?;
         let beside = Beside::of(dtls.as_ref(), audio_ice.as_ref(), now);
-        let (line, ice) = self.video_line(&catalog, &video, beside, &offer)?;
+        let given = (&video, &mut *handed);
+        let (line, ice) = self.video_line(&catalog, given, beside, &offer)?;
         // RFC 3264 §8.1: the slot of a stream refused or removed before is used again
         let index = offer
             .media
@@ -994,6 +1102,8 @@ impl MediaEngine {
         if in_clear {
             self.mark_keys_in_clear(call, now);
         }
+        #[cfg(feature = "ice")]
+        self.keep_video_agent(call, &mut handed.video, now);
         let identity = numbers(agent);
         managed_video(&mut self.calls, call, |was| {
             was.forget();
@@ -1152,7 +1262,8 @@ impl MediaEngine {
             .map(|(distance, held)| (distance, Arc::clone(held)));
         #[cfg(feature = "ice")]
         if nearest.as_ref().is_none_or(|(distance, _)| *distance > 0)
-            && self.keep_video_check((local, from), nearest.is_none(), datagram, now)
+            && (self.keep_video_check((local, from), nearest.is_none(), datagram, now)
+                || self.receive_waiting(local, from, datagram, now))
         {
             return true;
         }
@@ -1161,7 +1272,7 @@ impl MediaEngine {
 
     /// The next datagram any call's video has to send, and from which call. Loop until `None`, at
     /// the times [`MediaEngine::poll_timeout`] gives. A call that ended still says its RTCP BYE
-    /// here.
+    /// here, and gives its relay back; one still to be answered keeps the relay alive.
     ///
     /// A thread that holds the call's [`VideoShare`] can poll the stream itself.
     #[must_use]
@@ -1171,6 +1282,10 @@ impl MediaEngine {
         }
         if self.videos_by_share {
             return None;
+        }
+        #[cfg(feature = "ice")]
+        if let Some(waiting) = self.poll_waiting_video() {
+            return Some(waiting);
         }
         self.videos.iter().find_map(|(call, held)| {
             video::lock(held)

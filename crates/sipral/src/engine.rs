@@ -297,6 +297,9 @@ pub struct CallMedia {
     /// Where video arrives and what it may be; see [`CallMedia::video`].
     #[cfg(feature = "video")]
     pub video: Option<crate::CallVideo>,
+    /// A TURN relay allocated from the video socket; see [`CallMedia::video_relay`].
+    #[cfg(all(feature = "ice", feature = "video"))]
+    pub video_relay: Option<crate::Relay>,
 }
 
 impl CallMedia {
@@ -312,18 +315,32 @@ impl CallMedia {
             text: None,
             #[cfg(feature = "video")]
             video: None,
+            #[cfg(all(feature = "ice", feature = "video"))]
+            video_relay: None,
         }
     }
 
     /// Give the call video on a socket of its own. An offer carries an `m=video` stream, and an
-    /// offer with one is answered with it, in a format both ends have; `crate::video` has the
-    /// details.
-    ///
-    /// Left out when the catalogue offers ICE or DTLS-SRTP.
+    /// offer with one is answered with it, in a format both ends have, keyed as the call's audio is
+    /// and over ICE where the audio runs it; `crate::video` has the details.
     #[cfg(feature = "video")]
     #[must_use]
     pub fn video(mut self, video: crate::CallVideo) -> Self {
         self.video = Some(video);
+        self
+    }
+
+    /// Give the call's video a TURN relay, allocated from its own socket: what
+    /// [`CallMedia::relay`] is to the audio. Its datagrams come out of [`MediaEngine::poll_video`],
+    /// each saying how it goes ([`VideoDatagram::transport`](crate::VideoDatagram)).
+    ///
+    /// A call whose video cannot use it (no ICE, lite role, other address family, no video in the
+    /// offer answered) gives it back live, through [`MediaEngine::poll_returned_relay`]. One whose
+    /// far end leaves the video out, or answers it without ICE, gives it back to its server.
+    #[cfg(all(feature = "ice", feature = "video"))]
+    #[must_use]
+    pub fn video_relay(mut self, relay: crate::Relay) -> Self {
+        self.video_relay = Some(relay);
         self
     }
 
@@ -361,12 +378,14 @@ impl CallMedia {
         self
     }
 
-    /// Split off the relay so the description can hold it until it can no longer be refused.
+    /// Split off the relays so the description can hold them until it can no longer be refused.
     #[cfg(feature = "ice")]
     fn handing_over(mut self) -> (Self, Handed) {
         let handed = Handed {
             relay: self.relay.take(),
             kept: None,
+            #[cfg(feature = "video")]
+            video: video::HandedVideo::of(self.video.as_mut(), self.video_relay.take()),
         };
         (self, handed)
     }
@@ -485,6 +504,12 @@ pub struct MediaEngine {
     /// ([`crate::ice::LocalIce::shared_agent`]).
     #[cfg(feature = "ice")]
     fork_relays: BTreeMap<CallHandle, sipral_nat::ice::SharedRelay>,
+    /// ICE agents of videos described with a relay and not agreed yet, as [`Self::gathered`].
+    #[cfg(all(feature = "ice", feature = "video"))]
+    videos_gathered: BTreeMap<CallHandle, crate::ice::Ice>,
+    /// The allocations the videos of a fork share, as [`Self::fork_relays`].
+    #[cfg(all(feature = "ice", feature = "video"))]
+    video_fork_relays: BTreeMap<CallHandle, sipral_nat::ice::SharedRelay>,
     /// Bytes for a relay's TCP or TLS connection, waiting for [`MediaEngine::poll_turn_stream`].
     #[cfg(feature = "ice")]
     streamed: VecDeque<(CallHandle, crate::RelayDatagram)>,
@@ -545,10 +570,22 @@ struct Recording {
 struct Handed {
     relay: Option<crate::Relay>,
     kept: Option<Kept>,
+    #[cfg(feature = "video")]
+    video: video::HandedVideo,
 }
 
 #[cfg(feature = "ice")]
 impl Handed {
+    /// For a description that was handed no relay.
+    #[cfg(feature = "video")]
+    fn nothing() -> Self {
+        Self {
+            relay: None,
+            kept: None,
+            video: video::HandedVideo::default(),
+        }
+    }
+
     /// Where the relay's server saw the socket from, when it said.
     fn mapped(&self) -> Option<SocketAddr> {
         self.relay.as_ref().and_then(crate::Relay::mapped)
@@ -568,6 +605,11 @@ struct Handed;
 
 #[cfg(not(feature = "ice"))]
 impl Handed {
+    #[cfg(feature = "video")]
+    const fn nothing() -> Self {
+        Self
+    }
+
     #[allow(clippy::unused_self)]
     const fn mapped(&self) -> Option<SocketAddr> {
         None
@@ -658,6 +700,10 @@ impl MediaEngine {
             branches: BTreeMap::new(),
             #[cfg(feature = "ice")]
             fork_relays: BTreeMap::new(),
+            #[cfg(all(feature = "ice", feature = "video"))]
+            videos_gathered: BTreeMap::new(),
+            #[cfg(all(feature = "ice", feature = "video"))]
+            video_fork_relays: BTreeMap::new(),
             #[cfg(feature = "ice")]
             streamed: VecDeque::new(),
             rtp_ports: None,
@@ -987,6 +1033,8 @@ impl MediaEngine {
             Some(Kept::Unused(relay)) => self.relay_farewell(call, *relay, now),
             None => {}
         }
+        #[cfg(feature = "video")]
+        self.keep_video_agent(call, &mut handed.video, now);
     }
 
     /// Without the feature there is nothing to put away.
@@ -998,8 +1046,15 @@ impl MediaEngine {
     /// was accepted, so the socket can offer it to the next call.
     #[cfg(feature = "ice")]
     fn hand_back(&mut self, handed: Handed) {
-        let Handed { relay, kept } = handed;
+        let Handed {
+            relay,
+            kept,
+            #[cfg(feature = "video")]
+            video,
+        } = handed;
         self.returned.extend(relay);
+        #[cfg(feature = "video")]
+        self.returned.extend(video.into_relays());
         match kept {
             Some(Kept::Agent(ice)) => self.returned.extend(ice.into_relays()),
             Some(Kept::Unused(relay)) => self.returned.push_back(*relay),
@@ -1068,6 +1123,8 @@ impl MediaEngine {
             self.calls.contains_key(&root) || self.branches.values().any(|first| *first == root);
         if !left {
             self.fork_relays.remove(&root);
+            #[cfg(feature = "video")]
+            self.video_fork_relays.remove(&root);
         }
     }
 
@@ -1437,14 +1494,20 @@ impl MediaEngine {
     /// connection can close.
     #[must_use]
     pub fn describes(&self, local: SocketAddr) -> bool {
-        self.calls
-            .values()
-            .any(|managed| managed.address == Some(local))
+        self.calls.values().any(|managed| {
+            #[cfg(feature = "video")]
+            let video = managed.video.address();
+            #[cfg(not(feature = "video"))]
+            let video: Option<SocketAddr> = None;
+            managed.address == Some(local) || video == Some(local)
+        })
     }
 
     /// Bytes a call wrote for its relay's TCP or TLS connection ([`crate::Relays::over`]), on the
     /// connection from [`crate::RelayDatagram::local`]. Write them in order. Loop until `None`
     /// after [`MediaEngine::poll_transmit`], [`MediaEngine::poll_rtcp`] and call endings.
+    ///
+    /// A video's come out of `MediaEngine::poll_video` with the rest of its datagrams.
     #[cfg(feature = "ice")]
     #[must_use]
     pub fn poll_turn_stream(&mut self) -> Option<(CallHandle, crate::RelayDatagram)> {
@@ -1472,6 +1535,9 @@ impl MediaEngine {
         now: Instant,
     ) -> Result<bool, crate::TurnStreamError> {
         let Some((reader, server)) = self.push_stream(local, bytes) else {
+            #[cfg(feature = "video")]
+            return self.receive_video_stream(local, bytes, now);
+            #[cfg(not(feature = "video"))]
             return Ok(false);
         };
         let mut frame = Vec::new();
@@ -1575,6 +1641,8 @@ impl MediaEngine {
                 share::lock(held).session.stream_closed(now);
             }
         }
+        #[cfg(feature = "video")]
+        self.video_stream_closed(local, now);
     }
 
     /// The default catalogue. A call may use its own; see [`MediaEngine::call_catalog`].
@@ -1885,6 +1953,7 @@ impl MediaEngine {
         #[cfg(feature = "video")]
         let video = {
             let audio = Beside::of(dtls.as_ref(), ice.as_ref(), now);
+            let video = (video, &mut *handed);
             self.offer_video(agent, &catalog, video, audio, &mut offer)?
         };
         let keys_in_clear =
@@ -2071,6 +2140,7 @@ impl MediaEngine {
         #[cfg(feature = "video")]
         let video = {
             let audio = Beside::of(dtls.as_ref(), ice.as_ref(), now);
+            let video = (video, &mut *handed);
             self.offer_video(agent, &catalog, video, audio, &mut offer)?
         };
         // the new call inherits the transferred call's signalling security
@@ -2242,7 +2312,7 @@ impl MediaEngine {
         let video = self.answer_video(
             agent,
             (call, &catalog),
-            video,
+            (video, &mut *handed),
             Beside::of(dtls.as_ref(), ice.as_ref(), now),
             &offer,
             &mut description,
@@ -2414,13 +2484,9 @@ impl MediaEngine {
         #[cfg(feature = "video")]
         let video = {
             let audio = Beside::of(dtls.as_ref(), ice.as_ref(), now);
-            match offered.as_ref() {
-                Some(offer) => {
-                    let numbered = (call, &catalog);
-                    self.answer_video(agent, numbered, video, audio, offer, &mut description)?
-                }
-                None => self.offer_video(agent, &catalog, video, audio, &mut description)?,
-            }
+            let (numbered, video) = ((call, &catalog), (video, &mut *handed));
+            let offered = offered.as_ref();
+            self.first_video(agent, numbered, video, audio, offered, &mut description)?
         };
         let keys_in_clear =
             sdes_in_clear(&catalog, &description, agent.call_signalling_secure(call))?;
@@ -3072,9 +3138,14 @@ impl MediaEngine {
         self.video_timeout(now);
         // and relayed agents still waiting for a session, whose TURN keepalives run on this clock
         #[cfg(feature = "ice")]
-        for ice in self.gathered.values_mut() {
-            ice.top_up();
-            ice.handle_timeout(now);
+        {
+            let waiting = self.gathered.values_mut();
+            #[cfg(feature = "video")]
+            let waiting = waiting.chain(self.videos_gathered.values_mut());
+            for ice in waiting {
+                ice.top_up();
+                ice.handle_timeout(now);
+            }
         }
     }
 
@@ -3088,11 +3159,12 @@ impl MediaEngine {
             .filter_map(|held| share::lock(held).session.poll_timeout())
             .min();
         #[cfg(feature = "ice")]
-        let waiting = self
-            .gathered
-            .values()
-            .filter_map(crate::ice::Ice::deadline)
-            .min();
+        let waiting = {
+            let waiting = self.gathered.values();
+            #[cfg(feature = "video")]
+            let waiting = waiting.chain(self.videos_gathered.values());
+            waiting.filter_map(crate::ice::Ice::deadline).min()
+        };
         #[cfg(not(feature = "ice"))]
         let waiting = None;
         #[cfg(feature = "video")]
@@ -3122,9 +3194,10 @@ impl MediaEngine {
     /// A relay from a refused description, returned live.
     ///
     /// Nothing that named it was accepted, so [`Relays::put_back`](crate::Relays::put_back) can
-    /// keep it for the next call on [`crate::Relay::local`]. Ask after any `_with` call fails, and
-    /// after [`MediaEngine::answer_with`] on a rung call. A relay nobody collects lapses at its
-    /// server; at most 256 wait here, and past that the oldest is dropped.
+    /// keep it for the next call on [`crate::Relay::local`]. Ask after any `_with` call fails,
+    /// after [`MediaEngine::answer_with`] on a rung call, and after any description a relay was
+    /// given for its video, which may have had no use for it. A relay nobody collects lapses at
+    /// its server; at most 256 wait here, and past that the oldest is dropped.
     #[cfg(feature = "ice")]
     #[must_use]
     pub fn poll_returned_relay(&mut self) -> Option<crate::Relay> {
@@ -3156,7 +3229,10 @@ impl MediaEngine {
     #[cfg(feature = "ice")]
     #[must_use]
     pub fn poll_waiting_transmit(&mut self) -> Option<(CallHandle, crate::RelayDatagram)> {
-        for (call, ice) in &mut self.gathered {
+        let waiting = self.gathered.iter_mut();
+        #[cfg(feature = "video")]
+        let waiting = waiting.chain(self.videos_gathered.iter_mut());
+        for (call, ice) in waiting {
             if let Some((destination, transport)) = ice.take_probe() {
                 return Some((
                     *call,
@@ -3186,7 +3262,10 @@ impl MediaEngine {
         data: &[u8],
         now: Instant,
     ) -> bool {
-        for ice in self.gathered.values_mut() {
+        let waiting = self.gathered.values_mut();
+        #[cfg(feature = "video")]
+        let waiting = waiting.chain(self.videos_gathered.values_mut());
+        for ice in waiting {
             if ice.local() != local {
                 continue;
             }
@@ -3523,7 +3602,7 @@ impl MediaEngine {
                     }
                 }
                 #[cfg(feature = "video")]
-                self.video_change_refused(*call);
+                self.video_change_refused(*call, now);
             }
             UaEvent::CallEnded { call, .. } => self.release(*call, agent, now),
             UaEvent::DtmfReceived {
@@ -3758,6 +3837,8 @@ impl MediaEngine {
             if let Ok(Some(ice)) = self.branch_agent(sibling, now) {
                 self.gathered.insert(sibling, ice);
             }
+            #[cfg(feature = "video")]
+            self.video_branch_agent(sibling, first, now);
         }
         #[cfg(not(feature = "ice"))]
         let _ = now;
@@ -4068,6 +4149,8 @@ impl MediaEngine {
         }
         #[cfg(feature = "video")]
         self.close_video(call, now);
+        #[cfg(all(feature = "ice", feature = "video"))]
+        self.let_go_video(call, now);
         let managed = self.calls.remove(&call);
         #[cfg(all(feature = "ice", feature = "video"))]
         self.forget_video_checks(managed.as_ref());

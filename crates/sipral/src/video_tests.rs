@@ -28,6 +28,8 @@ use crate::{
 mod dtls_tests;
 #[cfg(feature = "ice")]
 mod ice_tests;
+#[cfg(feature = "ice")]
+mod relay_tests;
 
 const UDP: TransportId = TransportId(1);
 
@@ -1234,10 +1236,19 @@ struct Forked {
 }
 
 fn forked(catalog: &CodecCatalog, phones: [(&str, Option<CallVideo>); 2]) -> Forked {
+    forked_with(catalog, phones, |caller, _| media(caller, Some(callers())))
+}
+
+/// The same, for a caller that gives its call what `given` says.
+fn forked_with(
+    catalog: &CodecCatalog,
+    phones: [(&str, Option<CallVideo>); 2],
+    given: impl FnOnce(&mut Stack, Instant) -> CallMedia,
+) -> Forked {
     let now = Instant::now();
     let mut caller = stack(11, caller_sip(), caller_media(), catalog.clone(), now);
     let account = caller.account("alice", callee_sip());
-    let given = media(&caller, Some(callers()));
+    let given = given(&mut caller, now);
     let to = OutgoingCall::new(uri("sip:bob@example.com"))
         .to_address(UDP, callee_sip())
         .forks(crate::ForkPolicy::KeepAll);

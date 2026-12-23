@@ -707,6 +707,10 @@ impl LocalIce {
     /// full, its line has every one and says no more follow (RFC 8838 §13), and it still takes what
     /// the far end trickles for it.
     ///
+    /// With a `relay` the stream can use, the agent that holds it comes back too, and is the one to
+    /// run, as from [`LocalIce::draw_relayed`]. One it cannot, for the lite role or another address
+    /// family, stays in the slot.
+    ///
     /// # Errors
     ///
     /// As [`LocalIce::draw`].
@@ -714,10 +718,10 @@ impl LocalIce {
     pub(crate) fn beside(
         &self,
         keys: &mut KeySource,
-        address: SocketAddr,
-        public: Option<SocketAddr>,
+        (address, public): (SocketAddr, Option<SocketAddr>),
+        relay: &mut Option<crate::relay::Relay>,
         now: Instant,
-    ) -> Result<Self, MediaError> {
+    ) -> Result<(Self, Option<Ice>), MediaError> {
         let credentials = draw_credentials(keys)?;
         // a lite end's one host candidate is the address peers reach, as in `LocalIce::draw`
         let own = if self.lite {
@@ -725,13 +729,31 @@ impl LocalIce {
         } else {
             (address, public)
         };
-        let (agent, stream) = new_agent(&credentials, self.role, self.tiebreaker, own, false, now)?;
-        Ok(Self {
+        let relayed = relay
+            .as_ref()
+            .and_then(crate::relay::Relay::relayed)
+            .filter(|relayed| !self.lite && relayed.is_ipv4() == address.is_ipv4());
+        let (mut agent, stream) = new_agent(
+            &credentials,
+            self.role,
+            self.tiebreaker,
+            own,
+            relayed.is_some() && self.trickles(),
+            now,
+        )?;
+        let mut candidates = agent.local_candidates(stream);
+        let mut held = None;
+        if relayed.is_some() {
+            agent.end_of_candidates();
+            held = with_relay(agent, stream, address, relay, keys, now)?;
+            candidates = held.as_ref().and_then(Ice::gathered).unwrap_or(candidates);
+        }
+        let local = Self {
             credentials,
             role: self.role,
             tiebreaker: self.tiebreaker,
             public,
-            candidates: agent.local_candidates(stream),
+            candidates,
             lite: self.lite,
             trickle: if self.trickles() {
                 IceTrickle::Half
@@ -739,7 +761,8 @@ impl LocalIce {
                 IceTrickle::Off
             },
             ended: true,
-        })
+        };
+        Ok((local, held))
     }
 
     /// Whether this end is the lite implementation.

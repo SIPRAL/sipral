@@ -86,12 +86,7 @@ impl VideoStream {
             .peer()
             .filter(|_| !self.session.has_latched())
             .unwrap_or_else(|| self.session.destination());
-        let record = VideoDatagram {
-            local: self.local,
-            from_next_port: false,
-            destination,
-            payload,
-        };
+        let record = VideoDatagram::new(self.local, destination, payload);
         self.on_path(record, now)
     }
 
@@ -107,6 +102,14 @@ impl VideoStream {
     pub(crate) fn start_the_handshake_over(&mut self, now: Instant) -> bool {
         self.dtls.as_mut().is_some_and(|dtls| dtls.start_over(now))
     }
+}
+
+/// Where the far end's datagrams come from on the pair ICE selected: from the TURN server where
+/// that pair is relayed at this end.
+#[cfg(feature = "ice")]
+fn chosen_source(ice: &Ice) -> Option<SocketAddr> {
+    let pair = ice.selected_pair()?;
+    Some(ice.route().map_or(pair.remote, |route| route.destination))
 }
 
 #[cfg(feature = "ice")]
@@ -150,10 +153,11 @@ impl VideoStream {
     /// on any pair that proved itself (RFC 8445 §12.1), and it hears of the choice a round trip
     /// after this end or before it.
     fn follow_source(&mut self) {
-        let selected = self.ice.as_ref().and_then(Ice::selected_pair);
-        let settled = selected.is_some_and(|pair| {
-            self.session.has_latched() && self.session.destination() == pair.remote
-        });
+        let settled = self
+            .ice
+            .as_ref()
+            .and_then(chosen_source)
+            .is_some_and(|from| self.session.has_latched() && self.session.destination() == from);
         self.session.set_following(!settled);
     }
 
@@ -165,11 +169,10 @@ impl VideoStream {
         };
         while let Some(news) = ice.poll_news() {
             match news {
-                #[cfg_attr(not(feature = "dtls"), allow(unused_variables))]
-                PathNews::Selected(pair) => {
+                PathNews::Selected(_) => {
                     #[cfg(feature = "dtls")]
-                    if let Some(dtls) = self.dtls.as_mut() {
-                        dtls.follow(pair.remote);
+                    if let (Some(dtls), Some(from)) = (self.dtls.as_mut(), chosen_source(ice)) {
+                        dtls.follow(from);
                     }
                     self.session.path_changed();
                 }
@@ -194,14 +197,73 @@ impl VideoStream {
     pub(super) fn poll_check(&mut self) -> Option<VideoDatagram> {
         let ice = self.ice.as_mut()?;
         ice.top_up();
-        // over UDP whatever the transport says: the video's agent holds no relay to say another
-        let (destination, _) = ice.take_probe()?;
-        Some(VideoDatagram {
-            local: self.local,
-            from_next_port: false,
-            destination,
-            payload: ice.probe().to_vec(),
-        })
+        let way = ice.take_probe()?;
+        let probe = ice.probe().to_vec();
+        Some(VideoDatagram::over(self.local, way, probe))
+    }
+
+    /// Feed bytes off the connection to the relay's TURN server, for
+    /// [`VideoStream::next_stream_frame`]: the server, or `None` for a relay without one.
+    pub(crate) fn push_stream(&mut self, bytes: &[u8]) -> Option<SocketAddr> {
+        let ice = self.ice.as_mut()?;
+        let server = ice.stream_server()?;
+        ice.top_up();
+        ice.push_stream(bytes).then_some(server)
+    }
+
+    /// Copy the next whole message off that connection into `frame`; `Ok(false)` when none waits.
+    ///
+    /// # Errors
+    ///
+    /// As [`Ice::next_stream_frame`]: the relay is lost.
+    pub(crate) fn next_stream_frame(
+        &mut self,
+        frame: &mut Vec<u8>,
+        now: Instant,
+    ) -> Result<bool, crate::TurnStreamError> {
+        let Some(ice) = self.ice.as_mut() else {
+            return Ok(false);
+        };
+        ice.top_up();
+        let next = ice.next_stream_frame(frame, now);
+        self.follow_path(now);
+        next
+    }
+
+    /// Take one such message: the far end's, as [`VideoStream::receive`] takes a datagram the
+    /// relay sent, or the relay's own.
+    pub(crate) fn take_stream_frame(&mut self, frame: &[u8], now: Instant) {
+        let Some((ice, server)) = self
+            .ice
+            .as_mut()
+            .and_then(|ice| ice.stream_server().map(|server| (ice, server)))
+        else {
+            return;
+        };
+        ice.top_up();
+        let taken = ice.take_stream_frame(frame, now);
+        self.follow_path(now);
+        if let Taken::Data(range) = taken
+            && let Some(payload) = frame.get(range)
+        {
+            self.follow_source();
+            self.receive_payload(payload, server, now);
+        }
+    }
+
+    /// That connection closed, and the relay went with it (RFC 8656 §3.2).
+    pub(crate) fn stream_closed(&mut self, now: Instant) {
+        if let Some(ice) = self.ice.as_mut() {
+            ice.stream_closed(now);
+            self.follow_path(now);
+        }
+    }
+
+    /// Run the stream over `ice`, if there is one: nothing of it leaves before a path is found.
+    pub(crate) fn run_ice(&mut self, ice: Option<Ice>) {
+        let waiting = ice.as_ref().is_some_and(|ice| ice.route().is_none());
+        self.session.set_suspended(waiting);
+        self.ice = ice;
     }
 
     pub(super) fn check_timeout(&mut self, now: Instant) {
@@ -269,10 +331,9 @@ impl VideoStream {
         }
     }
 
-    /// Whether a datagram is this stream's by its ICE, among streams that share a socket (RFC 8839
-    /// §7.3); `None` for a stream that runs none.
-    pub(super) fn claims(&self, from: SocketAddr, datagram: &[u8]) -> Option<bool> {
-        let ice = self.ice.as_ref()?;
-        Some(ice.claims(from, datagram) == Claim::Mine)
+    /// Whose a datagram is by the stream's ICE, among streams that share a socket (RFC 8839 §7.3);
+    /// `None` for a stream that runs none.
+    pub(crate) fn claims(&self, from: SocketAddr, datagram: &[u8]) -> Option<Claim> {
+        self.ice.as_ref().map(|ice| ice.claims(from, datagram))
     }
 }

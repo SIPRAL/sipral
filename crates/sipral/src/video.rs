@@ -28,7 +28,9 @@
 //! The video has its socket and, in a call that runs ICE, an agent of its own there, with its own
 //! credentials and candidates and the audio's role and tiebreaker
 //! ([`LocalIce::beside`](crate::ice::LocalIce)). No picture, report or handshake record leaves
-//! before that agent has a path, and losing it stops the video alone.
+//! before that agent has a path, and losing it stops the video alone. Its TURN relay is its own too
+//! ([`CallMedia::video_relay`](crate::CallMedia)): a server knows an allocation by the socket it
+//! was asked for from.
 //!
 //! Nothing of it is bundled with the audio's: an offer from here never puts it
 //! in a BUNDLE group, and one that does is answered with the video outside the group, which RFC 9143
@@ -46,6 +48,8 @@ use sipral_core::sdp::{
     Attribute, Connection, Crypto, Direction, Keying, MediaDescription, RtcpPlan,
     SessionDescription, SrtpSupport, StreamAnswer,
 };
+#[cfg(feature = "ice")]
+use sipral_nat::ice::Claim;
 use sipral_rtp::avpf::{
     FeedbackPayload, PictureFeedbackSupport, picture_feedback_negotiated, video_answer_attributes,
 };
@@ -511,6 +515,38 @@ pub struct VideoDatagram {
     pub destination: SocketAddr,
     /// What is sent.
     pub payload: Vec<u8>,
+    /// How it leaves: a datagram from `local`, or, for a relay reached over TCP or TLS
+    /// ([`Relays::over`](crate::Relays::over)), bytes to write in order on `local`'s connection to
+    /// `destination`.
+    #[cfg(feature = "ice")]
+    pub transport: crate::TurnTransport,
+}
+
+impl VideoDatagram {
+    /// One that leaves from the video socket itself.
+    fn new(local: SocketAddr, destination: SocketAddr, payload: Vec<u8>) -> Self {
+        Self {
+            local,
+            from_next_port: false,
+            destination,
+            payload,
+            #[cfg(feature = "ice")]
+            transport: crate::TurnTransport::Udp,
+        }
+    }
+
+    /// One of the stream's agent's, or for its relay.
+    #[cfg(feature = "ice")]
+    pub(crate) fn over(
+        local: SocketAddr,
+        (destination, transport): (SocketAddr, crate::TurnTransport),
+        payload: Vec<u8>,
+    ) -> Self {
+        Self {
+            transport,
+            ..Self::new(local, destination, payload)
+        }
+    }
 }
 
 /// Why a frame was not sent.
@@ -566,12 +602,10 @@ pub struct VideoStream {
 
 /// What a stream opens with beside what it was given and what was settled.
 #[derive(Debug)]
-#[cfg_attr(not(any(feature = "dtls", feature = "ice")), derive(Clone, Copy))]
+#[cfg_attr(not(feature = "dtls"), derive(Clone, Copy))]
 pub(crate) struct Opening<'a> {
     pub(crate) cname: &'a str,
     pub(crate) clock: WallClock,
-    #[cfg(feature = "ice")]
-    pub(crate) ice: Option<crate::ice::Ice>,
     #[cfg(feature = "dtls")]
     pub(crate) handshake: Option<crate::dtls::Handshake>,
     pub(crate) now: Instant,
@@ -619,14 +653,7 @@ impl VideoStream {
             Some(Keying::Dtls { .. }) => return Err(MediaError::NoDtlsSrtp),
         }
         session.set_receiving(settled.receives());
-        #[cfg(feature = "ice")]
-        session.set_suspended(
-            opening
-                .ice
-                .as_ref()
-                .is_some_and(|ice| ice.route().is_none()),
-        );
-        let mut stream = Self {
+        Ok(Self {
             session,
             settled,
             holding: false,
@@ -637,16 +664,19 @@ impl VideoStream {
             ask_after: now,
             heard: HeardSlot::default(),
             #[cfg(feature = "ice")]
-            ice: opening.ice,
+            ice: None,
             #[cfg(feature = "dtls")]
             dtls: opening.handshake.map(crate::dtls::Association::new),
             suite: None,
             failed: None,
             failure_told: false,
-        };
-        // an encoder that already runs, for another call or before, is mid-stream
-        stream.ask_encoder(now);
-        Ok(stream)
+        })
+    }
+
+    /// The stream is the call's from now on. An encoder that already runs, for another call or
+    /// before, is mid-stream, and is asked for a keyframe.
+    pub(crate) fn start(&mut self, now: Instant) {
+        self.ask_encoder(now);
     }
 
     /// Whether a re-negotiation that settled on this can be followed, rather than a stream opened
@@ -885,6 +915,11 @@ impl VideoStream {
             Ok(payload) => payload,
             Err(ours) => return ours,
         };
+        self.receive_payload(datagram, from, now)
+    }
+
+    /// The rest of [`VideoStream::receive`], once the agent has dealt with what is its own.
+    fn receive_payload(&mut self, datagram: &[u8], from: SocketAddr, now: Instant) -> bool {
         #[cfg(feature = "dtls")]
         if sipral_nat::classify(datagram) == sipral_nat::Demux::Dtls {
             return self.receive_record(datagram, from, now);
@@ -917,12 +952,7 @@ impl VideoStream {
             return Some(record);
         }
         if let Some(packet) = self.session.poll_transmit(now) {
-            let packet = VideoDatagram {
-                local: self.local,
-                from_next_port: false,
-                destination: packet.to,
-                payload: packet.datagram,
-            };
+            let packet = VideoDatagram::new(self.local, packet.to, packet.datagram);
             return self.on_path(packet, now);
         }
         let unit = self.draws.unit();
@@ -938,10 +968,11 @@ impl VideoStream {
             return Some(datagram);
         };
         ice.top_up();
-        let (destination, _, payload) = ice.send(&datagram.payload, now).ok()?;
+        let (destination, transport, payload) = ice.send(&datagram.payload, now).ok()?;
         Some(VideoDatagram {
             destination,
             payload: payload.to_vec(),
+            transport,
             ..datagram
         })
     }
@@ -982,10 +1013,12 @@ impl VideoStream {
         let port = self.local.port();
         let port = port.saturating_add(u16::from(from_next_port));
         VideoDatagram {
-            local: SocketAddr::new(self.local.ip(), port),
             from_next_port,
-            destination: packet.to,
-            payload: packet.datagram,
+            ..VideoDatagram::new(
+                SocketAddr::new(self.local.ip(), port),
+                packet.to,
+                packet.datagram,
+            )
         }
     }
 
@@ -1097,14 +1130,14 @@ impl VideoStream {
     }
 
     /// How near `datagram` from `from` is to this stream, for the streams that share a socket: the
-    /// nearest takes it, and at zero it is this one's and no other's. Where ICE runs that is the
-    /// agent's to say; otherwise the address this one sends to, then its host, on which a stream
+    /// nearest takes it, and at zero it is this one's, or an answer from the TURN server that any
+    /// holder of the relay takes for all. Where ICE runs that is the agent's to say; otherwise the address this one sends to, then its host, on which a stream
     /// that has heard its far end stands behind one that has not.
     #[cfg_attr(not(feature = "ice"), allow(unused_variables))]
     pub(crate) fn distance_of(&self, from: SocketAddr, datagram: &[u8]) -> u8 {
         #[cfg(feature = "ice")]
         if let Some(claimed) = self.claims(from, datagram) {
-            return if claimed { 0 } else { 4 };
+            return if claimed == Claim::Not { 4 } else { 0 };
         }
         let to = self.session.destination();
         let control = match self.settled.plan.rtcp {
