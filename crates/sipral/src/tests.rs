@@ -9115,6 +9115,38 @@ struct Fork {
     now: Instant,
 }
 
+/// A 183 rewritten as the 180 the same phone would have sent before it: the same dialog, no
+/// description, and nothing to acknowledge (RFC 3262).
+#[cfg(feature = "ice")]
+fn as_a_bare_180(progress: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8(progress.to_vec()).expect("text");
+    let (head, _) = text.split_once("\r\n\r\n").expect("a header");
+    let mut out = String::from("SIP/2.0 180 Ringing\r\n");
+    for line in head.split("\r\n").skip(1) {
+        let name = line.split(':').next().unwrap_or_default().trim();
+        if !["content-type", "content-length", "rseq", "require"]
+            .contains(&name.to_ascii_lowercase().as_str())
+        {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("Content-Length: 0\r\n\r\n");
+    out.into_bytes()
+}
+
+/// What each phone of a [`Fork`] says to the INVITE.
+#[cfg(feature = "ice")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reply {
+    /// A 200 with its answer.
+    Answer,
+    /// A 183 with its answer.
+    Ring,
+    /// A bare 180, then a 183 with its answer.
+    RingTwice,
+}
+
 /// A relay allocated for `media` over a TCP connection to the forked-call
 /// tests' TURN server, as [`relays_with_one_for`] allocates one over UDP.
 #[cfg(feature = "ice")]
@@ -9142,22 +9174,27 @@ fn relays_over_tcp_with_one_for(
 #[cfg(feature = "ice")]
 impl Fork {
     fn new() -> Self {
-        Self::placed(crate::TurnTransport::Udp, false)
+        Self::placed(crate::TurnTransport::Udp, Reply::Answer)
     }
 
     /// [`Fork::new`], with the caller's relay reached over `transport`.
     fn over(transport: crate::TurnTransport) -> Self {
-        Self::placed(transport, false)
+        Self::placed(transport, Reply::Answer)
     }
 
     /// The same call, both phones ringing with media — a 183 carrying the
     /// answer, the session open on it — and neither picking up: the
     /// branches run early.
     fn ringing() -> Self {
-        Self::placed(crate::TurnTransport::Udp, true)
+        Self::placed(crate::TurnTransport::Udp, Reply::Ring)
     }
 
-    fn placed(transport: crate::TurnTransport, early: bool) -> Self {
+    /// [`Fork::ringing`], each phone's 183 after a 180 that describes nothing.
+    fn ringing_plainly_first() -> Self {
+        Self::placed(crate::TurnTransport::Udp, Reply::RingTwice)
+    }
+
+    fn placed(transport: crate::TurnTransport, reply: Reply) -> Self {
         let now = Instant::now();
         let catalog = CodecCatalog::with_order(&["PCMU"])
             .expect("an order")
@@ -9202,8 +9239,8 @@ impl Fork {
             for datagram in &invite {
                 phone.deliver(datagram, caller_sip(), now);
             }
-            phone.drain(now, !early);
-            if early {
+            phone.drain(now, reply == Reply::Answer);
+            if reply != Reply::Answer {
                 let incoming = phone.call().expect("the INVITE");
                 let media = phone.media;
                 phone
@@ -9211,17 +9248,19 @@ impl Fork {
                     .ring(&mut phone.agent, incoming, media, now)
                     .expect("the 183 goes");
             }
-            let wanted: &[u8] = if early {
-                b"SIP/2.0 183"
-            } else {
+            let wanted: &[u8] = if reply == Reply::Answer {
                 b"SIP/2.0 200"
+            } else {
+                b"SIP/2.0 183"
             };
-            answers.extend(
-                phone
-                    .outbound()
-                    .into_iter()
-                    .filter(|datagram| datagram.starts_with(wanted)),
-            );
+            for answer in phone.outbound() {
+                if answer.starts_with(wanted) {
+                    if reply == Reply::RingTwice {
+                        answers.push(as_a_bare_180(&answer));
+                    }
+                    answers.push(answer);
+                }
+            }
         }
         for answer in &answers {
             caller.deliver(answer, callee_sip(), now);
@@ -9434,9 +9473,22 @@ impl Fork {
 #[cfg(feature = "ice")]
 #[test]
 fn two_branches_ringing_with_media_each_find_their_phone_over_the_one_relay() {
+    each_branch_finds_its_own_phone(Fork::ringing());
+}
+
+/// The mobile's branch is told of by a 180 while the desk's early media runs:
+/// it waits for a description of its own, and its agent takes the mobile's
+/// credentials and not the desk's.
+#[cfg(feature = "ice")]
+#[test]
+fn a_branch_that_rang_plainly_first_finds_its_own_phone_over_the_relay() {
+    each_branch_finds_its_own_phone(Fork::ringing_plainly_first());
+}
+
+#[cfg(feature = "ice")]
+fn each_branch_finds_its_own_phone(mut fork: Fork) {
     use crate::relay::tests::RELAYED;
 
-    let mut fork = Fork::ringing();
     let [desk_branch, mobile_branch] = fork.branches;
     fork.connect();
     let relayed: SocketAddr = RELAYED.parse().expect("an address");
@@ -9643,12 +9695,9 @@ fn a_call_behind_a_nat_says_which_paths_it_tried_and_why_each_lost() {
 const DESK_EARLY_MEDIA: &str = "v=0\r\no=- 5 5 IN IP4 192.0.2.50\r\ns=-\r\n\
 c=IN IP4 192.0.2.50\r\nt=0 0\r\nm=audio 6000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
 
-#[test]
-fn a_second_branch_kept_plays_the_session_its_own_answer_described() {
-    // the desk rang with early media and the mobile answered first: the audio
-    // goes where the mobile's 2xx says, and the desk's early session is gone
-    let catalog = CodecCatalog::with_order(&["PCMU"]).expect("an order");
-    let mut pair = Pair::new(catalog);
+/// A call placed by the caller, and the desk ringing with [`DESK_EARLY_MEDIA`]: the caller's call,
+/// the callee's, and the 180 it rang with before its description was put in.
+fn rung_with_the_desks_media(pair: &mut Pair) -> (CallHandle, CallHandle, Vec<u8>) {
     let account = pair.caller.account("alice", callee_sip());
     let _ = pair.callee.account("bob", caller_sip());
     let call = pair
@@ -9678,7 +9727,7 @@ fn a_second_branch_kept_plays_the_session_its_own_answer_described() {
         .into_iter()
         .find(|datagram| datagram.starts_with(b"SIP/2.0 180"))
         .expect("the 180");
-    let progress = String::from_utf8(ringing).expect("text").replacen(
+    let progress = String::from_utf8(ringing.clone()).expect("text").replacen(
         "SIP/2.0 180 Ringing",
         "SIP/2.0 183 Session Progress",
         1,
@@ -9686,16 +9735,11 @@ fn a_second_branch_kept_plays_the_session_its_own_answer_described() {
     let desk = with_body(progress.as_bytes(), "application/sdp", DESK_EARLY_MEDIA);
     pair.caller.deliver(&desk, callee_sip(), pair.now);
     pair.caller.drain(pair.now, false);
-    let early: SocketAddr = "192.0.2.50:6000".parse().expect("an address");
-    assert_eq!(
-        pair.caller
-            .engine
-            .session(call)
-            .map(|session| session.destination()),
-        Some(early),
-        "the desk's early media plays"
-    );
+    (call, incoming, ringing)
+}
 
+/// The callee answers, and the caller hears it as the mobile's 200, described at `media`.
+fn the_mobile_answers(pair: &mut Pair, incoming: CallHandle, media: SocketAddr) {
     pair.callee
         .engine
         .answer(&mut pair.callee.agent, incoming, callee_media(), pair.now)
@@ -9708,8 +9752,8 @@ fn a_second_branch_kept_plays_the_session_its_own_answer_described() {
         .expect("the 2xx");
     let described = String::from_utf8(wire_message_body(&answered))
         .expect("text")
-        .replace("192.0.2.2", "192.0.2.77")
-        .replace(" 40002 ", " 7000 ");
+        .replace("192.0.2.2", &media.ip().to_string())
+        .replace(" 40002 ", &format!(" {} ", media.port()));
     let mobile = with_body(
         &from_another_branch(&answered),
         "application/sdp",
@@ -9717,16 +9761,86 @@ fn a_second_branch_kept_plays_the_session_its_own_answer_described() {
     );
     pair.caller.deliver(&mobile, callee_sip(), pair.now);
     pair.caller.drain(pair.now, false);
+}
 
-    let sibling = pair
-        .caller
+/// The call of the second phone a proxy sent the INVITE to.
+fn the_mobiles_branch(stack: &Stack) -> CallHandle {
+    stack
         .heard
         .iter()
         .find_map(|event| match event {
             Event::Signalling(UaEvent::CallForked { sibling, .. }) => Some(*sibling),
             _ => None,
         })
-        .expect("the 2xx came from a second dialog");
+        .expect("a response from a second dialog")
+}
+
+/// Where a call's audio goes, once it has a session.
+fn audio_goes_to(stack: &mut Stack, call: CallHandle) -> Option<SocketAddr> {
+    stack
+        .engine
+        .session(call)
+        .map(|session| session.destination())
+}
+
+#[test]
+fn a_second_phone_that_only_rings_is_sent_no_media_until_it_describes_its_own() {
+    // the mobile's 180 says nothing of media, and the desk's description is the desk's
+    let mut pair = Pair::new(CodecCatalog::with_order(&["PCMU"]).expect("an order"));
+    let (call, incoming, ringing) = rung_with_the_desks_media(&mut pair);
+    pair.caller
+        .deliver(&from_another_branch(&ringing), callee_sip(), pair.now);
+    pair.caller.drain(pair.now, false);
+    let sibling = the_mobiles_branch(&pair.caller);
+    assert_eq!(audio_goes_to(&mut pair.caller, sibling), None);
+    let desk = "192.0.2.50:6000".parse().ok();
+    assert_eq!(audio_goes_to(&mut pair.caller, call), desk);
+
+    let mobile: SocketAddr = "192.0.2.77:7000".parse().expect("an address");
+    the_mobile_answers(&mut pair, incoming, mobile);
+    assert_eq!(audio_goes_to(&mut pair.caller, sibling), Some(mobile));
+}
+
+#[test]
+fn a_second_phone_that_takes_the_keys_is_not_hung_up_for_the_first_that_did_not() {
+    // the desk described plain audio to a call that requires SRTP; the mobile answers with a key
+    let catalog = CodecCatalog::with_order(&["PCMU"])
+        .expect("an order")
+        .with_srtp(SrtpPolicy::Required);
+    let mut pair = Pair::new(catalog);
+    let (call, incoming, _) = rung_with_the_desks_media(&mut pair);
+    assert_eq!(audio_goes_to(&mut pair.caller, call), None);
+
+    let mobile: SocketAddr = "192.0.2.77:7000".parse().expect("an address");
+    the_mobile_answers(&mut pair, incoming, mobile);
+    let sibling = the_mobiles_branch(&pair.caller);
+    assert_eq!(audio_goes_to(&mut pair.caller, sibling), Some(mobile));
+    assert!(
+        !pair.caller.heard.iter().any(|event| matches!(
+            event,
+            Event::Signalling(UaEvent::CallEnded { call: ended, .. }) if *ended == sibling
+        )),
+        "the call that has its keys was hung up"
+    );
+}
+
+#[test]
+fn a_second_branch_kept_plays_the_session_its_own_answer_described() {
+    // the desk rang with early media and the mobile answered first: the audio
+    // goes where the mobile's 2xx says, and the desk's early session is gone
+    let catalog = CodecCatalog::with_order(&["PCMU"]).expect("an order");
+    let mut pair = Pair::new(catalog);
+    let (call, incoming, _) = rung_with_the_desks_media(&mut pair);
+    let early = "192.0.2.50:6000".parse().ok();
+    assert_eq!(
+        audio_goes_to(&mut pair.caller, call),
+        early,
+        "the desk's early media plays"
+    );
+
+    let mobile_media: SocketAddr = "192.0.2.77:7000".parse().expect("an address");
+    the_mobile_answers(&mut pair, incoming, mobile_media);
+    let sibling = the_mobiles_branch(&pair.caller);
     assert!(pair.caller.heard.iter().any(|event| matches!(
         event,
         Event::Signalling(UaEvent::CallEnded {
@@ -9739,12 +9853,8 @@ fn a_second_branch_kept_plays_the_session_its_own_answer_described() {
         pair.caller.engine.session(call).is_none(),
         "the desk's early media outlived its branch"
     );
-    let mobile_media: SocketAddr = "192.0.2.77:7000".parse().expect("an address");
     assert_eq!(
-        pair.caller
-            .engine
-            .session(sibling)
-            .map(|session| session.destination()),
+        audio_goes_to(&mut pair.caller, sibling),
         Some(mobile_media),
         "the audio does not go where the branch kept said"
     );

@@ -93,9 +93,6 @@ pub(super) struct CallsVideo {
     /// What the INVITE offered. Every phone a proxy sent it to answers that offer, whatever became
     /// of the first one's video.
     invited: Option<(CallVideo, Option<LocalIce>)>,
-    /// Whether this is a branch whose far end has described nothing yet: the call it was forked
-    /// from handed it that one's description, and the video of it is another phone's.
-    unheard: bool,
     /// The credentials and candidates of its descriptions, `None` where they say nothing of ICE.
     ice: Option<LocalIce>,
     /// Those of a restart this end offered.
@@ -121,14 +118,8 @@ impl CallsVideo {
             offered: true,
             ice: ice.clone(),
             invited: Some((video, ice)),
-            unheard: true,
             ..Self::default()
         }
-    }
-
-    /// The far end of this very call described the session.
-    pub(super) const fn hear(&mut self) {
-        self.unheard = false;
     }
 
     fn forget(&mut self) {
@@ -582,11 +573,7 @@ impl MediaEngine {
             let audio = &share::lock(audio).session;
             (Shape::of(audio.plan().keying.as_ref()), audio.heard_slot())
         };
-        let Some(managed) = self
-            .calls
-            .get(&call)
-            .filter(|managed| !managed.video.unheard)
-        else {
+        let Some(managed) = self.calls.get(&call) else {
             return;
         };
         let (Some(local), Some(remote), Some(given)) = (

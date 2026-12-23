@@ -3822,7 +3822,13 @@ impl MediaEngine {
             Managed {
                 identity,
                 session_id,
-                // each branch is a far end of its own, trickling its own candidates
+                // each branch is a far end of its own (RFC 3261 §12.1), with a description and
+                // candidates to give, and what was asked of the first one was not asked of it
+                remote: None,
+                pending: None,
+                refused_keying: false,
+                #[cfg(feature = "ice")]
+                restarting: None,
                 #[cfg(feature = "ice")]
                 heard: crate::ice::Heard::default(),
                 #[cfg(feature = "video")]
@@ -3854,8 +3860,6 @@ impl MediaEngine {
             && let Some(managed) = self.calls.get_mut(&call)
         {
             managed.remote = Some(described);
-            #[cfg(feature = "video")]
-            managed.video.hear();
         }
         self.settle(call, now);
     }
@@ -3902,8 +3906,6 @@ impl MediaEngine {
         }
         if let Some(described) = remote.and_then(|bytes| parse(bytes).ok()) {
             managed.remote = Some(described);
-            #[cfg(feature = "video")]
-            managed.video.hear();
         }
         self.settle(call, now);
     }

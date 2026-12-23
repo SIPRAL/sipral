@@ -53,6 +53,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A DTLS-SRTP call through its own TURN relay hears the far end's later handshakes.** Once ICE had chosen a relayed pair, only handshake records from the far end's own address were taken, and those arrive from the TURN server. A far end that started its handshake over, as Asterisk does at a hold, was not answered, and a first handshake still under way when the pair was chosen never finished. The records are now taken from the relay.
 
+- **A second phone of a forked call that only rings opens no early media.** Its call began with the first phone's description, so a bare 180 from it opened a second stream towards the first phone; with ICE the answer that followed was then checked under the first phone's credentials and found no path, and a first phone that refused the call's encryption had the second one hung up. Each phone's call now waits for that phone's own description.
+
 ## [1.4.0] - 2026-12-17
 
 ### Added
