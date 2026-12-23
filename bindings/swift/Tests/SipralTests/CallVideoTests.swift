@@ -54,10 +54,36 @@ final class CallVideoTests: XCTestCase {
         }
     }
 
+    /// How both stacks are made; the STUN server is asked by both, the TURN
+    /// server by alice alone.
+    private struct Setup {
+        var host = "127.0.0.1"
+        var srtp: SipralSrtp?
+        var ice: SipralIce?
+        var stun: String?
+        var turn: TurnServer?
+        var pathMtu: UInt32 = 0
+
+        /// ICE leaves loopback addresses out, so on another of this machine.
+        /// An offer of two streams with their candidates is over the 1300
+        /// bytes of an unknown path, and neither end takes TCP.
+        static func ice(srtp: SipralSrtp? = nil) throws -> Setup {
+            Setup(host: try hostAddress(), srtp: srtp, ice: .required, pathMtu: 9000)
+        }
+    }
+
     /// A call that is up both ways, with video as each end asks for it.
-    private func call(alice wanted: VideoOptions?, bob taken: VideoOptions?) async throws -> Pair {
-        let alice = try SipralStack(audio: .application, bindHost: "127.0.0.1")
-        let bob = try SipralStack(audio: .application, bindHost: "127.0.0.1")
+    private func call(
+        alice wanted: VideoOptions?, bob taken: VideoOptions?, _ setup: Setup = Setup()
+    ) async throws -> Pair {
+        let alice = try SipralStack(
+            audio: .application, bindHost: setup.host, srtp: setup.srtp, ice: setup.ice, stunServer: setup.stun,
+            turn: setup.turn, pathMtu: setup.pathMtu
+        )
+        let bob = try SipralStack(
+            audio: .application, bindHost: setup.host, srtp: setup.srtp, ice: setup.ice, stunServer: setup.stun,
+            pathMtu: setup.pathMtu
+        )
         let account = try alice.addAccount(aor: "sip:alice@sipral.invalid", registrarAddress: bob.bindAddress)
         _ = try bob.addAccount(aor: "sip:bob@sipral.invalid", registrarAddress: alice.bindAddress)
 
@@ -107,12 +133,14 @@ final class CallVideoTests: XCTestCase {
         let before = pictures.frames.count
         try sender.sendFrame(keyframe(size))
         let arrived = await eventually(within: 10) { pictures.frames.count > before }
-        XCTAssertTrue(arrived, "no frame arrived: \(sender.counters)")
+        XCTAssertTrue(arrived, "no frame arrived: \(counted(sender))")
         let frame = try XCTUnwrap(pictures.frames.last)
         XCTAssertTrue(frame.keyframe)
         XCTAssertEqual(Array(frame.data.prefix(8)), [0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f])
         XCTAssertGreaterThan(frame.data.count, size)
     }
+
+    private func counted(_ video: CallVideo) -> String { "\(String(describing: try? video.statistics())) " }
 
     private func isOpen(_ fd: Int32) -> Bool { fcntl(fd, F_GETFD) != -1 }
 
@@ -141,11 +169,11 @@ final class CallVideoTests: XCTestCase {
         try await crosses(3_000, from: bob, to: atAlice)
         // what came before there was a receiver waited for it
         try alice.sendFrame(keyframe(90_000))
-        let held = await eventually(within: 10) { alice.counters.packetsSent > 60 }
-        XCTAssertTrue(held, "\(alice.counters)")
+        let held = await eventually(within: 10) { ((try? alice.statistics())?.packetsSent ?? 0) > 60 }
+        XCTAssertTrue(held, counted(alice))
         bob.setReceiver(atBob)
         let arrived = await eventually(within: 10) { atBob.frames.contains { $0.data.count > 90_000 } }
-        XCTAssertTrue(arrived, "\(alice.counters) \(bob.counters)")
+        XCTAssertTrue(arrived, counted(alice) + counted(bob))
         try alice.sendFrame(picture(0x41, 2_000))
         let next = await eventually(within: 10) { atBob.frames.last?.keyframe == false }
         XCTAssertTrue(next)
@@ -161,9 +189,171 @@ final class CallVideoTests: XCTestCase {
         try bob.requestKeyframe()
         let asked = await eventually(within: 10) { atAlice.keyframesWanted > wanted }
         XCTAssertTrue(asked)
-        XCTAssertEqual(bob.counters.keyframesAsked, 1)
-        XCTAssertEqual(bob.counters.framesReceived, UInt64(atBob.frames.count))
-        XCTAssertGreaterThan(bob.counters.packetsReceived, 60)
+        let sent = try alice.statistics()
+        let received = try bob.statistics()
+        XCTAssertEqual(sent.framesSent, 2)
+        XCTAssertEqual(sent.keyframesSent, 1)
+        XCTAssertGreaterThan(sent.bytesSent, 92_000)
+        XCTAssertGreaterThanOrEqual(sent.keyframesRequested, UInt64(atAlice.keyframesWanted))
+        XCTAssertEqual(received.framesReceived, UInt64(atBob.frames.count))
+        XCTAssertEqual(received.packetsReceived, sent.packetsSent)
+        XCTAssertEqual(received.packetsLost, 0)
+        XCTAssertEqual(received.framesDropped, 0)
+        XCTAssertGreaterThanOrEqual(received.keyframesNeeded, 1)
+
+        // what it counted is still there to be read once the video ended
+        try pair.aliceCall.removeVideo()
+        let ended = await eventually(within: 10) { pair.aliceCall.video == nil }
+        XCTAssertTrue(ended)
+        XCTAssertThrowsError(try alice.info())
+        XCTAssertEqual(try alice.statistics().framesSent, 2)
+    }
+
+    /// Over ICE a video has a path of its own to find, and keys of its own
+    /// with DTLS-SRTP; a network change looks for another on the same socket,
+    /// and a stack closed during the call says so and leaves nothing open.
+    func testVideoOverIceFollowsItsCallThroughARestartAndAClosedStack() async throws {
+        for srtp in [nil, SipralSrtp.dtlsRequired] {
+            let pair = try await call(alice: VideoOptions(), bob: VideoOptions(), .ice(srtp: srtp))
+            defer { pair.close() }
+            let alice = try await started(pair.aliceCall, pair.aliceVideo)
+            let bob = try await started(pair.bobCall, pair.bobVideo)
+            let atAlice = Pictures()
+            let atBob = Pictures()
+            alice.setReceiver(atAlice)
+            bob.setReceiver(atBob)
+            let ready = await eventually(within: 10) { atAlice.keyframesWanted > 0 && atBob.keyframesWanted > 0 }
+            XCTAssertTrue(ready, "the encoders were never told to start")
+            for video in [alice, bob] {
+                XCTAssertTrue(try video.info().sending)
+                XCTAssertEqual(try video.info().encrypted, srtp != nil)
+            }
+            try await crosses(3_000, from: alice, to: atBob)
+            try await crosses(3_000, from: bob, to: atAlice)
+
+            let sockets = pair.alice.debugVideoDescriptors
+            XCTAssertTrue(pair.aliceCall.runsIce)
+            XCTAssertThrowsError(try pair.aliceCall.moveMedia()) {
+                XCTAssertEqual(($0 as? SipralError)?.status, .wrongState)
+            }
+            let events = Recorder(pair.aliceCall.events())
+            try pair.aliceCall.followNetwork()
+            let again = await events.first(within: 10) { $0.kind == .mediaPathChosen }
+            XCTAssertNotNil(again, "the restart chose no path")
+            XCTAssertEqual(pair.alice.debugVideoDescriptors, sockets)
+            XCTAssertTrue(pair.aliceCall.video === alice)
+            try await crosses(3_000, from: alice, to: atBob)
+            try await crosses(3_000, from: bob, to: atAlice)
+
+            pair.alice.close()
+            XCTAssertFalse(sockets.contains(where: isOpen))
+            let told = await pair.bobVideo.finished(within: 10)
+            XCTAssertTrue(told)
+            pair.bobCall.close()
+            let closed = await eventually(within: 10) { pair.bob.debugVideoSockets == 0 }
+            XCTAssertTrue(closed)
+        }
+    }
+
+    /// Consent lapses thirty seconds after the far end's last answer (RFC
+    /// 7675 §5.1): the video stays, sending nothing, until a restart finds the
+    /// far end again.
+    func testAVideoWhosePathIsLostIsFoundAgainByARestart() async throws {
+        let pair = try await call(alice: VideoOptions(codecs: "H264"), bob: VideoOptions(), .ice())
+        defer { pair.close() }
+        let alice = try await started(pair.aliceCall, pair.aliceVideo)
+        let bob = try await started(pair.bobCall, pair.bobVideo)
+        let atAlice = Pictures()
+        let atBob = Pictures()
+        alice.setReceiver(atAlice)
+        bob.setReceiver(atBob)
+        let ready = await eventually(within: 10) { atAlice.keyframesWanted > 0 }
+        XCTAssertTrue(ready)
+        try await crosses(3_000, from: alice, to: atBob)
+
+        bob.queue.suspend()
+        let lost = await pair.aliceVideo.first(within: 45) { $0.change == .failed }
+        bob.queue.resume()
+        XCTAssertEqual(lost?.fault, .ice)
+        XCTAssertTrue(pair.aliceCall.video === alice)
+        XCTAssertFalse(try alice.info().sending)
+        XCTAssertEqual(pair.alice.debugVideoSockets, 1)
+        XCTAssertThrowsError(try alice.sendFrame(keyframe(10)))
+
+        let wanted = atAlice.keyframesWanted
+        try pair.aliceCall.followNetwork()
+        let found = await eventually(within: 15) { atAlice.keyframesWanted > wanted }
+        XCTAssertTrue(found, "no keyframe was asked for on the path found")
+        XCTAssertTrue(try alice.info().sending)
+        try await crosses(3_000, from: alice, to: atBob)
+    }
+
+    /// Both sockets are mapped and relayed before the INVITE, and the end of
+    /// the video's relay is seen through a nonce the server no longer takes.
+    func testAVideosRelayIsOfferedAndGivenBackFromItsOwnSocket() async throws {
+        #if !canImport(CryptoKit)
+        throw XCTSkip("the fake TURN server signs its answers with CryptoKit")
+        #else
+        var setup = try Setup.ice()
+        let password = "turn-secret-\(UInt32.random(in: 100_000...999_999))"
+        let stun = try FakeStunServer(
+            host: setup.host, publicHost: setup.host, credential: ("alice-turn", password), staleNonce: true
+        )
+        defer { stun.stop() }
+        stun.open = true
+        setup.stun = stun.address
+        setup.turn = TurnServer(address: stun.address, username: "alice-turn", password: password)
+        let pair = try await call(alice: VideoOptions(codecs: "H264"), bob: VideoOptions(), setup)
+        defer { pair.close() }
+        let alice = try await started(pair.aliceCall, pair.aliceVideo)
+        _ = try await started(pair.bobCall, pair.bobVideo)
+        let atAlice = Pictures()
+        let atBob = Pictures()
+        alice.setReceiver(atAlice)
+        pair.bobCall.video?.setReceiver(atBob)
+        let ready = await eventually(within: 10) { atAlice.keyframesWanted > 0 }
+        XCTAssertTrue(ready)
+        try await crosses(3_000, from: alice, to: atBob)
+
+        let port = try XCTUnwrap(pair.alice.debugVideoDescriptors.first.map(boundPort))
+        let relayed = stun.requests.filter { $0.method == 0x0003 && $0.attributes[0x0006] != nil }
+        XCTAssertEqual(relayed.count, 2, "one relay for each socket")
+        XCTAssertTrue(relayed.contains { UDPSocket.parse($0.from).port == port })
+
+        try pair.aliceCall.removeVideo()
+        let gone = await eventually(within: 10) { pair.alice.debugVideoSockets == 0 }
+        XCTAssertTrue(gone)
+        XCTAssertEqual(stun.releases, [port, port], "refused once, and asked again under the new nonce")
+        #endif
+    }
+
+    /// A video under other keys ends and starts in one round: it keeps its
+    /// socket.
+    func testAVideoThatStartsAgainAtOnceKeepsItsSocket() async throws {
+        let pair = try await call(alice: VideoOptions(), bob: VideoOptions())
+        defer { pair.close() }
+        let before = try await started(pair.aliceCall, pair.aliceVideo)
+        let bob = try await started(pair.bobCall, pair.bobVideo)
+        let sockets = pair.alice.debugVideoDescriptors
+        pair.aliceCall.deliver(CallVideoEvent(change: .ended))
+        pair.aliceCall.deliver(CallVideoEvent(change: .started))
+        pair.aliceCall.videoSettled()
+        let alice = try XCTUnwrap(pair.aliceCall.video)
+        XCTAssertFalse(alice === before)
+        XCTAssertEqual(pair.alice.debugVideoDescriptors, sockets)
+        let atBob = Pictures()
+        bob.setReceiver(atBob)
+        try await crosses(3_000, from: alice, to: atBob)
+    }
+
+    /// Which port a socket is on, from its descriptor.
+    private func boundPort(_ fd: Int32) -> UInt16 {
+        var name = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &name) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        }
+        return UInt16(bigEndian: name.sin_port)
     }
 
     /// The rate starts low, and a keyframe with nowhere to take its parameter

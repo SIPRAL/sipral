@@ -191,25 +191,6 @@ final class TurnStreamTests: XCTestCase {
         }
     }
 
-    /// A non-loopback local address (RFC 8445 §5.1.1.1).
-    private func hostAddress() throws -> String {
-        var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0, let first = list else { throw XCTSkip("no interfaces") }
-        defer { freeifaddrs(list) }
-        for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
-            let flags = Int32(entry.pointee.ifa_flags)
-            guard let address = entry.pointee.ifa_addr, address.pointee.sa_family == sa_family_t(AF_INET),
-                  flags & IFF_UP != 0, flags & IFF_LOOPBACK == 0, flags & IFF_POINTOPOINT == 0 else { continue }
-            var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { inet in
-                var sin = inet.pointee.sin_addr
-                _ = inet_ntop(AF_INET, &sin, &text, socklen_t(INET_ADDRSTRLEN))
-            }
-            return String(cString: text)
-        }
-        throw XCTSkip("no interface but loopback: ICE has no host candidate to test with")
-    }
-
     private func until(_ seconds: Double = 5, _ done: () -> Bool) {
         let deadline = DispatchTime.now() + seconds
         while !done() && DispatchTime.now() < deadline { usleep(20_000) }
@@ -218,25 +199,62 @@ final class TurnStreamTests: XCTestCase {
     /// Alice calls Bob from behind `turn`, Bob answers: what Alice's
     /// relay event said, with both stacks and the call running.
     private func call(
-        through turn: TurnServer, stun: FakeStunServer
+        through turn: TurnServer, stun: FakeStunServer, video: VideoOptions? = nil
     ) async throws -> (RelayEventData, SipralStack, SipralStack, Call, Call) {
         let host = try hostAddress()
-        let alice = try SipralStack(audio: .application, bindHost: host, ice: .offered, stunServer: stun.address, turn: turn)
-        let bob = try SipralStack(audio: .application, bindHost: host)
+        let alice = try SipralStack(
+            audio: .application, bindHost: host, ice: .offered, stunServer: stun.address, turn: turn,
+            pathMtu: 9000
+        )
+        // an answer without ICE gives every relay back at once
+        let bob = try SipralStack(audio: .application, bindHost: host, ice: video == nil ? nil : .offered)
         let events = alice.events()
         let bobEvents = bob.events()
         let account = try alice.addAccount(aor: "sip:alice@sipral.invalid", registrarAddress: bob.bindAddress)
         _ = try bob.addAccount(aor: "sip:bob@sipral.invalid", registrarAddress: alice.bindAddress)
         stun.open = true
         let aliceCall = try alice.placeCall(
-            account: account, target: "sip:bob@\(bob.bindAddress)", mediaHost: host
+            account: account, target: "sip:bob@\(bob.bindAddress)", mediaHost: host, video: video
         )
         let relayEvent = await first(events) { $0.relayData != nil }
         let relay = try XCTUnwrap(relayEvent?.relayData, "no relay event")
         let incoming = await first(bobEvents) { $0.kind == .incomingCall }
         let bobCall = try bob.takeIncomingCall(try XCTUnwrap(incoming, "bob never saw the call"), mediaHost: host)
-        try bobCall.answer()
+        try bobCall.answer(video: video)
         return (relay, alice, bob, aliceCall, bobCall)
+    }
+
+    /// The video's socket has a relay, and a connection to its server, of its
+    /// own beside the audio's.
+    func testAVideosRelayOverTcpIsMadeAndGivenBackOnItsOwnConnection() async throws {
+        let stun = try FakeStunServer()
+        defer { stun.stop() }
+        let server = try FakeTurnOverStream(credential: ("alice-turn", password))
+        defer { server.stop() }
+        let turn = TurnServer(address: server.address, username: "alice-turn", password: password, transport: .tcp)
+        let (_, alice, bob, aliceCall, bobCall) = try await call(
+            through: turn, stun: stun, video: VideoOptions(codecs: "H264")
+        )
+        defer { alice.close(); bob.close() }
+        XCTAssertEqual(server.allocations.sorted(), [1, 2])
+        let running = await eventually(within: 10) { (try? aliceCall.video?.info().sending) == true }
+        XCTAssertTrue(running, "the video found no path")
+        XCTAssertTrue(server.closed.isEmpty)
+
+        try aliceCall.removeVideo()
+        var released: [Int] { server.refreshes.filter { $0.lifetime == [0, 0, 0, 0] }.map(\.connection) }
+        until(10) { !server.closed.isEmpty }
+        let video = try XCTUnwrap(released.first, "the relay of the video was not given back")
+        XCTAssertEqual(released, [video])
+        XCTAssertEqual(server.closed, [video], "its connection closes, and the audio's stays")
+        until(10) { alice.debugVideoSockets == 0 }
+        XCTAssertEqual(alice.debugVideoSockets, 0)
+
+        aliceCall.close()
+        bobCall.close()
+        until(10) { server.closed.count == 2 }
+        XCTAssertEqual(released.sorted(), [1, 2])
+        XCTAssertEqual(server.closed.sorted(), [1, 2])
     }
 
     func testARelayOverTcpIsMadeAndGivenBackOnItsConnection() async throws {

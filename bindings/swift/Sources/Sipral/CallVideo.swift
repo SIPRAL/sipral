@@ -69,7 +69,8 @@ public struct CallVideoInfo: Sendable, Equatable {
     /// Which way pictures may flow, as seen from here.
     public let direction: SipralDirection
     /// Whether frames are taken for sending: `false` while the call is held
-    /// or this end's camera is off.
+    /// or this end's camera is off, and until the video has its keys (DTLS)
+    /// and its path (ICE). `videoNeedsKeyframe` says when it may start.
     public let sending: Bool
     public let encrypted: Bool
     public let h264ProfileLevelId: UInt32
@@ -117,19 +118,45 @@ public struct VideoFrame: Sendable, Equatable {
     public let afterLoss: Bool
 }
 
-/// What a `CallVideo` has carried so far.
-public struct CallVideoCounters: Sendable, Equatable {
-    public var framesSent: UInt64 = 0
-    /// Frames the pacer had no room for, or that came while not sending.
-    public var framesRefused: UInt64 = 0
-    public var framesReceived: UInt64 = 0
-    public var keyframesReceived: UInt64 = 0
-    /// Datagrams, RTCP included.
-    public var packetsSent: UInt64 = 0
-    public var packetsReceived: UInt64 = 0
-    /// Keyframes asked of this end, and by it.
-    public var keyframesRequested: UInt64 = 0
-    public var keyframesAsked: UInt64 = 0
+/// What a call's video has counted since it started, whatever holds, moves
+/// and changes of format came between (`CallVideo.statistics()`).
+public struct CallVideoStatistics: Sendable, Equatable {
+    /// RTP packets sent, and their bytes with headers and without what
+    /// encryption adds.
+    public let packetsSent: UInt64
+    public let bytesSent: UInt64
+    public let framesSent: UInt64
+    public let keyframesSent: UInt64
+    /// Times the encoder was asked for a keyframe.
+    public let keyframesRequested: UInt64
+    public let packetsReceived: UInt64
+    /// Packets of the far end's that never came.
+    public let packetsLost: UInt64
+    /// Frames put together whole, and frames given up on.
+    public let framesReceived: UInt64
+    public let framesDropped: UInt64
+    /// Times this end needed a keyframe of the far end's.
+    public let keyframesNeeded: UInt64
+    /// The interarrival jitter (RFC 3550 §6.4.1).
+    public let jitterUs: UInt64
+    /// Packets of this end's the far end counted lost; `nil` before its first
+    /// report.
+    public let farLost: UInt32?
+
+    init(_ raw: sipral_video_stats_t) {
+        packetsSent = raw.packets_sent
+        bytesSent = raw.bytes_sent
+        framesSent = raw.frames_sent
+        keyframesSent = raw.keyframes_sent
+        keyframesRequested = raw.keyframes_requested
+        packetsReceived = raw.packets_received
+        packetsLost = raw.packets_lost
+        framesReceived = raw.frames_received
+        framesDropped = raw.frames_dropped
+        keyframesNeeded = raw.keyframes_needed
+        jitterUs = raw.jitter_us
+        farLost = raw.has_far_lost != 0 ? raw.far_lost : nil
+    }
 }
 
 /// Takes what a call's video brings. Both are called on the video's own
@@ -166,14 +193,17 @@ final class VideoSockets: @unchecked Sendable {
     /// Where the video is offered, `host:port`.
     var localAddress: String { rtp.localAddress }
 
+    /// The RTP socket, which STUN and the TURN server are spoken to from.
+    var media: UDPSocket { rtp }
+
     var debugDescriptors: [Int32] { [rtp.fd, rtcp.fd] }
 
-    /// Whether the datagram left. One that does not costs the far end every
-    /// picture until the next keyframe, so a full socket is waited for.
-    func send(_ payload: [UInt8], to destination: String, control: Bool) -> Bool {
+    /// A datagram that does not leave costs the far end every picture until
+    /// the next keyframe, so a full socket is waited for.
+    func send(_ payload: [UInt8], to destination: String, control: Bool) {
         queue.sync {
-            guard !closed else { return false }
-            return (control ? rtcp : rtp).send(payload, to: destination, patienceMs: 20)
+            guard !closed else { return }
+            _ = (control ? rtcp : rtp).send(payload, to: destination, patienceMs: 20)
         }
     }
 
@@ -238,8 +268,9 @@ public final class CallVideo: @unchecked Sendable {
     public let handle: SipralHandle
     private let stack: SipralStack
 
-    /// Guards everything below it but the buffers and the receiver's calls.
-    private let queue = DispatchQueue(label: "org.sipral.video.pump", qos: .userInitiated)
+    /// Guards everything below it but the buffers and the receiver's calls;
+    /// `internal` for tests, which suspend it to cut the video's path.
+    let queue = DispatchQueue(label: "org.sipral.video.pump", qos: .userInitiated)
     private var sockets: VideoSockets
     private var readers: [DispatchSourceRead] = []
     private let timer: DispatchSourceTimer
@@ -247,7 +278,7 @@ public final class CallVideo: @unchecked Sendable {
 
     private let stateQueue = DispatchQueue(label: "org.sipral.video.state")
     private var closed = false
-    private var _counters = CallVideoCounters()
+    private var lastStatistics: (read: CallVideoStatistics, at: DispatchTime)?
 
     /// Used on `queue` alone.
     private var packetData = [UInt8](repeating: 0, count: CallVideo.packetBytes)
@@ -272,10 +303,17 @@ public final class CallVideo: @unchecked Sendable {
 
     // MARK: - reading it
 
-    public var counters: CallVideoCounters { stateQueue.sync { _counters } }
-
-    private func count(_ change: (inout CallVideoCounters) -> Void) {
-        stateQueue.sync { change(&_counters) }
+    /// What the video has counted since it started. Once it ended, what it
+    /// had counted at most a tenth of a second before.
+    public func statistics() throws -> CallVideoStatistics {
+        do {
+            let read = CallVideoStatistics(try Sipral.videoStatistics(video: handle))
+            stateQueue.sync { lastStatistics = (read, .now()) }
+            return read
+        } catch {
+            guard let last = stateQueue.sync(execute: { lastStatistics }) else { throw error }
+            return last.read
+        }
     }
 
     private var isClosed: Bool { stateQueue.sync { closed } }
@@ -316,27 +354,22 @@ public final class CallVideo: @unchecked Sendable {
     /// `DispatchTime.uptimeNanoseconds` (and, on Apple platforms, of
     /// `CMClockGetHostTimeClock()`); `nil` for now.
     ///
-    /// Throws `.wrongState` while the video is not sending, and `.exhausted`
-    /// when the encoder writes faster than its bit rate: that frame is gone,
-    /// and `videoNeedsKeyframe` follows. An H.264 keyframe with no parameter
-    /// sets in it, and none before it on this video, is `.invalidArgument`:
-    /// VideoToolbox keeps them in the format description, so put them in front.
+    /// Throws `.wrongState` while the video is not sending
+    /// (`CallVideoInfo.sending`), and `.exhausted` when the encoder writes
+    /// faster than its bit rate: that frame is gone, and `videoNeedsKeyframe`
+    /// follows. An H.264 keyframe with no parameter sets in it, and none
+    /// before it on this video, is `.invalidArgument`: VideoToolbox keeps them
+    /// in the format description, so put them in front.
     @discardableResult
     public func sendFrame(_ frame: [UInt8], capturedUptimeNs: UInt64? = nil) throws -> Int {
-        do {
-            guard !isClosed else {
-                throw SipralError(status: .wrongState, message: "this video has ended")
-            }
-            let packets = try Sipral.videoSendFrame(
-                video: handle, data: frame, capturedMs: stack.milliseconds(atUptime: capturedUptimeNs)
-            )
-            count { $0.framesSent += 1 }
-            queue.async { [weak self] in self?.pump() }
-            return Int(packets)
-        } catch {
-            count { $0.framesRefused += 1 }
-            throw error
+        guard !isClosed else {
+            throw SipralError(status: .wrongState, message: "this video has ended")
         }
+        let packets = try Sipral.videoSendFrame(
+            video: handle, data: frame, capturedMs: stack.milliseconds(atUptime: capturedUptimeNs)
+        )
+        queue.async { [weak self] in self?.pump() }
+        return Int(packets)
     }
 
     /// Have the far end's reports settle the encoder's bit rate, up to `most`
@@ -359,12 +392,12 @@ public final class CallVideo: @unchecked Sendable {
     /// The decoder cannot go on without a keyframe: ask the far end for one.
     public func requestKeyframe() throws {
         try Sipral.videoRequestKeyframe(video: handle, nowMs: stack.nowMs())
-        count { $0.keyframesAsked += 1 }
         queue.async { [weak self] in self?.pump() }
     }
 
-    /// The stream was agreed again, or the far end asked for a keyframe by
-    /// SIP: either leaves it something to say with no datagram to wake it.
+    /// The stream was agreed again, the far end asked for a keyframe by SIP,
+    /// or the TURN server wrote on the socket's connection: each leaves it
+    /// something to say or send with no datagram to wake it.
     func changed() {
         queue.async { [weak self] in self?.pump() }
     }
@@ -403,7 +436,6 @@ public final class CallVideo: @unchecked Sendable {
     }
 
     private func arrived(control: Bool) {
-        var taken = UInt64(0)
         while !isClosed {
             let (datagram, gone) = sockets.receive(control: control)
             guard let (data, from) = datagram else {
@@ -414,21 +446,20 @@ public final class CallVideo: @unchecked Sendable {
                 }
                 break
             }
-            let ours = try? Sipral.videoReceive(video: handle, data: data, from: from, nowMs: stack.nowMs())
-            taken += UInt64(ours ?? 0)
+            _ = try? Sipral.videoReceive(video: handle, data: data, from: from, nowMs: stack.nowMs())
         }
-        count { $0.packetsReceived += taken }
         pump()
     }
 
     private func pump() {
         while !isClosed, transmit(), tell() {}
+        let read = stateQueue.sync { lastStatistics?.at }
+        if read.map({ DispatchTime.now() >= $0 + .milliseconds(100) }) ?? true { _ = try? statistics() }
     }
 
     /// Send what is due, and come back when the next is; whether the stream
     /// has something to say.
     private func transmit() -> Bool {
-        var sent = UInt64(0)
         var news = false
         while true {
             var packet = sipral_video_packet_t.sized()
@@ -467,9 +498,12 @@ public final class CallVideo: @unchecked Sendable {
                 )
                 break
             }
-            if sockets.send(taken.payload, to: taken.destination, control: packet.control != 0) { sent += 1 }
+            if SipralStack.overStream(packet.protocol) {
+                stack.writeTurn(sockets.localAddress, taken.payload)
+            } else {
+                sockets.send(taken.payload, to: taken.destination, control: packet.control != 0)
+            }
         }
-        count { $0.packetsSent += sent }
         return news
     }
 
@@ -493,10 +527,6 @@ public final class CallVideo: @unchecked Sendable {
             }
             switch SipralVideoNews(rawValue: frame.kind) {
             case .frame:
-                count {
-                    $0.framesReceived += 1
-                    $0.keyframesReceived += frame.keyframe != 0 ? 1 : 0
-                }
                 receiver.video(self, received: VideoFrame(
                     data: Array(frameData.prefix(frame.len)), codec: SipralVideoCodec(rawValue: frame.codec) ?? .unknown,
                     keyframe: frame.keyframe != 0, timestamp: frame.timestamp,
@@ -504,7 +534,6 @@ public final class CallVideo: @unchecked Sendable {
                     showAtUptimeNs: stack.uptimeNs(atMs: frame.show_at_ms), afterLoss: frame.after_loss != 0
                 ))
             case .keyframeRequested:
-                count { $0.keyframesRequested += 1 }
                 receiver.videoNeedsKeyframe(self)
             case .bitRate:
                 receiver.video(self, bitRate: Int(frame.bit_rate))
@@ -526,6 +555,9 @@ extension Call {
     /// `.ended` followed at once by `.started` is one video replaced by
     /// another, which a call whose encryption changed brings: take `video`
     /// again.
+    ///
+    /// `.failed` with `.ice` while `video` is set is a path lost, not a video:
+    /// it stays, sending nothing, until `restartIce()` finds it another.
     public func videoEvents() -> AsyncStream<CallVideoEvent> {
         videoBroadcast.stream()
     }
@@ -538,11 +570,12 @@ extension Call {
 
     /// `sipral_call_add_video`: offer video on a call that has none, or offer
     /// back what `.offered` said the far end added. `.started` or `.refused`
-    /// follows. `.wrongState` for a call that has video, that runs ICE or
-    /// DTLS-SRTP, or with another change of it still unanswered.
+    /// follows. `.wrongState` for a call that has video, or with another
+    /// change of it still unanswered. With a `stunServer` it waits for the
+    /// servers' answers, as `SipralStack.placeCall` does.
     public func addVideo(_ options: VideoOptions = VideoOptions()) throws {
         try givingVideo(options) { config in
-            try retryingBusy {
+            try stack.asking {
                 try Sipral.callAddVideo(stack: stack.handle, call: handle, video: config, nowMs: stack.nowMs())
             }
         }
@@ -555,7 +588,7 @@ extension Call {
     /// with its socket, and such a video is `.offered` instead. Call it after
     /// `.refused` when the camera is not to come on by itself.
     public func removeVideo() throws {
-        try retryingBusy {
+        try stack.asking {
             try Sipral.callRemoveVideo(stack: stack.handle, call: handle, nowMs: stack.nowMs())
         }
         if video == nil, let unused = exchangeVideoSockets(nil) {
@@ -567,7 +600,7 @@ extension Call {
     /// `.sendRecv` on again. `.changed` follows once the far end agrees; one
     /// that refuses is `SipralEventKind.sessionChangeFailed`.
     public func setVideoDirection(_ direction: SipralDirection) throws {
-        try retryingBusy {
+        try stack.asking {
             try Sipral.callDirectVideo(
                 stack: stack.handle, call: handle, direction: direction.rawValue, nowMs: stack.nowMs()
             )

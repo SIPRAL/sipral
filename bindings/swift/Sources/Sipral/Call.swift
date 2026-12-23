@@ -226,7 +226,13 @@ public final class Call: @unchecked Sendable {
             takeVideo()?.close()
             stateQueue.sync { videoOver = true }
         case .failed:
+            if event.fault == .ice, let video {
+                // its path is lost, and `restartIce()` finds it another
+                video.changed()
+                break
+            }
             takeVideo()?.close()
+            stateQueue.sync { videoOver = true }
         case .refused, .offered, .none:
             break
         }
@@ -439,11 +445,14 @@ public final class Call: @unchecked Sendable {
     /// and the port (RFC 3264 §8.3.1) with the new `Contact`. The new socket
     /// is used whatever the answer: `.sessionChanged` or
     /// `.sessionChangeFailed`. Under ICE this throws `.wrongState`; use
-    /// `restartIce()`.
+    /// `restartIce()`, or `followNetwork()` for whichever fits.
     public func moveMedia(host: String? = nil, port: UInt16 = 0) throws {
         try stack.moving {
             guard let media else {
                 throw SipralError(status: .wrongState, message: "the call has no media to move yet")
+            }
+            guard !runsIce else {
+                throw SipralError(status: .wrongState, message: "a call with ICE keeps its sockets; restart its ICE")
             }
             let host = host ?? stack.currentHost
             let fresh = try stack.openMediaSocket(host: host, port: port)
@@ -451,7 +460,7 @@ public final class Call: @unchecked Sendable {
             do {
                 let publicAddress = try stack.mapMovedSocket(fresh)
                 undoVideo = try moveVideo(host: host)
-                try retryingBusy {
+                try stack.asking {
                     try Sipral.callMediaReaddress(
                         stack: stack.handle, call: handle, mediaAddress: fresh.localAddress,
                         publicAddress: publicAddress ?? "", nowMs: stack.nowMs()
@@ -467,6 +476,24 @@ public final class Call: @unchecked Sendable {
             stack.forgetMapping(old)
             media.replaceSocket(with: fresh)
             stateQueue.sync { _mediaAddress = fresh.localAddress }
+        }
+    }
+
+    /// Whether the call's audio runs ICE: its agent has tried a path.
+    public var runsIce: Bool {
+        guard let media else { return false }
+        return ((try? Sipral.mediaPathCandidateCount(media: media.handle)) ?? 0) > 0
+    }
+
+    /// What `SipralEventKind.callAddressWanted` asks, audio and video
+    /// together: `restartIce()` for a call that runs ICE, `moveMedia()` for
+    /// any other. `.wrongState` with another change of the call still
+    /// unanswered: ask again a little later.
+    public func followNetwork() throws {
+        if runsIce {
+            try restartIce()
+        } else {
+            try moveMedia()
         }
     }
 
@@ -506,13 +533,13 @@ public final class Call: @unchecked Sendable {
     }
 
     public func hold() throws {
-        try retryingBusy {
+        try stack.asking {
             try Sipral.callHold(stack: stack.handle, call: handle, nowMs: stack.nowMs())
         }
     }
 
     public func resume() throws {
-        try retryingBusy {
+        try stack.asking {
             try Sipral.callResume(stack: stack.handle, call: handle, nowMs: stack.nowMs())
         }
     }
@@ -572,10 +599,12 @@ public final class Call: @unchecked Sendable {
     }
 
     /// `sipral_call_restart_ice`: re-offer with new ICE credentials (RFC 8445
-    /// §9) and recheck pairs while the current path carries audio; for lost
-    /// consent or a network change. The new path arrives as `.mediaPathChosen`.
+    /// §9), the video's too, and recheck pairs while the current path carries
+    /// audio; for lost consent or a network change. The audio's new path
+    /// arrives as `.mediaPathChosen`; a video that had lost its own is
+    /// sending again (`CallVideoInfo.sending`) once it has another.
     public func restartIce() throws {
-        try retryingBusy {
+        try stack.asking {
             try Sipral.callRestartIce(stack: stack.handle, call: handle, nowMs: stack.nowMs())
         }
     }
