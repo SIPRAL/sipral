@@ -23,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.LogRecord
 import java.util.logging.Logger
 import kotlinx.coroutines.channels.BufferOverflow
@@ -70,6 +71,10 @@ import org.sipral.SipralVideoChange
 private const val TRANSMIT_BYTES = 1 shl 16
 private const val ADDRESS_BYTES = 64
 private const val PACKET_BYTES = 1500
+
+/** How long a request waits for the connection it needs, as the stack's own
+ * do. */
+private const val STREAM_WAIT_MS = 10_000L
 
 /** The first transport id this layer binds its own connections under (a
  * recording server, `TRANSPORT_WANTED`), counting up: clear of the main
@@ -201,8 +206,10 @@ class SipralClient private constructor(
 
     /** Serialises a network change with the calls it moves, so every account
      * points at the new address before a call is offered there. Also guards
-     * [network] and [accounts]. */
+     * [network], read without it where a move may be waiting, and
+     * [accounts]. */
     private val movingLock = Any()
+    @Volatile
     private var network: SipralNetwork = network
     private val accounts = LinkedHashMap<Long, SipralAccount>()
 
@@ -1272,7 +1279,11 @@ class SipralClient private constructor(
      *
      * [video] offers video beside the audio (`sipral_call_place_with_video`),
      * from a pair of sockets of its own; [SipralCall.videoChanges] says what
-     * became of it. A call under ICE or DTLS-SRTP goes out without it.
+     * became of it.
+     *
+     * Blocks while the sockets are mapped with STUN and TURN and, for an
+     * INVITE too large for a datagram ([open]'s `streamFallback`), while the
+     * connection it needs is opened: call it off the main thread.
      */
     fun placeCall(
         account: SipralAccount,
@@ -1325,7 +1336,7 @@ class SipralClient private constructor(
         var textSocket: DatagramSocket? = null
         val videoSockets = try {
             textSocket = if (text) DatagramSocket(InetSocketAddress(mediaHost, 0)) else null
-            video?.let { VideoSockets.open(this, it.host ?: mediaHost, it.port) }
+            video?.let { openVideo(it.host ?: mediaHost, it.port) }
         } catch (refused: Exception) {
             giveBackMediaSocket(mediaSocket, mediaAddress)
             textSocket?.close()
@@ -1348,9 +1359,8 @@ class SipralClient private constructor(
             privacy = SipralPrivacy.forCall(privacy),
         )
         val callHandle = try {
-            mapMediaSocket(mediaSocket, mediaAddress)
-            videoSockets?.let { mapVideo(it) }
-            retryBusy {
+            mapCallSockets(mediaSocket, mediaAddress, videoSockets)
+            overAnyTransport {
                 if (consulting != null) {
                     Sipral.callConsult(handle, consulting, config, nowMs())
                 } else if (video != null && videoSockets != null) {
@@ -1450,7 +1460,7 @@ class SipralClient private constructor(
         var textSocket: DatagramSocket? = null
         val videoSockets = try {
             textSocket = if (how.text) DatagramSocket(InetSocketAddress(mediaHost, 0)) else null
-            how.video?.let { VideoSockets.open(this, it.host ?: mediaHost, it.port) }
+            how.video?.let { openVideo(it.host ?: mediaHost, it.port) }
         } catch (refused: Exception) {
             giveBackMediaSocket(mediaSocket, mediaAddress)
             textSocket?.close()
@@ -1459,8 +1469,7 @@ class SipralClient private constructor(
         val call = SipralCall(this, callHandle, mediaSocket, mediaAddress, incoming, textSocket, account, videoSockets)
         track(call, callHandle, mediaAddress)
         try {
-            mapMediaSocket(mediaSocket, mediaAddress)
-            videoSockets?.let { mapVideo(it) }
+            mapCallSockets(mediaSocket, mediaAddress, videoSockets)
             if (how.plain) {
                 call.answer(mediaAddress)
             } else {
@@ -1478,31 +1487,44 @@ class SipralClient private constructor(
 
     // Video
 
-    /** Learn where a video socket appears from, for the call about to describe
-     * it: that address, or null on a client without a STUN server. A relay is
-     * not waited for, since only ICE takes one and video has none. */
-    internal fun mapVideo(sockets: VideoSockets): String? =
-        mapMediaSocket(sockets.rtp.socket(), sockets.address, needsRelay = false)
+    /** Every video's sockets still open, by the first one's address. */
+    private val videoPlaces = ConcurrentHashMap<String, VideoSockets>()
 
-    /** The video on [sockets] runs: they are its own to read, and its
-     * pictures keep their mapping open. */
-    internal fun videoTaken(sockets: VideoSockets) {
-        forgetMapping(sockets.address)
-        drainStun()
-        mediaSocketTaken(sockets.address)
+    /** Those of videos that are over, until their goodbyes are out. */
+    private val leavingVideo = java.util.concurrent.ConcurrentLinkedQueue<VideoSockets>()
+
+    /** A pair of sockets for a call's video, at [port] or, when that is zero,
+     * where there is room. */
+    internal fun openVideo(host: String, port: Int): VideoSockets =
+        VideoSockets.open(this, host, port).also { videoPlaces[it.address] = it }
+
+    /** The sockets one of which is at [port]: what a packet the stack named
+     * leaves from. */
+    internal fun videoAt(port: Int): VideoSockets? = videoPlaces.values.firstOrNull { it.hold(port) }
+
+    /** Learn where a video socket appears from, and its relay, for the call
+     * about to describe it: that address, or null on a client without a STUN
+     * server. */
+    internal fun mapVideo(sockets: VideoSockets): String? = mapMediaSocket(sockets.rtp.socket(), sockets.address)
+
+    /** Close the sockets of a video that is over, once what it still owes has
+     * left from them: its goodbye, and with TURN the request that gives its
+     * relay back. Their port comes back to the range by itself. */
+    internal fun closeVideo(sockets: VideoSockets) {
+        if (saidGoodbye.get()) dropVideo(sockets) else leavingVideo.add(sockets)
     }
 
-    /** Close the sockets of a video a call had. Their port comes back to the
-     * range by itself, and may be another call's by now. */
-    internal fun closeVideo(sockets: VideoSockets) {
-        videoTaken(sockets)
+    /** Close the sockets of a video that owes nothing from them. */
+    internal fun dropVideo(sockets: VideoSockets) {
+        videoPlaces.remove(sockets.address, sockets)
+        mediaSocketTaken(sockets.address)
         sockets.close()
     }
 
     /** Close sockets no call was described with, and give their port back. */
     internal fun giveBackVideo(sockets: VideoSockets) {
-        closeVideo(sockets)
-        giveBackPort(sockets.port)
+        videoPlaces.remove(sockets.address, sockets)
+        giveBackMediaSocket(sockets.handBack(), sockets.address)
     }
 
     /** `sipral_stack_poll_video_event`, each to its call. */
@@ -1521,8 +1543,18 @@ class SipralClient private constructor(
         }
     }
 
-    /** `sipral_stack_poll_video_farewell`, each from the socket its call's
-     * video had. */
+    /** [closeVideo]'s second half: the goodbyes from the sockets in [over] are
+     * out. One whose relay the TURN server is still to take back stays open
+     * for its answer. */
+    private fun letGoOfVideo(over: MutableList<VideoSockets>) {
+        for (sockets in over) {
+            videoPlaces.remove(sockets.address, sockets)
+            closeMediaSocket(sockets.handBack(), sockets.address)
+        }
+        over.clear()
+    }
+
+    /** `sipral_stack_poll_video_farewell`, each from the socket it names. */
     private fun drainVideoFarewells() {
         while (true) {
             farewell.clear()
@@ -1536,8 +1568,14 @@ class SipralClient private constructor(
                 return
             }
             farewell.limit(length)
-            val to = parseHostPort(String(farewellTo, 0, farewellNumbers[1].toInt(), Charsets.UTF_8))
-            calls[farewellNumbers[7]]?.sendVideoFarewell(farewellNumbers[4] != 0L, farewell, to)
+            val from = farewellNumbers[4].toInt()
+            val sockets = videoAt(from) ?: continue
+            if (overStream(farewellNumbers[8])) {
+                writeTurn(sockets.address, ByteArray(length).also { farewell.get(it) })
+            } else {
+                val to = parseHostPort(String(farewellTo, 0, farewellNumbers[1].toInt(), Charsets.UTF_8))
+                sockets.send(from, farewell, to)
+            }
         }
     }
 
@@ -1840,6 +1878,83 @@ class SipralClient private constructor(
     private val streamsOpening: MutableSet<StreamIdentity> = ConcurrentHashMap.newKeySet()
     private val streamsAsked = java.util.concurrent.ConcurrentLinkedQueue<SipralTransportWantedEvent>()
 
+    /** How many of those being connected the stack was not told the end of. */
+    private val streamsUnsettled = AtomicInteger()
+
+    /** Rounds the poll thread has finished, connections asked for included. */
+    @Volatile
+    private var rounds = 0L
+
+    /** The number each TCP connection opened for requests too large for a
+     * datagram is bound under, by destination: a call whose INVITE went over
+     * one is signalled under that number to its end, BYE included, so the
+     * connection opened after a lost one takes the same. */
+    private val streamNumbers = ConcurrentHashMap<String, Long>()
+
+    /** Have those that are lost opened again; false when none is. */
+    private fun reopenStreams(): Boolean {
+        val lost = streamNumbers.filterValues { !streamLinks.containsKey(it) }.keys
+        for (destination in lost) {
+            streamsAsked.add(
+                SipralTransportWantedEvent(
+                    protocol = SipralTransport.TCP.value.toLong(),
+                    destination = destination,
+                    requestBytes = 0,
+                    limitBytes = 0,
+                    serverName = null,
+                    tlsPinSha256 = null,
+                    tlsClientTag = null,
+                ),
+            )
+        }
+        return lost.isNotEmpty()
+    }
+
+    /** The numbers of those being replaced, their old connection open or not. */
+    private val streamsMoving: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+
+    /** Replace those bound at another address than [host] with one from
+     * there, under the same number. The stack is never told of a loss, which
+     * would end a call with an offer under way. */
+    private fun moveStreams(host: String) {
+        for ((destination, id) in streamNumbers) {
+            val (identity, socket) = streamLinks[id] ?: continue
+            if (socket.localAddress.hostAddress != host && streamsOpening.add(identity)) {
+                streamsMoving.add(id)
+                carryStream(id, StreamIdentity(destination, "", "", ""), SipralTransport.TCP, SipralTransport.TCP, host)
+            }
+        }
+    }
+
+    /** [ask], which makes a request, and once more when that is too large for
+     * a datagram: the stack refuses it, asks for a connection and holds
+     * nothing, so it is asked again when there is one, or none is to be had
+     * and `datagramWithoutStreamBytes` lets it go as it is. Once more too
+     * when the connection its call is signalled over was lost. */
+    internal fun <T> overAnyTransport(ask: () -> T): T = try {
+        val until = nowMs() + STREAM_WAIT_MS
+        while (streamsMoving.isNotEmpty() && Thread.currentThread() !== thread && nowMs() < until && !closed.get()) {
+            Thread.sleep(5)
+        }
+        retryBusy(action = ask)
+    } catch (refused: SipralException) {
+        val waits = Thread.currentThread() !== thread && when (refused.status) {
+            SipralStatus.NOT_SENT -> true
+            SipralStatus.TRANSPORT_DOWN -> reopenStreams()
+            else -> false
+        }
+        if (!waits) {
+            throw refused
+        }
+        // the round under way may have read its events already
+        val heard = rounds + 2
+        val until = nowMs() + STREAM_WAIT_MS
+        while ((rounds < heard || streamsUnsettled.get() > 0) && nowMs() < until && !closed.get()) {
+            Thread.sleep(5)
+        }
+        retryBusy(action = ask)
+    }
+
     /** Trust and server name for an account's own TLS connection when the
      * account pins nothing: [open]'s `tlsTrust` and `tlsServerName`. */
     private var streamTlsTrust: SipralTlsTrust = SipralTlsTrust.Platform
@@ -1911,11 +2026,43 @@ class SipralClient private constructor(
             if (!streamsOpening.add(identity)) {
                 continue
             }
-            val id = nextLink.getAndIncrement()
-            Thread({ openStreamLink(id, identity, over, bound) }, "sipral-stream-$id").apply {
-                isDaemon = true
-                start()
+            val id = if (bound == SipralTransport.TCP) {
+                streamNumbers.computeIfAbsent(destination) { nextLink.getAndIncrement() }
+            } else {
+                nextLink.getAndIncrement()
             }
+            carryStream(id, identity, over, bound)
+        }
+    }
+
+    /** [openStreamLink] and what reads it, on a thread of its own. */
+    private fun carryStream(
+        id: Long,
+        identity: StreamIdentity,
+        over: SipralTransport,
+        bound: SipralTransport,
+        host: String? = null,
+    ) {
+        streamsUnsettled.incrementAndGet()
+        val carrying = {
+            val read = try {
+                openStreamLink(id, identity, over, bound, host)
+            } finally {
+                streamsMoving.remove(id)
+                streamsUnsettled.decrementAndGet()
+            }
+            if (read != null) {
+                val since = nowMs()
+                read()
+                // not for a server that closes each one at once
+                if (bound == SipralTransport.TCP && calls.isNotEmpty() && nowMs() - since > STREAM_WAIT_MS) {
+                    reopenStreams()
+                }
+            }
+        }
+        Thread({ carrying() }, "sipral-stream-$id").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -1960,15 +2107,18 @@ class SipralClient private constructor(
     /** Connect over TCP or TLS to the destination of [identity] (or
      * `streamServer` for TCP), checked against it, after saying so with
      * `sipral_stack_stream_opening`, bind it under [id] as [bound] (WS/WSS
-     * for a WebSocket) and read it until it closes. A failed connection is
-     * reported under the same id, which ends whatever waited for it: the
-     * accounts of that identity alone. */
+     * for a WebSocket) and hand back what reads it until it closes. A failed
+     * connection is reported under the same id, which ends whatever waited
+     * for it: the accounts of that identity alone. One bound under [id]
+     * already is let go of. */
     private fun openStreamLink(
         id: Long,
         identity: StreamIdentity,
-        over: SipralTransport = SipralTransport.TCP,
-        bound: SipralTransport = over,
-    ) {
+        over: SipralTransport,
+        bound: SipralTransport,
+        host: String?,
+    ): (() -> Unit)? {
+        val from = host ?: network.address ?: bindAddress.substringBeforeLast(':')
         val destination = identity.destination
         val tls = over == SipralTransport.TLS
         val server = if (tls) destination else streamServer ?: destination
@@ -1989,7 +2139,7 @@ class SipralClient private constructor(
         } catch (refused: SipralException) {
             streamsOpening.remove(identity)
             sayNoStream(id, SipralTransportError.OTHER, "to $destination not tried: ${refused.message}", over)
-            return
+            return null
         }
         val socket: Socket
         var secured: SignallingLink? = null
@@ -1999,11 +2149,11 @@ class SipralClient private constructor(
                     SipralTransport.TLS, parseHostPort(destination),
                     streamServerName(identity), streamTrust(identity),
                     streamCertificate(identity), streamDomainRules,
-                ).also { secured = it }.connect(currentHost).first
+                ).also { secured = it }.connect(from).first
             } else {
                 Socket().also { plain ->
                     try {
-                        plain.bind(InetSocketAddress(InetAddress.getByName(currentHost), 0))
+                        plain.bind(InetSocketAddress(InetAddress.getByName(from), 0))
                         plain.connect(parseHostPort(server), SignallingLink.PATIENCE_MS)
                         plain.tcpNoDelay = true
                     } catch (refused: Exception) {
@@ -2017,14 +2167,19 @@ class SipralClient private constructor(
             val said = refused as? SignallingRefused ?: classify(refused, handshaking = false)
             val target = if (server == destination) destination else "$server (for $destination)"
             val why = if (said.detail.isEmpty()) "" else ": ${said.detail}"
+            loseStreamLink(id, tell = false)
             sayNoStream(id, said.error, "to $target ${verdict(said.error)}$why", over, if (tls) said.tls else null)
-            return
+            return null
         }
-        streamLinks[id] = identity to socket
+        try {
+            streamLinks.put(id, identity to socket)?.second?.close()
+        } catch (_: Exception) {
+            // closed either way
+        }
         streamsOpening.remove(identity)
         if (closed.get()) {
             loseStreamLink(id, tell = false)
-            return
+            return null
         }
         val local = formatAddress(socket.localAddress.hostAddress, socket.localPort)
         try {
@@ -2038,7 +2193,7 @@ class SipralClient private constructor(
                 SipralTransportError.OTHER,
                 "to $destination connected, and the stack would not bind it: ${refused.message}",
             )
-            return
+            return null
         }
         secured?.takeEarly()?.let { bytes ->
             try {
@@ -2046,10 +2201,10 @@ class SipralClient private constructor(
             } catch (_: SipralException) {
                 // the framing is lost: the stack retired the transport itself
                 loseStreamLink(id, tell = false)
-                return
+                return null
             }
         }
-        readStreamLink(id, socket, secured)
+        return { readStreamLink(id, socket, secured) }
     }
 
     /** `sipral_stack_transport_failed_with` for a connection not made; never
@@ -2098,7 +2253,7 @@ class SipralClient private constructor(
                 socket.getOutputStream().flush()
             }
         } catch (_: Exception) {
-            loseStreamLink(id, tell = true)
+            loseStreamLink(id, tell = true, only = socket)
         }
     }
 
@@ -2111,7 +2266,7 @@ class SipralClient private constructor(
         val input = try {
             socket.getInputStream()
         } catch (_: Exception) {
-            loseStreamLink(id, tell = true)
+            loseStreamLink(id, tell = true, only = socket)
             return
         }
         while (!closed.get()) {
@@ -2121,7 +2276,7 @@ class SipralClient private constructor(
                 val said = secured?.classifyHere(broken, handshaking = false)
                 if (said != null && said.tls in CLIENT_CERTIFICATE_REASONS) {
                     val destination = streamLinks[id]?.first?.destination ?: "the server"
-                    loseStreamLink(id, tell = false)
+                    loseStreamLink(id, tell = false, only = socket)
                     if (!closed.get()) {
                         sayNoStream(id, said.error, "to $destination ${verdict(said.error)}: ${said.detail}", SipralTransport.TLS, said.tls)
                     }
@@ -2130,7 +2285,7 @@ class SipralClient private constructor(
                 -1
             }
             if (read < 0) {
-                loseStreamLink(id, tell = true)
+                loseStreamLink(id, tell = true, only = socket)
                 return
             }
             if (read == 0) {
@@ -2141,22 +2296,27 @@ class SipralClient private constructor(
                 retryBusy(deadlineMs = 5_000) { Sipral.stackReceiveStream(handle, id, bytes, nowMs()) }
             } catch (_: SipralException) {
                 // the framing is lost: the stack retired the transport itself
-                loseStreamLink(id, tell = false)
+                loseStreamLink(id, tell = false, only = socket)
                 return
             }
         }
     }
 
     /** Close the connection bound under [id] and, when [tell], say so with
-     * `sipral_stack_stream_closed`. */
-    private fun loseStreamLink(id: Long, tell: Boolean) {
-        val (_, socket) = streamLinks.remove(id) ?: return
+     * `sipral_stack_stream_closed`; nothing when another than [only] is
+     * bound there by now. */
+    private fun loseStreamLink(id: Long, tell: Boolean, only: Socket? = null) {
+        val link = streamLinks[id] ?: return
+        val socket = link.second
+        if ((only != null && only !== socket) || !streamLinks.remove(id, link)) {
+            return
+        }
         try {
             socket.close()
         } catch (_: Exception) {
             // closed either way
         }
-        if (!tell || closed.get()) {
+        if (!tell || closed.get() || id in streamsMoving) {
             return
         }
         try {
@@ -2206,21 +2366,48 @@ class SipralClient private constructor(
      * the server does; an unanswered TURN Allocate is abandoned after 39.5 s.
      * Does nothing without a STUN server.
      */
-    private fun mapMediaSocket(
+    private fun mapMediaSocket(mediaSocket: DatagramSocket, local: String): String? =
+        awaitMapping(local, askMapping(mediaSocket, local))
+
+    /** [mapMediaSocket] for a call's audio and its video, if it has one, both
+     * asked at once: where each appears from. */
+    internal fun mapCallSockets(
         mediaSocket: DatagramSocket,
         local: String,
-        needsRelay: Boolean = turnServer != null,
-    ): String? {
+        video: VideoSockets?,
+    ): Pair<String?, String?> {
+        val audio = askMapping(mediaSocket, local)
+        try {
+            val public = video?.let { mapVideo(it) }
+            return awaitMapping(local, audio) to public
+        } finally {
+            natWaiters.remove(local)
+        }
+    }
+
+    private fun askMapping(mediaSocket: DatagramSocket, local: String): NatWaiter? {
         if (stunServer == null) {
             return null
         }
-        val waiter = NatWaiter(needsRelay)
+        val waiter = NatWaiter(needsRelay = turnServer != null)
         mediaSocket.soTimeout = 1
         synchronized(natLock) { stunSockets[local] = mediaSocket }
         natWaiters[local] = waiter
         try {
             retryBusy { Sipral.stackNatMap(handle, local, nowMs()) }
-            waiter.done.await(if (needsRelay) 42L else 7L, TimeUnit.SECONDS)
+        } catch (refused: Exception) {
+            natWaiters.remove(local)
+            throw refused
+        }
+        return waiter
+    }
+
+    private fun awaitMapping(local: String, waiter: NatWaiter?): String? {
+        if (waiter == null) {
+            return null
+        }
+        try {
+            waiter.done.await(if (turnServer != null) 42L else 7L, TimeUnit.SECONDS)
         } finally {
             natWaiters.remove(local)
         }
@@ -2517,6 +2704,7 @@ class SipralClient private constructor(
         while (!closed.get()) {
             try {
                 Sipral.stackTurnReceive(handle, local, bytes, nowMs())
+                videoPlaces[local]?.running?.wake()
                 return true
             } catch (refused: SipralException) {
                 when (refused.status) {
@@ -2597,6 +2785,9 @@ class SipralClient private constructor(
             old?.close()
             rebound = local
         }
+        if (moves && next.address != null) {
+            moveStreams(next.address)
+        }
         val raw = retryBusy {
             Sipral.stackNetworkChanged(
                 handle,
@@ -2614,6 +2805,11 @@ class SipralClient private constructor(
                 val server = account.registrarAddress
                 val local = if (picks && account.derivesContact && isAddress(server)) advertiseToward(server) else rebound
                 account.rebind(local, previous.address)
+            }
+            // a call signalled over a connection the old network took with it
+            // can neither be renegotiated nor say goodbye without it
+            if (calls.isNotEmpty()) {
+                reopenStreams()
             }
         }
         SipralRecovery.of(raw.toInt()) ?: SipralRecovery.UNKNOWN
@@ -2655,13 +2851,8 @@ class SipralClient private constructor(
      * [SipralCall.moveMedia] while it binds and offers. */
     internal fun <T> moving(body: () -> T): T = synchronized(movingLock) { body() }
 
-    /** `mapMediaSocket` for the socket [SipralCall.moveMedia] binds: where the
-     * STUN server sees it from, or null on a client without one. */
-    internal fun mapMovedSocket(mediaSocket: DatagramSocket, local: String): String? =
-        mapMediaSocket(mediaSocket, local)
-
-    /** `sipral_stack_nat_unmap` for a call's old socket, so the stack stops
-     * refreshing it. */
+    /** `sipral_stack_nat_unmap` for a socket a call moved to or from, so the
+     * stack stops refreshing it. */
     internal fun forgetMapping(local: String) {
         if (stunServer == null) {
             return
@@ -2782,6 +2973,7 @@ class SipralClient private constructor(
 
     private fun run() {
         val buffer = ByteArray(TRANSMIT_BYTES)
+        val videoOver = ArrayList<VideoSockets>()
         while (!saidGoodbye.get()) {
             try {
                 // this pass's socket: [networkChanged] closes the one it replaces, which
@@ -2818,6 +3010,8 @@ class SipralClient private constructor(
                 return
             }
             receiveStun()
+            // before the poll that makes their goodbyes
+            generateSequence { leavingVideo.poll() }.toCollection(videoOver)
             try {
                 Sipral.stackPoll(handle, nowMs())
             } catch (_: Exception) {
@@ -2828,6 +3022,7 @@ class SipralClient private constructor(
             drainFarewells()
             drainVideoEvents()
             drainVideoFarewells()
+            letGoOfVideo(videoOver)
             calls.values.forEach { it.settleVideo() }
             seeOff()
             actOnTurnStreams()
@@ -2840,6 +3035,7 @@ class SipralClient private constructor(
                 mainLetGo = false
                 link?.letGo()
             }
+            rounds += 1
         }
     }
 
@@ -2884,6 +3080,7 @@ class SipralClient private constructor(
         if (Thread.currentThread() !== thread) {
             thread.join(5000)
         }
+        videoPlaces.values.forEach { dropVideo(it) }
         // and every TURN connection still open
         for (local in turnStreams.keys.toList()) {
             loseTurnStream(local, tell = false)

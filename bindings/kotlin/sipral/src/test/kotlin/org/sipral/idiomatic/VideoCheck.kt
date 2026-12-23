@@ -17,7 +17,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -28,13 +27,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.sipral.Sipral
 import org.sipral.SipralDirection
 import org.sipral.SipralEvent
 import org.sipral.SipralEventKind
 import org.sipral.SipralException
-import org.sipral.SipralSrtp
 import org.sipral.SipralStatus
 import org.sipral.SipralVideoChange
 import org.sipral.SipralVideoCodec
@@ -42,7 +40,7 @@ import org.sipral.SipralVideoCodec
 private const val WAIT_MS = 15_000L
 
 /** One end of a call: what its video said and brought. */
-private class End(val call: SipralCall, scope: CoroutineScope) : CallVideoListener {
+internal class End(val call: SipralCall, scope: CoroutineScope) : CallVideoListener {
     val changes = LinkedBlockingQueue<SipralVideoChange>()
     val frames = LinkedBlockingQueue<ByteArray>()
     val wanted = AtomicInteger()
@@ -74,8 +72,8 @@ private class End(val call: SipralCall, scope: CoroutineScope) : CallVideoListen
     val video: CallVideo
         get() = assertNotNull(call.video)
 
-    suspend fun expect(change: SipralVideoChange) {
-        val said = withTimeout(WAIT_MS) {
+    suspend fun expect(change: SipralVideoChange, withinMs: Long = WAIT_MS) {
+        val said = withTimeoutOrNull(withinMs) {
             while (changes.isEmpty()) {
                 delay(5)
             }
@@ -99,9 +97,9 @@ private fun slice(length: Int, fill: Int) = ByteArray(length) { fill.toByte() }.
 private val SETS = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0x40, 0x1f, 0x11, 0, 0, 0, 1, 0x68, 0x22, 0x33)
 
 /** The same slice behind its parameter sets. */
-private fun picture(length: Int, fill: Int) = SETS + slice(length - SETS.size, fill)
+internal fun picture(length: Int, fill: Int) = SETS + slice(length - SETS.size, fill)
 
-private suspend fun carries(from: End, to: End) {
+internal suspend fun carries(from: End, to: End) {
     to.frames.clear()
     from.video.setBitRate(8_000_000)
     // two packets at least, since a source is believed at its second one (RFC
@@ -124,8 +122,8 @@ private suspend fun carries(from: End, to: End) {
     }
 }
 
-private suspend fun until(what: String, held: () -> Boolean) {
-    withTimeout(WAIT_MS) {
+internal suspend fun until(what: String, held: () -> Boolean) {
+    withTimeoutOrNull(WAIT_MS) {
         while (!held()) {
             delay(5)
         }
@@ -142,9 +140,9 @@ internal suspend fun videoChecks(): String = coroutineScope {
     val toBob = alice.addAccount(aor = "sip:alice@example.invalid", registrarAddress = bob.bindAddress)
     bob.addAccount(aor = "sip:bob@example.invalid", registrarAddress = alice.bindAddress)
 
-    suspend fun ringing(video: VideoOptions?, srtp: Long = 0): Pair<SipralCall, SipralEvent> =
+    suspend fun ringing(video: VideoOptions?): Pair<SipralCall, SipralEvent> =
         bob.events.awaitNext(SipralEventKind.INCOMING_CALL, timeoutMs = WAIT_MS) {
-            alice.placeCall(toBob, target = "sip:bob@example.invalid", video = video, srtp = srtp)
+            alice.placeCall(toBob, target = "sip:bob@example.invalid", video = video)
         }
 
     try {
@@ -164,9 +162,9 @@ internal suspend fun videoChecks(): String = coroutineScope {
             assertEquals(SipralStatus.INVALID_ARGUMENT, bare.status)
             carries(a, b)
             carries(b, a)
-            assertEquals(3, a.video.counters().framesReceived)
-            assertEquals(3, a.video.counters().keyframesReceived)
-            assertEquals(3, a.video.counters().framesSent)
+            val counted = a.video.statistics()
+            assertEquals(listOf(3L, 3L, 3L), listOf(counted.framesReceived, counted.framesSent, counted.keyframesSent))
+            assertEquals(listOf(0L, 0L), listOf(counted.packetsLost, counted.framesDropped))
             val refused = assertFailsWith<SipralException> { a.video.sendFrame(ByteBuffer.allocateDirect(0)) }
             assertEquals(SipralStatus.INVALID_ARGUMENT, refused.status)
 
@@ -183,7 +181,7 @@ internal suspend fun videoChecks(): String = coroutineScope {
             until("a dropped frame is followed by a keyframe") { b.wanted.get() > asked }
             // what did leave is out before the next pictures are counted on
             b.video.setBitRate(8_000_000)
-            until("the queue empties") { a.frames.size.toLong() == b.video.counters().framesSent - 3 }
+            until("the queue empties") { a.frames.size.toLong() == b.video.statistics().framesSent - 3 }
 
             // the camera off and on again
             a.call.directVideo(SipralDirection.RECV_ONLY)
@@ -267,19 +265,6 @@ internal suspend fun videoChecks(): String = coroutineScope {
             b.call.addVideo()
             a.expect(SipralVideoChange.OFFERED)
             b.expect(SipralVideoChange.REFUSED)
-            a.stop()
-            b.stop()
-        }
-
-        // keyed by DTLS there is none to offer
-        run {
-            val (placed, incoming) = ringing(VideoOptions(), SipralSrtp.DTLS.value.toLong())
-            assertFalse(bob.offersVideo(incoming.call))
-            val a = End(placed, this@coroutineScope)
-            val b = End(bob.answerCall(incoming, video = VideoOptions()), this@coroutineScope)
-            a.call.waitConfirmed()
-            val none = assertFailsWith<SipralException> { a.call.addVideo() }
-            assertEquals(SipralStatus.WRONG_STATE, none.status)
             a.stop()
             b.stop()
         }

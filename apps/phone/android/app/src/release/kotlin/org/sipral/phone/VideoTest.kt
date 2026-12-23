@@ -12,6 +12,7 @@ object VideoTest {
     const val place = false
     const val answer = false
     const val synthetic = false
+    const val webrtc = false
 
     @Suppress("UNUSED_PARAMETER")
     fun read(context: Context) = Unit

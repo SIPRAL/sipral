@@ -107,12 +107,19 @@ fun VideoCall(phone: Phone, call: TelecomCall, pictures: CallPictures, status: S
             overlay = false,
             description = "The other side's picture",
         ) { surface, _ -> pictures.farOn(surface) }
-        if (far == null || !pictures.farSends) {
+        if (far == null || !pictures.farSends || pictures.pathLost) {
             // over the last frame, which stays where it was drawn
             Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
                 Text(
-                    if (call.phase == TelecomPhase.HELD || call.remoteHold) "On hold" else "No picture from the other side",
+                    when {
+                        call.phase == TelecomPhase.HELD || call.remoteHold -> "On hold"
+                        pictures.pathLost -> "The connection for the picture was lost. Looking for another way."
+                        pictures.farSends -> "Waiting for the other side's picture"
+                        else -> "No picture from the other side"
+                    },
+                    Modifier.padding(horizontal = 32.dp),
                     color = Color.White,
+                    textAlign = TextAlign.Center,
                 )
             }
         }

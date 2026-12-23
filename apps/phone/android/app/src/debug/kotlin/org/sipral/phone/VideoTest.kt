@@ -17,8 +17,9 @@ import java.util.Properties
  *
  * with the keys `place` and `answer` (`video`: calls go out with it, and
  * calls that come with it are answered with it as soon as they ring; video
- * the far end adds is taken) and `source` (`synthetic`: a moving test picture
- * with a frame counter in place of the camera). Read each time the process
+ * the far end adds is taken), `source` (`synthetic`: a moving test picture
+ * with a frame counter in place of the camera) and `line` (`webrtc`: the
+ * account's calls are ICE and DTLS-SRTP only). Read each time the process
  * starts, and kept until it is deleted. A phone with no camera sends the test
  * picture too.
  */
@@ -32,6 +33,8 @@ object VideoTest {
         private set
     var synthetic = false
         private set
+    var webrtc = false
+        private set
 
     fun read(context: Context) {
         val file = File(context.filesDir, "video-test.properties")
@@ -40,5 +43,6 @@ object VideoTest {
         place = read.getProperty("place") == "video"
         answer = read.getProperty("answer") == "video"
         synthetic = read.getProperty("source") == "synthetic"
+        webrtc = read.getProperty("line") == "webrtc"
     }
 }

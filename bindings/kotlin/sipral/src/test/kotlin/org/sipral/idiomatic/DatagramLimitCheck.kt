@@ -12,6 +12,7 @@
 
 package org.sipral.idiomatic
 
+import java.net.BindException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -20,7 +21,9 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.Collections
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -32,6 +35,8 @@ import org.sipral.SipralCallEndReason
 import org.sipral.SipralEvent
 import org.sipral.SipralEventKind
 import org.sipral.SipralException
+import org.sipral.SipralHeader
+import org.sipral.SipralLink
 import org.sipral.SipralSrtp
 import org.sipral.SipralStatus
 import org.sipral.SipralTransportError
@@ -60,15 +65,38 @@ private fun response(request: String, status: String, extra: String = ""): ByteA
     return (lines.joinToString("\r\n") + "\r\n" + extra + "Content-Length: 0\r\n\r\n").toByteArray(Charsets.UTF_8)
 }
 
+/** The 200 that answers [request], an INVITE, with audio at [address]'s host. */
+private fun answered(request: String, address: String): ByteArray {
+    val host = address.substringBefore(':')
+    val sdp = "v=0\r\no=- 1 1 IN IP4 $host\r\ns=-\r\nc=IN IP4 $host\r\nt=0 0\r\nm=audio 9 RTP/AVP 0\r\n"
+    val described = "Contact: <sip:$address>\r\nContent-Type: application/sdp\r\nContent-Length: ${sdp.length}\r\n\r\n$sdp"
+    return String(response(request, "200 OK"), Charsets.UTF_8)
+        .replace("Content-Length: 0\r\n\r\n", described).toByteArray(Charsets.UTF_8)
+}
+
 /** A PBX challenging INVITEs over UDP, with a TCP listener when [tcp]: on
- * the same port, or with [apart] on its own (UDP 5060, TCP 5160). */
-private class ChallengingPbx(tcp: Boolean, apart: Boolean = false) : AutoCloseable {
-    private val udp = DatagramSocket(0, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 50 }
-    private val listener: ServerSocket? = if (tcp) {
-        ServerSocket(if (apart) 0 else udp.localPort, 8, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 50 }
-    } else {
-        null
+ * the same port, or with [apart] on its own (UDP 5060, TCP 5160). Over TCP
+ * it is busy, or with [takes] takes the call. */
+private class ChallengingPbx(tcp: Boolean, apart: Boolean = false, private val takes: Boolean = false) : AutoCloseable {
+    private val listener: ServerSocket?
+    private val udp: DatagramSocket
+
+    init {
+        val here = InetAddress.getByName("127.0.0.1")
+        // the port one was given may be taken for the other
+        val (first, second) = generateSequence {
+            val datagrams = DatagramSocket(0, here).apply { soTimeout = 50 }
+            try {
+                datagrams to if (tcp) ServerSocket(if (apart) 0 else datagrams.localPort, 8, here).apply { soTimeout = 50 } else null
+            } catch (_: BindException) {
+                datagrams.close()
+                null to null
+            }
+        }.first { it.first != null }
+        udp = first!!
+        listener = second
     }
+
     @Volatile private var stopped = false
     val address = "127.0.0.1:${udp.localPort}"
     val tcpAddress: String? = listener?.let { "127.0.0.1:${it.localPort}" }
@@ -85,6 +113,12 @@ private class ChallengingPbx(tcp: Boolean, apart: Boolean = false) : AutoCloseab
     @Volatile var connections = 0
     /** How many of those connections the client closed. */
     @Volatile var closedByTheClient = 0
+    @Volatile private var open: Socket? = null
+
+    /** Close the last connection, as a network that goes away does. */
+    fun cut() {
+        open?.close()
+    }
 
     init {
         Thread(::serveUdp, "pbx-udp").apply { isDaemon = true; start() }
@@ -128,6 +162,7 @@ private class ChallengingPbx(tcp: Boolean, apart: Boolean = false) : AutoCloseab
                 return
             }
             connections += 1
+            open = socket
             Thread({ serve(socket) }, "pbx-tcp-conn").apply { isDaemon = true; start() }
         }
     }
@@ -157,7 +192,9 @@ private class ChallengingPbx(tcp: Boolean, apart: Boolean = false) : AutoCloseab
                     held = held.substring(end + 4 + length)
                     tcpHeads += head
                     if (head.startsWith("INVITE ")) {
-                        it.getOutputStream().write(response(head, "486 Busy Here"))
+                        it.getOutputStream().write(if (takes) answered(head, address) else response(head, "486 Busy Here"))
+                    } else if (head.startsWith("BYE ")) {
+                        it.getOutputStream().write(response(head, "200 OK"))
                     }
                 }
             }
@@ -331,11 +368,85 @@ private suspend fun aConnectionTheStackLetGoOfIsClosedHereToo(): String {
     return "and a connection the stack let go of is closed here too"
 }
 
-internal suspend fun datagramLimitChecks(): String = listOf(
-    aPbxListeningOnTcpGetsTheAnswerOverAConnectionTheClientOpened(),
-    aPbxOnUdpAloneEndsTheCallAtOnceWithTheLimitNamed(),
-    aPbxOnUdpAloneTakesTheRequestOverUdpUpToTheClientsLimit(),
-    aPbxTakingTcpOnAnotherPortIsReachedAtTheStreamServer(),
-    aClientToldToOpenNoStreamEndsTheCallWithoutTrying(),
-    aConnectionTheStackLetGoOfIsClosedHereToo(),
-).joinToString(", ")
+// The stack holds only what it retries itself: a first INVITE that is too
+// large is refused, and placed again here once the connection is there.
+private suspend fun aCallTooLargeFromTheStartWaitsForItsConnection(): String {
+    val padding = listOf(SipralHeader("X-Padding", "p".repeat(1_300)))
+    for (tcp in listOf(true, false)) {
+        ChallengingPbx(tcp).use { pbx ->
+            SipralClient.open(audio = SipralAudioMode.Application, bindHost = "127.0.0.1").use { client ->
+                val account = client.addAccount(aor = "sip:alice@example.com", registrarAddress = pbx.address)
+                fun place() = client.placeCall(account, "sip:bob@example.com", headers = padding)
+                if (tcp) {
+                    assertEquals(486L, untilTheEnd(client) { place() }.last().payload.call.statusCode)
+                    assertEquals(1, pbx.overTcp.count { it.startsWith("INVITE ") })
+                } else {
+                    val refused = runCatching { place() }.exceptionOrNull()
+                    assertEquals(SipralStatus.NOT_SENT, (refused as? SipralException)?.status)
+                }
+            }
+        }
+    }
+    return "one too large from the start is placed once its connection is open"
+}
+
+/** The first connection replaced because the [network] changed, or lost. */
+private suspend fun aCallOutlivesTheConnectionItWasPlacedOver(network: Boolean): String {
+    ChallengingPbx(tcp = true, takes = true).use { pbx ->
+        SipralClient.open(audio = SipralAudioMode.Application, bindHost = "127.0.0.1").use { client ->
+            suspend fun until(what: String, happened: () -> Boolean) {
+                repeat(500) {
+                    if (happened()) return
+                    delay(20)
+                }
+                assertTrue(happened(), "$what: ${pbx.overTcp.map { it.lineSequence().first() }}")
+            }
+            fun asked(method: String) = pbx.overTcp.count { it.startsWith("$method ") }
+            val account = client.addAccount(aor = "sip:alice@example.com", registrarAddress = pbx.address)
+            val call = client.placeCall(
+                account, "sip:bob@example.com", headers = listOf(SipralHeader("X-Padding", "p".repeat(1_300))),
+            )
+            until("the call is up") { asked("ACK") == 1 && call.media != null }
+
+            suspend fun cut() = withTimeout(10_000) {
+                val gone = async(start = CoroutineStart.UNDISPATCHED) { client.events.first { transportFailedOf(it) != null } }
+                pbx.cut()
+                gone.await()
+            }
+            if (network) {
+                val elsewhere = hostAddress() ?: return "no other address to move a call's connection to"
+                client.networkChanged(SipralNetwork(SipralLink.WIFI, elsewhere, "another"))
+            } else {
+                // the stack ends a call whose connection goes while its INVITE
+                // still waits for another 2xx, 64*T1 (RFC 6026 §8.4)
+                delay(33_000)
+                cut()
+                until("another is opened for the call") { pbx.connections == 2 }
+                // and one that is not, by the request that wants it
+                delay(200)
+                cut()
+            }
+            call.moveMedia()
+            until("the offer is answered") { asked("INVITE") == 2 && asked("ACK") == 2 }
+            assertEquals(if (network) 2 else 3, pbx.connections)
+            call.hangup()
+            until("the goodbye arrives") { asked("BYE") == 1 }
+            assertEquals(1, pbx.overTcp.mapNotNull { header("Call-ID", it) }.toSet().size)
+        }
+    }
+    return "its call goes on over the next connection when " + if (network) "the network changes" else "that one is lost"
+}
+
+internal suspend fun datagramLimitChecks(): String = coroutineScope {
+    val long = listOf(true, false).map { async(Dispatchers.IO) { aCallOutlivesTheConnectionItWasPlacedOver(it) } }
+    listOf(
+        aCallTooLargeFromTheStartWaitsForItsConnection(),
+        aPbxListeningOnTcpGetsTheAnswerOverAConnectionTheClientOpened(),
+        aPbxOnUdpAloneEndsTheCallAtOnceWithTheLimitNamed(),
+        aPbxOnUdpAloneTakesTheRequestOverUdpUpToTheClientsLimit(),
+        aPbxTakingTcpOnAnotherPortIsReachedAtTheStreamServer(),
+        aClientToldToOpenNoStreamEndsTheCallWithoutTrying(),
+        aConnectionTheStackLetGoOfIsClosedHereToo(),
+        *long.awaitAll().toTypedArray(),
+    ).joinToString(", ")
+}

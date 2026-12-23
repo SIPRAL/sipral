@@ -5,6 +5,7 @@ package org.sipral.idiomatic
 
 import java.io.IOException
 import java.net.BindException
+import java.net.DatagramSocket
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -15,7 +16,6 @@ import java.nio.channels.DatagramChannel
 import java.nio.channels.SelectionKey
 import java.nio.channels.Selector
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import org.sipral.Sipral
 import org.sipral.SipralDirection
 import org.sipral.SipralException
@@ -27,6 +27,7 @@ import org.sipral.SipralVideoCodec
 import org.sipral.SipralVideoConfig
 import org.sipral.SipralVideoInfo
 import org.sipral.SipralVideoNews
+import org.sipral.SipralVideoStats
 
 private const val DATAGRAM_BYTES = 2048
 private const val FIRST_FRAME_BYTES = 64 * 1024
@@ -68,7 +69,9 @@ data class VideoOptions(
  * [CallVideo.info] to read again, `ENDED`, `REFUSED` by the far end, which
  * may still take it later unless [SipralCall.removeVideo] takes it back,
  * `OFFERED` by it to a call given none ([SipralCall.addVideo] takes it), or
- * `FAILED` for [fault]. */
+ * `FAILED` for [fault]. A `FAILED` for `SIPRAL_MEDIA_FAULT_ICE` that leaves
+ * [SipralCall.video] in place is a lost path, which [SipralCall.restartIce]
+ * looks for again; after any other the video is over. */
 data class VideoNews(val change: SipralVideoChange, val fault: SipralMediaFault? = null)
 
 /** One frame from the far end. H.264 comes as Annex B, one access unit. */
@@ -100,7 +103,9 @@ interface CallVideoListener {
     fun onFrame(video: CallVideo, frame: VideoFrame)
 
     /** The far end needs a keyframe: the encoder's next frame should be one.
-     * Said once when a video starts too, and after [VideoSent.TOO_FAST]. */
+     * Said when frames can go too: once a video starts and has the keys
+     * (DTLS-SRTP) and the path (ICE) its call asks for, when a lost path is
+     * found again, and after [VideoSent.TOO_FAST]. */
     fun onKeyframeWanted(video: CallVideo)
 
     /** The encoder is to aim for [bitsPerSecond] from now on: said once
@@ -118,25 +123,10 @@ enum class VideoSent {
      * [CallVideoListener.onKeyframeWanted] asks for one that does not. */
     TOO_FAST,
 
-    /** Dropped: the call is held, its direction does not send, or the video
-     * is over. */
+    /** Dropped: the call is held, its direction does not send, it has no keys
+     * or no path yet, or the video is over. */
     NOT_SENDING,
 }
-
-/** What a [CallVideo] has carried so far. */
-data class CallVideoCounters(
-    val framesSent: Long,
-    val framesDropped: Long,
-    val framesReceived: Long,
-    val keyframesReceived: Long,
-    /** Keyframes the far end asked this end for. */
-    val keyframesWanted: Long,
-    /** Keyframes this end asked the far end for with
-     * [CallVideo.requestKeyframe]; the library asks for more by itself. */
-    val keyframesRequested: Long,
-    val datagramsSent: Long,
-    val datagramsReceived: Long,
-)
 
 /**
  * The video socket and, on the port after it, the one RTCP uses unless the
@@ -149,21 +139,37 @@ internal class VideoSockets private constructor(val rtp: DatagramChannel, val rt
 
     val port: Int = rtp.socket().localPort
 
-    /** Whether the datagram went. A socket with no room for it is waited for:
-     * one datagram lost freezes the picture until the next keyframe. */
-    fun send(control: Boolean, payload: ByteBuffer, to: InetSocketAddress): Boolean = try {
-        val socket = if (control) rtcp else rtp
-        var tries = ROOM_TRIES
-        var sent = socket.send(payload, to) > 0
-        while (!sent && tries > 0) {
-            Thread.sleep(1)
-            tries -= 1
-            sent = socket.send(payload, to) > 0
+    /** The video that reads them, once there is one. */
+    @Volatile
+    var running: CallVideo? = null
+
+    /** Whether one of the two is at [local]. */
+    fun hold(local: Int): Boolean = local == port || local == port + 1
+
+    /** Send from the one at [from]. A socket with no room is waited for: one
+     * datagram lost freezes the picture until the next keyframe. */
+    fun send(from: Int, payload: ByteBuffer, to: InetSocketAddress) {
+        val socket = if (from == port) rtp else rtcp
+        try {
+            var tries = ROOM_TRIES
+            while (socket.send(payload, to) == 0 && tries > 0) {
+                Thread.sleep(1)
+                tries -= 1
+            }
+        } catch (_: IOException) {
+            // best effort, like every media datagram
         }
-        sent
-    } catch (_: IOException) {
-        // best effort, like every media datagram
-        false
+    }
+
+    /** The first alone, blocking as before a video read it. */
+    fun handBack(): DatagramSocket {
+        rtcp.close()
+        try {
+            rtp.configureBlocking(true)
+        } catch (_: IOException) {
+            // closed already
+        }
+        return rtp.socket()
     }
 
     fun close() {
@@ -238,9 +244,14 @@ internal class VideoSockets private constructor(val rtp: DatagramChannel, val rt
 class CallVideo internal constructor(
     private val client: SipralClient,
     callHandle: Long,
-    sockets: VideoSockets,
+    @Volatile private var sockets: VideoSockets,
 ) : AutoCloseable {
     internal val handle: Long = retryBusy { Sipral.callVideo(client.handle, callHandle) }
+
+    /** This video's socket as `host:port`, as [CallMedia.localAddress] is the
+     * audio's. */
+    val localAddress: String
+        get() = sockets.address
 
     private val selector: Selector = Selector.open()
     private val closed = AtomicBoolean(false)
@@ -249,14 +260,9 @@ class CallVideo internal constructor(
     @Volatile
     private var moved: VideoSockets? = null
 
-    private val framesSent = AtomicLong()
-    private val framesDropped = AtomicLong()
-    private val framesReceived = AtomicLong()
-    private val keyframesReceived = AtomicLong()
-    private val keyframesWanted = AtomicLong()
-    private val keyframesRequested = AtomicLong()
-    private val datagramsSent = AtomicLong()
-    private val datagramsReceived = AtomicLong()
+    /** The last [statistics], for a video that is over. */
+    @Volatile
+    private var counted: SipralVideoStats? = null
 
     /**
      * Who takes the frames. Those that come with none set are dropped, and a
@@ -294,7 +300,7 @@ class CallVideo internal constructor(
     private var cameFrom: SocketAddress? = null
     private var cameFromText = ByteArray(0)
 
-    private val thread = Thread({ run(sockets) }, "sipral-video-${callHandle.toString(16)}").apply {
+    private val thread = Thread(::run, "sipral-video-${callHandle.toString(16)}").apply {
         isDaemon = true
         start()
     }
@@ -302,6 +308,18 @@ class CallVideo internal constructor(
     /** `sipral_video_info`: the codec, the direction and what the far end
      * takes, read fresh. */
     fun info(): SipralVideoInfo = Sipral.videoInfo(handle)
+
+    /** `sipral_video_statistics`: packets, frames, losses and keyframes both
+     * ways since the video started. Once it is over, as they were read last;
+     * `WRONG_STATE` if they never were. */
+    fun statistics(): SipralVideoStats = try {
+        Sipral.videoStatistics(handle).also { counted = it }
+    } catch (over: SipralException) {
+        if (over.status != SipralStatus.WRONG_STATE && over.status != SipralStatus.STALE_HANDLE) {
+            throw over
+        }
+        counted ?: throw over
+    }
 
     /** The far end's parameter sets out of its description, as Annex B, for a
      * decoder that wants them before the first keyframe; empty when it gave
@@ -341,7 +359,6 @@ class CallVideo internal constructor(
             SipralStatus.WRONG_STATE, SipralStatus.STALE_HANDLE -> VideoSent.NOT_SENDING
             else -> throw failed(status)
         }
-        (if (sent == VideoSent.QUEUED) framesSent else framesDropped).incrementAndGet()
         if (sent != VideoSent.NOT_SENDING) {
             wake()
         }
@@ -373,7 +390,6 @@ class CallVideo internal constructor(
             }
             return
         }
-        keyframesRequested.incrementAndGet()
         wake()
     }
 
@@ -382,11 +398,6 @@ class CallVideo internal constructor(
     internal fun wake() {
         selector.wakeup()
     }
-
-    fun counters() = CallVideoCounters(
-        framesSent.get(), framesDropped.get(), framesReceived.get(), keyframesReceived.get(),
-        keyframesWanted.get(), keyframesRequested.get(), datagramsSent.get(), datagramsReceived.get(),
-    )
 
     /** Carry the video on [fresh] from now on. */
     internal fun moveTo(fresh: VideoSockets) {
@@ -410,20 +421,21 @@ class CallVideo internal constructor(
 
     // The pump
 
-    private fun run(first: VideoSockets) {
-        var current = first
-        take(current)
+    private fun run() {
+        take(sockets)
         var picture = ByteBuffer.allocateDirect(FIRST_FRAME_BYTES)
         while (!closed.get()) {
             moved?.let {
                 moved = null
-                current = it
+                // what still reaches the others is not read, and must not wake this thread
+                selector.keys().forEach { key -> key.cancel() }
+                sockets = it
                 take(it)
             }
-            receive(current.rtp)
-            receive(current.rtcp)
+            receive(sockets.rtp)
+            receive(sockets.rtcp)
             picture = news(picture) ?: return
-            val wait = transmit(current)
+            val wait = transmit(sockets)
             if (wait < 0) {
                 return
             }
@@ -437,6 +449,7 @@ class CallVideo internal constructor(
     }
 
     private fun take(sockets: VideoSockets) {
+        sockets.running = this
         try {
             for (channel in listOf(sockets.rtp, sockets.rtcp)) {
                 channel.configureBlocking(false)
@@ -460,7 +473,6 @@ class CallVideo internal constructor(
                 cameFrom = from
                 cameFromText = formatAddress(address.address.hostAddress ?: return, address.port).toByteArray()
             }
-            datagramsReceived.incrementAndGet()
             // refused or over: one datagram's worth, and [transmit] finds out
             SipralVideoNative.receive(handle, datagram, datagram.position(), cameFromText, client.nowMs())
         }
@@ -508,10 +520,7 @@ class CallVideo internal constructor(
                     )
                 }
                 SipralVideoNews.BIT_RATE -> aimFor(numbers[8])
-                SipralVideoNews.KEYFRAME_REQUESTED -> {
-                    keyframesWanted.incrementAndGet()
-                    wantKeyframe()
-                }
+                SipralVideoNews.KEYFRAME_REQUESTED -> wantKeyframe()
                 SipralVideoNews.NONE -> return picture
                 // of a kind a later library has
                 null -> {}
@@ -520,10 +529,6 @@ class CallVideo internal constructor(
     }
 
     private fun deliver(frame: VideoFrame) {
-        framesReceived.incrementAndGet()
-        if (frame.keyframe) {
-            keyframesReceived.incrementAndGet()
-        }
         val to = listener
         if (to == null) {
             frameMissed = true
@@ -563,8 +568,13 @@ class CallVideo internal constructor(
                 }
             }
             datagram.limit(length)
-            if (sockets.send(numbers[4] != 0L, datagram, addressOf(numbers[1].toInt()))) {
-                datagramsSent.incrementAndGet()
+            val from = numbers[4].toInt()
+            // the stack knows of a move before this thread does
+            val own = if (sockets.hold(from)) sockets else client.videoAt(from) ?: continue
+            if (overStream(numbers[8])) {
+                client.writeTurn(own.address, ByteArray(length).also { datagram.get(it) })
+            } else {
+                own.send(from, datagram, addressOf(numbers[1].toInt()))
             }
         }
     }

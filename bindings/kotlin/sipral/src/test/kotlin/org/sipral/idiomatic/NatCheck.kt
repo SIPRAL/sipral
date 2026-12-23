@@ -63,7 +63,7 @@ import org.sipral.SipralTransport
  * `username:realm:password` (RFC 8489 §9.2.2), and answered with a signed
  * relay on 198.51.100.9. Silent until [open] is set.
  */
-private class FakeStunServer(
+internal class FakeStunServer(
     host: String,
     private val publicHost: String = "203.0.113.7",
     private val credential: Pair<String, String>? = null,
@@ -229,7 +229,7 @@ private class FakeStunServer(
 
 /** A non-loopback IPv4 address of this machine, since RFC 8445 §5.1.1.1
  * keeps loopback out of candidates. Nothing leaves the machine. */
-private fun hostAddress(): String? = NetworkInterface.getNetworkInterfaces().asSequence()
+internal fun hostAddress(): String? = NetworkInterface.getNetworkInterfaces().asSequence()
     .filter { it.isUp && !it.isLoopback && !it.isPointToPoint && !it.isVirtual }
     .flatMap { it.inetAddresses.asSequence() }
     .firstOrNull { it is Inet4Address }
@@ -741,7 +741,7 @@ private fun registrarFlowIsKeptOpenBehindTheNat(host: String): String {
  * with its connection number from one. Unsigned Allocate gets 401, signed
  * one a relay, any other signed request success.
  */
-private class FakeTurnOverStream(
+internal class FakeTurnOverStream(
     private val credential: Pair<String, String>,
     private val listener: ServerSocket = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")),
 ) : AutoCloseable {

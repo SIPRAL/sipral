@@ -21,8 +21,8 @@ internal object SipralVideoNative {
     const val NUMBERS = 9
 
     /** `sipral_video_poll_transmit`; [out] comes back as `[len,
-     * destination_len, next_poll_in_ms, has_deadline, control, has_news,
-     * poll_stack, 0]`. */
+     * destination_len, next_poll_in_ms, has_deadline, from_port, has_news,
+     * poll_stack, call, protocol]`, with no call. */
     external fun pollTransmit(
         video: Long,
         nowMs: Long,
@@ -32,7 +32,7 @@ internal object SipralVideoNative {
     ): Int
 
     /** `sipral_stack_poll_video_farewell`, filled like [pollTransmit] with
-     * the call it belongs to last. */
+     * the call it belongs to. */
     external fun pollFarewell(stack: Long, outData: ByteBuffer, outDestination: ByteArray, out: LongArray): Int
 
     /** `sipral_video_next`; [out] comes back as `[len, kind, keyframe,
