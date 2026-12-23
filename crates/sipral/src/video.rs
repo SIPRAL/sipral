@@ -38,7 +38,7 @@
 //! ([`stands_alone`]) is refused.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use sipral_core::sdp::video::{
@@ -1220,7 +1220,18 @@ impl VideoStream {
 #[derive(Debug)]
 pub(crate) struct Slot {
     pub(crate) stream: VideoStream,
-    pub(crate) ended: bool,
+    ended: bool,
+    /// What the stream had counted when it ended, for the shares that outlive it.
+    last: Arc<OnceLock<VideoStatistics>>,
+}
+
+impl Slot {
+    /// The call has the stream no longer. Under the lock, so that a waiting share sends nothing
+    /// after the BYE.
+    pub(crate) fn end(&mut self) {
+        self.ended = true;
+        self.last.get_or_init(|| self.stream.statistics());
+    }
 }
 
 /// The engine's own reference to one call's video: the strong one.
@@ -1230,6 +1241,7 @@ pub(crate) fn hold(stream: VideoStream) -> Held {
     Arc::new(Mutex::new(Slot {
         stream,
         ended: false,
+        last: Arc::default(),
     }))
 }
 
@@ -1246,13 +1258,22 @@ pub(crate) fn lock(held: &Held) -> MutexGuard<'_, Slot> {
 #[derive(Clone, Debug)]
 pub struct VideoShare {
     slot: Weak<Mutex<Slot>>,
+    last: Arc<OnceLock<VideoStatistics>>,
 }
 
 impl VideoShare {
     pub(crate) fn of(held: &Held) -> Self {
         Self {
             slot: Arc::downgrade(held),
+            last: Arc::clone(&lock(held).last),
         }
+    }
+
+    /// What the stream has counted since it opened, or had when it ended.
+    #[must_use]
+    pub fn statistics(&self) -> VideoStatistics {
+        self.with(|stream| stream.statistics())
+            .unwrap_or_else(|_| self.last.get().copied().unwrap_or_default())
     }
 
     /// Run `act` on the stream once it is free. It must not reach this share again.
