@@ -8,7 +8,7 @@
     <Version>1.4.1</Version>
     <Authors>Sipral</Authors>
     <Copyright>Copyright (c) 2026 Sipral</Copyright>
-    <Description>Sipral - Session Initiation Protocol Rust Audio Layer. The .NET binding over the C ABI, with the native library for Windows, macOS and Linux inside the package. Licensed under AGPL-3.0-only, or under the Sipral commercial licence for closed-source products: https://sipral.org/terms/</Description>
+    <Description>Sipral - Session Initiation Protocol Rust Audio Layer. A complete SIP stack for .NET, for a softphone or a voice agent: calls, audio on the machine's devices or as PCM, SRTP and DTLS-SRTP, ICE, transfer and conferences, with the native library for Windows, macOS and Linux inside the package. Licensed under AGPL-3.0-only, or under the Sipral commercial licence for closed-source products: https://sipral.org/terms/</Description>
     <!-- the AGPL arm alone: nuget.org takes only licence identifiers the OSI
          or the FSF approved, so the commercial arm's LicenseRef- cannot be
          written here; LICENSING.md, linked from the README, states both -->
@@ -16,7 +16,7 @@
     <PackageProjectUrl>https://sipral.org</PackageProjectUrl>
     <RepositoryUrl>https://github.com/SIPRAL/sipral</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageTags>sip;voip;rtp;telephony;softphone</PackageTags>
+    <PackageTags>sip;voip;rtp;srtp;webrtc;telephony;softphone;voice-agent;pbx;asterisk</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>

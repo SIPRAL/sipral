@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! Sans-I/O SIP protocol core.
+//! The SIP protocol core, sans-I/O: every timer and race an ordinary unit
+//! test, and a recorded session replayed exactly ([`replay`]).
 //!
 //! Message parsing and serialization, the transaction layer (RFC 3261 timers
 //! A through K), dialogs, SDP offer/answer, digest authentication, and the
 //! ISUP a carrier gateway carries beside the SDP ([`isup`], ITU-T Q.763).
 //!
-//! Nothing here opens a socket, spawns a thread or reads a clock. The caller
-//! feeds bytes and the current time and gets back bytes and events, so every
-//! state machine is testable without a network.
+//! The caller feeds bytes and the current time and gets back bytes and
+//! events; the sockets, the threads and the clock are the caller's.
 //!
 //! Written from the RFCs listed in `docs/09-rfc-index.md`; see
 //! `docs/02-clean-room.md` for why.

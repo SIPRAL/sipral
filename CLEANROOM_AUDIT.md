@@ -41,13 +41,18 @@ implementation is cheaper than the alternative.
 | Registration, calls, hold, transfer, subscriptions, lifecycle | the same | none |
 | RTP, RTCP, jitter buffer, loss concealment, DTMF | RFC 3550, 3551, 4733 | none |
 | SRTP and its SDES keying | RFC 3711, 4568, with errata 3712 and 6808 | none |
-| STUN, TURN, ICE-lite | RFC 8489, 8656, 8445 | none |
+| STUN, TURN, ICE in both roles, trickle ICE, consent freshness | RFC 8489, 8656, 8445, 8838, 8839, 7675 | none |
+| DTLS 1.2 and DTLS-SRTP | RFC 6347, 5246, 7627, 5764, 5763, 8122, 8827; the primitives are linked, see [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) | none |
+| STIR/SHAKEN | RFC 8224, 8225, 8226, 8588 | none |
+| SIP-T and SIP-I, the ISUP reader and writer | ITU-T Q.763 and Q.1912.5, RFC 3204, 3372 | none |
+| Networking: sockets, DNS, TLS connections | RFC 3263 and 5922; TLS itself is linked, see [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) | none |
 | VP8 and H.264 payload formats, picture feedback, their SDP (behind a feature that is off by default) | RFC 7741, 6184, 4585, 5104, read as text | none |
 | G.711 A-law and µ-law | ITU-T G.711, and the companding law itself | none |
 | G.722 | the text of ITU-T G.722, with its tables read from the printed Recommendation and two of its own printing errors corrected against the closed form | none |
 | G.729 with Annexes A and B | the text of ITU-T G.729 (06/2012) and the Implementers' Guide G.Imp729 (10/2017); the trained tables the text does not print, copied mechanically from the table files of the software attachment; the arithmetic the text leaves open, settled against the ITU's conformance streams. See below | none |
 | Opus | not implemented here; libopus is linked, see [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) | not applicable |
-| Device I/O for macOS, iOS and Windows | the platform's own published headers and documentation | none |
+| Device I/O for macOS, iOS, Windows, Android and Linux | the platform's own published headers and documentation: Core Audio, WASAPI, the NDK's `AAudio.h`, PipeWire's and SPA's headers | none |
+| The optional WebRTC echo canceller | not implemented here; the BSD-3-Clause library is linked, see [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) | not applicable |
 | The C ABI and the bindings printed from it | written for this project; no other stack's ABI was examined | none |
 
 Three permissively licensed projects were read for architecture, in September

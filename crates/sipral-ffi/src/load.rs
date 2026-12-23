@@ -4,8 +4,8 @@
 //! What one stack does with two hundred calls on it at once.
 //!
 //! `sipral_media_*` locks only the call's own session, never the stack
-//! (`docs/08-ffi.md`, "Audio on its own thread"). This checks that claim under
-//! contention: 200 calls on 4 threads, asserting no [`SipralStatus::Busy`] and
+//! (`docs/08-ffi.md`, "A call's media has a handle of its own").
+//! This checks that claim under contention: 200 calls on 4 threads, asserting no [`SipralStatus::Busy`] and
 //! a bounded cost per frame. `scripts/bench.sh` collects the printed numbers
 //! into `docs/19-numbers.md`. No sockets: audio goes through
 //! `sipral_media_receive`, so only the library's cost is measured.

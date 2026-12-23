@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! STIR/SHAKEN caller authentication.
+//! STIR/SHAKEN caller authentication: sign the calls you place, verify who is
+//! calling before the phone rings.
 //!
 //! The signing and verifying ends of RFC 8224's Identity header field, with
 //! the PASSporT of RFC 8225, the `shaken` extension of RFC 8588 and the STIR
@@ -46,29 +47,30 @@
 //! arithmetic; everything a verifier compares is public, so timing leaks
 //! nothing.
 //!
-//! # What is not checked
+//! # What the application decides
 //!
-//! Some of what a verification service does is policy, and stays with the
-//! application:
+//! Some of what a verification service does is policy or I/O, and is the
+//! application's to do:
 //!
-//! - **Revocation.** No CRL is fetched and no OCSP responder asked; a
-//!   revoked certificate verifies until it expires. Revocation, like the
-//!   fetching of the certificate itself, is I/O and deployment policy.
-//! - **Anything of RFC 5280 path validation beyond what [`cert`] lists**:
-//!   certificate policies, policy mappings, name constraints, and the
-//!   validity period and constraints of the trust anchor itself.
-//! - **Delegation.** A TNAuthList on an issuing certificate is not checked
-//!   to include the signing certificate's (RFC 8226 §9 and RFC 9060); only
-//!   the signing certificate's own list decides.
-//! - **The request.** A full-form PASSporT's `orig` and `dest` are returned
-//!   in [`Verified`], and comparing them with the request's From and To (RFC
-//!   8224 §6.2) is the application's, with [`Dest::names_number`] and
-//!   [`Dest::names_uri`] comparing in the canonical forms of §8.3 and §8.5
-//!   ([`canonical_uri`]); so is choosing among several Identity
-//!   header fields, and deciding what a verdict does to the call.
-//! - **Which algorithms and extensions.** ES256 is the only algorithm and
-//!   `shaken` the only `ppt`; RFC 8443's `rph` and RFC 8946's `div`, and
-//!   every other extension, are refused as unsupported.
+//! - **Revocation.** Check a CRL or an OCSP responder yourself, where you
+//!   fetch the certificate: a revoked certificate otherwise verifies until it
+//!   expires.
+//! - **The rest of RFC 5280 path validation.** [`cert`] lists what is
+//!   checked here. Certificate policies, policy mappings, name constraints,
+//!   and the validity period and constraints of a trust anchor are yours to
+//!   check, where you choose the [`TrustAnchors`].
+//! - **Delegation.** The signing certificate's own TNAuthList decides. Compare
+//!   it with an issuing certificate's (RFC 8226 §9 and RFC 9060) where your
+//!   policy asks for it.
+//! - **The request.** Compare a full-form PASSporT's `orig` and `dest`,
+//!   returned in [`Verified`], with the request's From and To (RFC 8224
+//!   §6.2): [`Dest::names_number`] and [`Dest::names_uri`] compare in the
+//!   canonical forms of §8.3 and §8.5 ([`canonical_uri`]). Choose among
+//!   several Identity header fields, and decide what a verdict does to the
+//!   call.
+//! - **Algorithms and extensions.** The algorithm is ES256 and the `ppt`
+//!   `shaken`; every other extension, RFC 8443's `rph` and RFC 8946's `div`
+//!   among them, is refused as unsupported.
 //!
 //! Written from RFC 8224, RFC 8225, RFC 8226, RFC 8588, RFC 7515, RFC 7518,
 //! RFC 7519, RFC 4648, RFC 7468, RFC 8259, RFC 4122, RFC 5280, RFC 5480 and

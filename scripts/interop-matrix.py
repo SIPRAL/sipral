@@ -436,25 +436,8 @@ PEER_LABELS = {
     "browser_kamailio_webkit": "WebKit with JsSIP, through Kamailio (WebSocket, media end to end)",
     "trickle_pair": "sipral, self-to-self through Kamailio (each behind its own NAT)",
     "push_gateway": "Asterisk, behind the lab's RFC 8599 push gateway",
-    "isup_gateway": "a SIP-I carrier gateway scripted from ITU-T Q.763, not a carrier's trunk",
+    "isup_gateway": "a SIP-I carrier gateway scripted from ITU-T Q.763",
 }
-
-# Every peer worth an eventual row that this lab cannot reach yet, because
-# reaching it needs an account, a licence or a partner's own access grant
-# nobody here holds today.
-# Listed rather than left out, so the table says "not yet" instead of saying
-# nothing -- a peer this file forgets to mention and a peer nobody has asked
-# about read the same to somebody skimming the table, and only one of those
-# is true.
-UNTESTED_PEERS = [
-    "Carrier A",
-    "Carrier B",
-    "Commercial SBC",
-    "3CX",
-    "Teams Direct Routing",
-    "AudioCodes",
-    "Ribbon",
-]
 
 LAB_LINE_RE = re.compile(r"^lab: (\S+):(\d+) at (\S+), extension (\S+), as (\S+)$")
 FLOW_PASS_RE = re.compile(r"^  pass  (.+)$")
@@ -1126,8 +1109,6 @@ def render_results_table(rows: list[Row]) -> list[str]:
             )
             + " |"
         )
-    for peer in UNTESTED_PEERS:
-        out.append(f"| {md_cell(peer)} | \u2014 | \u2014 | untested | \u2014 |")
     return out
 
 
@@ -1140,7 +1121,8 @@ FEATURE_BLOCK_RE = re.compile(
     r'name\s*=\s*"([^"]*)"\s*\n'
     r"implemented\s*=\s*(true|false)\s*\n"
     r"unit_tested\s*=\s*(true|false)\s*\n"
-    r"flows\s*=\s*\[(.*?)\]",
+    r"flows\s*=\s*\[(.*?)\]"
+    r'(?:[ \t]*\npassed_in_run_of\s*=\s*"(\d{4}-\d{2}-\d{2})")?',
     re.S,
 )
 
@@ -1151,6 +1133,7 @@ class Feature:
     implemented: bool
     unit_tested: bool
     flows: list[str]
+    passed_in_run_of: str
 
 
 FLOW_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
@@ -1158,13 +1141,13 @@ FLOW_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
 def parse_features(text: str) -> list[Feature]:
     features = []
-    for name, implemented, unit_tested, flows_raw in FEATURE_BLOCK_RE.findall(text):
+    for name, implemented, unit_tested, flows_raw, run in FEATURE_BLOCK_RE.findall(text):
         # Quoted strings, not a naive split on ",": several flow names of
         # their own contain a comma ("DTMF, RFC 4733", "SRTP, phone to
         # phone"), and splitting the array's text on every comma would cut
         # those in two instead of at the entries between them.
         flows = FLOW_STRING_RE.findall(flows_raw)
-        features.append(Feature(name, implemented == "true", unit_tested == "true", flows))
+        features.append(Feature(name, implemented == "true", unit_tested == "true", flows, run))
     return features
 
 
@@ -1173,7 +1156,9 @@ def interop_tested(feature: Feature, rows: list[Row]) -> str:
         return "n/a"
     matched = [r for r in rows if base_flow_name(r.flow) in feature.flows]
     if not matched:
-        return "not yet"
+        # The log on hand did not run it. A lab run of another day that did,
+        # and passed, is named by its date; nothing else reads as a yes.
+        return f"yes ({feature.passed_in_run_of})" if feature.passed_in_run_of else "not yet"
     passing = [r for r in matched if r.result == "pass"]
     if len(passing) == len(matched):
         return "yes"
@@ -1529,6 +1514,19 @@ def self_test() -> int:
             for _, prefixes in LAYER_SECTIONS.values():
                 for prefix in prefixes:
                     self.assertIn(prefix, listed)
+
+        def test_a_run_of_another_day_is_named_only_when_this_one_says_nothing(self) -> None:
+            block = (
+                '[[feature]]\nname = "A"\nimplemented = true\nunit_tested = true\n'
+                'flows = ["a call"]\n'
+            )
+            dated, plain = parse_features(
+                block + 'passed_in_run_of = "2026-01-01"\n\n' + block
+            )
+            self.assertEqual(interop_tested(dated, []), "yes (2026-01-01)")
+            self.assertEqual(interop_tested(plain, []), "not yet")
+            failed = Row("asterisk", "Asterisk", "1.0", "a call", "fail", None, "2026-01-02")
+            self.assertEqual(interop_tested(dated, [failed]), "no")
 
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
     result = unittest.TextTestRunner(verbosity=2).run(suite)

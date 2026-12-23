@@ -1,6 +1,6 @@
 [package]
 name = "sipral-stir"
-description = "STIR/SHAKEN caller authentication, sans-I/O: PASSporT, the Identity header, TNAuthList certificates, signing and verification."
+description = "STIR/SHAKEN in Rust, sans-I/O: sign the calls you place and verify who is calling, with PASSporT, the Identity header and TNAuthList certificates."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["stir-shaken", "passport", "caller-id", "sip", "voip"]
 categories.workspace = true
 publish = true
 

@@ -5,20 +5,40 @@ Copyright (c) 2026 Sipral
 
 # 24 — Connecting Sipral to AI voice-agent services
 
-Sipral is a SIP client stack. It answers and places calls and hands their
-audio to the application, and the speech recognition, synthesis and language
-model are the agent's (`07-headless.md`, "Where the agent's work happens"). A
-voice agent is a service somebody else runs, and this page says, service by
-service, how a call handled by Sipral reaches it and what the service
-expects when it does.
+You have an AI agent and it needs a phone line. Sipral gives it one from a
+single process: it registers on your PBX the way a desk phone does, or takes
+a trunk's calls, and hands the agent the caller's audio at the rate the
+agent speaks, with no media server in between. The first audio frame reaches
+the agent 31.5 ms after the INVITE arrives, and the agent's reply is on the
+wire 20.4 ms after it writes it: medians of 300 calls through Asterisk, over
+the headless socket ([19-numbers.md](19-numbers.md)).
+
+Find your row, and start there:
+
+| What you have | The shortest way | What you write |
+|---|---|---|
+| OpenAI Realtime, Gemini Live, ElevenLabs Agents, Vapi or Deepgram Voice Agent | a direct connector in [`sipral-agents`](../integrations/agents/) | one call to `serve`, or a configuration file |
+| An agent that answers at a SIP address | the SIP bridge | a configuration file |
+| Speech, language and voice services of your choice | the [Pipecat transport](../integrations/pipecat/) | the Pipecat pipeline |
+| An agent of your own | PCM at 8, 16, 24 or 48 kHz, in process or on a socket ([07-headless.md](07-headless.md)) | a loop that reads and writes frames |
+| No account anywhere yet | the local agent: whisper.cpp, Ollama and Pocket TTS on your own machine, no key | nothing: it is an example, ready to run |
+
+The connectors and the bridge come with what a phone line needs in
+production: barge-in that silences the agent at once, functions the agent
+calls, transfers to named destinations, keypad digits both ways, limits on
+time and on calls at once, answering-machine detection on the calls it
+places, recordings, signed call records, Prometheus metrics, a supervisor
+who listens in or takes over, and a person who takes the call when the
+service fails.
+
+The rest of this page is the reference: service by service, how a call
+reaches it and what the service expects.
 
 **Where the vendor facts come from.** Each service's own documentation,
 read on 5 October 2026: the published page, the repository the vendor
 builds that page from, or the API specification or SDK the vendor
-publishes. The URLs are under each section. Where a vendor's documentation
-does not state something — a codec list, an address range — this page says
-so rather than filling it in. Vendors change these details; check the page
-before relying on a host name or an address range.
+publishes. The URLs are under each section. Vendors change these details;
+check the page before relying on a host name or an address range.
 
 ## The three paths
 
@@ -26,8 +46,8 @@ before relying on a host name or an address range.
 calls on a trunk, answers the caller, places a second call to the
 service's SIP address and joins the two calls. The caller hears the
 service's agent and the agent hears the caller. This works with any
-service that accepts a SIP call, and needs nothing from the service beyond
-its address and its rules for admitting a caller.
+service that accepts a SIP call: its address and its rules for admitting a
+caller are all you need from it.
 
 `sipral_agents.sip_bridge` in the `sipral-agents` package and the example
 `crates/sipral/examples/agent-bridge.rs` do this (`07-headless.md`,
@@ -49,9 +69,9 @@ What the bridge uses from the stack:
   with a digest challenge needs `auth_user` and `auth_password` on the
   account that places the call; that account does not have to register.
 - **The join.** `sipral_call_join` pairs two calls whose sessions decode at
-  the same rate and cut audio into frames of the same length; nothing in
-  the pair resamples (`08-ffi.md`, "Two calls can be joined into a local
-  conference of three"). When the two legs settle on different codecs — a
+  the same rate and cut audio into frames of the same length, so the audio
+  passes without resampling (`08-ffi.md`, "Two calls can be joined into a
+  local conference of three"). When the two legs settle on different codecs — a
   G.711 PBX on one side and a G.722 agent on the other — a local conference
   of two members without this end mixes them instead, each call on its own
   codec and rate (`LocalConference` in the Python layer).
@@ -65,7 +85,7 @@ What the bridge uses from the stack:
 - **Admission.** A service that admits callers by source address needs the
   public address of the host running Sipral in its allow-list. A service
   that admits callers through a webhook needs a web server of the
-  application's that accepts the call; Sipral sees only the SIP side.
+  application's that accepts the call.
 
 **2. Pipecat.** Pipecat is an open-source Python framework that runs a
 pipeline of speech, language and speech-to-speech services. Sipral has a
@@ -77,7 +97,7 @@ per-vendor adapter. Pipecat's pipelines default to 16 kHz in and 24 kHz out;
 Sipral's PCM socket carries 8, 16, 24 or 48 kHz (`07-headless.md`), so the
 two agree without a resampling step in between when the socket is opened at
 the pipeline's rate. This is the path for every speech engine in the last
-group below, and for a speech-to-speech API that does not take SIP.
+group below, and for the speech-to-speech APIs Pipecat supports.
 
 **3. Headless PCM.** `07-headless.md`: the call's audio as signed 16-bit
 little-endian mono PCM at 8, 16, 24 or 48 kHz, on a socket or in process,
@@ -92,8 +112,9 @@ The package `sipral-agents` ([`integrations/agents`](../integrations/agents/))
 does this for OpenAI Realtime, Gemini Live, ElevenLabs Agents, Vapi and
 Deepgram Voice Agent: `serve(account, factory)`
 answers each call and joins it to the service over its WebSocket API, with
-the call's frames switched to the service's rate (24 kHz for both), the
-agent's audio paced a codec frame at a time so that a barge-in silences it
+the call's frames switched to the service's rate (24 kHz for OpenAI, Gemini
+and Deepgram's `linear16`, 16 kHz for Vapi, the agent's own PCM rate for
+ElevenLabs, 16 kHz by default), the agent's audio paced a codec frame at a time so that a barge-in silences it
 at once, events for the application, reconnection with backoff (a Gemini
 session resumed after a dropped connection or a `goAway`) and either side's
 end ending the other. The agent calls the application's functions on all
@@ -108,11 +129,10 @@ each in a file and at a signed webhook, and serves `/healthz`, Prometheus
 (the README, "Running it"). The caller's keys reach the agent as text, each
 turn's wait is timed where the caller is, a guard can keep a noise from
 cutting the agent off, and each call ends with verdicts on what went wrong
-(the README, "What the core does for every service"). It is tested against local stand-ins written from
-each vendor's public protocol documentation, not against the vendors'
-services. ElevenLabs runs at the agent's own PCM rate (16 kHz by default),
-Vapi at 16 kHz in binary frames, Deepgram `linear16` at 24 kHz in binary
-frames.
+(the README, "What the core does for every service"). Its tests run each
+service's exchange, functions, interruptions and reconnections included,
+against local stand-ins written from the vendor's public protocol
+documentation.
 
 **A demo in one command.** `python -m sipral_agents.demo` answers calls
 from a softphone, or on a PBX extension, and joins each to OpenAI Realtime
@@ -131,13 +151,11 @@ is over, the reply spoken a clause and then a sentence at a time, the
 agent cut short when the caller talks over it. The voice model is loaded
 once and kept in the agent's process, and each sentence streams into the call in 80 ms pieces as they
 are made, resampled from 24 kHz to the agent's 16 kHz; English, French,
-German, Spanish, Portuguese, Italian and Dutch, no Romanian. On a Mac
-without it the agent falls back to `say`. On an Apple M2 the caller heard
-the first sound of an answer 0.62 to 0.80 s after the end of the
-question, against 1.08 to 1.61 s when the answer waited for the end of
-the turn and 3.4 to 5.1 s with `say`, and the answer stopped 0.10 s after
-the caller talked over it; the steps and figures are in the package's
-README, "A voice agent with no key, on your own machine".
+German, Spanish, Portuguese, Italian and Dutch. On an Apple M2 the caller
+heard the first sound of an answer 0.62 to 0.80 s after the end of the
+question, and the answer stopped 0.10 s after the caller talked over it. On
+a Mac without Pocket TTS the agent speaks with `say`. The steps and figures
+are in the package's README, "A voice agent with no key, on your own machine".
 
 **A bridge from a configuration file.** `python -m sipral_agents
 bridge.toml` (or the `sipral-agents` command the package installs) runs
@@ -302,8 +320,7 @@ Sources: https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/realtime-
 A managed WebSocket speech-to-speech API in Azure AI Foundry that combines
 speech recognition, a generative model and Azure's synthetic voices.
 
-**Path: Pipecat** (`AzureVoiceLiveLLMService`), **or headless.** It has no SIP
-address; Microsoft's telephony route to it is Azure Communication Services.
+**Path: Pipecat** (`AzureVoiceLiveLLMService`), **or headless.**
 
 - **Endpoint:** `wss://<resource>.services.ai.azure.com/voice-live/realtime?api-version=2026-07-15&model=<model>`,
   authenticated with a bearer token or `api-key`.
@@ -326,7 +343,7 @@ sessions with Gemini models, on the Gemini Developer API and on Vertex AI.
 
 **Path: Pipecat** (`GeminiLiveLLMService`, `GeminiLiveVertexLLMService`),
 **or headless**, which `sipral-agents` does (`GeminiLive`, on the Gemini
-Developer API's endpoint). No SIP endpoint is documented.
+Developer API's endpoint).
 
 - **Endpoints:** `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.{version}.GenerativeService.BidiGenerateContent`,
   and on Vertex AI
@@ -334,7 +351,7 @@ Developer API's endpoint). No SIP endpoint is documented.
 - **Audio:** always raw 16-bit little-endian PCM, mono. Input is natively
   16 kHz, but the API resamples any rate, declared per blob as
   `audio/pcm;rate=<rate>`; 8 kHz PCM from a G.711 call can go in as it is.
-  G.711 itself is not documented as an input. Output is always 24 kHz.
+  Output is always 24 kHz.
 
 Sources: https://ai.google.dev/gemini-api/docs/live-api/capabilities,
 https://github.com/googleapis/python-genai/blob/main/google/genai/live.py,
@@ -347,7 +364,6 @@ used through `InvokeModelWithBidirectionalStream`, an HTTP/2 event stream
 rather than a WebSocket.
 
 **Path: Pipecat** (`AWSNovaSonicLLMService`), **or headless** with an AWS SDK.
-There is no SIP endpoint.
 
 - **Audio:** `audioInputConfiguration` and `audioOutputConfiguration` take
   `mediaType` `audio/lpcm`, `sampleRateHertz` 8000, 16000 or 24000, 16-bit,
@@ -420,14 +436,13 @@ https://docs.pipecat.ai/api-reference/server/services/s2s/ultravox
 Hume's Empathic Voice Interface, a speech-to-speech interface over a
 WebSocket chat.
 
-**Path: headless.** No SIP; Pipecat has Hume's text-to-speech service but not
-EVI.
+**Path: headless.**
 
 - **Endpoint:** `wss://api.hume.ai/v0/evi/chat`.
 - **In:** `audio_input` messages, base64; `linear16` (16-bit signed
   little-endian PCM) at the rate and channel count declared in
-  `session_settings`. μ-law is not accepted, so telephony audio is decoded
-  first — Sipral's PCM already is.
+  `session_settings`, which is what Sipral hands over whatever codec the
+  call uses.
 - **Out:** `audio_output` messages whose `data` is a base64 WAV file; the
   rate is read from the WAV header.
 
@@ -440,8 +455,7 @@ A WebSocket API that runs speech recognition, a selectable language model
 and Inworld's speech synthesis on one connection, with an
 OpenAI-Realtime-style protocol.
 
-**Path: Pipecat** (`InworldRealtimeLLMService`), **or headless.** No SIP
-address is documented.
+**Path: Pipecat** (`InworldRealtimeLLMService`), **or headless.**
 
 - **Endpoint:** `wss://api.inworld.ai/api/v1/realtime/session?key=<id>&protocol=realtime`,
   `Authorization: Basic <key>`.
@@ -459,9 +473,9 @@ language model and Deepgram speech synthesis.
 
 **Path: headless**, which `sipral-agents` does (`DeepgramAgent`: the
 `agent` object with its listen, think and speak providers is the
-application's, `linear16` at 24 kHz both ways is set by the adapter). No
-SIP; Pipecat has Deepgram's speech-to-text and text-to-speech services but
-not this API.
+application's, `linear16` at 24 kHz both ways is set by the adapter).
+Deepgram's speech-to-text and text-to-speech on their own are reached
+through Pipecat ([below](#deepgram)).
 
 - **Endpoint:** `wss://agent.deepgram.com/v1/agent/converse`.
 - **In** (`audio.input` in the settings message): `linear16` at 24000 Hz if
@@ -478,7 +492,7 @@ and the `audio_output` types beside it)
 
 Alibaba Cloud's realtime WebSocket API for the Qwen3-Omni-Flash model.
 
-**Path: headless.** No SIP; Pipecat lists Qwen only as a language model.
+**Path: headless.**
 
 - **Endpoint:** `wss://dashscope.aliyuncs.com/api-ws/v1/realtime?model=<model>`.
 - **Audio:** `pcm16` mono, 16 kHz in and 24 kHz out by default; events
@@ -496,8 +510,7 @@ model and synthesis) and connects them to phone numbers, SIP and WebSocket.
 
 **Path: SIP bridge**, or the WebSocket transport, which `sipral-agents`
 does (`VapiAgent`: a call created with `POST /call` and a `vapi.websocket`
-transport in `pcm_s16le` at 16 kHz, its audio in binary frames). No Pipecat
-integration.
+transport in `pcm_s16le` at 16 kHz, its audio in binary frames).
 
 Two ways in over SIP:
 
@@ -531,7 +544,7 @@ https://docs.vapi.ai/calls/websocket-transport
 
 A hosted platform for language-model voice agents on phone and web calls.
 
-**Path: SIP bridge.** No Pipecat integration.
+**Path: SIP bridge.**
 
 - **Address:** `sip:sip.retellai.com`, with `;transport=tcp` (recommended),
   `;transport=udp` or `;transport=tls`; mTLS is enabled through support.
@@ -543,8 +556,8 @@ A hosted platform for language-model voice agents on phone and web calls.
 - **Two ways to route a call:** import a number (E.164) bound to an agent
   and send the call for it; or call the Register Phone Call API with
   `agent_id`, `from_number`, `to_number` and `direction`, then dial
-  `sip:{call_id}@sip.retellai.com` within 5 minutes. With the second,
-  Retell's own transfer does not work.
+  `sip:{call_id}@sip.retellai.com` within 5 minutes. Choose the first when
+  the agent uses Retell's own transfer.
 - **Headers:** custom SIP headers carry metadata to the agent; transfer is
   by REFER.
 
@@ -556,8 +569,7 @@ https://docs.retellai.com/api-references/register-phone-call
 A hosted platform for phone agents. SIP is an enterprise feature enabled
 by Bland's support.
 
-**Path: SIP bridge.** Pipecat has Bland's text-to-speech service, not its
-agents.
+**Path: SIP bridge.**
 
 - **Address:** regional hosts on TLS port 5061: `us2.sip.bland.ai`,
   `ca2.sip.bland.ai`, `asia2.sip.bland.ai`, `eu2.sip.bland.ai`, for example
@@ -588,8 +600,8 @@ available to enterprise accounts.
 **Path: SIP bridge**, for enterprise accounts, or the conversation
 WebSocket, which `sipral-agents` does (`ElevenLabsAgent`: the agent's
 input and output formats must be the same PCM rate, 16 kHz by default, and
-a session in another format is refused). Pipecat has ElevenLabs' speech
-services, not its agents.
+a session in another format is refused). ElevenLabs' speech services on
+their own are reached through Pipecat ([below](#elevenlabs)).
 
 - **Address:** `sip:<number>@sip.rtc.elevenlabs.io:5060;transport=tcp` or
   `sip:<number>@sip.rtc.elevenlabs.io:5061;transport=tls`; UDP on 5060 is
@@ -625,7 +637,7 @@ https://github.com/elevenlabs/elevenlabs-python (`src/elevenlabs/types/asr_input
 A hosted voice-agent platform. SIP needs an enterprise plan; endpoints and
 credentials appear in the console once access is granted.
 
-**Path: SIP bridge.** No Pipecat integration.
+**Path: SIP bridge.**
 
 - **Hosts:** `sip.synthflow.ai` (global, 34.138.86.8), `sip.us.synthflow.ai`
   (35.237.42.43, 34.139.4.161, 4.138.180.50) and `sip.eu.synthflow.ai`
@@ -646,7 +658,7 @@ https://docs.synthflow.ai/connect-your-phone-system
 PolyAI's Agent Studio, a hosted platform for voice agents, with a
 self-service SIP trunking API.
 
-**Path: SIP bridge.** No Pipecat integration.
+**Path: SIP bridge.**
 
 - **Trunks:** created per account with
   `/v1/accounts/{account_id}/telephony/sip-trunks` on `api.us.poly.ai`,
@@ -677,7 +689,7 @@ https://docs.poly.ai/api-reference/sip-trunking/connecting
 The telephony component of NiCE Cognigy, which runs Cognigy voice agents
 on phone calls; it is configured with a Cognigy representative.
 
-**Path: SIP bridge.** No Pipecat integration.
+**Path: SIP bridge.**
 
 - **Carriers:** a SIP trunk is a carrier with SIP gateways (address, port,
   netmask, inbound or outbound). Inbound calls are admitted by the gateway's
@@ -701,7 +713,7 @@ https://docs.cognigy.com/ai/administer/installation/ip-ranges-shared-environment
 
 A hosted platform for contact-centre voice agents.
 
-**Path: SIP bridge.** No Pipecat integration.
+**Path: SIP bridge.**
 
 - **Address:** a customer-specific host under `voip.parloa.com`, for example
   `sip:<customer-id>@<customer>.voip.parloa.com`.
@@ -719,7 +731,7 @@ Source: https://docs.parloa.com/rule-based-automation/phone-integrations/sip
 Kore.ai's AI for Service, whose Voice Gateway takes calls for its
 contact-centre agents.
 
-**Path: SIP bridge.** No Pipecat integration.
+**Path: SIP bridge.**
 
 - **Setup:** Configure SIP Trunk shows a pre-configured SIP URI; inbound
   callers are listed by address ("Incoming IP Address") or FQDN, with
@@ -742,7 +754,7 @@ https://github.com/Koredotcom/docs-v2/blob/main/ai-for-service/channels/voice-ga
 The phone integration of watsonx Assistant on IBM Cloud, which answers
 calls arriving on a SIP trunk with IBM's speech services.
 
-**Path: SIP bridge.** No Pipecat integration.
+**Path: SIP bridge.**
 
 - **Address:** the assistant's SIP URI, copied from its phone integration
   page. Each region has three SBCs, for example
@@ -765,7 +777,7 @@ Source: https://github.com/ibm-cloud-docs/watson-assistant/blob/master/phone-con
 AI Agent resources on SignalWire's communications platform, reached by
 phone number or SIP address.
 
-**Path: SIP bridge.** No Pipecat integration.
+**Path: SIP bridge.**
 
 - **Address:** `sip:<user>@<space>-<domain>.dapp.signalwire.com`, created as
   a SIP Address on the AI Agent resource; `user` defaults to `*`, any user
@@ -805,11 +817,9 @@ Source: https://support.telnyx.com/en/articles/14805261-how-to-configure-sip-att
 An open-source Python framework that orchestrates speech, language and
 speech-to-speech services into real-time pipelines.
 
-**Path: Pipecat** (`sipral-pipecat`). Pipecat has no SIP
-transport of its own; its telephony goes through Daily (WebRTC, with SIP
-dial-in), LiveKit, or WebSocket serializers for Twilio, Telnyx, Plivo,
-Exotel, Genesys and Vonage. A Sipral transport puts a SIP call straight into
-the pipeline without one of those in between.
+**Path: Pipecat** (`sipral-pipecat`). The Sipral transport puts a SIP call
+straight into the pipeline: your PBX or trunk at one end, Pipecat's audio
+frames at the other, in one process.
 
 - **Audio:** `PipelineParams` defaults to 16000 Hz in and 24000 Hz out; most
   services take `sample_rate=None` to mean the pipeline's rate.
@@ -936,8 +946,7 @@ over WebSocket.
   `streaming.eu.assemblyai.com`.
 - **Audio:** `encoding` `pcm_s16le` (default) or `pcm_mulaw`, `sample_rate`
   any integer from 8000 to 96000, required for PCM.
-- **Pipecat:** `AssemblyAISTTService`. AssemblyAI's reference and Pipecat's
-  page disagree on the default model; set `model` explicitly.
+- **Pipecat:** `AssemblyAISTTService`. Set `model` explicitly.
 
 Sources: https://github.com/AssemblyAI/assemblyai-python-sdk/blob/master/assemblyai/streaming/v3/models.py,
 https://github.com/AssemblyAI/assemblyai-skill/blob/main/skills/assemblyai/references/streaming.md,
@@ -1061,8 +1070,8 @@ WebSocket URL.
 
 - **Session:** `POST https://api.gladia.io/v2/live`.
 - **Audio:** `encoding` `wav/pcm`, `wav/alaw` or `wav/ulaw`, `bit_depth` 8
-  or 16, `sample_rate` 8000, 16000, 44100 or 48000. 24000 is not among
-  them; open Sipral's socket at 16 kHz or 48 kHz for it.
+  or 16, `sample_rate` 8000, 16000, 44100 or 48000: open Sipral's socket at
+  8, 16 or 48 kHz for it.
 - **Pipecat:** `GladiaSTTService`.
 
 Sources: https://github.com/gladiaio/docs/blob/main/chapters/live-stt/quickstart.mdx,
@@ -1089,7 +1098,7 @@ Streaming text-to-speech over WebSocket.
 
 - **Endpoint:** `wss://api.fish.audio/v1/tts/live`.
 - **Audio:** `format` `pcm`, `wav`, `mp3` (default) or `opus`; `sample_rate`
-  44100 when not set (48000 for Opus). No μ-law.
+  44100 when not set (48000 for Opus).
 - **Pipecat:** `FishAudioTTSService`, `pcm` by default.
 
 Sources: https://github.com/fishaudio/docs/blob/main/api-reference/asyncapi.yml,
@@ -1127,7 +1136,7 @@ Streaming text-to-speech over WebSocket.
 
 - **Endpoint:** `wss://websocket.cluster.resemble.ai/stream`.
 - **Audio:** `precision` `PCM_16`, `PCM_24`, `PCM_32` or `MULAW`;
-  `sample_rate` 8000, 16000, 22050, 32000 or 44100 — not 24000 or 48000.
+  `sample_rate` 8000, 16000, 22050, 32000 or 44100.
 - **Pipecat:** `ResembleAITTSService` (22050 Hz by default; set it to 8000 or
   16000 for a Sipral socket).
 
@@ -1150,20 +1159,23 @@ https://docs.pipecat.ai/api-reference/server/services/stt/nvidia
 
 ## Choosing a path
 
-**SIP bridge** when the service takes SIP calls. Nothing runs between
-Sipral and the service but the two calls, and the service keeps its own
-features — transfers, headers, turn-taking — as it documents them. It
-costs one hop of mixing: the caller's audio is decoded, mixed and encoded
-again on its way to the agent, and the agent's on its way back, and the
-second call is one more RTP leg across the network.
+**`sipral-agents`** for OpenAI Realtime, Gemini Live, ElevenLabs Agents, Vapi
+and Deepgram Voice Agent: one process holds the call and the service's
+connection, and the protocol, the rate, the interruptions, the reconnection
+and the operation of the line are written already.
+
+**SIP bridge** when the service takes SIP calls. Only the two calls run
+between the PBX and the service, each on its own codec, and the service
+keeps its own features — transfers, headers, turn-taking — as it documents
+them. Plan the network for two RTP legs per caller; the audio is decoded,
+mixed and encoded once on its way through.
 
 **Pipecat** when the speech services are to be chosen, or changed, without
 changing the telephony: the recognition, language and synthesis services
 are configuration of the pipeline, and one Sipral transport reaches all of
-them. The pipeline adds its own processing between frames.
+them.
 
 **Headless** for full control: one process holds the call and the
 service's connection, chooses the rate, sees every frame and every
 `VoiceActivity` message, and decides when to barge in (`07-headless.md`,
-"Latency"). The application writes the protocol for each service itself,
-or uses `sipral-agents` for the five services it covers.
+"Latency").

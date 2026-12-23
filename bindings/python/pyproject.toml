@@ -8,7 +8,7 @@ build-backend = "hatchling.build"
 [project]
 name = "sipral"
 version = "1.4.1"
-description = "Sipral - Session Initiation Protocol Rust Audio Layer. The Python binding over the C ABI, with the native library inside the wheel."
+description = "Sipral - Session Initiation Protocol Rust Audio Layer. A complete SIP phone or a voice agent's phone line in Python: calls, PCM audio, SRTP, ICE and transfer, the native library inside the wheel."
 readme = "README.md"
 requires-python = ">=3.9"
 # PEP 639 reads a LicenseRef-, so PyPI gets both arms, as npm does; the
@@ -17,7 +17,7 @@ requires-python = ">=3.9"
 # this directory
 license = "AGPL-3.0-only OR LicenseRef-Sipral-Commercial"
 authors = [{ name = "Sipral" }]
-keywords = ["sip", "voip", "rtp", "telephony", "softphone"]
+keywords = ["sip", "voip", "rtp", "srtp", "webrtc", "telephony", "softphone", "voice-agent", "asterisk", "freeswitch", "pbx"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",

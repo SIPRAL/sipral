@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! RTP and RTCP for a two-party call.
+//! RTP, RTCP and SRTP for a call: audio that plays out steadily whatever the
+//! network does to it, and the measurements that say how it went.
 //!
 //! The fixed header read and written (RFC 3550 §5.1), the validity checks a
 //! receiver makes before it believes a source (Appendix A.1), symmetric RTP
@@ -19,11 +20,9 @@
 //! and timestamp, the NTP wall clock and RTCP's random draws, and takes back
 //! bytes, a destination and when to call again.
 //!
-//! Written from RFC 3550, RFC 3551, RFC 4733 and RFC 5761; see
-//! `docs/02-clean-room.md` for why that matters here. Behind the `video`
-//! feature, the `video` module adds the VP8 and H.264 payload formats from
-//! RFC 7741 and RFC 6184, and [`avpf`] the picture feedback of RFC 4585 and
-//! RFC 5104.
+//! Written from RFC 3550, RFC 3551, RFC 4733 and RFC 5761, with the RTCP
+//! feedback of RFC 4585 and RFC 5104 in [`avpf`]; see
+//! `docs/02-clean-room.md` for why that matters here.
 
 #![doc(
     html_logo_url = "https://sipral.org/brand/sipral-mark-256.png",

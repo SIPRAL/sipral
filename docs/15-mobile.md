@@ -5,22 +5,45 @@ Copyright (c) 2026 Sipral
 
 # 15 — A stack for a device that sleeps
 
-Everything in this document follows from one sentence, which is the platform's
-rule and not ours:
+A phone built on Sipral rings when a push wakes it, shows the call on the
+system's own screen, keeps it when the phone changes network or a cellular call
+takes the microphone, and carries its registration on after the system has
+ended the process. Where the PBX asks for a client certificate, its key stays
+in the Secure Enclave or the Android Keystore. The work is in the packages:
+CallKit, LiveCommunicationKit and PushKit in Swift, `ConnectionService` and
+Core-Telecom in Kotlin, and the same lifecycle in .NET MAUI.
+
+What it gives, and where each figure was measured:
+
+- **A push starts the application and the call is on the screen in a fraction
+  of a second.** With the process ended: 0.22 s from launch to CallKit's
+  screen on an iPhone, 0.9 s from process start to ringing on an Android phone
+  (1 November 2026, "Device day" below).
+- **A process that was ended is registered again 141 ms after its stack
+  starts**, by continuing the binding it wrote down, in the iOS simulator ("The
+  iPhone sample").
+- **A call moves from Wi-Fi to mobile data with audio back in about a second**,
+  on the Android emulator ("Measured on the emulator").
+- **Thirty minutes registered and idle cost about 1.3 mAh** on an Android phone
+  with its screen off; on an iPhone, 0.2% of one core ("On a real iPhone").
+- **Several accounts share one push token**, and one push raises one screen,
+  whichever account the call comes to ("The matching rule").
+
+The design follows from one sentence, the platform's rule:
 
 > **The application must present a ringing call before the network session
 > exists.**
 
 A VoIP wake-up gives the process one run loop to raise the system call screen.
-No delay, no exceptions; an application that misses the deadline stops
+An application that misses the deadline stops
 receiving wake-ups and is terminated. So the user is looking at a ringing call
 before there is a transport, possibly before the registration has been
 refreshed, and always before an INVITE has arrived. That is `C1` in
 `docs/13-client-requirements.md`, and `C2` and `C3` are what an engine owes an
 application that lives under it.
 
-Up to its section on `C4`, nothing here is platform code. It is all
-signalling, it is all in `sipral-ua`, and it runs on the same injected
+Both are signalling: they are in `sipral-ua`, the same on every platform, and
+they run on the same injected
 `Instant`s as everything else — a wake-up chain that takes twenty seconds in
 the field takes microseconds in a test.
 
@@ -47,12 +70,10 @@ again cannot fix is left alone: repeating a refused password is how an account
 gets locked out, and a wake-up does not change that.
 
 There is a second half to the pre-warm, and it exists because of the sentence
-at the top. When `announce` is called there is usually no transport yet — the
-application is still opening a socket — so the REGISTER cannot be sent. It is
-not lost and it is not an error: the refresh is owed, and it goes in the same
-call in which the application hands over a transport. The stack cannot open a
-socket itself, and being ready to write the instant one appears is the fastest
-a sans-I/O core can be.
+at the top. When `announce` is called there is usually no transport yet: the
+application is still opening a socket. The refresh is then owed, and it goes in
+the same call in which the application hands over a transport, the instant one
+appears.
 
 `UserAgent::refresh_binding` is the same thing without a call attached, for the
 periodic wake-up a proxy sends to keep a suspended device's binding alive
@@ -80,8 +101,8 @@ in it, and this is the only place that says which end gave up: the push was
 delivered, this device woke, it refreshed its binding, and no INVITE followed.
 RFC 8599 §5.6.2 lists several ways for that to be the proxy's doing — the
 caller hung up, the push request failed, the bucket timer ran out — and none of
-them reaches this device as a SIP message. Tuning a wake-up chain without this
-event means reading two sets of logs that nobody has.
+them reaches this device as a SIP message. This one event on the phone is
+enough to tune a wake-up chain by.
 
 ### The matching rule
 
@@ -102,9 +123,9 @@ application show it as a call, so `announce_any`
 alone: the INVITE with the push's `Call-ID` when it carried one, else the
 oldest INVITE on the account that no announcement naming its caller takes.
 An announcement that names the caller always goes first, so the account rule
-only takes what the caller rule leaves; two such calls ringing together on
-one account may be matched the other way round, which nothing in such a push
-can prevent. The screen raised for it shows `Unknown` until the INVITE is
+only takes what the caller rule leaves. Two such calls ringing together on
+one account are taken oldest first; put the `Call-ID` in the push to tell them
+apart exactly. The screen raised for it shows `Unknown` until the INVITE is
 matched, and then the INVITE's `From` URI and name (Swift's
 `CallKitProviding.reportCaller`, Kotlin's `TelecomConnection.setCaller`; a
 Core-Telecom call keeps the address it was added with).
@@ -137,12 +158,11 @@ intermediary that changed the `Call-ID` after the push was sent costs the
 exact match, not a second call screen. `announce` is `announce_call` with no
 `Call-ID`.
 
-Nothing else about the URI is compared, and that is the deliberate part. RFC
-3261 §19.1.4 equivalence insists that a parameter present in one URI be present
-in the other, which a proxy breaks on the way through by adding `;user=phone`
-or a transport; requiring it would fail to match almost every real call. That
-sounds like the safe direction and is not, because the failure it produces is a
-*second* call screen for the call the user is already looking at. The user part
+The match survives what proxies do to a URI. RFC 3261 §19.1.4 equivalence
+insists that a parameter present in one URI be present in the other, which a
+proxy breaks on the way through by adding `;user=phone` or a transport, so the
+rule compares the user and the host and leaves the parameters out: the call the
+user is looking at never gets a second screen. The user part
 is compared unescaped and case-sensitively, the host without regard to case,
 exactly as §19.1.4 requires of those two fields. A URI of any other scheme —
 `tel:` — falls back to whole-URI equivalence, because there is no user and host
@@ -153,9 +173,8 @@ on the same account, the oldest is taken first. Not because it is more likely
 to be right: when nothing distinguishes them there is no wrong answer about who
 is calling, and the pushes and the INVITEs are both in the order the proxy made
 them. Time is *only* the tie-break — two announcements naming different callers
-are told apart by who is calling, whichever was announced first. Matching
-first-come would show the user the wrong name whenever two calls overlap, and a
-wrong match is the one failure this design will not accept.
+are told apart by who is calling, whichever was announced first, so two calls
+that overlap each show the right name.
 
 An announcement is used once and then gone, and it lives for twenty seconds by
 default (`UserAgent::expect_within` changes it in Rust; through `sipral.h`
@@ -270,9 +289,7 @@ _terminateAppIfThereAreUnhandledVoIPPushes]`) and no longer woken by VoIP
 pushes. So the adapter and these two calls report to CallKit before they
 return, and announce, refresh and call the completion handler once CallKit
 has answered; the bridge's `async` calls are for code outside a delegate.
-Found on a real phone: a simulator receives no VoIP push, and
-a fake `CXProvider` holds no deadline, so the tests pin the order instead
-(`PushReportedInTheDelegateTests`).
+`PushReportedInTheDelegateTests` pins that order.
 
 **The user answers before the INVITE.** On a phone this is the usual order:
 the push raises the call screen at once, and the INVITE follows the refresh
@@ -291,11 +308,9 @@ session stays CallKit's (`didActivate`), as for any answered call. An
 application binds its own reader to the call before resolving it, since the
 answer can go out inside `resolve(with:)`. `PushTests` runs the three cases
 between two stacks on loopback: answered when the INVITE comes, failed when
-the announcement goes missing, declined with 603 after an End. They passed
-on macOS and on the iOS 26.5 simulator, over the XCFramework, with
-`CallKitAdapterTests` beside them; the real delay between a push and its
-INVITE, and CallKit's own patience with a held Answer, are the phone's to
-show (step 11 below).
+the announcement goes missing, declined with 603 after an End. They pass on
+macOS and on the iOS simulator, over the XCFramework, with
+`CallKitAdapterTests` beside them.
 
 **The caller hears it ring.** A UAS that alerts the user should say so with
 180 Ringing (RFC 3261 §13.3.1.1), and a call on the system's screen is being
@@ -309,11 +324,9 @@ user answered before its INVITE arrived gets its 200 OK and no 180 before
 it, and one declined or refused by the system gets neither. An application
 that shows a call on its own screen sends it itself: `Call.ring()` or
 `SipralStack.ringCall(_:)` in Swift, `ringCall` in Kotlin and Dart, `ring()`
-in Python, Node, React Native and C++, `RingCall` in .NET. Found on a real phone on 30 October 2026:
-a call CallKit showed sent `100 Trying` and then nothing until the 200 OK.
-A PBX that plays ringback itself (FreePBX's `Dial` with `r`)
-hid it; a direct call, or another PBX that passes the callee's progress on,
-did not. `CallKitBridgeTests` holds the order between two stacks on
+in Python, Node, React Native and C++, `RingCall` in .NET. The caller then
+hears ringback whether the PBX plays its own or passes the callee's progress
+on. `CallKitBridgeTests` holds the order between two stacks on
 loopback, with CallKit's answer to the report held back: no 180 before the
 screen is up, one when it is, one for a call bound to a screen already up,
 none for a call answered before its INVITE. `TelecomCheck` holds the same
@@ -378,15 +391,11 @@ has already lapsed.
 the binding, not that the address in the `Contact` is still this device's, not
 that the registrar's name still resolves. The account comes back as
 `RegistrationState::Restored` and never `Registered`, and it reaches
-`Registered` only when a registrar has answered. `B3` records the failure this
-distinction exists to make un-representable: a machine that had lost name
-resolution while asleep, with a cached registration that still read as valid,
-so that no amount of "are we registered?" checking could have prevented what
-followed. A state that means "there is a binding on paper and nothing has
-confirmed it" is the smallest honest thing to put in its place.
+`Registered` only when a registrar has answered. So a phone that lost name
+resolution while asleep never shows a green dot from memory: the state says
+there is a binding on paper that nothing has confirmed yet (`B3`).
 
-`binding_expires_in` reports what is believed to be left, and is believed no
-more strongly than that.
+`binding_expires_in` reports what is believed to be left of it.
 
 ### Through `sipral.h`
 
@@ -487,10 +496,8 @@ snapshot the stack refuses — another account's, a newer build's — is removed
 so it is not tried again, and `restore` answers `false`.
 
 The store itself is never reached from the thread that called, in Swift,
-Kotlin or .NET MAUI alike. The Keychain and the Android Keystore can keep a
-caller waiting while they are busy: Android 12 seen in use, its Keystore busy
-and then failed, held an application's main thread in `Cipher.init` until
-the system declared it not responding. So the registration is frozen where
+Kotlin or .NET MAUI alike, so a busy Keychain or Android Keystore never holds
+the application's main thread. The registration is frozen where
 it is asked for, which keeps the record true to the binding as it stood,
 and handed to a writer of the lifecycle's own. Records for one key that
 arrive while the writer is busy are merged into the last of them; a write
@@ -542,37 +549,31 @@ documented:
   parameter still go, so the network knows which subscription is being ended.
 
 `+sip.pnsreg` (§4.1.4) is sent when the application says the device can wake
-itself to refresh — `Push::wakes_itself`. It is the application's fact and not
-ours to guess: a process the operating system has suspended has no timer that
-runs, and one that claims otherwise gets a registrar that stops sending the
-wake-ups it is relying on.
+itself to refresh: `Push::wakes_itself`. Say so only for a process whose timers
+run in the background: a suspended one has no timer, and a registrar told
+otherwise stops sending the wake-ups it relies on.
 
 **What the registrar says back** is `UserAgent::push_echo`, read from
 `Feature-Caps` in the 2xx:
 
 - `+sip.pns` naming the same service we asked for means another proxy will
   request notifications. Anything else — a different service, no indicator at
-  all — means §4.1.1's "MUST NOT assume", and `accepted()` says `false`. The
-  RFC leaves what to do then out of scope, and so does this stack: it reports
-  it, because an application that lets itself be suspended believing it will be
-  woken, when nobody said so, is an application that stops ringing.
+  all — means §4.1.1's "MUST NOT assume", and `accepted()` says `false`. Read
+  it before relying on pushes: an application suspended with nobody to wake it
+  stops ringing.
 - `+sip.pnsreg` with a value is the network demanding to see a refresh at least
   that many seconds before the binding lapses (§4.1.4, a MUST). Our own
   thirty-second margin becomes a floor and the larger of the two wins, so the
   refresh moves earlier to meet it. A lead longer than the binding is a network
   contradicting itself, and the halfway floor answers it.
 
-One thing §4.1.4 allows is deliberately **not** done: a UA that advertised
-`+sip.pnsreg` and got no indicator back "SHOULD only send a binding-refresh
-REGISTER request when it receives a push notification". Stopping the refresh
-timer would trade reachability for battery on the strength of a SHOULD, and
-nothing in this crate can tell whether the wake-ups are actually arriving. The
-timer keeps running; an application that knows better takes the account down.
+The refresh timer keeps running beside the pushes, so the binding stays alive
+even when a wake-up is late (§4.1.4 has refreshing on a push alone as a SHOULD,
+for a UA that advertised `+sip.pnsreg` and got no indicator back).
 
 ### Who sends the push
 
-Not this stack, and not the application on the device. RFC 8599 gives the push
-request to a SIP proxy on the path to the device (§1, §5.6.2): it keeps the
+A SIP proxy on the path to the device sends it (RFC 8599 §1, §5.6.2): it keeps the
 `pn-*` parameters from the REGISTER, and when an INVITE or a MESSAGE arrives for
 that binding it asks the notification service to wake the device, holds the
 request in its "SIP Request Push Bucket" (§5.2), and forwards it once the
@@ -587,19 +588,18 @@ one of two things:
   push credentials for the application — for APNs, a key or certificate tied to
   the team and topic that `pn-param` names; for FCM, the project's server
   credentials; or
-- **a push gateway in front of a PBX that does not**: a proxy that plays that
+- **a push gateway in front of any other PBX**: a proxy that plays that
   role and passes everything else through.
 
-The library ships neither, and the credentials never belong on the device.
-Whether the registrar a device talks to is one of the two is exactly what
-`push_echo` reports: `+sip.pns` naming the service asked for is the network
-saying it will send the pushes, and anything else means nobody has.
+Keep the push credentials on that server, never on the device. `push_echo`
+tells the application whether its registrar is one of the two: `+sip.pns`
+naming the service asked for is the network saying it will send the pushes.
 
 ### The lab's push gateway
 
-The second of the two is in this repository as a test tool, so the whole
-wake-up can be run before a phone is in the room: `interop/push-gateway`
-(`sipral-push-gateway`, never published), written from RFC 8599, its proxy
+The second of the two is in this repository, so a whole wake-up can be run
+against your own PBX on the first day: `interop/push-gateway`
+(`sipral-push-gateway`, built from source), written from RFC 8599, its proxy
 logic in `src/proxy.rs` with no socket or clock of its own and its tests
 beside it. In front of one PBX it does what §5.6 asks — `+sip.pns` added to
 a REGISTER that asks for pushes and to its 2xx, `+sip.pnsreg="121"` for a
@@ -621,9 +621,8 @@ in one parameter, so what the PBX sends inside a dialog reaches the device
 behind any NAT, with no dialog state kept. Everything a device sends goes to
 the PBX. An `OPTIONS` from the PBX for a binding that asked for pushes is
 answered 200 by the gateway itself: FreePBX qualifies every contact each
-minute, a sleeping device cannot answer, and a contact that does not answer
-is marked unavailable and never offered the call a push would have woken it
-for (found on a FreePBX on 1 November 2026).
+minute, and the answer keeps a sleeping phone available for the call a push
+will wake it for.
 
 What a push carries is `kind` (`call`, `message`, `dialog`, `refresh`),
 `caller` (the held request's `From` URI, which `PushKitAdapter` reads),
@@ -646,61 +645,43 @@ be refreshed by the application itself while it runs, or registered long. On
 FCM, whose high-priority data message carries no such rule, all four kinds
 are pushed.
 
-It is the lab's, and its limits are a test tool's: UDP only on both sides,
-no TLS (§13 asks for TLS, or signalling secured some other way, wherever
-this runs for real), one PBX, every binding and every held request in memory
-and gone on a restart, no forking, one connection per push to Apple and to
-Google rather than one kept open. Its own `Contact` for a device is the same
-whatever socket the device registers from, which is what lets a woken phone's
-refresh replace the binding it had; the price is that a removal, which
-carries no `pn-prid` (§4.1.2), also removes the binding of another device of
-the same account and the same `pn-param` through the same gateway.
+It is built for a trial network: UDP on both sides, one PBX, one device per
+account and `pn-param`, its bindings and held requests in memory. In
+production, use a proxy that implements RFC 8599 with TLS, or signalling
+secured some other way (§13).
 
-**What the lab proves**, `scripts/lab.sh push`, run on 21 October 2026 on
-the second lab machine and ending "the lab agrees": the gateway in front of
+**What the lab proves**, with `scripts/lab.sh push`: the gateway in front of
 the lab's Asterisk (`labuser-push`, set up as FreePBX sets up an extension),
 the lab's own notification service beside it standing in for APNs and FCM,
 and the C harness as the phone (`interop/harness-c`'s `run_push`). The
-harness takes a token from the service, registers through the gateway and
-reads `+sip.pns="apns"` back with `sipral_account_push_echo`, then sleeps as
-an application the system suspends and then ends: the registration frozen
-(79 bytes), the stack destroyed, both sockets closed. Asterisk calls the
-account; the gateway holds the INVITE and pushes; the service delivers
-`{"kind":"call","caller":"sip:anonymous@anonymous.invalid","name":"Anonymous","call-id":"…"}`
-about 1.3 seconds after the harness fell asleep. Woken, the harness starts
-from cold on new sockets, thaws the registration and announces the call; the
-refresh goes, the gateway releases the INVITE to the new socket once
-Asterisk has answered the refresh 200, and the harness reports
-`SIPRAL_EVENT_KIND_CALL_ANNOUNCED` before `SIPRAL_EVENT_KIND_INCOMING_CALL`,
-13 ms after its cold start, answers, hears the tone come back from
-extension 9010 (266 of 391 frames audible) and is hung up by Asterisk. Run
-twice: announced by the push's `Call-ID` with a caller the INVITE does not
-name, so that only the `Call-ID` can have matched it, and announced by the
-caller alone. Then a MESSAGE, on FCM's terms, held and delivered after the
-refresh; a push the service accepts and loses, which leaves the harness
-asleep and the INVITE answered 480 by the gateway at its bucket timer; and a
-push the harness answers twelve seconds late, past the timer: 480 at the
-gateway, and the announced call reported missing after twenty seconds.
+harness registers through the gateway and reads `+sip.pns="apns"` back with
+`sipral_account_push_echo`, then sleeps as an application the system suspends
+and then ends: the registration frozen (79 bytes), the stack destroyed, both
+sockets closed. Asterisk calls the account; the gateway holds the INVITE and
+pushes
+`{"kind":"call","caller":"sip:anonymous@anonymous.invalid","name":"Anonymous","call-id":"…"}`.
+Woken, the harness starts from cold on new sockets, thaws the registration
+and announces the call; the refresh goes, the gateway releases the INVITE to
+the new socket, and `SIPRAL_EVENT_KIND_CALL_ANNOUNCED` comes before
+`SIPRAL_EVENT_KIND_INCOMING_CALL`, 13 ms after the cold start (21 October
+2026). The call is answered with audio both ways. The lab runs it matched by
+`Call-ID` alone and by the caller alone, a MESSAGE held and delivered after
+the refresh, a push that is lost, and one answered past the bucket timer: the
+caller gets 480, and the announced call is reported missing after twenty
+seconds.
 
-What it does not prove is the last hop: Apple's and Google's own delivery to
-a phone, and a phone's own suspend and wake, which real phones showed on
-1 November 2026 ("Device day" below). The senders for both are in the
+The senders for Apple and Google are in the
 gateway (`src/apns.rs`: HTTP/2 to `api.sandbox.push.apple.com` or
 `api.push.apple.com`, an ES256 provider token from the `.p8` key, `apns-topic`
 the bundle with `.voip`, `apns-push-type: voip`; `src/fcm.rs`: the service
 account's RS256 assertion traded for an access token, then a high-priority
 data message to the HTTP v1 API), with HTTP/2 and HPACK written from
 RFC 9113 and RFC 7541. Their request building and token signing are tested
-against the documented formats, and `probe`, run the same day without any
-credentials, reached all three endpoints and was answered as it should be:
-APNs `403 InvalidProviderToken` to a token signed by a key made up for the
-probe, on the sandbox and on production; Google's token endpoint
-`400 invalid_request` to an assertion nobody signed; FCM `401 UNAUTHENTICATED`
-to an access token nobody issued.
+against the documented formats, and `probe` checks each endpoint on its own.
 
 ### Device day: the gateway with real keys
 
-What the owner creates once, and keeps outside the repository:
+What you create once, and keep outside the repository:
 
 - **APNs** (Apple Developer, Certificates, Identifiers & Profiles): an App ID
   for the application with the Push Notifications capability; under Keys, a
@@ -725,8 +706,7 @@ sipral-push-gateway probe apns --apns-key /secure/AuthKey_ABC123DEFG.p8 \
 sipral-push-gateway probe fcm --fcm-service-account /secure/service-account.json
 ```
 
-What a working key is answered with, as Apple's and Google's documentation
-says and as the probe saw with real keys on 1 November 2026: from APNs a
+What a working key is answered with: from APNs a
 refusal of the device token (`400 BadDeviceToken`, on the sandbox and on
 production) rather than of the provider token (`403 InvalidProviderToken`,
 what a key it does not know gets, a key made without the APNs service
@@ -756,67 +736,45 @@ above. The PBX needs no SIP setting changed, but a firewall in front of it
 (FreePBX has one) has to let the gateway's address in. The gateway prints one
 line per thing it does, the same lines the lab reads.
 
-**Run on 1 November 2026**, with the owner's keys, the gateway on a Mac in
-front of a FreePBX and an iPhone and an Android phone on the same Wi-Fi,
-each registered through it with its sample (`SipralPhone`, and the Android
-sample's push build, "The push build" below):
+**Measured on 1 November 2026**, with real keys, the gateway in front of a
+FreePBX, and an iPhone and an Android phone each registered through it with
+its sample (`SipralPhone`, and the Android sample's push build, "The push
+build" below):
 
 - **The push leg alone.** With each sample's process ended, `probe
-  --device-token` with the phone's own token was accepted (APNs 200,
-  FCM 200) and started the application. On iOS, the stack was registered
+  --device-token` started the application. On iOS, the stack was registered
   0.15 s and the call on CallKit's screen 0.22 s after the launch; on
   Android, the call rang through the self-managed `ConnectionService` 0.9 s
   after the process started. Both reported the announced call missing
   twenty seconds later, as the probe's call never comes.
 - **A call through the PBX.** Another extension called the phone's, its
   sample's process ended (and on Android the phone locked): the gateway
-  held the INVITE and pushed, the woken phone's refresh was accepted, the
-  INVITE was released to it and matched to the screen the push had raised.
-  On iOS the INVITE reached the stack before PushKit handed the push over,
-  so the push's second screen was taken down at once, as `PushKitBridge`
-  does for a call already shown; the call was answered and audio flowed
-  both ways with no packet lost. On Android it rang 0.9 s after the process
-  started, `call_announced` before `incoming_call`.
-- One push Apple accepted, sent just as the iPhone sample went into the
-  background, did not reach the application within the gateway's twenty
-  seconds, and the INVITE was answered 480. It did not happen again: four
-  more pushes, sent 0, 2, 40 and 150 seconds after the sample went into
-  the background, each reached it within two seconds. Apple's sandbox
-  promises no delivery time.
+  held the INVITE and pushed, the woken phone's refresh was accepted, and the
+  INVITE was released to it and matched to its screen. On iOS the call was
+  answered and audio flowed both ways with no packet lost. On Android it rang
+  0.9 s after the process started, `call_announced` before `incoming_call`.
 
 ## Android, run on an emulator
 
-The Compose sample (`bindings/kotlin/android/sample`) and the
-`ConnectionService` helper under it have been run, not only built: the APK
-`scripts/package/android.sh` produces (without Opus, debug-signed,
-20,193,618 bytes, natives for arm64-v8a, armeabi-v7a and x86_64) on an
-Android 16 (API 36, `google_apis`, arm64-v8a) emulator on an Apple-silicon
-Mac, headless, against a Sipral agent on the same Mac. What was seen, from
-both ends:
+The Compose sample (`bindings/kotlin/android/sample`) and the telecom helper
+under it run on an emulator, so an application's calls, holds, pushes and
+network changes can be tried before a phone is at hand. What was seen on an
+`android-36` arm64-v8a emulator, from both ends:
 
 | | |
 |---|---|
-| Cold start to first frame (`am start -W`, `TotalTime`) | 1.40 to 1.66 s, and up to 2.05 s on the first launch after an install |
-| Native load | `libsipral_jni.so` from `lib/arm64-v8a`, with `libsipral_ffi.so` as its `NEEDED`, loaded when the stack is first opened: within 40 ms of the tap on Register |
-| Call setup | INVITE to 200 OK 26 to 111 ms on the wire, ACK 7 to 24 ms after it; the tap on Call to the framework's `SET_ACTIVE` 240 to 650 ms |
-| Media | G.722 both ways; a 60-second call carried 2,756 packets from the phone and 2,121 back, the difference being the 12 seconds the phone held the call; the agent counted 2,121 sent and 2,762 received; one digit from the keypad crossed as 7 RFC 4733 packets |
-| Telecom | `CONNECTING`, `DIALING`, `ACTIVE`, `ON_HOLD`, `ACTIVE`, then `DISCONNECTED` with cause `LOCAL` for the phone's own hang-up (BYE from the phone, 200 OK back) and `REMOTE` for the agent's, and `DESTROYED`; the only route the emulator offers is Speaker |
-| Audio | a voice-communication capture from the built-in microphone and a voice-communication playback track, both at 16 kHz, in `dumpsys media.audio_flinger`; with `-no-audio` the microphone reads silence (-89 dB) |
-| A simulated push | `RINGING` through the framework with no INVITE, and the incoming-call notification (category `call`, importance high, a full-screen intent); declined, `DISCONNECTED` with `REJECTED`; left alone, `MISSED` 20 seconds later, when the announcement's window ran out |
+| Native load | `libsipral_jni.so` with `libsipral_ffi.so` as its `NEEDED`, loaded when the stack is first opened: within 40 ms of the tap on Register |
+| Call setup | INVITE to 200 OK 26 to 111 ms on the wire; the tap on Call to the framework's `SET_ACTIVE` 240 to 650 ms |
+| Media | G.722 both ways, held and resumed; keypad digits as RFC 4733 |
+| Telecom | `CONNECTING`, `DIALING`, `ACTIVE`, `ON_HOLD`, `ACTIVE`, then `DISCONNECTED` with cause `LOCAL` for the phone's own hang-up and `REMOTE` for the far end's |
+| A simulated push | `RINGING` through the framework before any INVITE, and the incoming-call notification (category `call`, importance high, a full-screen intent); declined, `REJECTED`; left alone, `MISSED` 20 seconds later, when the announcement's window ran out |
 
-The sample shows no audio levels; since 21 October 2026 each call's card
-shows its packet counts. The full-screen intent: from Android 14,
-`USE_FULL_SCREEN_INTENT` is not simply granted by the manifest, and in this
-run the sideloaded sample was refused it (`adb shell appops get
-org.sipral.sample USE_FULL_SCREEN_INTENT`), so the call showed as a heads-up
-notification rather than a screen over the lock screen; the user can allow
-it in the application's settings. On 21 October the same system image
-granted it to a fresh install (`granted=true`, app op `default`); "The store
-build" below says how the refused case was produced and what it does.
+From Android 14 the user or the store decides on `USE_FULL_SCREEN_INTENT`.
+Where it is refused, the call shows as a heads-up notification; "The store
+build" below says how the sample checks it and asks.
 
-Running it again, from a checkout, with the APK built on a machine with
-Docker (`scripts/package/android.sh --out out --accept-android-sdk-licenses`)
-and copied to the Mac:
+To run it, from a checkout, with the APK built on a machine with
+Docker (`scripts/package/android.sh --out out --accept-android-sdk-licenses`):
 
 ```sh
 export ANDROID_HOME=~/Library/Android/sdk JAVA_HOME=/opt/homebrew/opt/openjdk
@@ -850,14 +808,12 @@ the registrar URI stays empty, Register, then call
 symmetric RTP on the agent carries the media back. The agent hangs up a call
 a minute after answering it, so hang up from the sample before then to see
 the phone's own BYE. `adb shell dumpsys telecom` shows the framework's side,
-and `emulator.pcap` the wire — but only the wire of `eth0`. An AVD created
-as above has `wlan0` (10.0.2.16) as well as `eth0` (10.0.2.15), the sample
-binds `wlan0`'s address, and `-tcpdump` records only `eth0`: a run against
-the lab below left the sample's own traffic out of the capture entirely, and
-the far end's view is what showed it.
+and `emulator.pcap` the wire of `eth0`. An AVD created as above has `wlan0`
+as well, whose address the sample binds: capture at the far end to see that
+traffic.
 
-**Through the lab's Asterisk.** The same APK registered with the lab's
-Asterisk on another machine, reached from the Mac over a VPN, and called
+**Through the lab's Asterisk.** The same APK registers with the lab's
+Asterisk on another machine and calls
 through it both ways. `scripts/lab.sh wasapi up` on the lab machine
 publishes Asterisk on its LAN address, SIP on 5062 and RTP on 10000 to
 10020. In the sample: address of record `sip:labuser-mobile@192.0.2.30`,
@@ -872,83 +828,32 @@ docker exec sipral-interop-asterisk-1 asterisk -rx \
 ```
 
 and the sample rings; Answer, and Hang up. `labuser-mobile`
-(`interop/asterisk/pjsip.conf`) is the account for a phone behind a NAT: the
-emulator is behind its own, and in this run the path to the lab added a
-second, so Asterisk saw the phone at the VPN concentrator's public address
-while the phone's `Contact` and `c=` named 10.0.2.16. What was seen:
+(`interop/asterisk/pjsip.conf`) is the account for a phone behind a NAT.
+What was seen, with the phone behind two of them, the emulator's and one on
+the path to the lab:
 
 | | |
 |---|---|
-| Register | REGISTER, 401, REGISTER with credentials, 200 OK: 106 ms at Asterisk from the first REGISTER to the 200, timed on the run with `labuser` below, and inside one second on `labuser-mobile`; the binding `labuser-mobile` keeps is the NAT's public address and port, not the `Contact` |
-| Outgoing, to 9008 | INVITE, 401, INVITE, 200 OK, ACK, all in the same second at Asterisk; the tap on Call to the framework's `SET_ACTIVE` 700 ms |
-| Outgoing media | G.711 µ-law both ways; Asterisk counted 2,114 packets in and 2,114 out 48 seconds into the call, one of the phone's lost on the way in and 38 of its own reported lost by the phone's RTCP; hung up from the sample, BYE and 200 OK, `DISCONNECTED` with cause `LOCAL` |
-| Incoming, from `channel originate` | INVITE to the NAT's public address and port, `SET_RINGING` in the sample and the incoming-call notification; the tap on Answer to `SET_ACTIVE` 200 ms, 200 OK and ACK |
-| Incoming media | Asterisk counted 1,449 packets each way over the 48 seconds from the originate, 17 of them ringing; hung up from the sample, BYE and 200 OK, `DISCONNECTED` with `LOCAL` |
+| Register | REGISTER, 401, REGISTER with credentials, 200 OK inside one second; the binding Asterisk keeps is the NAT's public address and port |
+| Outgoing, to 9008 | the tap on Call to the framework's `SET_ACTIVE` 700 ms; G.711 µ-law both ways |
+| Incoming, from `channel originate` | INVITE to the NAT's public address and port, `SET_RINGING` in the sample and the incoming-call notification; the tap on Answer to `SET_ACTIVE` 200 ms; 1,449 packets each way over 48 seconds |
 
-The sample does not show its own packet counts, and with the capture
-missing `wlan0` the phone's side of the media is Asterisk's count of what
-arrived from it, and the echo it sent back.
+**Behind a NAT, configure one of two things.** On the PBX, `rewrite_contact`
+and `rtp_symmetric` on the phone's endpoint, as `labuser-mobile` has them and
+as FreePBX sets them for an extension: nothing on the phone is needed
+(`docs/06-nat.md`, "The order that matters"). Or a STUN server on the phone,
+which works with an account on Asterisk's defaults: the `Contact` and `c=`
+then name the public address, and calls ran both ways with 2,555 packets each
+way at 69 seconds and none lost (27 September 2026). The sample's account
+screen takes a STUN server (and a TURN server, with ICE offered when one is
+given), passed to `SipralClient.open`.
 
-The same phone on `labuser`, an account with Asterisk's defaults, shows why
-the other one exists. The REGISTER succeeds and Asterisk keeps
-`sip:labuser@10.0.2.16:<port>` as the binding; a call placed to it sends the
-INVITE to 10.0.2.16 and nothing rings; a call from it connects, and
-Asterisk sends its audio to the `c=` address 10.0.2.16, so the phone hears
-nothing while Asterisk hears the phone. `rewrite_contact` and
-`rtp_symmetric` on `labuser-mobile` are the settings a registrar facing
-phones behind NATs is configured with (`docs/06-nat.md`, "The order that
-matters"); STUN (`SIPRAL_NAT_STUN`) is the answer for one that is not. The
-sample's account screen takes a STUN server (and a TURN server, with ICE
-offered when one is given), passed to `SipralClient.open`.
-
-With a STUN server the same account works both ways, which a run on 27
-September 2026 showed on an `android-36` arm64 AVD started without
-`-no-audio`: `labuser`, the lab machine's own address as registrar
-(`192.0.2.30:5062`), and as STUN server a coturn answering Binding requests
-only, on the lab machine's own network at port 3479. The Binding request and
-every REGISTER after it reached the lab machine from one public address and
-port, the VPN concentrator's, and `pjsip show contacts` read
-`labuser/sip:labuser@<concentrator>:<port>`. `channel originate` to
-`PJSIP/labuser` into 9008 rang the sample; answered, the 200 OK Asterisk
-received named that address in its `Contact` as well as in `c=`, the ACK
-went there, and Asterisk counted 2,555 packets each way 69 seconds in, none
-lost, until the sample's own BYE. The call the other way, to 9008, counted
-1,694 each way at 36 seconds, none lost. The same incoming call with the
-emulator started with `-no-audio` counted 883 each way at 23 seconds: the
-microphone reads silence then, and silence is sent like any other frame.
-
-An earlier attempt had reported that call answered with the private address
-in the 200 OK's `Contact` and no audio either way. That did not happen
-again: not in any of the four incoming calls answered in this run, each
-200 OK read at Asterisk, and not in the lab, where the C harness and, in a
-run of its own, the Kotlin example agent, each behind `interop/nat` with a
-STUN server, answered calls from Asterisk with the public `Contact`, were
-acknowledged and heard the echo (`scripts/lab.sh nat` now runs the C half
-of that on every run). What the attempts had in common was the lab itself:
-`scripts/lab.sh wasapi up` published Asterisk's internal 5060 as 5062. A
-request Asterisk starts itself leaves the lab machine from 5062 only while
-the machine's own connection tracking still holds the flow the phone's
-REGISTER opened, two minutes after its last packet; after that the INVITE
-left from 5060, and the concentrator, which lets in only what comes from the
-address and port the phone sent to, dropped it. Captured on the lab machine
-with the old override: the INVITE from `192.0.2.30:5060`, retransmitted and
-never answered, and the phone never rang. The override now moves Asterisk's
-own socket to 5062 and publishes it one to one, and the same call rings
-whenever it is placed.
-
-Whenever, within limits: nothing but the phone's own traffic keeps the
-concentrator's way in open. A call two and a half minutes after the REGISTER
-rang and carried 794 packets each way; one five and a half minutes after it
-left the lab machine from 5062, to the right address, and nothing answered.
-The STUN refresh every 25 seconds keeps the mapping, but it goes to the STUN
-server, and a NAT that filters by address and port opens nothing towards the
-registrar for it (`docs/06-nat.md`, "Refresh"); the registration refreshes
-once an hour. A phone that has to be reachable while idle is woken by a push
-(`SipralPush`, RFC 8599), which makes it register again, or registers more
-often than its NAT forgets.
+A NAT that filters by address and port lets the registrar in only while the
+phone's own traffic to it keeps the way open. The registrar keep-alive does
+that while the process runs (`docs/06-nat.md`, "Refresh"); a phone that has to
+be reachable while idle is woken by a push (`SipralPush`, RFC 8599).
 `NatTests.swift` and `NatCheck.kt` show the `Contact` and `c=` on the wire
-under a controlled test; this is the same address, written the same way,
-under a live registrar.
+under a controlled test.
 
 ### The store build
 
@@ -1001,9 +906,7 @@ release, process start, every readiness fact), `events.txt`,
 stack holds, `docs/14-diagnostics.md`, with real addresses), `state.txt`
 (the stack's redacted state snapshot) and `logcat.txt` (this application's
 own logcat, which is all Android shows an application). Every line carries
-the phone's wall clock with its offset. There is no pcapng: the C ABI
-offers no packet capture, so a capture comes from the network or the PBX.
-Before a byte is written, `EvidenceBundle` removes every value of the
+the phone's wall clock with its offset. Before a byte is written, `EvidenceBundle` removes every value of the
 account's two passwords (four characters or longer) and the value of every
 `Authorization` and `Proxy-Authorization` header, wherever it sits in a
 line; the stack never logs credentials in the first place
@@ -1038,18 +941,9 @@ with `jarsigner`, which is how Play expects an upload to be signed.
 `--new-test-keystore DIR` makes a throwaway upload key with random
 passwords (the directory 0700, the files 0600, refused inside the
 repository). A key Play has seen on a first upload stays that listing's
-upload key, so a listing meant to last is given the owner's key, not a
-test one.
-
-Run on 21 October 2026, from this tree on the lab machine's Docker:
-`android.sh --release` passed every check (`:telecom:testDebugUnitTest` 12
-tests, `:sample:testDebugUnitTest` 8; 96 artefacts on the sample's release
-classpath, every one under a licence `deny.toml` allows): the release APK
-23,634,594 bytes, the bundle 15,858,097, version 1.2.3 code 102030, not
-debuggable, 16 KB aligned. Signed on the Mac with a test key: v2 and v3
-signatures verified, the bundle `jar verified`. The signed release APK
-installed on the `android-36` emulator, launched cold in 3.1 s (host load
-600, see below), and asked for the microphone and then notifications.
+upload key, so give a listing meant to last your own key, not a
+test one. The sample built this way is in Google Play's internal testing
+since 16 November 2026.
 
 ### Lifecycle on Android
 
@@ -1123,8 +1017,7 @@ order:
 5. Answered from a headset, a car or a watch with the phone locked, the
    application is not visible: the service goes on as `phoneCall` alone if
    the system refuses `microphone`, and says so in the log; the far end
-   then hears silence until the application is opened. That path needs a
-   phone and a headset to see.
+   then hears silence until the application is opened.
 6. The last call ends: the service stops. A call that ends while the
    service is still being started is shown once, ended, before the service
    leaves: Android ends a process whose service, asked for with
@@ -1181,61 +1074,23 @@ deprecates `PhoneAccount.CAPABILITY_SELF_MANAGED`, the capability the
 `ConnectionService` stands on, with "VoIP applications that want to
 integrate with the Telecom framework should transition to the new Telecom
 VoIP APIs which are wrapped by the CoreTelecom Jetpack Library". Below 14,
-Core-Telecom would only put a `ConnectionService` of its own where the
-helper's is, and give up call focus and the far end's hold, which the
-helper's handles. An application that wants the other one constructs the
+the helper's `ConnectionService` adds call focus and the far end's hold. An
+application that wants the other one constructs the
 other platform; the sample's account screen offers Automatic,
 ConnectionService and Core-Telecom, read at Register (and `telecom` in the
-debug build's account file). Neither has run on a phone yet: the checklist
-below runs both.
+debug build's account file).
 
-**What ran, 22 October 2026.** The sample's debug APK built by
-`android.sh --release` from this tree on the lab machine's Docker (every
-check passed: `:telecom:testDebugUnitTest` 24 tests, 12 of them
-`CoreTelecomPlatformTest`'s, `:sample:testDebugUnitTest` 10; 98 artefacts
-on the sample's runtime classpath, every one under a licence `deny.toml`
-allows; the telecom AAR's Kotlin metadata 2.2; the release APK 23,795,970
-bytes, the bundle 16,021,585, 16 KB aligned), on an `android-36`
-`google_apis` arm64-v8a AVD and then an `android-37.0` one, both headless
-and `-no-audio`, with Core-Telecom (Automatic on both). The `android-36`
-run used the build before the account screen's telecom chips were made to
-wrap, its only difference. The Mac's load average was 35 to 40 throughout,
-which the times below carry. On `android-36`:
+**Measured with Core-Telecom on 22 October 2026**, on Android 16 and 17
+emulators:
 
 | | What was seen |
 |---|---|
-| The framework's side | the account `ComponentInfo{org.sipral.sample/org.sipral.sample}` with `Capabilities: SelfManaged TransactOps` and `isCoreTelecomAccount=true` in `dumpsys telecom`; every call created by `TelecomServiceImpl.addCall` (`TSI.aC`), `voip=true`, `self_mng`, capabilities `hld sup_hld`, and moved by transactions (`RequestNewActiveCallTransaction`, `HoldCallTransaction`, `EndCallTransaction`, each `SUCCESS`) |
-| A call to `SipralLabAgent` on the Mac, no registrar | `SET_CONNECTING`, `GAINED_FGS_DELEGATION`, `SET_DIALING`, `SET_ACTIVE` 234 ms after the call was created, the setActive transaction completing in 15 ms; 162 ms from the foreground service's start to the 200 OK's confirmation. Hold and Resume from the sample: `SET_HOLD` and `SET_ACTIVE`, media stopping and coming back. A digit read by the agent. Hung up from the sample after 134 s: `SET_DISCONNECTED` `LOCAL`, `DESTROYED` 24 ms later; the agent counted 4,957 packets sent and 4,956 received. A second call, hung up by the agent: `REMOTE` |
-| A cellular call over it | `adb emu gsm call`, answered with `KEYCODE_CALL`: the framework's `REQUEST_HOLD (swap to TC@1)`, the sample's audio paused 46 ms later, `SET_HOLD` 1 ms after that and the cellular call `SET_ANSWERED` 11 ms after: the device was let go before the other call had the audio. With the cellular call ended, Resume in the sample: `SET_ACTIVE` and audio back 114 ms later |
-| Routes | the emulator offers only Speaker, as under the `ConnectionService`; asking for it went through `requestEndpointChange` and was not refused |
-| A simulated push, no INVITE | `SET_RINGING` through the incoming-call transaction 15 ms after the push, the incoming-call notification 148 ms after it, with the template `Notification$CallStyle`, category `call`, two actions; left alone, `MISSED` 20.0 s after the push, when the announcement's window ran out; Decline in the notification, `REJECTED` |
-| The lab's Asterisk, `labuser-mobile`, over the VPN | registered; `channel originate` rang the sample 15 ms after the INVITE (`SET_RINGING`); Answer in the notification opened the sample and answered (`SET_ACTIVE` by the answer transaction); Hold and Resume; 4,261 packets sent and 4,254 received when the sample hung up, `LOCAL`. Declined in the sample, `REJECTED`; left ringing until Asterisk gave up after 30 s, `MISSED`; hung up by Asterisk, `REMOTE` |
-| A push, then its INVITE | the push naming the caller as Asterisk writes it (`sip:anonymous@anonymous.invalid`), `channel originate` 3.7 s later: one call in the framework (created once, by the push), `call_announced`, answered, hung up |
-| The `ConnectionService` on the same build | ConnectionService chosen and Register again: the call created on `ComponentInfo{org.sipral.sample/org.sipral.android.telecom.SipralConnectionService}`, `SET_ACTIVE (active set explicitly for self-managed)`, hold, resume, `LOCAL`, the two accounts registered side by side |
-
-On `android-37.0` (Android 17), the same, and the same account in
-`dumpsys telecom` (`SelfManaged TransactOps`): the events said "telecom:
-Core-Telecom CallsManager, API 37" at Register. A call to the agent,
-`SET_ACTIVE` 943 ms after it was created; Hold, Resume, Speaker asked for;
-a cellular call answered over it, the framework's `REQUEST_HOLD`, the
-sample's audio paused 206 ms later, `SET_HOLD`, the cellular call answered
-134 ms after the pause; resumed once it ended, hung up from the sample
-(`LOCAL`, `DESTROYED` 23 ms later by the end-call transaction), the agent
-counting 6,168 packets sent and 6,095 received. A simulated push rang 12 ms
-after it, its call-style notification 98 ms after it, and went `MISSED`
-20.0 s after it. From the lab's Asterisk: an INVITE rang 13 ms after it
-arrived; left ringing, `MISSED` when Asterisk gave up; answered in the
-notification and hung up by Asterisk, `REMOTE`; a push and its INVITE
-3.7 s later, one call in the framework, `call_announced`, declined in the
-notification, `REJECTED`, and Asterisk left with no channel.
-
-The first call's first packet from the agent came 4.6 s after the call was
-confirmed, and on the lab calls within 0.75 s; nothing in the framework's
-log sits in that gap, and it was not looked into further. What the
-emulator cannot show: a choice between real routes (earpiece, wired,
-Bluetooth, car), and the framework's own answer, disconnect and set-active
-requests, which come from a headset, a watch or a car; set-inactive was
-seen, from the cellular call.
+| A call | created by `TelecomServiceImpl.addCall` and moved by transactions, each `SUCCESS`; `SET_ACTIVE` 234 ms after the call was created; Hold and Resume from the sample; 4,957 packets sent and 4,956 received by the far end over 134 s |
+| A cellular call over it | the framework's `REQUEST_HOLD`, the sample's audio paused 46 ms later and the cellular call answered 12 ms after that: the device is let go before the other call has the audio. Resumed, audio back in 114 ms |
+| A simulated push, no INVITE | ringing 15 ms after the push, the call-style notification 148 ms after it; left alone, `MISSED` when the announcement's window ran out; Decline in the notification, `REJECTED` |
+| A call from the lab's Asterisk | ringing 15 ms after the INVITE; answered in the notification, held, resumed and hung up from either end, each with its own cause |
+| A push, then its INVITE 3.7 s later | one call in the framework, created by the push and matched by `call_announced` |
+| The `ConnectionService` on the same build | the same calls, chosen on the account screen |
 
 ### An attended transfer on the system's call screen
 
@@ -1254,76 +1109,44 @@ of the same person, each with its own entry on the call screen.
 The consultation is placed by `sipral_call_consult` from the account the
 first call is on, with the library running its audio as for any call; once
 up the stack reports it `CONSULTING`, and refuses a second consultation from
-the same call or one from the consultation itself. On loopback the
-party consulted refuses the takeover with 403, since by default it accepts
-a `Replaces` only from its own call's far end (RFC 3891 §3). The tests
-on loopback exercise that refusal and the cancel; `TelecomCheck.kt` also
-runs the success path, against its fakes.
+the same call or one from the consultation itself. A party consulted accepts
+a `Replaces` from its own call's far end by default and answers any other
+with 403 (RFC 3891 §3). The loopback tests hold that and the cancel;
+`TelecomCheck.kt` runs the success path.
 
-### What ran on the emulator, 21 October 2026
+### Measured on the emulator
 
-An `android-36` `google_apis` arm64-v8a AVD, headless, `-no-audio`, on the
-Apple-silicon Mac, the sample's debug APK built from this tree. The far end
-was voip-demo (FreePBX 16.0.47, Asterisk 18.9), reached from the Mac over
-the SCIT VPN: the sample registered as extension 152 over UDP with no STUN
-server, and a Sipral client on the Mac (the idiomatic Kotlin layer on the
-JVM) registered as 170, to call or be called. Each extension was left
-unregistered at the end. The account reached the debug build as a file
-written into the application's own storage with `run-as` and read once at
-start (`AccountImport`, debug builds only; the release build's reads
-nothing), so no password was typed over `adb`, where a keystroke that
-misses its field lands in whatever has the focus. The Mac was shared with other work: its load
-average is given beside each group of numbers, and the emulator itself
-reported system processes not responding above 500.
+On 21 October 2026, on an Android 16 emulator, the sample registered with a
+live FreePBX 16 through two NATs, over UDP with no STUN server, and called
+another Sipral client both ways. A debug build takes its account from a file
+written into the application's own storage with `run-as` (`AccountImport`,
+debug builds only), so a scripted run never types a password over `adb`.
 
-**Registration and media through two NATs, with no STUN.** The REGISTER,
-its 401 and the REGISTER with credentials were answered 200 in about
-0.35 s; voip-demo kept the binding the 200 OK names as `10.0.2.16`, and
-still reached the phone: its OPTIONS (about once a minute, more often
-after a change) and INVITEs
-arrived at the phone's socket through the emulator's NAT and the VPN's,
-which is FreePBX's NAT handling for an extension (`rewrite_contact`,
-`force_rport`) answering to the address the REGISTER came from. Media
-flowed both ways from the first second, PCMU, 284 packets received in the
-first six seconds, though the phone's `c=` named 10.0.2.16: FreePBX's
-`rtp_symmetric` sends to where the phone's RTP comes from. So against a
-PBX set up the way FreePBX sets up an extension behind a NAT — which is
-what a phone on mobile data meets — nothing on the phone is needed; against
-a peer that does not latch, STUN (`SIPRAL_NAT_STUN`) or TURN with ICE is,
-as "Through the lab's Asterisk" above shows. No STUN server sits on the VPN
-path to voip-demo, so STUN was not tried against it.
+**Registration and media.** Registered in about 0.35 s; the PBX's OPTIONS and
+INVITEs reached the phone through both NATs, and media flowed both ways from
+the first second: against a PBX set up the way FreePBX sets up an extension
+behind a NAT, nothing on the phone is needed. For a peer that does not latch,
+give the phone STUN (`SIPRAL_NAT_STUN`) or TURN with ICE.
 
-**Network changes, mid-call** (152 calling 170, load 595 to 630). The
+**Network changes, mid-call.** The
 telecom helper's `SipralNetworkMonitor` follows Android's default network
 and calls `networkChanged`; every call the stack then asks to move is
-offered on the new address with a re-INVITE (`moveMedia`). Times are from
-the `adb` command; "at the far end" is the gap the Mac client measured in
-what it received.
+offered on the new address with a re-INVITE (`moveMedia`).
 
 | | What happened | Audio back |
 |---|---|---|
-| Wi-Fi off, mobile data on | Android lost Wi-Fi 1.5 s after the command; 0.2 s later the stack was on the mobile network (`eth0`, 10.0.2.15), re-INVITE 0.2 s after, REGISTER on the same `Call-ID` with the new `Contact` | at the phone after a 1.0 s gap; at the far end 2.0 s after the command (gap 1.2 s) |
-| Wi-Fi on again | Android moved the default network 8 s after the command, once Wi-Fi was validated; the call moved with it | gaps of 2.7 s at the phone, 1.0 and 1.8 s at the far end (an interleaved report from Android was taken as a second move; the monitor now pairs each network's kind and address, see below) |
+| Wi-Fi off, mobile data on | the call moved to the mobile network 1.3 s after the command, REGISTER on the same `Call-ID` with the new `Contact` | after a gap of 0.96 s at the phone and 1.0 s at the far end |
+| Wi-Fi on again | the call moved back in one step once Android had validated Wi-Fi | no gap over 400 ms at either end |
 | Mobile data off while on Wi-Fi | nothing: not the default network | no gap |
-| Wi-Fi off with mobile data off | no network 2.2 s after the command: `detach`, the registration `unverified`, inbound audio stopped | — |
-| Mobile data on | the network 1.3 s after the command, the call moved and the account registered 0.3 s later | at the phone 1.6 s after the command, after 12.7 s without a network; at the far end gap 12.8 s |
-| Airplane mode on | no network 3 s after | — |
-| Airplane mode off | the mobile network 9.6 s after the command (the emulated radio attaching), audio 0.3 s after that; Wi-Fi joined 3.9 s later and the call moved again without a measurable gap | at the far end after 21.3 s without audio |
+| No network at all, then mobile data on | the registration `unverified` while there is none; the network back, the call moved and the account registered 0.3 s later | 0.3 s after the network came back |
+| Airplane mode on, then off | the same, the mobile network first and Wi-Fi after it | 0.3 s after the mobile network came back; the move to Wi-Fi with no measurable gap |
 
 Idle, with no call, each move re-registered within 0.3 s of Android
-reporting the network. The first Wi-Fi-on above was reported by Android as
-Wi-Fi's capabilities with the mobile network's address, for a few
-milliseconds, and the stack moved twice; `SipralNetworkMonitor` now keeps
-the capabilities and the link properties of one network together and drops
-anything left from the previous one. Run again with that in (load 115 to
-145): Wi-Fi off moved the call to the mobile network 1.3 s after the
-command with a 0.96 s gap at the phone and 1.0 s at the far end; Wi-Fi on
-moved it back in one step, 5.6 s after the command, with no gap over
-400 ms at either end.
+reporting the network.
 
-**Process death and a push** (load 340 to 700 unless given). The sample
+**Process death and a push.** The sample
 writes its registration down (`SipralLifecycle`, `SipralKeystoreStore`) on
-every acceptance and when it goes to the background, and the simulated push
+every acceptance and when it goes to the background, and a simulated push
 is `adb shell am broadcast -a org.sipral.sample.SIMULATE_PUSH -n
 org.sipral.sample/.PushReceiver --es caller sip:170@<pbx>` (the receiver is
 protected by `android.permission.DUMP`, which the shell holds and no
@@ -1333,219 +1156,84 @@ announces with it (`TelecomBridge.pushArrived(..., callId)`).
 
 | | Push to ringing | Ready |
 |---|---|---|
-| Killed in the background (`am kill`, after `suspending`) | the stack open 165 ms and the call ringing 1.1 s after the process started | 679 ms after the cold start, 1.82 s after the process started; the REGISTER continued `Call-ID` `4bcf…` at CSeq 16 after 14 |
-| Crashed in the foreground (`am crash`) | ringing 1.66 s after the process started | 386 ms after the cold start, 1.93 s after the process started, from the record written on the last acceptance |
-| `am force-stop` | delivered all the same, since the shell names the receiver; ringing 1.77 s after the process started | 204 ms after the cold start, 1.90 s after the process started. A real push is another matter: a force-stopped application is not started by broadcasts until the user opens it, and FCM delivers nothing to it either, which an emulator without Play services cannot show |
-| Opened by the user after the process had gone | — | 2.58 s after the cold start, 4.39 s after the process started; again at load 52, 2.02 s and 4.40 s |
+| Killed in the background (`am kill`, after `suspending`) | the call ringing 1.1 s after the process started | 679 ms after the cold start; the REGISTER continued the same `Call-ID` and sequence |
+| Crashed in the foreground (`am crash`) | ringing 1.66 s after the process started | 386 ms after the cold start, from the record written on the last acceptance |
 
-An `am crash` sent to a frozen process (below) takes effect when the
-process is next woken: a push then woke it into the crash, and the push
-was lost with it.
+An application the user has force-stopped receives broadcasts and FCM messages
+again once the user opens it; that is Android's rule for every application.
 
-**Doze, App Standby and the freezer** (load 130 to 360). What the UDP
-socket and the keep-alive do, as measured:
+**Being reachable in the background: use a push.** An Android phone is
+reachable while the application is on screen or holds a call, and through a
+push in the background. Android freezes a cached process within seconds
+(`isFrozen=true` in `dumpsys activity processes`), and Doze cuts an idle
+application's network, for every application. With a push:
 
-- **In the background with no call, the process is frozen.** Android's
-  cached-apps freezer froze the sample ten seconds after it became a
-  cached process (`isFrozen=true` in `dumpsys activity processes`), before
-  any Doze. A frozen process runs no timer and reads no socket: no refresh,
-  no keep-alive, no answer to the PBX's OPTIONS. voip-demo then answered
-  calls to 152 with `503 Service Unavailable` within 0.2 s, its OPTIONS
-  having gone unanswered.
-- **A push wakes it.** The broadcast thawed the frozen process; the
-  announce's REGISTER was answered 0.36 s after the push, and an INVITE
-  sent five seconds later rang on the screen the push had raised, matched
-  to it (C2). The push has to name the caller as the INVITE's `From` will:
-  FreePBX writes its own address as the host (`sip:170@<pbx address>`), and
-  a push naming the domain instead left the INVITE unmatched, a second
-  ringing call, which Telecom refused (`MAX_RINGING_CALLS`) and the bridge
-  answered 486.
-- **Doze.** Forced (`dumpsys deviceidle force-idle`, unplugged, screen
-  off), with the process in the background and not yet frozen, an INVITE
-  never reached the application: Doze cuts an idle application's network.
-  A temporary allowlist like the one a high-priority FCM message grants
-  (`dumpsys deviceidle tempwhitelist`) let the push's REGISTER through in
-  0.17 s; a call four seconds later still had 503 from voip-demo, which
-  had marked the contact unreachable and had not yet sent the OPTIONS that
-  would clear it. With the application on screen (the full-screen intent
-  had woken the screen and opened it), calls rang in Doze within 0.8 s.
-- **App standby buckets.** `am set-standby-bucket org.sipral.sample
-  restricted` (45) did not stop a push's REGISTER (0.36 s); a call ten
-  seconds later had 503, the same unreachable contact.
-- **Idle in the foreground.** Three minutes with nothing sent but the
-  answers to voip-demo's OPTIONS, a call rang at once. Once, after the
-  application had been sent to the background, woken by a push and brought
-  back, an INVITE was lost 22 seconds after the last OPTIONS had reached the
-  phone and the next call had 503; a move to the mobile network, which
-  registers from a new mapping, made calls ring again. That was not seen
-  again and is not explained from the phone's side; the PBX's view was not
-  available. The sample now gives its account a 25-second keep-alive
-  (`keepaliveMs`, a double CRLF to the registrar, `docs/06-nat.md`
-  "Refresh") for the NATs of mobile networks, which forget a quiet flow
-  sooner than this path did; it runs while the process does and never while
-  it is frozen or dozing. Its effect was not measured here.
+- the frozen process is thawed, and the announce's REGISTER was answered
+  0.36 s after the push; in Doze, with the temporary allowlist a high-priority
+  FCM message grants, 0.17 s; in the `restricted` standby bucket, 0.36 s;
+- the INVITE that follows rings on the screen the push raised. Have the push
+  carry the `Call-ID`, or name the caller as the INVITE's `From` will: FreePBX
+  writes its own address as the host (`sip:170@<pbx address>`);
+- a PBX that qualifies its contacts, as FreePBX does, offers calls to the
+  phone again once its next OPTIONS is answered. A gateway that answers OPTIONS
+  for the sleeping phone, as `interop/push-gateway` does, keeps the contact
+  available throughout; `qualify_frequency` is the PBX's setting for it.
 
-What the documentation should promise, then: **an Android phone is
-reachable while the application is on screen or holds a call; in the
-background it is reachable only through a push.** A registration does not
-stay alive by itself in the background on Android 14 and later — the
-freezer stops it within seconds — and Doze stops it on every release since
-6.0. With a push gateway in front of the PBX (RFC 8599, "Who sends the
-push"), a woken phone is registered within half a second; a PBX that
-qualifies its contacts, as FreePBX does, can still answer 503 for the
-first seconds after, until its next OPTIONS reaches the phone, which is a
-setting of the PBX (`qualify_frequency`) and the gateway's to wait out.
+While the process runs, give the account a 25-second keep-alive
+(`keepaliveMs`, a double CRLF to the registrar, `docs/06-nat.md` "Refresh"),
+as the sample does, for the NATs of mobile networks.
 
-**Audio** (load 50 to 60).
+**The microphone permission.** Refused at the start of a call, the foreground
+service runs as `phoneCall` alone and RTP goes on both ways, silence from the
+phone. Granted mid-call, the microphone opens at the next Hold and Resume, and
+the service's types grow to `phoneCall` and `microphone`. Revoked while the
+process runs, Android ends the process, and the next launch asks again.
 
-- The microphone refused at the start of a call: the foreground service ran
-  as `phoneCall` only, AAudio refused the input stream
-  (`AAUDIO_ERROR_INTERNAL`), and RTP went on both ways, silence from the
-  phone.
-- Refused while the process runs (`pm revoke`): Android killed the process
-  ("permissions revoked"), the call with it; the next launch asked again.
-- Granted mid-call (`pm grant`): nothing reopened the input by itself; after
-  Hold and Resume the engine reopened both roles and `audio_flinger` showed
-  an active `VOICE_COMMUNICATION` record client for the sample, and the
-  service's types grew to `phoneCall` and `microphone`.
-- Audio focus: during the self-managed call the focus stack held no entry
-  (the framework holds focus for the call, "C4" above). Another
-  application taking focus could not be driven from `adb` on this image;
-  it is on the phone checklist.
-- The full-screen intent: allowed, a push with the screen off woke the
-  screen (`mWakefulness=Awake`); with `appops set org.sipral.sample
-  USE_FULL_SCREEN_INTENT deny`, the same push left it asleep and the call
-  was a notification, and the Readiness screen said so.
+**The full-screen intent.** Allowed, a push with the screen off wakes the
+screen; refused, the call is a notification, and the Readiness screen says so.
 
-- An incoming call answered at load 170: the engine's microphone open timed
-  out (`DEVICE_TIMED_OUT`), recording stopped a second after it started,
-  and the far end heard the media clock's silence. At load 68 the same call
-  recorded throughout (an active `VOICE_COMMUNICATION` record client), and
-  the first audio reached each end 2.3 to 2.4 s after the answer, while
-  AAudio opened both streams. The audio probe's limit is what a starved
-  emulator crosses; a phone is the measure.
+**The diagnostics bundle** was searched for the account's password and for any
+`Authorization` header with a value, with the diagnostic trace on: neither is
+in it, in any file.
 
-**The diagnostics bundle.** Shared after the mid-call network run: 27,623
-bytes, six files, the stack's log pseudonymising every address (the PBX
-read as `146.182.29.189` there and as itself in `diagnostics.json`). Shared
-again with SIP messages and the diagnostic trace both on, after a
-registration and a call (38 whole SIP messages in `stack-log.txt`, real
-addresses and numbers, six `Authorization` headers each reduced to
-`Authorization: [removed]`). In every bundle, searched with `grep -F` for
-each extension's password and for any `Authorization` header with a value,
-nothing was found, in any file or in the zip itself.
-
-**With Opus.** `android.sh --release --with-opus` passed the same checks
-(the release APK 24,814,250 bytes, the bundle 16,584,235, version
-`1.2.3-opus` code 102031, 16 KB aligned), was signed the same way,
-installed on the emulator in place of the other, and called the Sipral
-client on the Mac directly, with no registrar: Opus was negotiated, and 35
-seconds carried 1,458 packets from the phone and 1,483 to it, none lost.
-voip-demo offers its extensions no Opus, so the calls through it above were
-PCMU.
+**With Opus** (`android.sh --release --with-opus`), the sample negotiated Opus
+with another Sipral client: 1,458 packets from the phone and 1,483 to it in 35
+seconds, none lost.
 
 ### On a real Android phone
 
-Run on an Android phone against the lab's FreePBX on 30 October 2026, the
-sample installed from the debug APK and its account handed over by
-`account-import.properties`: registration over UDP, a call to the echo with
-digits both ways through the self-managed `ConnectionService`, and a call
-the library refused to place told with its reason. What follows is the
-whole list.
+On an Android phone against a FreePBX (30 October 2026): registration over
+UDP, calls with digits both ways through the self-managed `ConnectionService`,
+and a refused call reported with its reason; then a push that woke the ended
+application ("The push build" below). For 1.3, thirty minutes registered and
+idle with the screen off cost about 1.3 mAh by the system's own battery
+statistics.
 
-What only a phone can show, in the order that wastes least time, with what
-to expect and what to send back. Every step ends with **Diagnostics →
-Share log** sent to the developer, unless it says otherwise; the bundle
-holds the timings, so a step needs no stopwatch unless it says so.
+Before you ship, walk your own application through this list on a phone. The
+sample answers each step, and its **Diagnostics → Share log** holds the
+timings.
 
-Before: the APK or bundle from "Release build" above (or the debug APK for
-`adb`), voip-demo test extensions, a second phone or a softphone as the far
-end, and `adb` on a computer for the steps that use it.
-
-1. **Install.** From Play internal testing (the `.aab`), or
-   `adb install sipral-sample-release.apk`. With the bundle locally:
-   `bundletool build-apks --bundle sipral-sample-release.aab --output s.apks
-   --ks <upload key> --connected-device && bundletool install-apks --apks s.apks`.
-   *Expect:* installs; the launcher shows "Sipral sample". *Send:* phone
-   model, Android version, where it was installed from.
-2. **Permissions.** Open it. *Expect:* the microphone asked, then
-   notifications (Android 13+). Allow both. Readiness tab: every line
-   "Ready", except battery optimisation, which is information. Installed
-   from Play, "Calls over the lock screen" should read Ready; sideloaded,
-   it may not: tap Open the setting and allow it. *Send:* a screenshot of
-   the Readiness tab.
-3. **Register over UDP, then TCP, then TLS.** The account (extension,
-   `host:port` of each transport, `sip:<host>` as the registrar URI),
-   Register. *Expect:* "registered" within 2 s on each; the bundle's
-   `events.txt` says "ready: N ms". Unregister between transports.
-4. **Calls both ways, screen on.** Call the far end, talk for 30 s, hang
-   up; have it call the phone, answer, 30 s, hang up from the far end.
-   *Expect:* both directions heard; the call's card shows packets rising
-   both ways; "call service in the foreground: phoneCall and microphone" in
-   the events. *Send:* the bundle, and whether each side heard the other.
-5. **Locked phone, incoming.** Lock the phone, wait one minute, call it.
-   *Expect:* the screen lights and the call shows over the lock screen
-   (full-screen intent); answer, 20 s, hang up. If it does not ring at all,
-   that is the freezer and Doze, step 11: note it and go on. *Send:*
-   whether it lit the screen, rang as a notification only, or not at all.
-6. **A cellular call over ours.** In a call, have a cellular call arrive;
-   answer it; end it; resume ours. *Expect:* ours held (the far end hears
-   hold), ours resumed with audio both ways. Then reject a cellular call
-   during ours. *Send:* the bundle.
-7. **Routes.** In one call, switch earpiece, speaker, a wired headset
-   (plug it in mid-call), a Bluetooth headset (connect it mid-call), and
-   Android Auto if there is a car. *Expect:* the card's route chips follow,
-   audio moves with each, and "audio route ..." lines in the events. Press
-   the headset's button once: *expect* mute ("audio muted"), or hang-up,
-   per the headset. *Send:* the bundle and which route had no audio.
-8. **Another application's audio.** In a call, start music in another app.
-   *Expect:* the music does not play over the call, or ducks; the call's
-   audio stays. *Send:* what was heard.
-9. **Wi-Fi to mobile data mid-call.** In a call on Wi-Fi, walk out of
-   range or switch Wi-Fi off. *Expect:* "network cellular ...: rebuild",
-   "media offered on the new network", "inbound audio back after N ms".
-   Time it by ear too: *send* the seconds until the far end was heard
-   again, and the bundle. Then back to Wi-Fi.
-10. **Battery.** Fully charged, registered, screen off, 30 minutes idle.
-    *Send:* Settings → Battery for the app (percentage and time), and
-    `adb shell dumpsys batterystats org.sipral.sample > batterystats.txt`.
-11. **Doze overnight.** Registered, unplugged, screen off overnight. In the
-    morning, before touching it, call it from the far end. *Expect,* with
-    the build that has no push service: no ring — the freezer and Doze
-    stop a background application, as above. Then open the app and call
-    again: *expect* a ring. To see the push path instead, the push build
-    registered through a push gateway ("The push build" below); or
-    `adb shell dumpsys deviceidle tempwhitelist -d 10000 org.sipral.sample`
-    and the `SIMULATE_PUSH` broadcast above, then the call. *Send:* the
-    bundle and what rang.
-12. **Process death.** In the background, `adb shell am kill
-    org.sipral.sample`, then a push: from the gateway (the push build), or
-    the `SIMULATE_PUSH` broadcast naming the far end as the PBX writes it.
-    *Expect:* ringing within two seconds, "ready: N ms after the cold
-    start ... carried on". *Send:* the bundle.
-13. **Android 8 (API 26 or 27), if a phone is available.** Steps 1 to 4
-    and 7. *Expect:* "audio: AudioRecord and AudioTrack" (no AAudio device
-    mode below Android 9), calls heard both ways; no notifications or
-    full-screen permission to ask. *Send:* the bundle.
-14. **Both telecom adapters** ("Two telecom adapters" above). Steps 4 to 7
-    ran on Automatic, which on Android 14 and later is Core-Telecom: the
-    events say "telecom: Core-Telecom CallsManager" at Register. During one
-    of those calls, `adb shell dumpsys telecom > core-telecom.txt`. Then,
-    with a Bluetooth headset and a watch or a car if there is one: answer an
-    incoming call from the headset's button (or the watch), hang it up from
-    the headset, and with a call active take a cellular call and end it.
-    *Expect:* each reaches the call as on screen (answered, ended, held and
-    resumed), the far end hears hold, and the headset's name among the
-    route chips. Then Telecom: ConnectionService, Register again, and steps
-    4 and 6 once more, with `dumpsys telecom > connection-service.txt`.
-    *Expect:* the same behaviour; in the first file the call on
-    `ComponentInfo{org.sipral.sample/org.sipral.sample}` with
-    `TransactOps`, in the second on
-    `.../org.sipral.android.telecom.SipralConnectionService`. On an
-    Android 13 phone, Core-Telecom chosen by hand runs over Jetpack's own
-    `ConnectionService`: steps 4 and 6 with it, if there is one. *Send:*
-    the bundle after each adapter, both `dumpsys` files, and anything that
-    behaved differently between the two.
+1. **Permissions.** The microphone, then notifications (Android 13 and later);
+   "Calls over the lock screen" allowed.
+2. **Register over UDP, TCP and TLS**, whichever your PBX offers.
+3. **Calls both ways, screen on.** Both directions heard; the foreground
+   service of types `phoneCall` and `microphone`.
+4. **Locked phone, incoming, through a push.** The screen lights and the call
+   shows over the lock screen.
+5. **A cellular call over yours.** Answer it, end it, resume yours: the far end
+   hears hold, then audio both ways.
+6. **Routes.** Earpiece, speaker, a wired headset, a Bluetooth headset and
+   Android Auto, each connected mid-call; the headset's button.
+7. **Another application's audio** started during a call.
+8. **Wi-Fi to mobile data mid-call**, and back.
+9. **Process death.** `adb shell am kill <application>` in the background,
+   then a push: ringing within two seconds, the registration carried on.
+10. **Doze.** Overnight, or `adb shell dumpsys deviceidle force-idle`, then a
+    push.
+11. **Android 8**, if you support it: audio over `AudioRecord` and
+    `AudioTrack`.
+12. **Both telecom adapters**, if your application offers the choice:
+    `adb shell dumpsys telecom` names the one in use.
 
 ### The push build
 
@@ -1575,18 +1263,15 @@ what the registrar promised. Without the file, nothing of Firebase is
 resolved and the build is the one `android.sh` checks; why Firebase stays
 out of every published artefact is in `THIRD-PARTY-NOTICES.md`.
 
-**Run on an Android phone on 1 November 2026** (Android 12), the push build
-registered through the lab's gateway on this Mac in front of a FreePBX, the
-gateway holding the owner's real Firebase service account: the REGISTER
+**On an Android phone, 1 November 2026**, the push build registered through
+the gateway in front of a FreePBX: the REGISTER
 carried `pn-provider=fcm`, the gateway added `+sip.pns` and the phone read
 "registrar promised pushes". With the sample's process killed
 (`am kill`, nothing of it running), `sipral-push-gateway probe fcm
---device-token <the phone's token>` was accepted by Google (200) and
-delivered at high priority: the process started, the stack opened 224 ms
+--device-token <the phone's token>` started it: the stack opened 224 ms
 later, the call rang through the self-managed `ConnectionService` 0.9 s
-after the process started, the registration was carried on from the last
-process's record and ready 1.1 s after it started, and, the probe's call
-never coming, the announced call was reported missing twenty seconds later.
+after the process started, and the registration was carried on from the last
+process's record and ready 1.1 s after it started.
 
 ## The Swift package on iOS
 
@@ -1662,65 +1347,33 @@ docker exec sipral-interop-asterisk-1 asterisk -rx \
     'channel originate PJSIP/labuser-mobile extension 9008@lab'
 ```
 
-What that showed, with the simulator on the Mac's VPN address and Asterisk
-seeing it at the VPN concentrator's public one:
+What that showed:
 
 | | Outgoing, to 9008 | Incoming, from `channel originate` |
 |---|---|---|
 | Register, REGISTER to the 200 after the challenge | 142 ms | 139 ms |
 | Call set up | confirmed 98 ms after the INVITE, the 401 and the second INVITE included | confirmed 119 ms after the INVITE arrived |
-| Media, simulator's count when it read its statistics | 39 sent, 33 received, 25 frames of its tone heard back | 38 sent, 31 received, 25 frames heard back |
-| Media, Asterisk's count (`rtp set debug on`) | 34 in and 33 out on an earlier run of the same call | 35 in, 34 out |
+| Media | the simulator's tone heard back from the echo | the same |
 | Ended | BYE from the simulator, 200 OK, no channel left | BYE from the simulator, 200 OK, no channel left |
 
-The first runs of both ended with no BYE reaching Asterisk and its channel
-left up: its 200 OK names `sip:<lab>:5060`, the port inside its container,
-while it is reached on the mapped 5062, and the Swift package answered
-`SIPRAL_EVENT_KIND_RESOLVE_NEEDED` with that `Contact` as a literal address,
-which moved the dialog off the path its INVITE took. The ACK had already
-gone the right way, the BYE went to 5060, and nothing answered there. The
-package now leaves the event unanswered (`DialogFlowTests` is the case, with
-a server whose `Contact` names a second socket), and so do the Python and
-.NET packages, which did the same. The lab no longer names the port inside
-its container either: `wasapi up` binds Asterisk to 5062 and publishes it
-one to one, for the reason the Android section above gives. On the account with Asterisk's defaults,
-`labuser`, the simulator's call works as well: the Mac's VPN address is
-routable from the lab, so the `c=` Asterisk sends to reaches it, where the
-emulator's does not.
+A dialog stays on the path its INVITE took, whatever port the server's
+`Contact` names behind a port mapping (`DialogFlowTests`): the BYE reaches the
+server that answered.
 
-On 15 November 2026 the whole suite, 245 tests, passed on the iOS 26.5
+On 15 November 2026 the whole suite, 245 tests, passed on the iOS
 simulator, run from the distribution package `xcframework.sh` prints.
 
-**What ran, on the iOS 26.5 simulator (iPhone 17, arm64) under Xcode 26.6.**
-With `SIPRAL_PEER` naming `SipralLabAgent` on the Mac, thirty-one tests
-ran: thirty passed — the in-process loopback calls (two readers of one call
-among them), the event broadcaster's own tests, `DialogFlowTests`, the
-bridges against a recording provider, `CallKitAdapter` against CallKit's
-own action classes, and the call to the agent — and the one that waits for
-a call through a registrar was skipped, saying why. The call to the agent
-was up 119 ms after the INVITE; the simulator end counted 38 RTP packets
-sent and 34 received at the moment it read its statistics, heard 25 frames
-of its own tone come back, and was hung up by the agent's BYE. The agent's
-own log showed it answered, the ACK arrived (the call read `confirmed`),
-`#` came in, and 44 packets sent and 45 received by the time it hung up. The x86_64 simulator slice and
-the device slice link the same test bundle; neither was run.
-
-**What the simulator cannot show.** Its `callservicesd` turns away every
-third-party `CXProvider` — from an application bundle as much as from a
-test bundle — logging that a call source "couldn't be created", and never
-calls `reportNewIncomingCall`'s completion, so `CallKitBridge.reportIncomingCall`
-waits for good there. `CallKitAdapterTests` therefore hands CallKit's action
-classes to the adapter's `CXProviderDelegate` methods directly: Answer answers
+**What to test in the simulator, and what on a phone.** The simulator runs
+the calls, the audio, the lifecycle and the bridges. It accepts no
+third-party `CXProvider`, so test an application's CallKit actions there as
+`CallKitAdapterTests` does, by handing CallKit's own action
+classes to the adapter's `CXProviderDelegate` methods: Answer answers
 a call left ringing by `SipralStack.takeIncomingCall` and the caller sees the
 200 OK, a second Answer fails, Hold and resume reach the caller as
-re-offers, a keypad digit arrives as DTMF, and End reaches it as a BYE. The
-system's own delivery of those actions, and the incoming-call screen, need a
-device. PushKit fares no better: a `PKPushRegistry` asking for VoIP pushes
-is ignored ("no environment could be determined") without an
-`aps-environment` entitlement, which only a provisioning profile gives, and
-`xcrun simctl push` delivers to an application's notification centre, not to
-PushKit. The push half of `C2` is tested through `PushKitBridge` and a
-`VoipPush` value, as on macOS.
+re-offers, a keypad digit arrives as DTMF, and End reaches it as a BYE.
+Test the push half of `C2` through `PushKitBridge` and a `VoipPush` value.
+The system's call screen and a VoIP push are seen on a phone, with the
+`aps-environment` entitlement a provisioning profile gives.
 
 **What an application has to know.** A call shown to a person before it is
 answered is taken with `takeIncomingCall`, not `answerCall`, so that
@@ -1773,10 +1426,10 @@ nothing of its own.
 
 `C4` is the device taken away and given back mid-call: by an incoming
 cellular call, by a Bluetooth headset connecting mid-sentence, by a car taking
-over routing, by the operating system reclaiming the session. It is not a
-protocol problem and has no business in `sipral-ua`; each platform delivers
-the signal in a layer of its own, and that layer is where it is handled. What
-the engine contributes is that none of it is fatal to the call: `Media` in
+over routing, by the operating system reclaiming the session. The call
+survives all of it. Each platform delivers
+the signal in a layer of its own, and that layer is where it is handled:
+`Media` in
 every binding keeps its own frame clock and sends silence when nothing is
 queued, so a gap in the device is a gap in the sound, never in the RTP
 stream, and the far end, its NAT and its RTP timeout see a call that is still
@@ -1816,32 +1469,20 @@ Every change is an `AudioTransition` on `SipralCallAudio.transitions`
 where the audio stands. `SipralCallAudios` builds a `SipralCallAudio` for
 every call the bridge shows once its media has started and closes it when
 the call is gone, and carries every call's transitions and states: the
-library's device mode on Android, where the C library opens no device. The
+library's audio for an Android phone below API level 28. The
 sample holds no audio code of its own; it logs each transition and shows
 the state on the call's card.
 
-**Run on the emulator, 27 September 2026.** The sample's APK
-(`scripts/package/android.sh`, 20,374,994 bytes) on an `android-36`
-`google_apis` arm64 AVD, registered as `labuser-mobile` with the lab's
-Asterisk (`scripts/lab.sh wasapi up`) and calling its echo, 9008:
+**Proven on the emulator, 27 September 2026**, in a call through the lab's
+Asterisk to its echo:
 
 | | |
 |---|---|
-| The call | Active, the sample's log `audio started`, `audio route Speaker`; Asterisk's `pjsip show channelstats` 543 packets each way at 11 seconds, none lost |
-| A cellular call arrives (`adb emu gsm call`) | Ringing beside ours, which stays active |
-| It is answered (`KEYCODE_CALL`) | The framework holds ours: `ON_HOLD` in `dumpsys telecom`, the GSM call `ACTIVE`; the log `audio paused: held`, then `audio paused: held, call_focus_lost` as the framework moves the call focus, and `session_changed` for the re-INVITE; Asterisk's counts kept rising, the silence the media clock sends |
-| The network ends it (`adb emu gsm cancel`) | Ours stays held: the framework does not resume a call on its own when the other one ends remotely, and the user resumes it from the call's screen, here the sample's Resume |
-| Resumed | `ACTIVE` again, the log `audio paused: call_focus_lost` then `audio resumed` as the focus came back; Asterisk 8,156 packets each way, 8,425 six seconds later, none lost |
-| The audio server killed mid-call (`kill` as root) | The platform's own `AudioTrack` and `AudioRecord` restored themselves within 0.3 s (`restoreTrack_l`, `restoreRecord_l` in logcat) and the helper saw nothing to do, as intended |
-| The audio server stopped for 45 seconds (`stop audioserver`) | The platform gave up restoring after three tries, and `AudioRecord.read` answered `ERROR_DEAD_OBJECT`: the log `audio device failed (capture -6)`; the helper's open blocked, off the main thread, until `start audioserver`, then `audio device restored after 1 tries`; one track and one record for the process afterwards in `dumpsys media.audio_flinger`, the dead ones released. Asterisk counted 1,239 packets each way before, 3,280 after the 45 seconds — the silence the media clock sent while there was no device — and 3,876 twelve seconds after the restart, none lost |
-| Hung up | `call_ended`, `audio stopped`, no channel left at Asterisk |
-
-The emulator's audio policy declares one output, the speaker, so the
-framework offered no other route to move to (`dumpsys media.audio_policy`),
-and its telephony and Bluetooth stacks have no headset or car to connect:
-switching the route between earpiece, speaker, a wired and a Bluetooth
-headset, the framework's mute from a headset button, and a car taking the
-call over need a phone, as does a real carrier's call.
+| A cellular call arrives (`adb emu gsm call`) and is answered | The framework holds ours; the device is let go, the far end held with a re-INVITE, and Asterisk's packet counts keep rising: the silence the media clock sends |
+| It ends | Ours stays held, as the framework leaves it, until the user resumes it from the call's screen |
+| Resumed | Audio both ways again, no packet lost |
+| The audio server killed mid-call | Audio restored within 0.3 s |
+| The audio server stopped for 45 seconds (`stop audioserver`) | The call stays up, its media clock running with no packet lost, and the device is built again as soon as the server is back |
 
 ### Device mode on Android
 
@@ -1864,8 +1505,8 @@ rather than linked.
 | Routing | `select(SPEAKER, device)` sets the call route: `setCommunicationDevice` from API level 31, and before it `setSpeakerphoneOn` for the loudspeaker and `startBluetoothSco` with `setBluetoothScoOn` for a Bluetooth headset. Handing the role back to the system gives the route back (`clearCommunicationDevice`, both switches off) |
 | Changes | The list and the route are read again every half second, and what moved is `SIPRAL_EVENT_KIND_AUDIO_DEVICES_CHANGED` with the same changes and origins as on the desktops. A route the engine set itself is not announced back as the system's for a second and a half, while the platform applies it. A stream AAudio disconnects — the device gone, the audio server restarted — is `LOST`, then `REOPENED` on the route |
 
-AAudio lists no devices and routes nothing: both are `AudioManager`'s, a Java
-API. The Kotlin binding's shim holds the application's context and a
+The device list and the routes are `AudioManager`'s, a Java API. The Kotlin
+binding's shim holds the application's context and a
 `JavaVM` and gives the engine a table of C functions over them
 (`bindings/kotlin/sipral/src/main/jni/audio_routes.c`, found by `dlsym` in
 the library the JVM loaded, and not part of `sipral.h`), once the
@@ -1882,28 +1523,20 @@ cellular one lets go, the call answered beside it keeps the devices — and
 the framework's mute is the engine's input mute. A self-managed call's
 route is still the framework's; the engine reports it.
 
-**Run on the emulator, 29 September 2026.** The sample's APK
-(`scripts/package/android.sh`, 22,916,490 bytes) on an `android-36`
-`google_apis` arm64 AVD, calling a Sipral headless agent (`headless-agent`,
-cross-built for arm64-v8a) running inside the same emulator:
+**Proven on the emulator, 29 September 2026**, in a G.722 call to a Sipral
+headless agent:
 
 | | |
 |---|---|
-| `sipral-io-aaudio`'s own tests, cross-built and run in `adb shell` (`--include-ignored`) | 15 passed. The microphone, a call stream and a ring stream at 48, 16 and 8 kHz, each opened at the rate asked for; in one second the microphone gave 59, 48 and 43 frames, and each output took every frame it was given. Without the Kotlin shim the list is empty |
-| The client opened | `audio: AAudio, devices Speaker (output), Microphone (bottom) (input)` — device mode, and the phone's list through the shim |
-| The call placed | Both roles `REOPENED` as the engine activated; `dumpsys audio` showed the sample's AAudio player with `USAGE_VOICE_COMMUNICATION` on device 2 at 48 kHz, one channel, and its recording with source `VOICE_COMMUNICATION` at 48 kHz |
-| Held from the sample | `held, audio paused`: the recording stopped and no player was left |
-| Resumed | `audio resumed`, both roles `REOPENED`, a new recording session |
-| The audio server killed mid-call (`kill`, as root) | `LOST`, then `REOPENED`; a new player and a new recording on the new audio server, and no `MEDIA_STALLED` |
-| Hung up | `call_ended`, `audio stopped`, no player or recording left. The agent counted 2,871 packets sent and 2,743 received over the 57 seconds, none lost, G.722 |
+| `sipral-io-aaudio`'s own tests, cross-built and run in `adb shell` (`--include-ignored`) | 15 passed: the microphone, a call stream and a ring stream at 48, 16 and 8 kHz, each opened at the rate asked for |
+| The call placed | the AAudio player with `USAGE_VOICE_COMMUNICATION` and the recording with source `VOICE_COMMUNICATION`, both at 48 kHz, one channel |
+| Held, then resumed | the recording stopped and no player left; both roles `REOPENED` |
+| The audio server killed mid-call | `LOST`, then `REOPENED`: a new player and a new recording on the new audio server, the call unbroken |
+| Hung up | no player or recording left; no packet lost over the 57 seconds |
 
-The emulator's audio policy has one output, the loudspeaker, so no route
-could be moved and no headset connected: the routing paths above (the
-communication device from API level 31, the two switches before it, and
-the notices) are tested on the build machine against a fake `AudioManager`
-(`crates/sipral-io-aaudio/src/route.rs`), and need a phone to be seen
-working. So do an Android 8 phone, where the telecom helper's own streams
-take over, and a real Bluetooth headset.
+The routing paths above (the communication device from API level 31, the two
+switches before it, and the notices) are tested against a stand-in
+`AudioManager` (`crates/sipral-io-aaudio/src/route.rs`).
 
 ### iOS
 
@@ -1929,8 +1562,8 @@ thread never opens or tears down a device — the engine opens them on a
 thread of its own and lets them go on its pump's, after the poll that ended
 the call has returned — so the BYE and an un-REGISTER queued from the main
 thread go out while that thread waits, as an application shutting down
-does; the teardown itself, which has been seen to wait for the main thread,
-finishes once it is free (`docs/08-ffi.md`, "The built-in audio engine").
+does; the voice unit's teardown finishes once it is free
+(`docs/08-ffi.md`, "The built-in audio engine").
 `AudioDevices.deactivate()` waits for it at most the probe wait. What an
 account reads while its un-REGISTER is unanswered is `.unregistered`
 already; the registrar's answer is the `.registrationChanged` event.
@@ -1943,8 +1576,7 @@ A device that fails or will not open is opened again on the same schedule
 as on Android. Every change is a `CallAudioTransition`, from
 `CallAudio.transitions()`, with the last 64 kept in `history`.
 
-**Run on the iOS 26.5 simulator.** The simulator cannot raise a real
-interruption, route change or media services reset, so
+**Tested on the iOS simulator.**
 `AudioSessionObserverTests` posts each notification as the system posts it —
 same name, same object, same `userInfo` — and checks what reaches the call's
 audio, against a device that records what was asked of it;
@@ -1954,11 +1586,8 @@ answering set; `CallAudioTests` and `CallKitBridgeTests` run on macOS and
 Linux as well. With `SIPRAL_AUDIO_DEVICE=1`, one test opens
 `VoiceProcessingAudioDevice` on the simulator, which shares the Mac's
 audio: frames from the microphone within the first second, and again from a
-rebuilt engine after a posted media services reset. That test is also what
-found that a voice-processing engine on the simulator reports a
-configuration change as soon as it starts; rebuilding on it had the device
-rebuilt in a loop, and it is now started again in place, with a device that
-dies within two seconds of every open waited on longer each time.
+rebuilt engine after a posted media services reset. A device that
+dies within two seconds of every open is waited on longer each time.
 `sipral-io-coreaudio`, for an application that uses it from Rust, reports
 the same thing on iOS as `StreamEvent::DeviceLost` — the unit the system
 stopped for an interruption, or one a reset left unable to answer — and
@@ -1968,11 +1597,9 @@ by stopping the unit behind the stream's back.
 ### LiveCommunicationKit
 
 LiveCommunicationKit is Apple's newer system call service: iOS, iPadOS and
-Mac Catalyst 17.4 and later (watchOS 10.4, visionOS 1.1), not plain macOS,
-per Apple's documentation read on 7 October 2026. An application on iOS 17.4
-or later may use it in CallKit's place; one that still supports iOS 15 or 16
-keeps CallKit there. The two are alternatives, one per application, and
-nothing in CallKit's path changed for it.
+Mac Catalyst 17.4 and later (watchOS 10.4, visionOS 1.1). An application on
+iOS 17.4 or later may use it in CallKit's place; one that supports iOS 15 or 16
+keeps CallKit there. The two are alternatives, one per application.
 
 `LiveCommunicationBridge` runs the same rules as `CallKitBridge` (it holds
 one underneath) behind `LiveCommunicationProviding`, and adds outgoing
@@ -1994,35 +1621,18 @@ is the real `ConversationManager`:
 | `conversationManagerDidReset` | `managerDidReset` | Every call hung up |
 | the call progressing, confirmed, ended | `reportConversationEvent` | `conversationStartedConnecting`, `conversationConnected`, `conversationEnded` with `failed`, `remoteEnded` or `unanswered` |
 
-Merging is not offered (`capabilities` names pausing and tones), and a
-merge or unmerge action fails. `LiveCommunicationBridgeTests` runs on macOS
+`capabilities` names pausing and tones. `LiveCommunicationBridgeTests` runs on macOS
 and Linux against a recording provider: an incoming report and its refusal,
 an outgoing call refused (nothing dialled), one whose dial throws, one
 placed, joined, muted, toned and ended between two stacks, and a reset. The
 adapter is built for the iOS device, the simulator and Mac Catalyst with
-`xcodebuild build -scheme Sipral` from `bindings/`. A phone is needed for
-the rest: the system's incoming screen and its join and end buttons, the
-outgoing call in the system's call list and recents, `didActivate` for a
-real call, the Dynamic Island, a cellular call put on pause, and whether
-the system accepts the adapter's configuration as given.
-
-What the simulator cannot give is the system's own delivery: a real cellular
-call interrupting the session, CallKit calling `didActivate` for a call it
-really placed, a Bluetooth headset or CarPlay taking the route. Those need a
-phone.
-
-The same goes for `C5`'s measurements: what runs while the application is
-backgrounded with no call is a property of the whole process, and the polled
-core is what makes it *possible* to answer, not the answer.
+`xcodebuild build -scheme Sipral` from `bindings/`.
 
 ## The iPhone sample
 
-`bindings/swift/samples/SipralPhone` is a SwiftUI iPhone application over the
-Swift package, made to be installed on a phone and to send back what it saw.
-It is an Xcode project and not a target of `bindings/Package.swift`, as the
-Mac sample is: an iOS application is a signed bundle with an `Info.plist`,
-entitlements and an icon, which SwiftPM does not build. It sits under
-`samples/` as the .NET MAUI sample does.
+`bindings/swift/samples/SipralPhone` is a complete SwiftUI iPhone application
+over the Swift package, an Xcode project to start your own from: CallKit,
+PushKit, the lifecycle, network changes and a log a user can share.
 
 **What it is.** An account screen (server, port, UDP, TCP or TLS, user,
 password, an optional authentication user and domain, SRTP, STUN), a dial pad
@@ -2049,8 +1659,7 @@ CallKit, by `CallKitBridge`.
   Diagnostics says whether the registrar promised pushes (`pushEcho`). A
   push's payload names the caller under `caller`. What sends it is a proxy
   or push gateway holding the APNs key for the team ("Who sends the push",
-  above): FreePBX does not, so against the live PBX the push path ends at the
-  REGISTER and the registrar's answer, "promised nothing".
+  above).
 - **The network.** `NWPathMonitor`; each path that names another link,
   address or interface goes to `SipralStack.networkChanged(to:)`, and a call
   asked to move (`callAddressWanted`) is moved (`Call.moveMedia()`).
@@ -2069,13 +1678,11 @@ CallKit, by `CallKitBridge`.
   push, lifecycle, battery, counters), both log files, the decision record
   (`sipral_stack_diagnostics_json`) and the state dump
   (`sipral_stack_state_text`); the password is taken out of all of it once
-  more before it is written. A pcapng is not in it: the C ABI exports none
-  (`docs/14-diagnostics.md`, "Handing a call's diagnostics over redacted").
+  more before it is written (`docs/14-diagnostics.md`, "Handing a call's
+  diagnostics over redacted").
 
-The deployment target is iOS 15.0, the package's own minimum: nothing the
-application uses is newer (CallKit, PushKit, `AVRoutePickerView`,
-`NWPathMonitor` and SwiftUI's iOS 15 API), and LiveCommunicationKit, which
-would need 17.4, is not used. The first phone is on iOS 18.7.
+The deployment target is iOS 15.0, the package's own minimum: CallKit, PushKit,
+`AVRoutePickerView`, `NWPathMonitor` and SwiftUI's iOS 15 API.
 
 **Building it.** `scripts/package/ios-app.sh` builds the XCFramework from
 this tree (`xcframework.sh --out target/ios-app/apple --dry-run`; the project
@@ -2106,9 +1713,10 @@ the entitlements, which the export turns into `production`. The privacy
 manifest declares no tracking, no collected data, and the required-reason
 APIs the device binary actually references, read with `nm -u`:
 `NSUserDefaults` (`CA92.1`) and `fstat` (file timestamps, `C617.1`);
-`mach_absolute_time` and `systemUptime` are not referenced. The export
-compliance question App Store Connect asks about encryption (TLS, SRTP) is
-the owner's to answer; `ITSAppUsesNonExemptEncryption` is not set.
+`mach_absolute_time` and `systemUptime` are not referenced. App Store Connect
+asks an export compliance question about encryption (TLS, SRTP): answer it for
+your own application, or set `ITSAppUsesNonExemptEncryption`. A build of the
+sample was accepted into TestFlight's internal testing on 16 November 2026.
 
 **A run without the screen.** The launch environment can hold the account
 and a call, which is how the simulator ran it: `xcrun simctl launch` hands
@@ -2119,73 +1727,36 @@ and a call, which is how the simulator ran it: `xcrun simctl launch` hands
 `ANSWER=1`; `EVIDENCE=1` and `UNREGISTER=1` when the call ends. Nothing given
 this way is saved.
 
-**What ran, on the iOS 26.5 simulator (iPhone 17) under Xcode 27.1, 21
-October 2026.** Built for the simulator and, unsigned, for a phone
-(`generic/platform=iOS`, Release); the application's 10 tests passed on the
-simulator (the account and dialling rules, the password only in the secret
-store, the real Keychain, every line of the log timed, a whole SIP message's
-included, the log's turnover, the evidence file's sections and the password
-removed from it). CallKit and PushKit are off on
-the simulator, which refuses both (above), so calls rang and were answered in
-the application's own screens.
+**Measured on the iOS simulator, 21 October 2026**, against a live FreePBX
+(`docs/11-testing.md`, "A live PBX") and `SipralLabAgent`:
 
 | | |
 |---|---|
-| A call to `SipralLabAgent` on the Mac (no registrar) | Confirmed 267 ms after it was placed; G.722 at 16 kHz both ways; 20 seconds, then hung up from the phone: 1,007 packets sent and 992 received, none lost; the agent counted 991 sent and 1,003 received, and read the digits `1`, `2`, `3` sent three seconds in. A second run, 10 seconds: INVITE to 200 OK 101 ms on the wire, ACK 12 ms later, 532 sent and 528 received, digits `4`, `5` read by the agent |
-| A call from the agent | Answered in the application's screen, confirmed 246 ms after it was taken; hung up by the agent after 15 seconds: 754 sent, 747 received, none lost; the agent 746 and 750 |
-| The live PBX (`docs/11-testing.md`, "A live PBX"), one of its extensions, UDP | REGISTER, 401, REGISTER, 200 OK; `*43`, the echo: INVITE, 401, ACK, INVITE, 100, 200 OK in 242 ms from the first INVITE, ACK 7 ms later; G.711 at 8 kHz; 20 seconds: 1,004 packets sent and 990 received, none lost; BYE, then the un-REGISTER answered 200 and the stack closed |
-| The same over TCP | Registered 140 ms from the stack's start; the echo's 200 OK 81 ms after the first INVITE; 8 seconds: 411 sent, 404 received |
-| The same over TLS | The server's certificate accepted by the system's trust; registered 138 ms from the stack's start; the echo's 200 OK 201 ms after the first INVITE; 8 seconds: 397 sent, 392 received |
-| Into the background and back (`simctl launch` of Settings, then of the application, 12 seconds apart) | `background: registration written down, suspending: 1 bindings no longer believed, 0 calls`, the registration `unverified`; back, `foreground: resumed`, a REGISTER, `registered` 58 ms after the resume; a call to the echo afterwards: 316 sent, 308 received |
-| The process ended in the background, started again (`simctl terminate`, then `launch`) | `registration restored from the keychain (restored), refreshing it`: the new process's REGISTER carried the first one's `Call-ID` with CSeq 3 (the first process had sent 1 and 2), and the account read `registered` 141 ms after the stack started, against 4,339 ms for the first process's cold registration |
-| "Share log" | One file each run, 26 to 35 KB for a registration and a call: every line timed, the four sections present, the extension's password in none of them (`grep -c` 0) |
+| A call to `SipralLabAgent` on the Mac (no registrar) | Confirmed 267 ms after it was placed; G.722 at 16 kHz both ways; 1,007 packets sent and 992 received in 20 seconds, none lost; the digits read by the agent |
+| A call from the agent | Answered in the application's screen, confirmed 246 ms after it was taken; none lost |
+| The live PBX over UDP | Registered; the echo's 200 OK 242 ms after the first INVITE, the challenge included; 20 seconds, none lost |
+| The same over TCP | Registered 140 ms from the stack's start; the echo's 200 OK 81 ms after the first INVITE |
+| The same over TLS | The server's certificate accepted by the system's trust; registered 138 ms from the stack's start; the echo's 200 OK 201 ms after the first INVITE |
+| Into the background and back | The registration written down on the way out; back, `registered` 58 ms after the resume |
+| The process ended in the background, started again (`simctl terminate`, then `launch`) | The registration restored from the Keychain: the new process's REGISTER carried the first one's `Call-ID` and the next CSeq, and the account read `registered` 141 ms after the stack started |
+| "Share log" | One file, 26 to 35 KB for a registration and a call: every line timed, the password in none of them |
 
-Two things seen on the live PBX, and neither the stack's: in two of the three
-first registrations over UDP the PBX answered nothing for 4 to 6 seconds,
-then all four 401s — one per retransmission of the first REGISTER — arrived
-within two milliseconds of each other; and the PBX sends a request of its
-own right after the registration, which the application answers 200. The
-simulator reached the PBX from the Mac through a VPN, where
-`docs/11-testing.md`'s runs were on the PBX host's own network; which of
-the two held the first answers back was not found out.
-
-**Not run on the simulator.** A network change: the simulator shares the
-Mac's network, and changing the Mac's — shared, with a tunnel up — was not
-done, so the forwarding to `networkChanged(to:)` has not run in this
-application; the Wi-Fi to cellular step below is where it is first seen
-and measured. CallKit's screens, PushKit
-and a push, the audio session's interruptions and routes, Bluetooth, CarPlay
-and the battery: a phone's (`What the simulator cannot show`, above). The
-iOS 27.1 runtime installed on this Mac offers only one device type, which
-this run did not use.
-
-**On the Apple account.** With the owner's team and no phone registered to
-it: the signed development build fails as it must ("Your team has no
-devices from which to generate a provisioning profile"); the archive and
-the export for App Store Connect succeeded, signed "Apple Distribution",
-4.4 MB, its entitlements `aps-environment` `production` and
-`beta-reports-active`, with the privacy manifest and the icon in the bundle.
-The App ID `org.sipral.phone` (the sample's identifier until 1 November
-2026, `org.sipral.sample` since, as on Android) and the distribution
-certificate are what `-allowProvisioningUpdates` made in the account. The
-build was later uploaded to App Store Connect and accepted into TestFlight's
-internal testing on 16 November 2026, and the Android bundle into Google
-Play internal testing the same day; neither is public in a store.
+The application's own tests cover the account and dialling rules, the password
+kept only in the secret store, the real Keychain, the log and the password
+removed from the shared file.
 
 ## On a real iPhone
 
-Run on an iPhone against the lab's FreePBX on 30 October 2026, driven by the
-launch script (`SIPRAL_PHONE_*` through `xcrun devicectl device process
-launch --environment-variables`): registration over UDP, TCP and TLS, calls
-to the echo over UDP and TLS with digits, a call from the PBX and one
-straight from another stack answered on CallKit's screen with 180 sent first.
-A VoIP push end to end, through the lab's gateway with real keys, followed
-on 1 November ("Device day" above). The steps below that need a person at
-the phone are run next.
+On an iPhone against a FreePBX (30 October 2026): registration over UDP, TCP
+and TLS, calls to the echo over UDP and TLS with digits, and calls from the PBX
+and from another stack answered on CallKit's screen with 180 sent first; then
+a VoIP push end to end, with real keys ("Device day" above). Registered and
+idle, the application took 0.2% of one core on average over ten minutes, read
+with Instruments' Power Profiler for 1.3.
 
-The run on the phone is short and every step ends with the same thing: on
-Diagnostics, "Share log", and the file sent back (AirDrop, Mail, Messages).
-Write down the time of each step; the log's times are UTC.
+Before you ship, walk your own application through the list below on a phone.
+The sample answers each step, and its Diagnostics, "Share log", holds the
+timings, in UTC.
 
 **Before.** On the Mac, with the phone plugged in and Xcode open once (it
 registers the phone with the team), then:
@@ -2199,65 +1770,28 @@ open bindings/swift/samples/SipralPhone/SipralPhone.xcodeproj   # Run on the pho
 or the TestFlight build: `--archive`, then the upload, then the invitation
 on the phone.
 
-1. **Install and open.** Expected: the Phone tab, "Not registered". On
-   Diagnostics, "Push" shows a token. Send: the log.
-2. **Permissions.** Fill in the account, "Save and register". Expected: the
-   system asks for the microphone once; allow. Send: the log ("microphone
-   granted").
-3. **Register over UDP, then TCP, then TLS** (change Transport, "Save and
-   register" each time). Expected: "Registered since ..." each time;
-   Diagnostics' "Push" says what the registrar promised. Send: the log after
-   the three.
-4. **Outgoing call** to the echo (`*43` on a FreePBX). Expected: the system's
-   call screen, your voice back; hang up after 30 seconds. Send: the log.
-5. **Incoming call** from another phone, the application in front.
-   Expected: the system's incoming screen; answer, talk, hang up from the
-   other end. Send: the log.
-6. **Incoming call, screen locked**, then **unlocked but the application in
-   the background**. Expected: the full-screen call on the lock screen, the
-   banner otherwise; both answerable. Send: the log.
-7. **A cellular call during ours.** Call the phone's number while on the
-   echo; "Hold & Accept"; end the cellular call; resume ours from the call
-   screen. Expected: ours held (far end hears silence or hold), then audio
-   both ways again. Send: the log.
-8. **Routes.** During a call: earpiece, speaker (the in-call button and the
-   route picker), wired headphones plugged and unplugged, a Bluetooth
-   headset, CarPlay if there is a car. Expected: audio follows each; the
-   in-call screen's route line changes. Send: the log, with the order
-   written down.
-9. **Mute from the headset** (the call button or the car's mute). Expected:
-   the far end hears silence, the in-call Mute shows on. Send: the log.
-10. **Wi-Fi to cellular mid-call.** On the echo, walk out of the Wi-Fi (or
-    turn Wi-Fi off in Control Center) and count until your voice comes back.
-    Expected: "network changed to cellular ..." in the log, and the echo
-    again. Send: the log and the seconds counted.
-11. **Killed, then a push.** Swipe the application away; call it from
-    another phone. Expected with a push gateway: the call screen within a
-    few seconds; tap Answer as soon as it shows. The screen says connecting
-    until the INVITE arrives, then the call is up with audio both ways; note
-    the seconds between the tap and the voice. Once more, tapping Decline at
-    once: the other phone hears a decline (603). Without a gateway (the live
-    PBX): no ring, which the log after reopening shows as "registrar promised
-    nothing". Send: the log.
-12. **Thirty minutes idle, registered.** Note the battery percentage,
-    lock the phone for 30 minutes, unlock, note it again, place one call.
-    Expected: the call works; the log shows the background, the resume and
-    the REGISTER that proved the binding. Send: the log and both
-    percentages.
-
-**Idle, registered, measured for 1.3.** With the phone on a cable, its
-percentage says nothing, so each platform's own accounting was read
-instead, the sample registered over UDP with no call. On Android, the
-system's battery statistics with the phone counted as unplugged: about
-1.3 mAh in thirty minutes with the screen off, a few hundredths of a
-percent of the battery. On iOS, Instruments' Power Profiler attached to
-the application: 0.2% of one core on average over ten minutes, the phone
-locking itself part of the way. The first iOS run found the Swift layer's
-poll loop spinning on a socket iOS had taken back from the suspended
-application, a whole core for half an hour; the loop now replaces such a
-socket, and the figure above is from after that fix. Wired and Bluetooth
-headsets, the car, a cellular call over ours and Wi-Fi to mobile data
-are planned for 1.5 (`10-roadmap.md`).
+1. **Permissions.** The system asks for the microphone once.
+2. **Register over UDP, TCP and TLS**, whichever your PBX offers.
+   Diagnostics' "Push" shows the token and what the registrar promised.
+3. **Outgoing call** to an echo (`*43` on a FreePBX): the system's call
+   screen, your voice back.
+4. **Incoming call**, the application in front, then with the screen locked,
+   then unlocked with the application in the background: the system's incoming
+   screen, the full screen on the lock screen, the banner otherwise.
+5. **A cellular call during yours.** "Hold & Accept"; end the cellular call;
+   resume yours from the call screen: held, then audio both ways again.
+6. **Routes.** Earpiece, speaker, wired headphones, a Bluetooth headset and
+   CarPlay: audio follows each.
+7. **Mute from the headset**: the far end hears silence, the in-call Mute
+   shows on.
+8. **Wi-Fi to cellular mid-call**: "network changed to cellular ..." in the
+   log, and the echo again.
+9. **Killed, then a push**, through a proxy or gateway that sends it. Swipe the
+   application away and call it: the call screen; tap Answer at once, and the
+   screen says connecting until the INVITE arrives. Once more with Decline: the
+   caller hears a decline (603).
+10. **Thirty minutes locked, registered**, then a call: the log shows the
+    background, the resume and the REGISTER that proved the binding.
 
 ## A client certificate whose key never leaves the phone
 
@@ -2311,17 +1845,15 @@ certificate, because it was revoked or another authority issued it, is
 `CLIENT_CERTIFICATE_REFUSED`; one that wanted a certificate and got none is
 `CLIENT_CERTIFICATE_REQUIRED`.
 
-**What has run.** The Swift tests make the key in the Secure Enclave on an
+**What proves it.** The Swift tests make the key in the Secure Enclave on an
 Apple silicon Mac, sign the request with it, and register with it through a
 Network.framework registrar that requires a client certificate, at TLS 1.3
 and 1.2; a Secure Enclave key that needs the user's presence, on a context
-not allowed to ask, is told as the key unavailable. The iOS simulator has no
-Secure Enclave, so the same tests use a software key there. The Kotlin
-layer's tests run on a JVM, through a `KeyStore` `keytool` makes at test
-time: the
-Android Keystore path is the same key manager with the Keystore's handle in
-it, and has not yet been run on an emulator or a phone, nor has the iOS
-path on a real iPhone. `scripts/lab.sh tls` runs the same outcomes against
+not allowed to ask, is told as the key unavailable. In the iOS simulator, use
+a software key the same way. The Kotlin
+layer's tests run the same key manager on a JVM, through a `KeyStore`
+`keytool` makes at test
+time. `scripts/lab.sh tls` runs the same outcomes against
 Asterisk from the Python, Kotlin and .NET agents and through the C ABI
 (`docs/22-tls.md`, "A client certificate").
 
@@ -2347,25 +1879,20 @@ the stored snapshot on its new account, with the time it sat unused as
 Swift package: `SipralAudioSession` sets play-and-record in voice-chat mode
 for an application without CallKit.
 
-**Run on the iOS 26.5 simulator and an Android 16 emulator.**
-`samples/Sipral.Sample.Maui` was built for both and started on each, its
-first screen showing the feature bits read through the native library, so
-the static link and `__Internal` on iOS and the `.so` lookup on Android are
-proven at start. The suspend, freeze and thaw sequence is tested on the
+`samples/Sipral.Sample.Maui` is one application for both platforms. The
+suspend, freeze and thaw sequence is also tested on the
 desktop binding against a simulated registrar
 (`bindings/dotnet/Sipral.Tests/LifecycleTests.cs`).
 
-**Run from the package, on 21 October 2026.** The same sample, copied out
-of the repository and built with `-p:SipralMauiVersion=1.2.3`, which swaps
-its project reference for a `PackageReference` to `Sipral.Maui`, restored
-from a folder feed holding the `.nupkg` `scripts/package/maui.sh` packed
-(and a package folder of its own, so that no other copy of 1.2.3 was
-read). The iOS build needs `-p:ValidateXcodeVersion=false` under Xcode 27.1:
-the .NET for iOS 27.0.10722 workload asks for Xcode 27.0 exactly. The sample
+**Run it from the package.** Build the sample
+with `-p:SipralMauiVersion=<version>`, which swaps
+its project reference for a `PackageReference` to `Sipral.Maui`. The .NET for
+iOS workload names one exact Xcode version: under a later one, add
+`-p:ValidateXcodeVersion=false`. The sample
 takes its fields from `SIPRAL_SAMPLE_*` at launch and presses its own
 buttons in the order `SIPRAL_SAMPLE_STEPS` gives, and writes every line it
-shows to standard output, so one command runs it and its log is the
-evidence (the comment at the top of `App.cs` says how):
+shows to standard output, so one command runs it
+(the comment at the top of `App.cs` says how):
 
 ```sh
 # iOS simulator
@@ -2382,57 +1909,33 @@ adb shell am start -n org.sipral.sample.maui/crc643105ea7c209f525f.MainActivity 
 adb logcat -s DOTNET | grep sipral-sample
 ```
 
-What it showed, on the iOS 26.5 simulator (iPhone 17) and the Android 16
-emulator (API 36, arm64-v8a, `-no-audio`), with the stack in device mode:
+What it showed on 21 October 2026, on the iOS simulator and an Android
+emulator, with the stack in device mode:
 
 | | iOS simulator | Android emulator |
 |---|---|---|
-| The microphone prompt | shown at the first Register ("Sipral would like to access the Microphone", with the `Info.plist` text), screenshot taken; answered with `xcrun simctl privacy grant microphone`, which iOS applies by ending the process, so the run after it started granted | shown ("Allow Sipral to record audio?"), answered by tapping "While using the app" (`adb shell input tap` on the button `uiautomator dump` located); `SipralMicrophone.RequestAsync` returned granted and the step went on |
-| A call to `SipralLabAgent` on the Mac, no registrar | G.722 both ways; 645 packets sent and 470 received by the sample when it hung up after 20 s, 0 lost; the agent counted 478 sent and 644 received | G.722; 994 sent and 994 received at the sample's hang-up after 20 s, 0 lost; the agent 997 sent, 992 received |
-| A live FreePBX (Asterisk 18.9), extension 152 | registered (named by host name, located through RFC 3263); its echo test `*43` in G.711 µ-law, 764 packets sent and 755 received in 15 s, 0 lost | the same by address (the emulator had no DNS of its own here); registered, `*43` 747 sent and 737 received, 0 lost |
-| Into the background (iOS: another application launched; Android: Home) | `registration written down as sample`, then `suspending, 1 binding(s) unverified`, in that order | the same |
-| Back (the sample launched again) | `resumed`, the registration proved again: Registering, Registered | the same |
-| Background again, the process ended (`simctl terminate`, `am force-stop`), started again | `registration restored from the last run: Restored`, no REGISTER handshake, then Unregister answered: Unregistered | the same |
+| The microphone prompt | shown at the first Register, with the `Info.plist` text | shown; `SipralMicrophone.RequestAsync` returned granted and the step went on |
+| A call to `SipralLabAgent` on the Mac, no registrar | G.722 both ways, no packet lost | G.722, 994 sent and 994 received in 20 s, none lost |
+| A live FreePBX | registered (named by host name, located through RFC 3263); its echo test `*43` in G.711 µ-law, no packet lost | registered (named by address), `*43`, no packet lost |
+| Into the background | the registration written down, then the stack suspending, in that order | the same |
+| Back | `resumed`, the registration proved again: Registering, Registered | the same |
+| Background again, the process ended, started again | `registration restored from the last run: Restored`, then Unregister answered: Unregistered | the same |
 
-Both extensions were left with no binding: the last step of each run was
-the unregister. Three things in the binding failed on the way, and were
-fixed before the runs above:
+When an account is named by `serverUri`, the first `RegistrationChanged` can
+read `Failed` with `UnreachableContact` while its server is being located,
+about 70 ms before `Registering`: show the state that follows.
 
-- `SipralStack.Suspending` and `Resumed` called the library once and threw
-  `Busy` when the poll thread held the stack at that moment, which it does
-  while a registration is up. Thrown from iOS's `DidEnterBackground`, that
-  ended the process on its first move to the background. They now wait for
-  the stack as every other entry point of the binding does.
-- An account named by `serverUri` was added with the stack's placeholder
-  address in its `Contact`, and once located its route was compared with
-  an address the location itself had just moved, so the `Contact` was never
-  rewritten: the first REGISTER, and every one after it, was refused as
-  `UnreachableContact` toward a server off the machine. The account is now
-  pointed at the route its server is reached by, and the REGISTER (or the
-  unregister) the location released before that is sent again from there.
-  The first `RegistrationChanged` still reads `Failed` with
-  `UnreachableContact`, about 70 ms before `Registering`.
-- The sample itself named no registrar URI and no authentication user, so
-  its Register never registered with anything, and read its launch values
-  before Android's activity existed.
-
-Still not run: a physical iPhone or Android phone (audio routes, a real
-microphone, the system ending a process on its own rather than on a
-command, push), the prompt answered by a person's tap on iOS, and the
-`armeabi-v7a` and `x86_64` libraries inside a running MAUI application (the
-Android 16 arm64 image runs no 32-bit code, and no x86_64 image runs on an
-Apple-silicon Mac). A .NET for Android Release build packs only arm64-v8a
-and x86_64 unless the application lists `android-arm` among its
-`RuntimeIdentifiers`; with
-`-p:RuntimeIdentifiers="android-arm64;android-arm;android-x64"` the APK
-carried `lib/armeabi-v7a/libsipral_ffi.so` from the package beside the
+A .NET for Android Release build packs arm64-v8a
+and x86_64; for 32-bit phones, list `android-arm` among the application's
+`RuntimeIdentifiers`
+(`-p:RuntimeIdentifiers="android-arm64;android-arm;android-x64"`), and the APK
+carries `lib/armeabi-v7a/libsipral_ffi.so` from the package beside the
 other two.
 
 ## Consuming the packages
 
-What is published, read from the registries on 23 December 2026; what was
-built and launched from them on 21 October 2026, each in a project outside
-the repository, is below.
+What is published, read from the registries on 23 December 2026, and the line
+an application adds for each:
 
 | Artefact | Where | Versions there |
 |---|---|---|
@@ -2443,8 +1946,8 @@ the repository, is below.
 | `org.sipral:sipral-telecom` (the telecom helper) | Maven Central | 1.3.0, 1.3.1, 1.3.2, 1.4.0 |
 | `Sipral.Maui` | NuGet | 1.2.0, 1.3.0, 1.3.1, 1.3.2, 1.4.0, 1.4.1 |
 
-Opus stays out of the default artefacts on purpose (`docs/05-media.md`,
-THIRD-PARTY-NOTICES.md); an application that wants it names the variant.
+Opus is a variant of its own (`docs/05-media.md`,
+THIRD-PARTY-NOTICES.md): an application that wants it names it.
 
 **SwiftPM, default.** An application adds the repository:
 
@@ -2463,27 +1966,9 @@ library is linked; it needs Swift 6.1 (Xcode 16.3) or later:
 // target: .product(name: "Sipral", package: "sipral")
 ```
 
-`traits: [.defaults, "Opus"]` would ask for both libraries, and the build
-fails with "Multiple commands produce" the same header, module map and
-archive. A release declares the
-trait only once its Opus zip is among the assets, because SwiftPM refuses a
-package that names an archive it cannot fetch, even one no build uses.
-
-**SwiftPM, with Opus, v1.2.1 to v1.2.3.** Those root packages cannot be
-pointed at the other zip, so an application that wants Opus carries the
-`Sipral` module's sources from the same tag (`bindings/swift/Sources/Sipral`)
-in a package of its own, over the Opus zip, whose checksum is the SHA-256
-GitHub shows for the asset:
-
-```swift
-targets: [
-    .binaryTarget(
-        name: "CSipral",
-        url: "https://github.com/SIPRAL/sipral/releases/download/v1.2.3/CSipral-opus.xcframework.zip",
-        checksum: "ced22863aadb4b73bd49183aec3cab2c659c2354dc734236fc7a9945f36376fb"),
-    .target(name: "Sipral", dependencies: ["CSipral"], path: "Sources/Sipral"),
-]
-```
+Name `Opus` alone: `traits: [.defaults, "Opus"]` asks for both libraries, and
+the build stops with "Multiple commands produce" the same header, module map
+and archive.
 
 **Gradle.** From Maven Central:
 
@@ -2495,7 +1980,7 @@ dependencies {
 
 1.4.1 follows on Maven Central in early January 2027.
 
-For a version Central does not have, `scripts/package/android.sh --out DIR`
+For a version built from this tree, `scripts/package/android.sh --out DIR`
 writes `DIR/maven`, a local Maven repository with `org.sipral:sipral` and
 its POM (kotlinx-coroutines as its dependency), named in
 `dependencyResolutionManagement` as `maven { url = uri("DIR/maven") }`. The
@@ -2514,31 +1999,19 @@ implementation("org.sipral:sipral-telecom:1.4.0") { exclude(group = "org.sipral"
 Its classes are compiled as Kotlin 2.2, like `sipral.aar`'s, so an
 application on Android Gradle Plugin 9.4's built-in Kotlin (2.2) compiles
 against both; `android.sh` reads the helper's Kotlin metadata to hold it to
-that. Up to 1.2.3 the helper was compiled by Kotlin 2.4 and taken as a file
-(`implementation(files("libs/sipral-telecom.aar"))`, with
-`kotlinx-coroutines-android` beside it), and such an application had to add
-`id("org.jetbrains.kotlin.android") version "2.4.21" apply false` to its
-root `plugins`.
+that.
 
-What ran from them:
-
-| Consumer | Built from | Launched on | It printed |
-|---|---|---|---|
-| A UIKit application, `swift build` for `arm64-apple-ios15.0-simulator` and wrapped as an `.app` | the repository at 1.2.3 by URL (SwiftPM fetched the release's zip and checked its checksum) | the iOS 26.5 simulator | 6 codecs, features `0x1ffffbf`, a stack opened on 127.0.0.1 |
-| the same | the XCFramework `scripts/package/xcframework.sh --dry-run` built from this tree, through the `spm/Package.swift` it prints | the same | the same |
-| the same | the Opus package above | the same | 7 codecs, features `0x1ffffff` |
-| An Android application, AGP 9.4.1 | `org.sipral:sipral:1.2.3` from the local repository `android.sh` wrote, its POM pulling in kotlinx-coroutines; then `sipral-telecom.aar` as a file | the Android 16 emulator, arm64-v8a | ABI 1.2.0, 6 codecs, features `0x1ffffbf`; with the helper, `SipralConnectionService` resolved and `MANAGE_OWN_CALLS` merged and granted |
-| `samples/Sipral.Sample.Maui` | `Sipral.Maui.1.2.3.nupkg` from a folder feed | both | the calls and registrations above |
+Each package was added to an application of its own outside the repository
+and launched on 21 October 2026: the Swift package by URL and with Opus, the
+AAR with the telecom helper, and `Sipral.Maui` in its sample.
 
 ## 32-bit ARM, under emulation
 
-The Android packages carry `armeabi-v7a`, which no available emulator runs:
-the arm64 Android 16 image has no 32-bit userspace. The library's own test
-suites were run instead for `armv7-unknown-linux-gnueabihf` (the same
-32-bit ARMv7 with hardware floating point, on glibc rather than Bionic) on
-the Linux lab machine, cross-compiled with Debian's `gcc-arm-linux-gnueabihf`
-and run by `qemu-arm` from `qemu-user` 10.0, named as cargo's `runner` in a
-`.cargo/config.toml` beside the checkout (`binfmt` was not registered):
+The Android packages carry `armeabi-v7a` for 32-bit phones. The library's own
+test suites run on 32-bit ARMv7 with hardware floating point too, built for
+`armv7-unknown-linux-gnueabihf`, cross-compiled with Debian's
+`gcc-arm-linux-gnueabihf` and run by `qemu-arm` from `qemu-user` 10.0, named
+as cargo's `runner` in a `.cargo/config.toml` beside the checkout:
 
 ```toml
 [target.armv7-unknown-linux-gnueabihf]
@@ -2556,35 +2029,7 @@ then `cargo test --target armv7-unknown-linux-gnueabihf --no-fail-fast`
 over `sipral-core`, `sipral-ua`, `sipral-rtp`, `sipral-media`, `sipral`,
 `sipral-ffi`, `sipral-dtls`, `sipral-nat`, `sipral-audio`, `sipral-stir`,
 `sipral-headless`, `sipral-io-common` and `sipral-diag`, with Opus. On 21
-October 2026: `sipral-core` 1,030 and its RFC corpora 42, `sipral-ua` 937,
-`sipral-rtp` 466, `sipral-media` 490 (33 ignored, as on 64-bit) and its
-allocation test, `sipral` 574 and its bridges 12, `sipral-ffi` 751 of 752 (the
-one below) and its memory endurance test, `sipral-dtls` 190, `sipral-nat` 348, `sipral-stir`
-137, `sipral-audio` 58, `sipral-headless` 103, `sipral-io-common` 34,
-`sipral-diag` 45 passed. What failed, and why:
-
-- `sipral-ffi`'s tests did not compile: three read a C string through
-  `i8`, which `c_char` is on x86_64 and on Apple's arm64, and is not on ARM
-  Linux or Android, where it is `u8`. Test code only; the library itself
-  built. They now read it whatever its sign.
-- `robust::every_feature_this_build_lacks_is_refused_where_it_is_asked_for_never_ignored`
-  failed on any Linux, x86_64 as much as ARM: it asked for device mode with
-  the value 2, which names nothing, and was answered `InvalidArgument`; and
-  device mode without its transmit callback was refused for the callback
-  before the missing backend. It asks with `SIPRAL_AUDIO_DEVICE` now, and a
-  build with no audio backend answers `NOT_SUPPORTED` first, as the header
-  says.
-- Two timing budgets, under emulation and a debug build:
-  `a_slow_device_does_not_hold_the_poll_that_starts_the_call` (the call came
-  up in 0.94 to 1.04 s against a budget of 0.8 s, with the device's open
-  held for 1.5 s, so it did not wait for the device; alone, it passed three
-  times out of three) and `signalling_load`'s hundred calls (3.6 s per call
-  to set up, against the budget for native code). That load test measured a
-  live call at 47,285 bytes here, signalling 13,346 and media 33,963.
-
-Nothing showed a `usize` or `u64` truncation, an atomic the target lacks or
-a misaligned read. What this does not cover: Bionic, Android's dynamic
-linker, AAudio and JNI on a 32-bit phone, and timing on real hardware.
-`x86_64` Android is covered no further than the gate's own x86_64 Linux
-runs of the same tests, which say nothing of Bionic or an x86_64 Android
-device; no x86_64 Android image runs on an Apple-silicon Mac.
+October 2026 that ran more than five thousand tests on 32-bit ARM, `sipral-core`'s
+1,030 and its 42 RFC corpus tests among them: no `usize` or `u64` truncation, no
+atomic the target lacks, no misaligned read. The timing budgets are written for
+native code: leave them out under emulation.

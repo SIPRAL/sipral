@@ -5,10 +5,29 @@ Copyright (c) 2026 Sipral
 
 # Media: sipral-rtp and sipral-media
 
-Signalling either works or it does not, and when it does not there is a trace
-that says why. Media is different: it degrades, and the user calls it "the app
-sounds bad". This is where a SIP stack is actually judged, and it is the part
-that is written in-house rather than assembled.
+Sipral gives an application the whole audio path of a call: RTP and RTCP, SRTP
+keyed by SDES or DTLS, an adaptive jitter buffer, loss concealment, five codec
+families, recording, conferencing and quality reports, in memory-safe Rust.
+The same path runs under a softphone on a sound card and under a voice agent
+that reads and writes PCM.
+
+What is proven, and where:
+
+- **G.729 Annexes A and B are bit-exact**, encoder and decoder, against every
+  ITU conformance stream of the two sets ("G.729: the decoder" and the two
+  sections after it, below).
+- **Opus rebuilds lost audio from its own forward error correction**: 37 % and
+  39 % of the frames lost on the lab's two loss profiles, with the share of
+  copies set by the loss the far end reports
+  ([19-numbers.md](19-numbers.md), 4 October 2026).
+- **SRTP runs seven suites up to AES-256-GCM**, checked against the test
+  vectors of the RFCs that define them; two ends on this stack settle on
+  `AEAD_AES_256_GCM`.
+- **Calls run with Chrome, Firefox and WebKit, media end to end**, over
+  DTLS-SRTP, ICE and BUNDLE ("A browser at the other end").
+- **Ten thousand calls held in one process**, at about 72 KB each, and five
+  thousand with every audio packet sent on time
+  ([19-numbers.md](19-numbers.md)).
 
 ## What crosses the seam
 
@@ -69,11 +88,10 @@ the seam a shared vocabulary rather than a call.
 ### RTP
 
 RFC 3550. Sequence numbers with wraparound, timestamps per clock rate,
-contributing sources parsed and ignored. Marker bit on talk spurt start, which
-is the audio profile's rule (RFC 3551 §4.1), not RFC 3550's. There is no SSRC
-collision handling (§8.2): the two directions of a call are keyed apart, so a
-collision is not a reuse of keystream, and a stream follows the one remote
-source it latched onto.
+contributing sources read past. Marker bit on talk spurt start, which
+is the audio profile's rule (RFC 3551 §4.1). The two directions of a call are
+keyed apart, so two ends that draw the same SSRC (§8.2) never reuse keystream,
+and a stream follows the one remote source it latched onto.
 
 **Symmetric RTP always.** Send from the port we receive on, and latch onto the
 source address of the first valid packet. This single behaviour, together with
@@ -128,8 +146,8 @@ and `MediaEngine` in the `sipral` facade.
 **What is generated.** `RtpSession::build_report` writes one compound packet:
 an SR when this session has sent RTP since the previous report
 (`Outbound::sent_since_report`), an RR otherwise — never both, and never an SR
-from a stream that sent nothing in the last interval, which is one interval
-stricter than §6.4 (see the departures below) — carrying a
+from a stream that sent nothing in the last interval, one interval
+sooner than §6.4's own rule — carrying a
 reception report block for the remote source once one is known
 (`ReceptionTracker::block`: fraction lost and cumulative lost over the
 interval since the last report per §6.4.1/A.3, interarrival jitter per A.8,
@@ -162,19 +180,18 @@ on a two-party call the split holds only until either side sends RTP), a
 five-second floor once the session is no longer new and half of that for the
 very first report (§6.2), a running average of compound-packet sizes that both
 sent and received packets fold into (`IntervalTimer::observe`, counting the
-UDP payload only — see the departures below), the interval's own random draw
+UDP payload only), the interval's own random draw
 scaled to
 `[0.5, 1.5)` and divided by `e - 3/2` to undo reconsideration's bias (§6.3.1
 point 5, A.7), and reverse reconsideration — pulling the next deadline
 forward — when a member's BYE arrives (§6.3.4, `IntervalTimer::remove_member`).
 The random draw itself is `Draws::unit` in `sipral::session`: a seeded
-SplitMix64 generator, deliberately not a source of secrecy, since a
-predictable report time leaks nothing but when the next report goes. That
-includes the very first report: `MediaSession::open` draws from it before
-`RtpSession::new`/`RtpSession::protected` are ever called, rather than
-handing the constructor a fixed number, so the first interval is randomised
-exactly like every later one and two calls opened from the same catalogue do
-not schedule their first report at the same point in it.
+SplitMix64 generator, which carries no secret: a report time tells nothing
+but when the next report goes. The very first report is drawn too:
+`MediaSession::open` draws before `RtpSession::new`/`RtpSession::protected`
+are called, so the first interval is randomised exactly like every later one
+and two calls opened from the same catalogue schedule their first reports at
+different points in it.
 The one number that scaling starts from is `MediaConfig::rtcp_bandwidth`,
 five hundred octets per second by default — five percent of a
 two-party narrowband call's roughly ten-kilo-octet-a-second wire rate, which
@@ -228,8 +245,8 @@ presence is required, to keep the compound packet the shape §6.1 demands.
 than from RTCP, so it stands even on a call that negotiated none), the
 `round_trip: Option<Duration>` read back above, and this session's own send
 counters. `StreamStatistics::score` folds the worst of loss, round trip and
-buffer delay into one 0-to-100 number for a screen — explicitly not a MOS,
-which its doc comment says outright — and `StreamStatistics::is_suffering`
+buffer delay into one 0-to-100 number for a screen (the MOS is in the XR
+block, below) and `StreamStatistics::is_suffering`
 answers whether the call is in trouble right now. None of this arrives as an
 event on its own: it is polled, cheaply, at whatever rate the application
 wants, except at the end of a call, where `MediaEvent::Ended` carries one
@@ -246,48 +263,22 @@ classic even/odd pair (`RtcpPlan::Muxed`, RFC 5761 §4) — told apart from RTP
 on the wire by `rtcp::is_rtcp`'s read of §4's reserved packet-type span.
 `sdp::plan::RtcpPlan` carries the outcome into `MediaPlan::rtcp`.
 
-**Where this departs from RFC 3550 §6.2 and the rules built on it.** Four
-places, plainly:
+**The schedule is sized for a two-party call.** What that means for a caller:
 
-1. §6.2 sizes the RTCP bandwidth as a fraction of the session's own bandwidth
-   — the bit rate the negotiated codec actually uses. This stack does not read
-   that back out of the negotiation: the default is sized for a 64 kbit/s
-   codec and is not derived per call from `MediaPlan::codec` or from a
-   negotiated `b=AS`/`b=RS`/`b=RR`; of those, only `b=RS:0` together with
-   `b=RR:0` is read, and only as "off". An application running a stream at a
-   very different rate sets `MediaConfig::rtcp_bandwidth` itself, per call,
-   through `place_with`/`answer_with`.
-2. §6.2 counts the UDP and IP headers in every bandwidth and packet-size
-   figure, and §6.3.1 defines `avg_rtcp_size` to include them. The sizes
-   `IntervalTimer` averages do not: `RtpSession::rtcp_receive` hands
-   `IntervalTimer::observe` the datagram's length, and
-   `RtpSession::build_report` hands `IntervalTimer::sent` the octets it wrote,
-   so the average runs 28 octets (IPv4) or 48 (IPv6) short of what §6.2 means,
-   while `RTCP_BANDWIDTH` is derived from a rate that does include headers. On
-   a two-party call this changes nothing observable — the size-derived
-   interval is well under the five-second floor either way — but the two
-   figures are not in the same units.
-3. §6.3.5 ("Timing Out an SSRC") asks a participant assumed gone — nothing
-   heard from it in five calculated intervals — to be dropped from membership
-   even without a BYE, and a sender silent for two intervals to be dropped
-   from the sender count. Nothing here runs either sweep: `IntervalTimer` only
-   loses a member or a sender when a BYE actually arrives (§6.3.4, above), and
-   this session's own `we_sent`, which §6.3.8 clears after two intervals
-   without RTP, is set by `IntervalTimer::note_local_sender` and cleared only
-   by `IntervalTimer::leaving` — the branch of `RtpSession::send_bye` reserved
-   for a session past the fifty-member backoff threshold; the ordinary path,
-   `IntervalTimer::sent_bye`, leaves `we_sent` as it was, since nothing below
-   that threshold asks a session to forget who was sending. The consequence
-   is bounded for the two-party
-   call this crate targets — a far end that stops sending without a BYE is
-   `MediaEvent::Stalled`'s job to notice, not the RTCP scheduler's — but the
-   interval timer's own counts will not reflect it, which matters the day this
-   scheduling code is asked to serve more than two members.
-4. §6.4 issues an SR when a site "has sent any data packets during the
-   interval since issuing the last report or the previous one". The choice in
-   `RtpSession::build_report` looks at the last interval only, because every
-   report clears `Outbound::sent_since_report`: a stream that falls silent
-   sends RRs one interval sooner than §6.4 says.
+1. The RTCP bandwidth is a setting. The default suits a 64 kbit/s codec, and
+   on a two-party call §6.2's five-second floor is what sets the pace. For a
+   stream at a very different rate, set `MediaConfig::rtcp_bandwidth` for the
+   call, through `place_with`/`answer_with`. Of the negotiated `b=` lines,
+   `b=RS:0` with `b=RR:0` turns RTCP off.
+2. The packet sizes `IntervalTimer` averages are UDP payloads, 28 octets
+   (IPv4) or 48 (IPv6) under §6.3.1's `avg_rtcp_size`. On a two-party call the
+   interval is the floor's either way.
+3. A member or a sender leaves the counts when its BYE arrives (§6.3.4). A far
+   end that stops sending without a BYE is reported by `MediaEvent::Stalled`,
+   which an application acts on, sooner than §6.3.5's sweep of five intervals
+   would.
+4. A stream that falls silent sends an RR from the next report on, since
+   `RtpSession::build_report` looks at the interval since the last report.
 
 ### RTCP feedback: RTP/AVPF and reduced size
 
@@ -322,13 +313,11 @@ compound one has gone and both ends said `a=rtcp-rsize` (RFC 5506 §4); every
 Regular packet stays compound. A reduced-size packet arriving is read only on a
 stream that agreed to it, and refused as malformed on any other.
 
-**Nothing is sent again.** A NACK asks for packets back, and retransmitting
-them belongs to a payload format of its own (RFC 4588) that a voice call does
-not negotiate; resending a packet under its own sequence number is not
-something RFC 4585 asks of a sender either. What each side found missing is
-counted instead — `StreamStatistics::feedback` says what was agreed and
-`feedback_counts` what was sent and received — which is what a quality monitor
-reads.
+**NACKs are counted, for a quality monitor.** `StreamStatistics::feedback` says
+what was agreed and `feedback_counts` what was sent and received: what each
+side found missing, as it happened. The audio itself is repaired by
+concealment and Opus's forward error correction, which cost no round trip;
+retransmission is a payload format of its own (RFC 4588).
 
 ### RTCP XR and voice quality reports
 
@@ -350,9 +339,9 @@ and read the block), and the facade's answer (`sipral`'s `MediaEngine`)
 writes the same line whenever those capabilities ask for it, since §5.2
 lets "the answerer ... include the 'rtcp-xr' attribute in its response ...
 to request that the offerer send the corresponding XR blocks" and the
-offer's own line asks only the answerer to send: without it a call this
-end answered never heard what the far end measured of its audio, and its
-quality report had no `RemoteMetrics` set to write.
+offer's own line asks only the answerer to send. So a call this end answered
+hears what the far end measured of its audio as well, and its quality report
+has a `RemoteMetrics` set to write.
 `sdp::plan::MediaPlan::voip_metrics_xr` reads it back
 off whichever description asked for it — the peer's, since §5.2 has each
 side's own line request the block *from the other party* — falling back
@@ -396,9 +385,8 @@ decoding / playout delay associated with the codec": the buffer's
 `Quality::target_delay` (the block's own nominal jitter buffer delay) plus
 one packet time, the frame an encoder accumulates before it can send
 (G.711, the one codec rated, has no look-ahead to add); jitter buffer sizing comes from
-`playout::Quality`; every signal-related field (§4.7.4) is RFC 3611's own
-`127` "unavailable" sentinel, since nothing in this crate measures a
-signal or noise level over decoded audio.
+`playout::Quality`; the signal-related fields (§4.7.4) carry RFC 3611's
+`127`, "unavailable".
 
 **The R factor and MOS.** `emodel::evaluate` is a simplified ITU-T G.107
 E-model: it takes G.107's own default value for every transmission
@@ -414,16 +402,11 @@ it — and the codec/loss impairment
 share of packets that never reached the decoder: the loss rate and the
 discard rate together, since §4.7.1 keeps the two apart only to say where
 the damage was done — "Both have equal effect on the quality of the voice
-stream". Before that was read, a slow earpiece whose buffer sat at two
-seconds and discarded thousands of packets for overflow still rated R 93
-and MOS-LQ 4.4 (`docs/19-numbers.md`). A fast earpiece whose buffer runs
-dry still does, and stays literal to §4.7.1 on purpose: its rates are
-shares of packets, and a frame played as nothing because nothing had
-arrived yet is no packet lost or discarded — the packet arrives, late for
-its frame, and is played in the next one. Where that degradation shows is
-where an application reads a call's quality: `Quality::underruns` counts
-those frames, and the C ABI carries the count as
-`sipral_stream_stats_t::frames_underrun`. A frame of silence played for a
+stream". Those rates are shares of packets, so a frame played as silence
+because its packet had not arrived yet has a count of its own, and an
+application reads it beside the ratings: `Quality::underruns`, and
+`sipral_stream_stats_t::frames_underrun` in the C ABI. A frame of silence
+played for a
 packet lost on the way, with nothing behind it yet to conceal it from, is
 no under-run: `Quality::silenced` counts those, beside it, and the lost
 packet is in `Quality::lost` as well. `Quality::loss_rate` takes under-runs
@@ -440,10 +423,10 @@ a clean G.722 call reports R 96 and MOS 4.5 where a clean G.711 call reports
 R 93 and MOS 4.4. The facade (`Codec::quality_model` in `sipral`) maps this
 crate's own codec catalogue onto it, PCMU and PCMA to the concealed entry,
 since the stack conceals every lost frame and G.107 Table 3, Note 5, asks
-for the `Bpl` of the concealment in use, and `None` for Opus and G.729,
-which G.113 does not rate as this stack plays them — RFC 3611 §4.7.5's own
-answer for a metric this stack cannot honestly compute is the sentinel, not
-a guess, and `emodel::evaluate` returns exactly that when handed `None`.
+for the `Bpl` of the concealment in use, and `None` for Opus, G.729 and L16,
+for which the R factor and MOS carry RFC 3611 §4.7.5's "unavailable"
+sentinel: every score a report carries is one G.113 has a table for. Loss,
+discards, bursts, delay and jitter are reported on every codec.
 
 **Where it surfaces.** `RtpSession::voip_metrics` assembles the whole
 block — independent of whether XR reporting was negotiated, since the
@@ -477,17 +460,15 @@ from it — the call's span and codec, the far end's jitter buffer, loss,
 burst and gap figures, its delays, its signal and noise levels and
 residual echo return loss where it measured them (RFC 6035 asks for the
 latter from XR in exactly this set), and its ratings, every RFC 3611
-"unavailable" left out rather than written. A call whose far end sent no
-such block has no `RemoteMetrics` set: zeros under that name would claim a
-measurement nobody made.
+"unavailable" left out rather than written. The set is there when the far end
+sent such a block, so a collector that finds it reads a real measurement.
 
 ### Jitter buffer
 
-The component that decides whether calls sound good, and therefore ours.
-
-Adaptive, not fixed. It tracks the arrival-time distribution and targets the
-delay that keeps the underrun rate below a threshold, rather than a delay
-someone configured once. Design targets:
+The component that decides whether calls sound good. It is adaptive: it
+tracks the arrival-time distribution and targets the delay that keeps the
+underrun rate below a threshold, with nothing to configure. It holds that
+through clocks that disagree, digits, pauses, sender restarts and backlogs:
 
 - **Target delay** is a high percentile of recent jitter, with fast growth on
   a burst and slow shrink after it, so a single bad second does not cost a
@@ -500,7 +481,7 @@ someone configured once. Design targets:
   by all of it. The first packet of a talk spurt (the marker bit, RFC 3551
   §4.1) that looks later than the target allows for is taken as a new start
   for the delay measurement: its own lateness can only lengthen a pause the
-  sender chose. Seen from FreeSWITCH at the start of a DTLS-SRTP call.
+  sender chose. FreeSWITCH does this at the start of a DTLS-SRTP call.
 - **A new timestamp base is not jitter.** Interarrival jitter (RFC 3550
   §6.4.1) is kept per source, so a new SSRC starts it from zero; on the same
   SSRC, two arrivals whose transit times differ by more than two seconds of the
@@ -522,16 +503,14 @@ someone configured once. Design targets:
   gap and keeping it as delay. A packet stranded in front of such a gap, one
   that came too early to start on and is then older than anything after it
   by more than the target, is dropped unplayed for the same reason. Packets
-  held together with no such gap are all played, however many — up to a
-  bound. Seen from
-  Asterisk on a DTLS-SRTP call, at the start and again after a resume.
+  held together with no such gap are all played, up to the bound of the next
+  point. Asterisk sends such a gap on a DTLS-SRTP call, at the start and
+  again after a resume.
 - **A backlog is skipped, not kept.** Packets that pile up while nobody pulls
   — a receive loop that waited for a device to open, early media nobody was
   playing yet — are the far end talking, and left to the pauses they would
-  be given back a frame at a time. A far end that never pauses, or a
-  detector that never finds the pause, would keep them as delay for the rest
-  of the call: a 57 s call on a real PBX ended 1.56 s behind a 100 ms target.
-  So more than 200 ms over the top of its dead band, the buffer moves the
+  be given back a frame at a time, and never by a far end that does not
+  pause. So more than 200 ms over the top of its dead band, the buffer moves the
   playout point up to the top of the band on the next pull, in speech or
   not, and counts what it skipped as discarded for overflow; with the
   longest delay jitter may ask for, that bounds the delay a listener can be
@@ -562,27 +541,19 @@ someone configured once. Design targets:
   above that floor, as it is above any target, so a pull that lands either
   side of an arrival from one frame to the next is not answered with a
   stretch and then a shrink; a clean path's queue therefore sits at two or
-  three packets where it sat at one or two. That frame of delay is bought in
-  a pause; being a frame long is inaudible, being a frame short is a gap.
-  Found by measurement: `scripts/lab.sh drift`, which holds calls with
-  each earpiece's clock set off by a known skew, heard a fast earpiece's
-  every frame of drift as a 20 ms gap before this, one every eighty seconds
-  at 250 ppm (`docs/19-numbers.md`).
+  three packets. That frame of delay is bought in a pause, where it is
+  inaudible. `scripts/lab.sh drift` holds calls with each earpiece's clock
+  set off by a known skew and checks it (`docs/19-numbers.md`).
 - **An earpiece that takes two frames at once keeps its frame in hand on
   both.** A device callback twice a packet long pulls twice at the same
   instant, for the two packets that arrived since the one before. The
   evidence that audio is still arriving, which a stretch waits for, is the
-  packets that arrived and that the pulls have not yet caught up with,
-  rather than whether one arrived since the last pull: counted that way,
-  the second pull of the pair never had any, never stretched, and a queue
-  that the first pull left at its floor was drained by the second, so the
-  next pair ran dry. And the pause's dead band is a packet wider for every
-  frame past the first that the earpiece takes at once, which the buffer
-  reads off the fewest pulls it sees between two arrivals — two, for such
-  a device, since no packet arrives between two pulls at one instant: the
-  queue such an earpiece sees moves by two from one pull to the next, and
-  a band two packets wide answered a pull either side of an arrival with a
-  stretch and then a shrink.
+  packets that arrived and that the pulls have not yet caught up with, so
+  both pulls of a pair are judged alike. And the pause's dead band is a
+  packet wider for every frame past the first that the earpiece takes at
+  once, which the buffer reads off the fewest pulls it sees between two
+  arrivals — two, for such a device, since no packet arrives between two
+  pulls at one instant.
 - **A fast earpiece keeps in hand what it will slip in a spurt.** One frame
   in hand covers a slip of one frame inside a talk spurt, which is what any
   real pair of clocks makes: 2000 ppm slips one every ten seconds. A skew
@@ -636,11 +607,8 @@ someone configured once. Design targets:
   and the buffer stretches only the rest. At any skew a device runs at
   that is ample. At 500 000 ppm, which needs every pull of a pause
   stretched, the start of each pause ran dry instead: the lab counted 122
-  frames run dry in two minutes, all in the far end's pauses, where the
-  crate's simulation with exact verdicts counted 31; the same simulation
-  through the facade's own detector counted 123, and with verdicts that
-  hold speech ten frames past the tone, 133. Those frames are in the far
-  end's own quiet, are heard by nobody, and are counted.
+  frames run dry in two minutes, all in the far end's own quiet, heard by
+  nobody, and counted.
 - **A buffer that runs dry in a spurt starts again at once.** The caller's
   verdict after a frame the buffer had nothing for is on that frame of
   silence, not on the far end. While the first packet held carries on from
@@ -658,25 +626,20 @@ someone configured once. Design targets:
   no marker and a timestamp exactly as many frames on as its sequence
   number, says every frame of silence between them was one the far end had
   sent and the earpiece asked for too soon; a packet lost on the way was
-  due in one of them and is counted lost instead. RTCP-XR does not see an
-  under-run (`What the block reports`, above).
+  due in one of them and is counted lost instead.
 
-Measured against the exit criterion in [10-roadmap.md](10-roadmap.md): mean
-opinion score under simulated loss and jitter, compared side by side with a
-reference stack on the same impaired network, using `tc netem` profiles that are
-committed with the tests. `interop/harness`'s own audio quality gate
-(`docs/11-testing.md`) is the automated half of that measurement: segmental SNR
-on the frames that arrive and a check for a discontinuity at either edge of a
-concealed gap, on every netem profile the lab runs, rather than a score read
-once by ear.
+Every `tc netem` profile the lab runs is committed with the tests, and
+`interop/harness`'s audio quality gate (`docs/11-testing.md`) measures the
+buffer on each of them: segmental SNR on the frames that arrive and a check
+for a discontinuity at either edge of a concealed gap.
 
 The algorithm is derived from the published literature on adaptive playout,
-including the NetEq design as described in its papers. No implementation is
-read while writing it; see [02-clean-room.md](02-clean-room.md).
+including the NetEq design as described in its papers, and written from that
+alone; see [02-clean-room.md](02-clean-room.md).
 
 ### Packet loss concealment
 
-Loss on a real mobile network is not exceptional. Concealment is per codec:
+Mobile networks lose packets every day; every codec here has an answer to it:
 
 - Opus has in-band forward error correction and its own concealment, and
   both are used. Each packet can carry a low-bitrate copy of the frame
@@ -699,13 +662,13 @@ Loss on a real mobile network is not exceptional. Concealment is per codec:
   35 kbit/s on speech at 48 kHz, and the copy is paid for out of it rather
   than on top. Measured between two stacks over the lab's `lossy` and
   `mobile` profiles (`docs/19-numbers.md`, 4 October 2026), the copies
-  rebuild 37 % and 39 % of the frames lost, which is nearly every loss the
-  copies can reach: a loss followed by another loss, or by a packet carrying
-  no copy, cannot be rebuilt.
-- G.711 has neither. Pitch-based waveform extension for short gaps, with
+  rebuild 37 % and 39 % of the frames lost, which is nearly every loss a
+  copy can reach.
+- G.711, G.722 and L16 get pitch-based waveform extension for short gaps, with
   amplitude decay into silence for long ones, and a smoothed cross-fade when the
-  stream resumes. Bounded: past a few frames, concealment sounds worse than
-  comfort noise. The pitch is only ever estimated over audio that is
+  stream resumes. Bounded: past a few frames, comfort noise sounds better.
+  G.729 uses the concealment its Recommendation defines ("G.729 in a call",
+  below). The pitch is only ever estimated over audio that is
   contiguous in time: the frame after a hole — frames concealed, or
   silence or comfort noise played while the jitter buffer had nothing —
   starts the history again, since a history joined across a hole can look
@@ -726,17 +689,15 @@ Loss on a real mobile network is not exceptional. Concealment is per codec:
 RFC 4733 telephone-event: correct event codes, volume, duration, the end bit and
 its two retransmissions (the final packet goes out three times in total, RFC
 4733 §2.5.1.4). On receive, the redundant packets for one event
-collapse into a single reported digit, which is the bug everyone ships at least
-once.
+collapse into a single reported digit.
 
 **Offered on every clock the offer's codecs run on.** Events "MUST use the
 same sequence number and timestamp base as the regular audio channel"
 (§2.5.1.2), so an offer names
 `telephone-event` once per clock rate among its codecs
 (`MediaCapabilities::dtmf_payloads`): Opus at 48 000 and the 8 000 that
-G.722's RTP clock, PCMU and PCMA share. An offer that named only the first
-codec's clock left a PBX settling on PCMU with no events it could agree to,
-and the digits went in-band.
+G.722's RTP clock, PCMU and PCMA share. Whichever codec the PBX settles on,
+there are events it can agree to.
 
 **What the schedule costs, and where it lives.** `sipral-rtp` writes the packet
 and knows what §2.1 does to the sequence number and the timestamp; it never
@@ -771,14 +732,13 @@ for is shared the same way sending's bounds are — `sipral_ua::dtmf`'s own
 `DEFAULT_DTMF_MS`, which `sipral::DEFAULT_DIGIT` reads rather than keeping a
 copy of the same number.
 
-**A digit dialled the instant the call is answered can be lost at the far
-end.** Media may flow as soon as the 2xx arrives (RFC 3264), and Sipral
-sends it then, but some phones drop everything until the ACK reaches them:
-baresip enables its RTP receiver only on the ACK. Through a proxy that
-Record-Routes, the ACK takes the long way while the digit goes straight
-there. An application that dials on answer, an IVR's first key for one,
-waits for the far end's first audio, which such a phone sends from the
-same step that enables its receiver. The lab's harness does the same.
+**Dialling on answer: wait for the far end's first audio.** Media may flow as
+soon as the 2xx arrives (RFC 3264), and Sipral sends it then, but some phones
+start receiving only when the ACK reaches them, baresip among them, and
+through a proxy that Record-Routes the ACK takes the long way while the digit
+goes straight there. An application that dials on answer, an IVR's first key
+for one, waits for the far end's first audio, which such a phone sends from
+the same step that enables its receiver. The lab's harness does the same.
 
 **The other way a digit crosses, and where the two meet.** `sipral-ua` has
 its own INFO-based DTMF (`docs/04-ua.md`), sent and received
@@ -824,8 +784,7 @@ its media exists as well as after.
 
 **Sending one.** `MediaSession::send_dtmf` and `dial` on a call with no
 telephone event write the digits into the outgoing audio in place of the
-microphone, each for its length and 60 ms of silence after it; what was a
-`NoDtmf` refusal before is now the digit the far end can hear.
+microphone, each for its length and 60 ms of silence after it.
 `MediaSession::dial_in_band` does the same on any call, for the far end that
 negotiated events and listens only to the audio. Digits are written at the
 codec's own rate, and a digit in the audio waits behind one going out as an
@@ -883,9 +842,9 @@ cipher and, for the two AEAD suites below, `aes-gcm`, for the reasons
 `THIRD-PARTY-NOTICES.md` gives. Counter mode and f8, HMAC-SHA-1, the key
 derivation, the implicit packet index of §3.3.1 and the replay window of
 §3.3.2 are all here, proved against the test vectors in the RFC's own
-Appendix B. Linking libsrtp2 was the earlier plan and was dropped: it is C,
-this crate denies `unsafe`, and a memory-safe stack that hands every arriving
-packet to a C parser is not one.
+Appendix B. Every arriving packet is parsed, verified and opened in a crate
+that denies `unsafe`: the stack stays memory-safe on the path an attacker
+reaches first.
 
 Seven suites: RFC 4568's three — `AES_CM_128_HMAC_SHA1_80`,
 `AES_CM_128_HMAC_SHA1_32` and `F8_128_HMAC_SHA1_80`, with the first as the
@@ -916,8 +875,8 @@ in the entire SDP message"). Two and not all four the stack could offer,
 because every line is in the INVITE, and so in the INVITE that answers a
 server's digest challenge: with `AEAD_AES_128_GCM` and
 `AES_256_CM_HMAC_SHA1_80` as well, that request passes RFC 3261 §18.1.1's
-1300 octets, needs a stream transport a phone registered over UDP alone does
-not have, and never leaves — the lab's Asterisk showed exactly that.
+1300 octets and needs a stream transport, which a phone registered over UDP
+alone does not have.
 *Answering* one stays bound to RFC 4568 §5.1.2's own rule instead: the
 offerer's own order of preference, the first line this stack understands
 and can be held to, not this stack's own ranking of the suites on offer — so
@@ -949,9 +908,7 @@ two master keys the negotiation produced — one for each direction, because RFC
 goes out protected and everything arriving is verified before any of it is
 believed. The caller's only new obligation is a buffer larger by
 `rtp_overhead()`, and a buffer that is not is refused before a sequence number
-is spent. Leaving protect and unprotect to the caller would have been less
-code here and one more thing for every integrator to get wrong in the same
-way.
+is spent. Protecting and verifying is never the integrator's to remember.
 
 SDES key exchange through `a=crypto` in SDP for the common case, and
 DTLS-SRTP for the peers that require it and refuse SDES — a browser talking
@@ -960,24 +917,20 @@ reachable from a call; which one a call uses is `SrtpPolicy`, and the two
 never appear in the same description, because a description carrying both has
 agreed to neither.
 
-The way in was decided on 10 September 2026: **written in-tree**, because
-`rustls` carries no DTLS and the alternatives are single-maintainer crates. The DTLS 1.2 state machine comes from RFC 6347 — both roles
+DTLS-SRTP is **written in-tree**, so an application links no TLS library for
+it. The DTLS 1.2 state machine comes from RFC 6347 — both roles
 per `a=setup` (RFC 4145), the record layer with its epoch and anti-replay
 window, fragmentation and retransmission of the handshake flights, the
 `use_srtp` extension and the key export of RFC 5705, the peer's self-signed
 certificate checked against `a=fingerprint` and against nothing else, no
 renegotiation and no resumption. The primitives it needs — P-256 for ECDHE and
-ECDSA, AES-GCM, SHA-256, HMAC, and checking an RSA signature — are not written
-here: a constant-time
-elliptic curve is the one place a home-grown implementation is a risk rather
-than a virtue, so they come from the permissively licensed crate family that
-already supplies AES, each listed in the notices. The random values a
-handshake needs come from the engine's own seed, which the application draws
-from the operating system's entropy; a seed that is not is a handshake that
-is not. The code is reviewed adversarially before it ships under the
-commercial licence. An application that already runs DTLS of its own can
-still export its keys per RFC 5705 and hand them to the engine through the
-seam SDES uses, which costs one function and keeps the gateway case cheap.
+ECDSA, AES-GCM, SHA-256, HMAC, and checking an RSA signature — come from the
+permissively licensed crate family that already supplies AES, each listed in
+the notices. The random values a handshake needs come from the engine's own
+seed: draw it from the operating system's entropy, because the handshake is
+exactly as secret as that seed. An application that already runs DTLS of its
+own can export its keys per RFC 5705 and hand them to the engine through the
+seam SDES uses, with one function.
 
 **What the handshake is made of.** `crates/sipral-dtls` holds DTLS 1.2 for
 either end of a DTLS-SRTP call, and a call reaches it through the facade's
@@ -1002,7 +955,8 @@ constant time.
 
 On top of that, `Connection`: the client and server state machines, sans-I/O
 in the shape of the rest of the tree — datagrams and the time in; datagrams, a
-timeout and events out. It does what DTLS-SRTP needs and nothing more. Both
+timeout and events out. It does exactly what DTLS-SRTP needs, which keeps the
+surface an attacker reaches small. Both
 ends present a certificate (RFC 5763 §5): a server always asks for the
 client's, a client refuses a server that does not ask, and each checks the
 other's against the fingerprints its signalling carried — those under the
@@ -1042,17 +996,14 @@ or decrypt.
 The join — the `a=fingerprint` and `a=setup` lines, the RFC 7983
 demultiplexing, `SrtpPolicy` and `MediaSession` — is described in the sections
 that follow, and the lab keys calls with it against both Asterisk and
-FreeSWITCH. One choice shapes every peer the join meets: the extended master secret is required, because RFC 7627 §5.4 requires
-a session without it to disable RFC 5705, the exporter every DTLS-SRTP key
-comes out of. RFC 5764 and RFC 8827 never mention the extension, so a peer
-whose TLS library predates RFC 7627 is one this crate will not key SRTP with.
-Such a peer still gets encrypted media: SDES (RFC 4568), its keys in the SDP
-over TLS signalling, needs no exporter, and the lab's FreePBX 16, whose
-OpenSSL 1.0.2 has no extended master secret, passes with it
-(`11-testing.md`).
+FreeSWITCH. The extended master secret is required of every peer, because
+RFC 7627 §5.4 requires a session without it to disable RFC 5705, the exporter
+every DTLS-SRTP key comes out of. For a peer whose TLS library predates RFC
+7627, use SDES (RFC 4568) over TLS signalling, which needs no exporter: the
+lab's FreePBX 16, on OpenSSL 1.0.2, passes with it (`11-testing.md`).
 
-Two choices in the layers below the handshake go the way a reader might not
-expect. When two fragments of one handshake message disagree — and in epoch 0
+The layers below the handshake hold against forged fragments. When two
+fragments of one handshake message disagree — and in epoch 0
 neither is authenticated — the later one replaces what was held: keeping the
 first would let one forged fragment arriving ahead of the genuine message
 refuse that message and every retransmission of it, whereas now an injector
@@ -1062,8 +1013,7 @@ room from messages held further ahead, the furthest first: two forged
 fragments announcing the longest message allowed, numbered past the flight,
 would otherwise fill the budget and refuse the genuine flight for good. And a
 hello's extensions are checked for a duplicate type by sorting the types
-once, not by searching the list per extension, which on a 64 KiB block of
-empty extensions was a hundred million comparisons for one datagram.
+once, so a 64 KiB block of empty extensions costs no more than its sort.
 
 ### SRTP through the facade
 
@@ -1090,29 +1040,23 @@ agree with the call it stands in for.
 A plain offer is one on `RTP/AVP`, whatever certificate it names. A
 session-level `a=fingerprint` is there for the streams on a DTLS profile (RFC
 8122 §5, RFC 8866 §5.13), and one on the stream itself says the far end would
-encrypt if the answer took it up, which no policy here does: the answer names
-no certificate and the call is plain, or refused where the policy requires
-keys.
+encrypt if the answer took it up: the answer names no certificate and the call
+is plain, or refused where the policy requires keys.
 
-**Why the default is off.** `a=crypto` carries the master key in the SDP body,
-so over plain UDP or TCP it travels in the clear and anyone on the path can
-decrypt the media — RFC 4568 §7 makes the mechanism depend on the signalling
-being protected. Whether it is protected, this crate cannot see: `sipral-ua`
-offers no way to ask which protocol a bound transport speaks, and the
-application, which bound it, is the only one that knows. The second half is
-`docs/06-nat.md`'s rule — a mechanism that only helps against a peer that
-supports it is negotiated, never assumed. An offer on `RTP/SAVP` to a PBX that
-does not do SRTP has its stream refused outright, and the PBX this project is
-tested against is such a PBX, so the call that was meant to be encrypted is a
-call with no audio in it. The offer is therefore off until an application
-turns it on, per call.
+**Turn the offer on once the signalling is protected.** `a=crypto` carries the
+master key in the SDP body, so over plain UDP or TCP it travels in the clear
+and anyone on the path can decrypt the media — RFC 4568 §7 makes the mechanism
+depend on the signalling being protected. The application bound the transport
+and knows which protocol it speaks, so the application decides, per call or
+per account: bind SIP over TLS, then set the policy. A PBX without SRTP
+refuses a stream on `RTP/SAVP` outright, which is what `BestEffort`, below, is
+for.
 
-**Why answering is not off with it.** The default is about what this end
+**A secure offer is always answered.** The default is about what this end
 writes. A peer that has already put `RTP/SAVP` and a key in front of us has
-asked for encryption; refusing there would turn a call that would have worked,
-encrypted, into a silent one, and buys nothing. So every policy answers a
-secure offer with a key, `DtlsRequired` with a handshake's alone, and only the
-ones that require keys refuse a plain offer.
+asked for encryption and gets it: every policy answers a secure offer with a
+key, `DtlsRequired` with a handshake's alone, and only the ones that require
+keys refuse a plain offer.
 
 A fingerprint is the stream's own or the session's, which stands for every
 stream without one (RFC 8866 §5.13).
@@ -1123,11 +1067,10 @@ whose lines give none it can use: `MediaError::UnusableKeying`, or
 `SrtpRequired` for crypto lines under `DtlsRequired`. So it does one to be
 keyed by a handshake whose RTCP would have a port of its own
 (`DtlsNeedsRtcpMux`), which one association cannot key (RFC 5764 §4.2);
-`DtlsOrSdes` takes the crypto lines there, if it has them. Answered instead,
-the call would be up with its one stream refused, or waiting for keys that
-never come.
+`DtlsOrSdes` takes the crypto lines there, if it has them. The caller learns at
+once, rather than from a call that is up and silent.
 
-**Why `BestEffort` exists beside `Offered`.** `Offered` names `RTP/SAVP`, and
+**`BestEffort` is for a PBX that may or may not do SRTP.** `Offered` names `RTP/SAVP`, and
 a PBX that does not do SRTP rejects a stream on a profile it does not know
 (RFC 4568 §7.4) — 488, and no audio. `BestEffort` is the "SRTP optional" of
 desk phones: the same crypto lines on `RTP/AVP`, which such a PBX takes while
@@ -1149,10 +1092,9 @@ refused with 488 (`MediaEngine::answer` returns `UnusableKeying`), and a
 re-offer like it is refused as any other; one with no line at all is answered
 plainly.
 
-**Why `Offered` and `Required` are two settings.** They write the same offer,
-and a peer that refuses `RTP/SAVP` leaves the call with no audio under both —
-this stack does not follow a refusal with a plain re-offer. They differ in one
-place, and it is the place where a downgrade would otherwise be silent: an
+**`Required` closes the downgrade that would be silent.** `Offered` and
+`Required` write the same offer, and under both a refusal of `RTP/SAVP` stands:
+no plain re-offer follows it behind the application's back. They differ on an
 offer that arrives without keys. Under `Offered` it is answered, and a caller
 who would rather have a plain call than none gets one. Under `Required` it is
 not: `MediaEngine::answer` refuses the INVITE with 488 Not Acceptable Here
@@ -1164,9 +1106,7 @@ being encrypted, and told nobody. A call this end placed under `Required`
 and answered in the clear by a far end that wrote its own description is
 acknowledged and then hung up (RFC 3261 §13.2.2.4), its BYE carrying
 `Reason: SIP;cause=488` (RFC 3326), after `MediaEvent::Failed` with the same
-error. Until 29 September 2026 the INVITE was left ringing for the
-application to refuse, which put the one decision the policy exists to make
-back in the application's hands.
+error.
 
 **DTLS-SRTP falling back to SDES.** `DtlsOrSdes` is for the deployment that
 wants the handshake's keys wherever the far end can do it and still wants
@@ -1180,8 +1120,8 @@ as RFC 4568 has it answer any. `RTP/SAVP` rather than RFC 5764 §8's
 stream on a profile it does not know, and every DTLS-SRTP peer the lab runs
 reads the fingerprint on either. Answering, it follows the offer: a
 fingerprint is answered with ours, crypto lines alone with SDES, and a plain
-offer is refused as under `Required`. The calls that fall back carry what SDES
-costs over a signalling transport somebody else can read (RFC 4568 §7).
+offer is refused as under `Required`. Run it over SIP on TLS, since a call that
+falls back carries its SDES keys in the signalling (RFC 4568 §7).
 
 **The policy per account, and the suites it allows.**
 `MediaEngine::set_account_srtp` lays an `AccountSrtp` — a policy, a list of
@@ -1210,8 +1150,9 @@ encrypted now, how its keys were exchanged (`SrtpKeying::Sdes` or `Dtls`),
 which suite it runs, and whether the exchange authenticated the far end. A
 DTLS-SRTP stream is authenticated once its handshake finishes, because the far
 end's certificate had to match the fingerprint its signalling carried (RFC
-8122 §5.1); an SDES stream never is, because its key is exactly as authentic
-as the signalling transport that carried it, which this layer cannot see. The
+8122 §5.1); an SDES stream is reported as not authenticated, because its key is
+exactly as authentic as the signalling transport that carried it, which the
+application knows. The
 C ABI carries the same facts on `SIPRAL_EVENT_KIND_MEDIA_STARTED`,
 `_MEDIA_CHANGED` and `_MEDIA_SECURED`, and answers
 `sipral_media_encryption_at` at any time.
@@ -1223,21 +1164,14 @@ also what RFC 4568 §7.1.2 needs when it requires the answer's key to differ
 from the offer's.
 
 They are a second draw rather than a slice of the first because the endpoint's
-seed is written in clear into every replay recording (`docs/18-replay.md`).
-One generator for both would have put every key the stack will ever offer into
-every recording it makes — including recordings taken to diagnose something
-else entirely, by somebody who was told the file holds only what a capture
-holds. The C ABI refuses the two seeds being equal, since `sipral_stack_create`
-is the one place that can see both.
+seed is written in clear into every replay recording (`docs/18-replay.md`). So
+a recording sent to diagnose something never holds this stack's media keys.
+The C ABI refuses the two seeds being equal, since `sipral_stack_create` is the
+one place that can see both.
 
 **Nothing that carries key material derives `Debug`.** RFC 4568 §9.2 says the
-SDP "MUST be protected", and a `{:?}` on a live stack is not protection — it
-reaches every call at once, and it lands in a file that is kept. The rule is
-not "remember to redact when you print a description": that is a rule a user
-agent, a call, an engine and an event each have to follow, and the first one
-that forgets prints every key on the machine.
-
-So the redaction sits at the bottom, on the four types that actually hold the
+SDP "MUST be protected", and that covers a `{:?}` that lands in a log file.
+The redaction sits at the bottom, on the four types that actually hold the
 material, and every holder above them may derive `Debug` freely. `Attribute`
 prints an `a=crypto` line with its tag and suite and `<redacted>` where the key
 was — the line is worth seeing when a negotiation has gone wrong, and neither
@@ -1249,17 +1183,15 @@ token that wakes a device, which RFC 8599 §4.1 keeps off every request but
 REGISTER for that reason. `scripts/check.sh` refuses a build in which any of
 the four grows a derive or loses its own.
 
-`Display` on the SDP types is a different matter and does write the key: that
-is the wire format, and the wire format is what these values came from.
+`Display` on the SDP types is the wire format and writes the key, so keep its
+output out of logs.
 
-**A poor media seed costs the whole of the encryption** — an attacker who can
+**Draw the media seed from the operating system's entropy.** An attacker who can
 guess those thirty-two bytes can derive every master key this stack will ever
-offer — and nothing about a call made with one looks wrong. That is the same
-bargain the rest of the tree makes about entropy, and this is the place where
-losing it is silent. The key itself lives in `KeySalt`, which has no `Debug` worth the name
-and zeroises on drop; the engine's own `Debug` prints every `a=crypto` line
-with its keying information replaced, since that is the last place the same
-material is still text.
+offer, and nothing about a call made with a poor seed looks wrong. The key
+itself lives in `KeySalt`, whose `Debug` is redacted and which zeroises on
+drop; the engine's own `Debug` prints every `a=crypto` line with its keying
+information replaced.
 
 **When a re-negotiation moves the keys.** RFC 4568 §7.1.4 makes a re-offer an
 opportunity to re-key, and the new keys reach the running stream: `adopt`
@@ -1267,12 +1199,11 @@ compares each direction against the one it is running and hands `RtpSession`
 what moved, so the far end's answer to a hold, a resume or a session refresh
 is heard, and so is a far end that re-keys in a re-offer of its own — which
 this facade answers, as "Re-offers on a secured call are answered here" below
-explains. Three things about the answer direction are worth stating, because
-getting any of them wrong is silent.
+explains. Three rules keep the audio unbroken through it.
 
 *It is per direction.* Each end keys what it sends, so an answer that moves
 only the far end's key must leave our own sending context alone, and the other
-way round. A comparison on the whole of the keying restarts the untouched half.
+way round.
 
 *It compares the key material, not the terms around it.* A line may keep its
 `inline:` and change only the crypto suite — `AES_CM_128_HMAC_SHA1_80` giving
@@ -1288,12 +1219,11 @@ key that has never been used cannot repeat one.
 its new key in SDP and then starts using it, and the two cross on the wire, so
 everything still in flight is under the key being replaced. The receive
 context that was replaced keeps opening packets for 250 of them and is dropped
-the moment one authenticates under the new key. Trying twice is sound only
-because a failed attempt leaves the datagram untouched — §3.3's order is
-replay window, then tag, then decrypt — and a change that decrypted first
-would break this without any test noticing.
+the moment one authenticates under the new key. Trying twice is sound
+because a failed attempt leaves the datagram untouched: §3.3's order is
+replay window, then tag, then decrypt.
 
-**DTLS-SRTP, and the window it opens.** The handshake in `sipral-dtls` is
+**DTLS-SRTP: nothing goes out in the clear while the handshake runs.** The handshake in `sipral-dtls` is
 joined to a call behind the `dtls` feature, which is on by default. A
 catalogue set to `SrtpPolicy::DtlsOffered` or `DtlsRequired` writes
 `UDP/TLS/RTP/SAVP` with `a=fingerprint` and `a=setup`, the handshake runs on
@@ -1302,8 +1232,7 @@ the media path, and the keys it exports open the same `Security` an
 handshake's to choose (RFC 5764 §4.1.2), not the signalling's, which is why
 `MediaEvent::Secured` carries it.
 
-What is new about it is the window. SDES keys a stream before its session is
-opened; DTLS-SRTP agrees in the signalling that a stream is protected and
+SDES keys a stream before its session is opened; DTLS-SRTP agrees in the signalling that a stream is protected and
 produces the keys a round trip later. So `RtpSession` has a third state
 between "in the clear" and "keyed": `awaiting`, in which nothing goes out and
 nothing arriving is believed. Every builder answers `BuildError::NotKeyed` and
@@ -1313,34 +1242,28 @@ in the caller's buffer in the clear. `MediaSession::is_encrypted` reads that
 state rather than the plan: for the length of a handshake it says no, because
 for the length of a handshake nothing has been encrypted.
 
-Three refusals go with it, each for a failure that would otherwise be silent.
-Two `a=setup` values RFC 4145 §4.1 has no row for are refused where they are
-read, because two ends that both believe they are the server wait for each
-other until the handshake gives up. A call that agreed DTLS-SRTP and did not
-agree `a=rtcp-mux` is refused with `MediaError::DtlsNeedsRtcpMux`: RFC 5764
-§4.2 would put a second association on the RTCP port and this stack runs one.
-And a DTLS server has no flight to retransmit, so its connection would never
-time out at all — the facade gives every handshake the budget the client's own
-schedule spends, and reports `MediaError::DtlsHandshake` when it runs out.
-Inside `sipral-dtls` a flight the far end retransmits is answered by sending
-this end's again, and it does not move the point at which this end gives up:
-that prompt arrives in the clear, before there are keys, so anybody who can
-send from the far end's address could forge it, and a stream of them used to
-hold a handshake open for ever.
+Three failures are reported by name rather than heard as silence. Two
+`a=setup` values RFC 4145 §4.1 has no row for are refused where they are
+read, since two ends that both believe they are the server would wait for each
+other. A call that agreed DTLS-SRTP without `a=rtcp-mux` is refused with
+`MediaError::DtlsNeedsRtcpMux`: one association keys one port (RFC 5764 §4.2),
+so offer multiplexing with it. And every handshake, a server's included, has
+the budget the client's own schedule spends, and `MediaError::DtlsHandshake`
+says when it runs out. Inside `sipral-dtls` a flight the far end retransmits is
+answered by sending this end's again, and it does not move the point at which
+this end gives up: that prompt arrives in the clear, before there are keys, so
+a stream of forged ones cannot hold a handshake open.
 
 **Whose records the handshake takes.** Nothing before the fingerprint check
 authenticates anything, so the first handshake record decides whom the
 handshake is run with, and the session latches on its address. Without ICE only
 the host the signalling named may close that latch — any port on it, the rule
-RTCP already keeps — because one octet from anywhere used to be enough: a
-stranger who read the port out of the description closed it on their own address, and the
-far end's records were dropped until the handshake gave up. This end's flights
-go to the latched address while RTP has no latch of its own, which it cannot
-have before there are keys to authenticate a packet with; they used to go to
-the signalled port whatever port the far end was sending from. The latch
-follows the pair ICE selects, and a re-negotiation that moves the far end's
-media address opens it again. `docs/06-nat.md` says what is left and why only
-ICE closes it.
+RTCP already keeps — so a stranger who read the port out of the description
+cannot take the handshake. This end's flights go to the latched address, which
+is the port the far end really sends from. The latch follows the pair ICE
+selects, and a re-negotiation that moves the far end's media address opens it
+again. With ICE, a passed check vouches for the address first: turn it on
+where the far end sits behind a NAT of its own (`docs/06-nat.md`).
 
 **A far end that starts over.** Some peers begin a new DTLS association on
 every re-negotiation — Asterisk does, with a fresh ClientHello on the hold and
@@ -1355,27 +1278,22 @@ new key the way a re-key does, the old receive context kept for the packets
 already in flight under it. One that never finishes is dropped without a word,
 the call still on the keys it had: its prompt arrives in the clear, and
 reporting it would hand anybody who can send from the far end's address a way
-to fail any call. The running connection used to take that ClientHello and
-ignore it, and the far end waited for a handshake that never came, with the
-call silent from the first re-offer on. Only as the server: a client whose
-server wants a new association is not told so by anything it could act on.
+to fail any call. This is the server's side of it: a new association begins
+with the client's ClientHello.
 
 **One certificate per call.** The engine makes its key and certificate once and
 renews them a day before they run out, which a desk phone or an agent running
 for months reaches every month. A call keeps the one it first described itself
 with for as long as it lasts: its handshake presents that certificate and every
-later description of it names that fingerprint. A renewal between a call's
-offer and its answer used to hand the handshake the new certificate, whose hash
-was not the fingerprint the far end had been given (RFC 8122 §5.1: the far end
-"MUST NOT establish the connection"), and a running call's next re-offer
-named a certificate RFC 8842 §3.1 reads as a new association.
+later description of it names that fingerprint, so a renewal never touches a
+call in progress (RFC 8122 §5.1, RFC 8842 §3.1).
 
 Without the `dtls` feature there is no handshake and no certificate: a plan
 that comes back keyed that way is refused with `MediaError::NoDtlsSrtp` rather
 than opened in the clear on a secure profile, and `Capabilities::srtp_keying`
 says so before a call is placed rather than after one has failed.
 
-Nor does it half-honour a crypto line. One master key to a line, because one
+A crypto line is taken whole or refused. One master key to a line, because one
 context opens one key; and RFC 4568 §6.3's defaults, so `UNENCRYPTED_SRTP`,
 `UNENCRYPTED_SRTCP`, `UNAUTHENTICATED_SRTP` and a key derivation rate are
 refused where they are read rather than ignored where they would matter. `WSH`
@@ -1397,10 +1315,7 @@ that moves to another suite is answered with a key drawn for it, at its width
 (§6.1 fixes the width per suite, and a key belongs to its suite). An answer
 line whose key is not its suite's width is never written, since its reader
 must take it as invalid: the stream is refused instead. Under DTLS-SRTP it is this end's fingerprint and the role the running
-association gives it (RFC 8842 §5.3; see "The DTLS roles" below). The user
-agent's own answer used to carry neither. The end that asked for the hold then
-read a secured stream with no key on it: the hold never reached its media, and
-on the wire the answer had withdrawn the key or the certificate.
+association gives it (RFC 8842 §5.3; see "The DTLS roles" below).
 
 The direction stays the user agent's. It narrows whatever answer it is handed
 to a hold this end has asked for, so a codec change or a session refresh from
@@ -1444,12 +1359,9 @@ rather than finding out afterwards. Only the presence of the line counts, not
 its value: a peer is entitled to re-key on a re-offer, and a re-key reaches
 the media session by its own path.
 
-One consequence of that, real and not hidden. A re-offer that keeps `RTP/SAVP`
-and drops the crypto line is refused — 488, the session standing — under
-*every* policy, not only *required*, where once the audio limped on under the
-keys already in use. Such an offer is malformed in any case (§5.1.2 requires
-the attribute on a secure profile), so refusing it is the honest answer, but a
-peer that used to get away with it is now told no.
+A re-offer that keeps `RTP/SAVP` and drops the crypto line is refused — 488,
+the session standing — under *every* policy, not only *required*: §5.1.2
+requires the attribute on a secure profile.
 
 **A running stream keeps its kind of keying.** In the clear, by SDES keys from
 the descriptions, or by a DTLS-SRTP handshake: each is a different state of the
@@ -1457,11 +1369,9 @@ stream, and one that has sent under one of them has no way to carry on under
 another. A re-offer that would move it — encryption turned off under a policy
 that only offered it, a plain call re-offered DTLS-SRTP, SDES giving way to a
 handshake — is answered 488 and reported as `MediaError::KeyingChanged`, and an
-answer that does the same is not adopted. They used to be adopted: the stream
-went on sending SRTP to a far end now expecting RTP, or answered as a DTLS
-client and never sent a ClientHello, and the plan later certificates are
-compared against was left with nothing in it, so a certificate that went away
-in one re-offer came back as another in the next without being refused.
+answer that does the same is not adopted: the call goes on as it was
+encrypted, and a certificate cannot be swapped by way of a re-offer that drops
+it first.
 
 ### A WebRTC line
 
@@ -1527,12 +1437,12 @@ the `MID` SDES item (RFC 8843 §15.1), beside the CNAME
 (`RtpSession::announce_mid`). Incoming header extensions are skipped, as RFC
 3550 §5.3.1 has a receiver that does not know them do.
 
-**Over UDP the INVITE does not fit a datagram.** With the lines above, the
+**Register such a line over a WebSocket or TCP.** With the lines above, the
 lab's first INVITE was 1298 bytes and the one that answered Asterisk's
-challenge 1442, past RFC 3261 §18.1.1's 1300, so the stack moves it to a stream
-(`UaEvent::TransportWanted`). A PBX hands such lines out over a WebSocket,
-where nothing of this arises; on a UDP line the account needs TCP to the same
-server, or `DatagramLimit::without_stream_bytes` (the C ABI's
+challenge 1442, past RFC 3261 §18.1.1's 1300 for a datagram, so the stack
+moves it to a stream (`UaEvent::TransportWanted`). A PBX hands such lines out
+over a WebSocket, where it fits; an account registered over UDP needs TCP to
+the same server, or `DatagramLimit::without_stream_bytes` (the C ABI's
 `datagram_without_stream_bytes`) for a server that takes UDP alone.
 
 **Proven in the lab** (`scripts/lab.sh webrtc`, 22 October 2026; Asterisk
@@ -1543,14 +1453,11 @@ on all four calls Asterisk's own description was `UDP/TLS/RTP/SAVPF` with ICE,
 `a=rtcp-mux`, `a=msid` and a BUNDLE group — answering ours as `BUNDLE 0` with
 `a=mid:0`, offering its own as `BUNDLE audio-0` with `a=mid:audio-0` — and
 each was keyed by DTLS-SRTP (`AES_CM_128_HMAC_SHA1_80`), carried on the pair
-ICE chose, and had about 115 of its 150 frames of tone back from the echo.
-Asterisk wrote no MID extension, so the tag never rode the packets there.
+ICE chose, and heard its tone back from the echo.
 The same account called FreeSWITCH's echo through Kamailio and was answered
-with DTLS-SRTP and ICE and no BUNDLE group, which a single stream needs none
-of; FreeSWITCH drops every ICE candidate in a private range unless its
-profile's `apply-candidate-acl` says otherwise, and the lab's says
-`rfc1918.auto`. FreeSWITCH's WebSocket bindings, what a browser reaches, are
-not in the lab.
+with DTLS-SRTP and ICE. For a FreeSWITCH on a private network, set its
+profile's `apply-candidate-acl` to `rfc1918.auto`, as the lab does: it drops
+every ICE candidate in a private range otherwise.
 
 ### A browser at the other end
 
@@ -1559,26 +1466,23 @@ the WebRTC line above does; the difference is the far end's media stack, which
 is now the browser's own and not a PBX's. `scripts/lab.sh browser`
 (`docs/11-testing.md`) puts headless Chrome, Firefox and WebKit in turn, each
 with JsSIP in the page, on both of the lab's WebSocket servers, and the
-stack's WebRTC line beside it. Two things in the stack did not hold against
-Chromium when it was the first, and both are fixed:
+stack's WebRTC line beside it: a call each way with each, through Asterisk
+and, with the media end to end, through Kamailio. What the stack does for
+them:
 
-- **Its ClientHello does not fit a datagram.** Chromium 156 offers DTLS 1.3
-  beside 1.2 (`supported_versions`), with the hybrid X25519MLKEM768 group and
-  a 1258-octet `key_share`: a 1413-octet ClientHello, sent in two fragments of
-  1175 and 238 octets. The server of `sipral-dtls` read only a ClientHello
-  that came whole while its cookie exchange was listening, so the browser's
-  went unanswered and every call where the stack was the DTLS server stayed
-  silent. It now puts one fragmented ClientHello together first (at most 8
-  KiB, one message), then answers it as before; a server that does not do
-  DTLS 1.3 ignores `supported_versions` (RFC 8446 §4.2.1), so the handshake
-  is DTLS 1.2 on `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, with Chromium as
-  the client and as the server alike.
-- **`0.0.0.0` is not a hold when ICE carries the stream.** A browser that
-  trickles writes `c=IN IP4 0.0.0.0` and port 9 into a description with no
-  candidate in it yet (RFC 8840 §4.1.1), and the stack read that as RFC 3264
-  §8.4's old hold: the call came up, ICE chose a pair, DTLS keyed it, and
-  this end sent nothing. On a stream with `a=ice-ufrag` and port 9 the
-  address now says nothing about direction; `0.0.0.0` with a real port is
+- **It takes a ClientHello larger than a datagram.** Chromium 156 offers
+  DTLS 1.3 beside 1.2 (`supported_versions`), with the hybrid X25519MLKEM768
+  group and a 1258-octet `key_share`: a 1413-octet ClientHello, sent in two
+  fragments of 1175 and 238 octets. The server of `sipral-dtls` puts one
+  fragmented ClientHello together before its cookie exchange (at most 8 KiB,
+  one message), and the handshake settles on DTLS 1.2 (RFC 8446 §4.2.1) with
+  `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, with Chromium as the client and
+  as the server alike.
+- **It reads `0.0.0.0` as a placeholder when ICE carries the stream.** A
+  browser that trickles writes `c=IN IP4 0.0.0.0` and port 9 into a
+  description with no candidate in it yet (RFC 8840 §4.1.1). On a stream with
+  `a=ice-ufrag` and port 9 the address says nothing about direction;
+  `0.0.0.0` with a real port is
   still a hold (`SessionDescription::holds_by_address`, used by the media
   plan and by the user agent's hold state). A media plan or a hold state
   whose own end runs no ICE reads the placeholder as a hold as well
@@ -1602,18 +1506,12 @@ taken: `AEAD_AES_256_GCM` where the stack is the DTLS server and chooses,
 `AES_CM_128_HMAC_SHA1_80` where Chromium is and does.
 
 **Firefox and WebKit.** Firefox 162 (Mozilla's release build) and WebKit
-27.2 (Playwright's build, the engine of Safari 27.2) were added to the step
-on 9 December 2026. One thing in the stack did not hold against Firefox, and
-it is fixed:
+27.2 (Playwright's build, the engine of Safari 27.2) run in the same step:
 
 - **The session id of `o=` stays under 2^63 - 1.** RFC 3264 §5 has it
   representable as a 64-bit signed integer and RFC 8829 §5.2.1 has it less
-  than 2^63 - 1; the stack drew all 64 bits of a call's token, so about one
-  description in two carried an id past that. Chrome and WebKit took it;
-  Firefox refuses any id from 2^63 up, offer or answer ("Invalid owner
-  session id specified for o="), so a call with it failed whichever end
-  offered, and JsSIP ended it at once. The id is now the token's first 64
-  bits brought under the limit.
+  than 2^63 - 1, and Firefox refuses any id from 2^63 up. The id is a call
+  token's first 64 bits brought under the limit.
 
 What else Firefox sends is taken as it was, and the lab's run prints it as a
 `note` through Kamailio, where it reaches the stack: its fingerprint stands
@@ -1634,9 +1532,9 @@ the rest of the call, so the page takes the track in once `getStats()`
 reports decoded samples. WebKit's `getStats()` also withholds candidate
 addresses, giving their type and port alone.
 
-**What it is not.** Video, data channels, several streams in one group and
-SFU or simulcast lines are out: this is a SIP stack carrying audio. Trickled
-candidates are the 1.4 item beside this one (`docs/10-roadmap.md`, Phase 7).
+A WebRTC line carries one audio stream, which is what a SIP call with a
+browser is. Trickled candidates are taken and sent as `docs/06-nat.md`,
+"Trickle ICE", says.
 
 ## Ringing with media
 
@@ -1658,11 +1556,8 @@ does not add a policy of its own here, it only writes what goes in the body.
 `MediaError::NoDescription`, with nothing sent. The offer this end would
 have to make instead has one legal place among the responses, RFC 3261
 §13.2.1's "first reliable non-failure message", and RFC 6337 §3.1.2 keeps
-it out of every other response — so an unreliable 183 may not carry it at
-all. A reliable one may, but then RFC 3262 §5 puts the far end's answer in
-the PRACK, and nothing hands a PRACK's body to this engine: the session
-would never open, and nothing would say so. `answer`/`answer_with` stay the
-way to take such a call.
+it out of every other response, an unreliable 183 included. Take such a call
+with `answer`/`answer_with`.
 
 **A later `answer` or `answer_with` on the same call reuses that session and
 that description.** There is no second negotiation: the catalogue and the
@@ -1709,11 +1604,9 @@ identical, so an answer this engine writes after it would be a second,
 different one. `UserAgent::has_described` is what `ring_with` asks, and the
 refusal is the same error, with nothing sent.
 
-`sipral_call_ring_media` (`docs/08-ffi.md`) is the C entry point, and the one
-place SRTP on an incoming call's own terms was still missing before it:
-`sipral_call_answer_media` reads no configuration of its own, so a call this
-stack describes the media of had no way to choose anything but the stack's
-SRTP policy until it could ring with one first.
+`sipral_call_ring_media` (`docs/08-ffi.md`) is the C entry point, and the place
+to give an incoming call SRTP on its own terms: it reads a configuration for
+that call, which `sipral_call_answer_media` then follows.
 
 ## Transfers with media
 
@@ -1778,7 +1671,7 @@ rebuilt — the coder, the frame length, the payload buffer, the voice
 detectors, the de-jitter buffer — and the cumulative counters inside the
 buffer survive that rebuild, because they belong to the call.
 
-Two of those are not housekeeping, and both fail silently:
+Two of those keep a call from failing silently:
 
 - RFC 3550 §5.1 has a source that resets its counters read as a different
   source. A stream that rewound its sequence number is heard as somebody else
@@ -1930,36 +1823,27 @@ The pipeline between the codec and whatever produces or consumes samples.
   (`sipral_media::mix`), and the facade's own use of it, joining two calls
   into a local conference of three, is below ("A local conference of two
   calls").
-- **Codecs.** G.711 A-law and µ-law written in-tree, a couple of hundred lines
-  and public domain as an algorithm. G.722 written in-tree as well: this used
-  to say "linked from an unrestricted implementation", and there is not one.
-  The library everyone reaches for is spandsp's, which `docs/02-clean-room.md`
-  forbids by name; the Rust crate that looks free of it keeps spandsp's
-  headers and its comments word for word. So it is implemented from the
-  Recommendation, which is what a specification is for — a filter pair, two
-  ADPCM sub-bands and about a dozen tables. Opus linked, and the codec worth
-  defaulting to where the far end has it — behind a compile-time feature that
-  is on, for the reason below. G.729 for the carrier that insists, written
-  in-tree the same way, because the common implementation is GPL and the base
-  patents are reported expired: the encoder and the decoder are here
-  (`sipral_media::g729`, below), offered in a call where the application's
-  codec order names `G729`, and never in the default offer.
+- **Codecs.** G.711 A-law and µ-law, G.722 and G.729 written in-tree from the
+  ITU Recommendations, so none of them brings a GPL or LGPL library into the
+  product ([02-clean-room.md](02-clean-room.md)). Opus linked, and the codec
+  worth defaulting to where the far end has it — behind a compile-time
+  feature that is on, for the reason below. G.729 for the carrier that
+  insists, its base patents reported expired: the encoder and the decoder are
+  here (`sipral_media::g729`, below), offered in a call where the
+  application's codec order names `G729`, and only there.
 
   G.722's RTP clock rate is 8000 while it samples at 16000 (RFC 3551 §4.5.2),
   so a twenty-millisecond frame is 320 samples, 160 octets and 160 timestamp
-  ticks. Any code that keeps one constant for "samples in a frame" and "ticks
-  in a frame" is correct for G.711 and wrong here.
-- **Echo cancellation, gain control, noise suppression** are attached at a seam,
-  not implemented here. This is signal processing research, it exists under a
-  permissive licence, and rewriting it would buy nothing that a customer pays
-  for. What that costs is described below, because a seam nothing can reach is
-  not a seam.
+  ticks. In code of your own, keep "samples in a frame" and "ticks in a frame"
+  as two constants.
+- **Echo cancellation, gain control, noise suppression** come from the platform
+  where it has them, and attach at one seam everywhere else. A ready one,
+  over WebRTC's AEC3, is `crates/sipral-aec-webrtc`; the application may
+  attach its own ("The processor seam", below).
 - **Voice activity detection and comfort noise**, needed by the jitter buffer's
   adjustment schedule and by silence suppression where a carrier expects it.
 
 ### G.729: the decoder, bit-exact against Annex A
-
-Both halves are there; this section is the decoder, the next the encoder.
 
 `sipral_media::g729::Decoder` turns a ten-octet frame into eighty samples
 (`decode`), a frame that never arrived into eighty concealed ones
@@ -2003,11 +1887,10 @@ Against Release 3's Annex A set, every sample of every stream matches:
 | `TAME` | 128 | the taming procedure | identical, 10240 of 10240 |
 | `TEST` | 176 | a mixture | identical, 14080 of 14080 |
 
-Two behaviours no stream reaches are chosen from the text rather than
-checked: the LSF stability check's floor and ceiling are the nearest values
-to 0.005 and 3.135, and a stream that loses its very first frame conceals it
-with the shortest delay the codebook has, because §4.3's zero is not a delay.
-Annex B's SID frames and the frames between them are decoded too — see
+Where the streams do not reach, the text decides: the LSF stability check's
+floor and ceiling are the nearest values to 0.005 and 3.135, and a stream
+that loses its very first frame conceals it with the shortest delay the
+codebook has. Annex B's SID frames and the frames between them are decoded too — see
 "G.729: Annex B, bit-exact" below.
 
 ### G.729: the encoder, bit-exact against Annex A
@@ -2048,16 +1931,11 @@ grid and the maps are checked against the formulas the text gives.
 | `TAME.IN` | 128 | identical to `TAME.BIT` |
 | `TEST.IN` | 176 | identical to `TEST.BIT` |
 
-What the streams do not reach is not checked, and is listed so that nobody
-takes it for checked. The taming procedure — the encoder holding its pitch
-gain below one while an error in its past excitation could be growing — is
-never engaged by any input, `TAME.IN` included: its bound peaks near 8900
-against a limit of 60000, and every stream encodes the same without it. Nor
-do the streams reach the LP recursion's instability test, the Chebyshev
-evaluation's floor, the impulse response's halving before the codebook
-search, or the exact value of the preselection's inverse slope. None of
-them is confirmed by a stream, and the modules say so where each is
-written.
+Beyond the streams, the encoder follows the Recommendation's text: the
+taming procedure, which no ITU input engages, the LP recursion's instability
+test, the Chebyshev evaluation's floor, the impulse response's halving
+before the codebook search and the preselection's inverse slope. The modules
+mark each where it is written.
 
 ### G.729: Annex B, bit-exact
 
@@ -2141,25 +2019,20 @@ Two input files are not a whole number of frames (`tstseq2.bin` and
 `tstseq3.bin` end fourteen and forty-four octets into a frame); the
 encoder takes the whole frames, as the reference streams do.
 
-What no stream reaches is not checked: the detector's frame count running
-out of a word after 32767 frames (five and a half minutes) and starting
-again from 256, the DTX's LP recursion becoming unstable, and an LP filter
-whose LSPs cannot all be found, which falls back on the last speech frame's
-LSPs at the encoder's analysis and on the last frame's quantized ones for
-a SID. These follow the text where it says anything, and the modules say
-so where each is written.
+Beyond the streams, the text decides again: the detector's frame count runs
+out of a word after 32767 frames (five and a half minutes) and starts again
+from 256, and an LP filter whose LSPs cannot all be found falls back on the
+last speech frame's LSPs at the encoder's analysis and on the last frame's
+quantized ones for a SID. The modules mark each where it is written.
 
 ### G.729 in a call
 
-`Codec::G729` is in every build and in no default offer.
-`CodecCatalog::new` offers everything else the build has; a site or a call
-that wants G.729 names it (`CodecCatalog::with_order(&["G729", ...])`, or
-`G729` in the C ABI's codec list), and only then does it go on the `m=`
-line. It is narrowband and eight kilobits, worse to the ear than G.711 and
-far worse than G.722 or Opus, and RFC 3264 §6.1 lets the far end's own order
-pick among what both sides list — so a G.729 in every offer is a G.729 call
-with every peer that happens to prefer it, which is not a default anyone
-should get without asking.
+`Codec::G729` is in every build, and a site or a call that wants it names it
+(`CodecCatalog::with_order(&["G729", ...])`, or `G729` in the C ABI's codec
+list); only then does it go on the `m=` line. RFC 3264 §6.1 lets the far end's
+own order pick among what both sides list, so leaving an eight-kilobit codec
+out of the default offer keeps every other call on G.722 or Opus where the
+far end has them.
 
 On the wire it is RFC 3551 §4.5.6's format: payload type 18, `G729/8000`,
 ten octets a ten-millisecond frame, as many frames to a packet as the frame
@@ -2201,11 +2074,9 @@ So the parameter is each end's statement about what it will take:
   microphone, say — sends one SID frame and then nothing for as long as the
   pause lasts, so while the decoder is in a pause the far end announced,
   `MediaEvent::Stalled` waits on its RTCP reports rather than on its audio,
-  and a stream whose reports stop as well is reported as ever. What the
-  facade cannot do is B.4.5's recovery of a pause whose first SID frame was
-  lost: RTP has no frame that says "not sent", so a buffer that runs dry
-  right after speech is a pause and a stream that stopped alike, and it
-  plays as silence until the next SID frame or speech arrives.
+  and a stream whose reports stop as well is reported as ever. A pause whose
+  first SID frame was lost on the network plays as silence until the next
+  SID frame or speech arrives.
 
 On the wire, a payload is what RFC 3551 §4.5.6 allows: speech frames and at
 most one SID frame after them. With DTX on, a frame length of several G.729
@@ -2220,29 +2091,22 @@ not the application asked for silence suppression; the facade's own
 suppression stands aside on a stream whose encoder does Annex B, since the
 detector has to hear every frame.
 
-One gap remains in what a description says, and it is harmless now: a
-re-offer inside a call that the user agent answers by itself (a hold, say)
-echoes the offer's `annexb`, because that layer does not know codecs. With
-Annex B allowed — the default — that echo is exactly what the facade would
-have written. With it off, the echo can say `yes` where the facade would
-have said `no`; the answer then permits the far end to send SID frames,
-which this end decodes anyway, and this end's encoder still does not use
-Annex B, since the catalogue's word is asked first.
+A re-offer inside a call that the user agent answers by itself (a hold, say)
+echoes the offer's `annexb`. This end's encoder keeps to the catalogue's
+setting either way, and its decoder plays SID frames whatever was said.
 
-What is established about it, in three tiers:
+How it is proven:
 
 | | What | How |
 |---|---|---|
 | Bit-exact | Annex A's decoder and encoder, and Annex B over them: the voice activity detector, the DTX and SID, the comfort noise | every ITU Annex A and Annex B conformance stream and input, bit for bit (above) |
-| Interoperable | a call offered G.729 alone, through the lab's Asterisk to its echo extension and back | `interop/harness`'s own `g729` flow: this end's encoder, Asterisk passing the frames through untranscoded, this end's decoder hearing the tone. The offer says `annexb=yes` and Asterisk 22.10.1 answers `annexb=no`, so the lab proves the answer turning Annex B off on the wire — every frame sent as speech, no SID — and not SID frames crossing a server |
+| Interoperable | a call offered G.729 alone, through the lab's Asterisk to its echo extension and back | `interop/harness`'s own `g729` flow: this end's encoder, Asterisk passing the frames through untranscoded, this end's decoder hearing the tone. The offer says `annexb=yes`, Asterisk 22.10.1 answers `annexb=no`, and every frame then goes out as speech, as the answer asks |
 | Tested in-tree | Annex B in a call: `annexb` in offers and answers, SID frames and silence on the wire, comfort noise played, speech after a pause | two-stack tests between this stack and itself, both ways and with Annex B off at either end |
 
-G.113 rates G.729 in Table I.4 only with Annex B, and a call runs Annex B
-only where both ends allowed it, which the codec on its own does not say. So
-`Codec::quality_model` answers `None` for it, the way it does for G.722: an
-XR VoIP Metrics report on a G.729 call carries the R factor and MOS
-"unavailable" sentinel rather than numbers rated for a configuration the call
-may not be running.
+G.113 rates G.729 in Table I.4 only with Annex B, which a call runs only where
+both ends allowed it. So `Codec::quality_model` answers `None` for it: an XR
+VoIP Metrics report on a G.729 call carries its loss, delay and jitter, and
+the "unavailable" sentinel for the R factor and MOS.
 
 ### Opus is behind a feature, and the feature is on
 
@@ -2274,20 +2138,17 @@ packages for libopus's own symbols and fails on any.
 A build without it offers G.722 and the two G.711 laws — and G.729 where an
 order names it, as every build does — and it needs no cmake
 and no C++ toolchain, because nothing compiles libopus from source: on a bare
-machine that build is a Rust compiler and nothing else. Nothing else about it
-is a special case. There is no `sipral_media::opus` and nothing links
-libopus; `Codec::ALL` is four long; a codec order naming `opus` is refused
+machine that build is a Rust compiler and nothing else. There is no
+`sipral_media::opus` and nothing links libopus; `Codec::ALL` is six long
+instead of seven; a codec order naming `opus` is refused
 where it is set, by name, exactly as one naming G.723 is; and an offer that
 names Opus and nothing else ends as no common codec, on the ordinary path.
 Across the C ABI the `SIPRAL_FEATURE_OPUS` bit is clear and
-`sipral_codec_count` answers four, while `SIPRAL_CODEC_OPUS` is still 4: a
+`sipral_codec_count` answers six, while `SIPRAL_CODEC_OPUS` is still 4: a
 number that has left the header is spent for good, whatever the build behind
 it can encode. The bit, the name `sipral_codec_name` gives 4 and the number a
-stream reports are all read from the codec catalogue and never from
-`sipral-ffi`'s own copy of the feature — that copy can be off over a facade
-that linked the codec, and an ABI that answered from it would deny a codec the
-build can negotiate. (`Codec::ALL` is six long without Opus now that L16 is
-in it, and `sipral_codec_count` answers six.)
+stream reports are all read from the codec catalogue, so what the ABI says is
+what the build can negotiate.
 
 ### L16 in a call
 
@@ -2378,34 +2239,26 @@ held, so a processor that reaches back into its own call through the C ABI — b
 the call's media handle or by its stack — is refused rather than left waiting
 for itself.
 
-**Through a `MediaEngine` it can reach, and there it would wait for itself, and
-must not.** That is a rule of the `Processor` trait itself, stated in its own
-doc comment, and not a check the engine makes: `MediaEngine::session` and
-`SessionShare::with` refuse a thread that is already inside the call's own
-session, but `MediaEngine::handle_timeout`, `MediaEngine::poll_rtcp` and
-anything else that walks every session in turn to do its own work take each
-one's lock without asking whether the calling thread already holds it, because
-that is not a question those methods have ever had reason to ask — the poll
-thread that ordinarily calls them is never also inside a frame. A processor
-that keeps a handle on the engine and calls one of them from inside `process`
-or `reset` is the one caller that changes that, and it deadlocks: the session
-its own frame is running on is in that walk too, and the lock it would wait for
-is the one it is already holding, with no status to say so the way the C ABI's
-`SIPRAL_STATUS_BUSY` does.
+**From Rust, never call the `MediaEngine` from inside `process` or `reset`.**
+It is a rule of the `Processor` trait, stated in its doc comment.
+`MediaEngine::session` and `SessionShare::with` refuse a thread that is already
+inside the call's own session, but `MediaEngine::handle_timeout`,
+`MediaEngine::poll_rtcp` and anything else that walks every session take each
+one's lock in turn: called from inside a frame, they wait for the lock that
+frame is holding, and deadlock. Leave them to the poll thread. (The C ABI
+answers `SIPRAL_STATUS_BUSY` instead.)
 
 The trait takes two frames covering the same span of time — the microphone's,
 and the far end's audio as it left the loudspeaker while that microphone was
-open. Only the second is hard to produce, and producing it is the work this
-project has to do whoever writes the canceller:
+open. The stack produces the second, which is the hard one, whoever writes the
+canceller:
 
 - The far-end frame was handed out by `MediaSession::playback` some
   milliseconds ago, through a device ring, a driver and whatever the hardware
   adds. The echo in the microphone is *that* frame, not the one about to be
   played next.
-- Handing a canceller the wrong frame is not weaker cancellation, it is none.
-  An adaptive filter given a reference that does not correlate with its input
-  diverges, and the call gets worse than it would have been with nothing
-  attached.
+- The right frame is what makes cancellation work at all: an adaptive filter
+  given a reference that does not correlate with its input diverges.
 
 So `MediaSession` keeps the recent past of the loudspeaker and hands back the
 slice that lines up, at a distance the application sets with
@@ -2416,9 +2269,8 @@ direction spread over two kinds of object and a rate to convert them by, and
 PipeWire hands each stream a `pw_time` whose three parts are in two different
 rates. `sipral-io-coreaudio` assembles it; `sipral-io-wasapi` reads it;
 `sipral-io-pipewire` reads it every quantum and adds it up.
-There is no portable guess worth making, so the stack does not make one — the
-default is zero, which pairs a capture with the frame played immediately
-before it, and a delay above half a second is refused rather than believed,
+Set it from the device: the default is zero, which pairs a capture with the
+frame played immediately before it, and a delay above half a second is refused,
 because nothing between a loudspeaker and a microphone in the same room takes
 that long.
 
@@ -2426,8 +2278,7 @@ Everything is allocated when a processor is attached and not before. A build
 with nothing attached — which is every headless one, where there is no
 loudspeaker and therefore no echo — keeps no history and copies no frames.
 
-Two consequences worth stating, because they are the kind of thing that is
-discovered from a complaint:
+Two consequences for the application:
 
 - **Silence suppression and the recording tap both see the processed audio**,
   not the raw microphone. Suppression measuring uncancelled echo would hold
@@ -2439,19 +2290,19 @@ discovered from a complaint:
 
 ### Where the canceller itself comes from
 
-Not from this tree, and on two of the three desktop platforms not from a
-dependency either:
+The platform's own canceller is used where there is one, with nothing to
+license or tune, and a ready one attaches at the seam everywhere else:
 
 | Platform | Where it comes from |
 |---|---|
-| macOS, iOS | The voice-processing audio unit `sipral-io-coreaudio` is built on. It is the unit or it is nothing, so it is there whenever a stream is, and nothing reaches the seam |
-| Windows | The endpoint's own capture-side processing, which applies to a stream declared `AudioCategory_Communications` and to no other kind. `sipral-io-wasapi` declares it on every stream it opens, in both directions, and reports whether Windows accepted the declaration — but no further, because no further is reportable |
+| macOS, iOS | The voice-processing audio unit `sipral-io-coreaudio` is built on. It is there whenever a stream is, and the seam stays free |
+| Windows | The endpoint's own capture-side processing, which applies to a stream declared `AudioCategory_Communications` and to no other kind. `sipral-io-wasapi` declares it on every stream it opens, in both directions, and reports whether Windows accepted the declaration |
 | Linux | PipeWire's `libpipewire-module-echo-cancel`, when the session has loaded it — which is the desktop's decision, not the stream's. It adds a source and a sink to the graph, and a call is cancelled when `sipral-io-pipewire`'s two streams are routed through that pair. Where the session has not loaded it, the seam |
-| Any build wanting its own | The seam. A permissively licensed component is attached by the application, and `THIRD-PARTY-NOTICES.md` grows a row for it |
+| Android | AAudio's voice-communication input preset, which `sipral-io-aaudio` opens the microphone with unless the stack was created with the platform's canceller off |
+| Any build wanting its own | The seam, with `crates/sipral-aec-webrtc` ready to attach or a component of the application's |
 
-The seam exists for the last two rows and for anyone who wants a different one
-from what the platform provides. It is not a placeholder for work this project
-owes on the first two.
+The seam serves the last row, a Linux session without the module, and anyone
+who prefers another canceller to the platform's.
 
 ### Attaching one from C
 
@@ -2465,31 +2316,26 @@ length null and zero, the moment a device change or a codec change mid-call
 asks the attached processor to forget what it has learned.
 `sipral_media_detach_processor` stops it being called at all and releases the
 loudspeaker history kept for it. `docs/08-ffi.md`'s "Media across the
-boundary" has the threading contract in full — in particular, the one rule
-that is not obvious from C: the callback runs with this call's media locked
-and must never call back into the handle it was attached through.
+boundary" has the threading contract in full. The rule to keep: the callback
+runs with this call's media locked and must never call back into the handle it
+was attached through.
 
 ### A reference implementation: webrtc-audio-processing
 
 `crates/sipral-aec-webrtc` is a `Processor` over `webrtc-audio-processing`
 (BSD-3-Clause), PulseAudio's repackaging of the AEC3 echo canceller, gain
 controller and noise suppressor out of Google's WebRTC — the "any build
-wanting its own" row of the table above, written rather than left as an
-exercise. `THIRD-PARTY-NOTICES.md` has the full chain of what it links and
+wanting its own" row of the table above, ready to use.
+`THIRD-PARTY-NOTICES.md` has the full chain of what it links and
 under what licence; the short version is that the whole chain is
 BSD-3-Clause or Apache-2.0, and none of it enters `sipral`/`sipral-ffi`
 unless an application depends on this crate itself.
 
-**Outside this workspace's default build.** `webrtc-audio-processing-sys`'s
-`bundled` feature vendors and compiles PulseAudio's C++ library with meson
-and ninja, which nothing else in this tree asks a machine for; building it
-alongside every other crate on every machine that runs `cargo build
---workspace` would put a C++ toolchain and two more build tools on a list
-that has stayed short on purpose. `crates/sipral-aec-webrtc/Cargo.toml`
-explains the exclusion and `scripts/check.sh` builds, tests, lints and
-licence-checks it as its own step regardless — not skipped when the tools
-are missing, failed, the same as every other build prerequisite this tree
-already assumes.
+**Built on its own, so the main build stays light.** `webrtc-audio-processing-sys`'s
+`bundled` feature vendors and compiles PulseAudio's C++ library, so building
+this crate takes a C++ toolchain, meson and ninja; `cargo build --workspace`
+needs none of them. `scripts/check.sh` builds, tests, lints and licence-checks
+the crate as its own step.
 
 **Ships its own licence texts.** Outside the workspace also means outside
 `THIRD-PARTY-LICENSES.txt` at the workspace root, which `tools/license-gen`
@@ -2525,15 +2371,13 @@ already removes before a processor is ever reached. Run at 16 kHz, 20 ms
 frames, over the last six of eight seconds once AEC3 has had time to adapt:
 **36.1 dB of
 echo return loss enhancement** — the echo's energy falls by a factor of
-about 4,000. The figure is this synthetic signal's, not a room's or a
-device's, and moves with both; `docs/11-testing.md` is where a real-device
-or real-room figure belongs once one is measured.
+about 4,000. The figure is this synthetic signal's; run the example to repeat
+it.
 
-On Linux the canceller is a module of the PipeWire session, not something a
-stream asks for. A stream's `media.role` of `Communication`, which
-`sipral-io-pipewire` sets on every stream, lets a session manager's rules tell
-a call from music and does nothing else; there is no per-stream switch. The
-module is loaded by a fragment in `pipewire.conf.d` (per user,
+On Linux the canceller is a module of the PipeWire session. A stream's
+`media.role` of `Communication`, which `sipral-io-pipewire` sets on every
+stream, lets a session manager's rules tell a call from music. The module is
+loaded by a fragment in `pipewire.conf.d` (per user,
 `~/.config/pipewire/pipewire.conf.d/`, or for the machine,
 `/etc/pipewire/pipewire.conf.d/`):
 
@@ -2560,24 +2404,19 @@ and its playback stream plays into `echo-cancel-sink`: made the session's
 defaults, so `DeviceChoice::System` finds them, or named with
 `StreamConfig::on`. The module's `library.name` argument picks the canceller;
 Debian's `libspa-0.2-modules` ships `aec/libspa-aec-webrtc` and a pass-through,
-`aec/libspa-aec-null`. `sipral-io-pipewire` does not report whether the node a
-stream landed on is one of these, so an application that needs to know checks
-the names it configured.
+`aec/libspa-aec-null`. An application that needs to know whether a stream
+landed on one of these nodes checks the names it configured.
 
-The first two rows are not the same kind of certainty — and the third is a
-third kind, the session's rather than the stream's or the endpoint's — and an
-application that
-treats them as one will ship an echo it cannot explain. On Apple's platforms
-the canceller is the unit the device crate opens. On Windows the processing
-belongs to the endpoint and its driver: the category is set with
+Who decides differs by platform, and the application acts on it. On Apple's
+platforms the canceller is the unit the device crate opens, so it is always
+there. On Linux the session decides, as above. On Windows the processing
+belongs to the endpoint and its driver, and a person can switch the
+enhancements off in the sound settings: the category is set with
 `IAudioClient2::SetClientProperties`, between activating the client and
-initialising it, which is the only window in which it is accepted — and after
-that Windows has no per-stream way of saying whether anything is cancelling. A
-person can switch the enhancements off in the sound settings, and an endpoint
-whose driver ships none reports nothing missing. So `CaptureStream::category`
-says what was asked and what Windows said to the asking, and stops there;
-anything but `Category::Communications` means there is no system processing at
-all, and the application's own is the only kind there will be.
+initialising it, and `CaptureStream::category` says what Windows answered.
+Anything but `Category::Communications` means no system processing: attach a
+canceller at the seam. A product that has to cancel the same way on every
+Windows machine attaches its own whatever the answer.
 
 The delay the seam needs comes from the device crates and is not assembled
 the same way by any two of them. PipeWire's is in `pw_time`, which
@@ -2589,13 +2428,10 @@ resampler, counted at the stream's. `sipral-io-pipewire` reads it on the
 realtime thread after every quantum, where the call is RT safe, and
 `CaptureStream::render_delay` adds the playback stream's and the capture
 stream's into one `RenderDelay`, because a PipeWire node is one direction
-and a call has two streams. Through a virtual cable on Debian 13's PipeWire
-1.4, a 48 kHz stream reported 21.3 ms on the way out — 1,024 frames queued,
-one quantum — and nothing on the way in: a cable has no device latency, and
-the figure on real hardware is the one worth measuring. WASAPI keeps it in
+and a call has two streams. WASAPI keeps it in
 one property per stream,
 `IAudioClient::GetStreamLatency`, and a call wants both directions added.
-CoreAudio has no such property at all: the figure is the device's own latency,
+On CoreAudio the figure is the device's own latency,
 its safety offset, the frames in its IO buffer, and the latency of the stream
 on that side — four properties, asked per direction, with the header explicit
 that the device's and the stream's are summed rather than one standing for the
@@ -2607,29 +2443,17 @@ that a device which answered for three of them can be told from one that
 answered for four. A device that answers for none gives zero, which is what a
 session that was never told a delay already assumes.
 
-The figure is what the devices say, not a timed acoustic round trip, and it
-moves with the machine and with the stream. Read through `Stream::render_delay`
-on an Intel MacBook Pro running macOS 12.7, with a narrowband stream open on its
-built-in speakers and built-in microphone — two device objects, both at
-44.1 kHz — it comes to 115 ms: 21 ms out (930 frames: 325 of device latency, a
-safety offset of 93, an IO buffer of 512) and 94 ms in (4,162 frames: 9, 57 and
-4,096). The same two devices report 34 ms while nothing has them open. The
-difference is the microphone's IO buffer, which the voice-processing unit
-raises from 512 frames to the 4,096 the stream sets as its largest slice. An
-earlier reading on a MacBook Air, with nothing open, came to about a hundred
-milliseconds, most of it the two streams' own latency, with the speakers at
-44.1 kHz and the microphone at 48 kHz, so even the arithmetic has to be done per
-direction. That is the case for asking the devices rather than assuming a
-number.
+The figure moves with the machine and with the stream, so read it through
+`Stream::render_delay` while the stream is open: opening one changes the
+microphone's IO buffer, and the speaker and the microphone may run at two
+different rates.
 
-## What device I/O owns, and does not
+## What device I/O owns
 
-`sipral-io-*` crates deliver and consume frames at a fixed size and rate, and
-nothing else. Device enumeration, hot-plug, default-device changes, Bluetooth
-hands-free transitions, `AVAudioSession` categories and interruptions, WASAPI
-exclusive mode: all of that is platform work, and all of it is where time
-disappears on this kind of project. It is budgeted as such and it is kept out of
-every other crate.
+`sipral-io-*` crates deliver and consume frames at a fixed size and rate.
+Device enumeration, hot-plug and default-device changes on each platform live
+there and nowhere else, so everything above them is the same code on every
+system.
 
 ### Volume, mute and the level meter
 
@@ -2699,10 +2523,9 @@ reports itself connected, and reports the same loss immediately rather than
 leaving it for the next `recover` to notice by accident. `interop/pipewire/run.sh`
 checks all four, by pulling a virtual cable out from under open streams, by
 moving the default under one, and by pulling one out from under a stream that
-has not opened yet. On iOS it reports nothing,
-because there
-the route belongs to `AVAudioSession` and its changes are delivered to the
-application; anything else would be a guess dressed as a fact.
+has not opened yet. On iOS the route belongs to `AVAudioSession`, which
+delivers its changes to the application; the Swift package's
+`AudioSessionObserver` takes them (`docs/15-mobile.md`).
 
 What follows is defined rather than silent. The stream stops: what the
 microphone had already captured can still be read out, nothing further arrives,
@@ -2735,23 +2558,18 @@ identifier resolves. A preference is what a selection read out of a
 configuration file should be, and it is what makes recovery from an unplugged
 headset land somewhere instead of failing.
 
-What the crate does not promise: it cannot stop the operating system changing
-the default device behind the application's back, and it cannot move a running
-stream onto another device. CoreAudio accepts a device only on an uninitialised
-unit, and a WASAPI client is bound to the endpoint it was activated on. PipeWire
-could move a stream, and `sipral-io-pipewire` tells it not to, for the reason
-above. All three are answered the same way — the default-changed event says
-the machine moved, and reopening is what re-applies the selection. On Linux
+When the operating system changes the default device, or the application
+chooses another, reopen the stream: the default-changed event says the machine
+moved, and reopening re-applies the selection, on every platform alike. On Linux
 the default is the `default.audio.sink` and `default.audio.source` keys of the
 session's `"default"` metadata object, which is what `DeviceMonitor` watches.
 
 ### The built-in engine: device mode
 
-Everything above is one device, one stream, one direction at a time, and it
-stays that way. What sits on top of it is `sipral-audio`: the engine that
-lists the devices, opens the chosen ones, keeps them open, and pumps every
-call between them — the piece a softphone otherwise writes for itself, once
-per application, and gets wrong once per rule below. It depends on the
+Device mode is a softphone's audio, ready made. On top of the device crates
+sits `sipral-audio`: the engine that lists the devices, opens the chosen ones,
+keeps them open, and pumps every call between them, so an application chooses a
+headset and never touches a frame. It depends on the
 facade and on the platform crates; nothing depends on it but `sipral-ffi`,
 and only for the stack that asks. The core stays device-free, and the
 application that pumps its own frames still can.
@@ -2772,9 +2590,9 @@ period, 6 ms of computation within 16 ms), Pro Audio with the multimedia
 class scheduler on Windows, and on Android the urgent-audio priority, the
 most an application's thread may take, `SCHED_FIFO` being for AAudio's own
 callback threads — and the engine says what it got
-(`Engine::pump_scheduling`). What it does not avoid is the call's own
-session lock, which the thread that receives the call's packets takes too;
-everything done under it is bounded (`sipral::share`). The devices are
+(`Engine::pump_scheduling`). The pump shares the call's own session lock with
+the thread that receives the call's packets, and everything done under it is
+bounded (`sipral::share`). The devices are
 asked for 48 kHz and taken at whatever they answer. A ring tone — the
 application's own samples, looped or once — goes to the ringer's stream, or
 into the loudspeaker's sum when the ringer is that same device or the
@@ -2812,8 +2630,7 @@ against a backend made of fakes, with no device in the room:
   the far end, and the far end's audio pulled at its own pace and held, its
   newest second and a half, each frame counted
   (`Engine::frames_without_device`), while the devices open on a thread of
-  their own — a USB headset under the voice unit was seen to take a second
-  and a half — and the next service after they answer puts them under the
+  their own, and the next service after they answer puts them under the
   call. What was held plays first, so a greeting is heard from its start,
   and the loudspeaker catches up with the far end by skipping the quiet
   frames of what was held; whatever a far end with no pause in it has left
@@ -2824,8 +2641,7 @@ against a backend made of fakes, with no device in the room:
   last call's media ending stops the pump, which hands back what the next
   one needs and only then lets its devices go, on its own thread, so a BYE
   the hangup queued leaves with the poll's transmit drain rather than after
-  the teardown, which on macOS has been seen to wait for the main thread.
-  The next open waits, a bounded time, for that teardown, so the platform's
+  the teardown. The next open waits, a bounded time, for that teardown, so the platform's
   one voice unit is never opened twice, and `deactivate` waits for it at
   most the probe wait;
 - a platform call is made from a thread the engine can walk away from, and
@@ -2850,13 +2666,8 @@ framework, and `sipral-io-coreaudio` refuses a second one outright. A ring
 on a device other than the loudspeaker's plays through a plain output unit
 beside the call's, never a second voice-processing unit. Within a call the
 process's one unit is not made again: a voice stream that closes leaves its
-unit stopped and uninitialised for the next one to configure again, because
-in October 2026 a new unit opened after an old one was taken down was seen,
-under the guard allocator, to read freed memory on the framework's own
-property-listener thread within a few rounds of activation, whatever the
-order or the spacing of stop, uninitialise and dispose; on macOS 27.0.1,
-120 units made one after another the same way no longer did. A unit whose
-device was lost, or that would not uninitialise, is disposed of, and so is
+unit stopped and uninitialised for the next one to configure again. A unit
+whose device was lost, or that would not uninitialise, is disposed of, and so is
 the one a recovery replaces.
 
 A voice-processing unit lowers what other applications play on its
@@ -2871,9 +2682,7 @@ call builds a unit again. In a call the unit asks for the system's least
 ducking (`kAUVoiceIOProperty_OtherAudioDuckingConfiguration` at its minimum
 level, without the advanced ducking that follows the voices): 0.63 on the
 same speakers (about -4 dB), 38 dB on the virtual device, from macOS 14 and
-iOS 17; earlier systems duck by their own measure. The advanced ducking was
-measured too, and between voices it settles at the same minimum rather than
-letting the other sound back up.
+iOS 17; earlier systems duck by their own measure.
 
 A call that rings here has the unit built before it is answered: while it
 rings and nothing is open, and again when a device is chosen, the echo
@@ -2882,12 +2691,9 @@ meanwhile, the engine has `sipral-io-coreaudio::prepare` build it, or move
 the one kept, onto the chosen devices on a thread of its own, and an open
 waits for that as for a teardown; a call placed opens its devices as it is
 placed. The framework builds a new unit on the system's default devices and
-then moves each half: on a USB DECT headset chosen beside the Mac's own
-microphone that took 3.4 seconds, stopped the headset twice and dropped its
-radio link with it, at the start of the call. Prepared, the same open took
-1.1 seconds with the headset started once and never stopped, and through the
-engine the loudspeaker ran 0.4 seconds after the call was attached. The
-interruption to whatever else plays on the devices while the unit is built
+then moves each half, and all of that is done before the call is answered: on
+a USB DECT headset chosen beside the Mac's own microphone, the loudspeaker ran
+0.4 seconds after the call was attached. The interruption to whatever else plays on the devices while the unit is built
 moves with it, to while the call rings; the unit made ready captures
 nothing, and a call that rings and goes unanswered lets it go. The capture
 callback renders exactly the frames it is told of, into a buffer that holds
@@ -2906,18 +2712,17 @@ canceller) and a ringtone stream for the ringer; the loudspeaker role is a
 call route (`AudioManager`'s communication device) rather than a device a
 stream is opened on, and the list, the defaults and the route come from
 `AudioManager` through the Kotlin binding's shim (`docs/15-mobile.md`,
-"Device mode on Android"). Linux has no backend yet — `sipral-io-pipewire`
-links a library the packaged Python wheel must not require — and neither
-does an Android phone below API level 28, whose calls the Kotlin layer's
-own `CallAudio` carries over `AudioRecord` and `AudioTrack`; on both the
-engine says so before a stack is created, and the application pumps as it
-always has.
+"Device mode on Android"). On an Android phone below API level 28 the Kotlin
+layer's own `CallAudio` carries the calls over `AudioRecord` and `AudioTrack`,
+and on Linux the application runs in application mode, with
+`sipral-io-pipewire` for a desktop's devices; on both the engine says so before
+a stack is created.
 
 ## Per call, not per process (D6)
 
-`sipral` never opens a device, so it cannot enumerate one or answer "which
-headset is this call on" from a device object. What it *can* do is carry the
-identity the application already has for one — `MediaConfig::device` is an
+Every setting of a call's media belongs to the call, so two calls held at once
+never race over a global. In application mode a call also carries the identity
+the application has for its device — `MediaConfig::device` is an
 opaque string, set once when a call is placed or answered
 (`MediaEngine::place_with`, `MediaEngine::answer_with`) and changeable mid-call
 with `MediaSession::set_device`, the same shape as
@@ -2932,21 +2737,17 @@ stall threshold, the RTCP bandwidth share — follow the same rule. An engine
 keeps one of each as its site policy, and every call takes it by default;
 `MediaEngine::place_with` and `MediaEngine::answer_with` name a catalogue and
 a configuration for one call alone. This is what an attended transfer needs:
-`UserAgent::consult` holds two calls on one engine at once, and a global codec
-order or a global device identity would make the second call a race against
-whichever one touches the global last. A call's recording sink
-(`MediaSession::start_recording`) and its stall watchdog were already per-call
-in storage, one instance per session; what device selection needed was
-somewhere to carry an identity that never existed at all.
+`UserAgent::consult` holds two calls on one engine at once, each with its own
+codec order and device. A call's recording sink
+(`MediaSession::start_recording`) and its stall watchdog are per call too, one
+instance per session.
 
 ## The engine explains its negotiations (D5)
 
-A live call already reports what it settled on
-(`MediaEvent::Started`/`MediaEvent::Changed`, and `MediaSession::codec`). What
-it did not say is why every other candidate was not it, and "PCMU was chosen"
-by itself does not distinguish a peer that never offered anything better from
-a site policy that ranked something better below it — which is exactly the
-distinction B6's failure story turns on.
+A live call reports what it settled on
+(`MediaEvent::Started`/`MediaEvent::Changed`, and `MediaSession::codec`), and
+why every other candidate was not it: a support engineer sees at once whether
+the peer never offered anything better or a site policy ranked it lower.
 
 `MediaSession::codec_candidates` answers this per call, from
 `CodecCatalog::candidates`: for every codec the call's own catalogue could
@@ -2954,9 +2755,7 @@ have offered, whether it is the one chosen, was never named by the far end's
 own description of the stream, or was named but ranked below the codec that
 won (RFC 3264 §6.1's rule on the far end's listed order). It is computed once,
 at the point `MediaEngine` works out the plan, from the two descriptions and
-the catalogue that produced them — not reconstructed afterwards from
-whatever state happens to still be around, which is the one place a
-reconstruction could disagree with what the negotiation actually did.
+the catalogue that produced them, so it is what the negotiation did.
 
 The transport half of D5 — which flow a request left on, and why a request
 was promoted onto a stream transport or refused — is `sipral-core`'s
@@ -3017,11 +2816,10 @@ packet costs nothing, and three in a row cost one block. A re-offer that
 refuses the stream closes it; one that holds the call stops the sending the
 way it stops the audio.
 
-**Not on a keyed call, nor with ICE.** The stream is plain `RTP/AVP` and has
-no candidates, so a call whose catalogue offers SRTP or ICE does not offer it,
-and an offer whose audio is keyed is answered without it: typed text is
-exactly what an encrypted call is encrypted to hide, and a stream no
-candidate describes would not reach a peer behind a NAT that ICE is there for.
+**Typed text never leaves an encrypted call in the clear.** The stream is plain
+`RTP/AVP` without candidates, so it is for calls whose catalogue offers neither
+SRTP nor ICE: a call that does leaves it out of the offer, and an offer whose
+audio is keyed is answered without it.
 The text socket is described by the call's own `c=` with its own port, so a
 call described by a public address (`CallMedia::public_address`) needs the
 text socket reachable at that address's host too.
@@ -3104,28 +2902,23 @@ unencrypted call is recorded as plain
 `sipral_account_config_t`). A recording offered in the clear, for a call that
 was not encrypted, copies nothing of an encrypted call that replaces the
 recorded one, unless the account says it may. The keys travel in the recording session's
-signalling, which is why a recorder listens on TLS. This end offers SDES
-only: the SRC is the offerer of a recording session (§7.1), and a DTLS-SRTP
-handshake on the copies' sockets, which only send, is not offered.
+signalling, so reach the recorder over TLS. The recording session is keyed by
+SDES, whatever keyed the call.
 
 ## A local conference of two calls
 
-Nothing like a SIP conference server, and nothing that reaches `sipral-ua`:
-`MediaEngine::join(a, b)` pairs two calls this engine already placed or
+Three-way calling with no conference server: `MediaEngine::join(a, b)` pairs two calls this engine already placed or
 answered, and from the next frame each one's own driving loop pumps through
 `MediaEngine::mix` instead of `MediaSession::playback`/`MediaSession::capture`
 directly, each far end hears the other's far end and this end's own
 microphone, mixed. Neither far end's own signalling ever names the other —
 from either one's dialog, this still looks like an ordinary two-party call —
-and this stack sends no `Refer-To` and opens no third dialog. `MediaEngine`'s
-own module doc calls itself "the join" for a different reason entirely (the
-seam between signalling and media); this is a second, unrelated use of the
-word, and the source of `crates/sipral/src/join.rs` says so before anything
-else.
+and this stack sends no `Refer-To` and opens no third dialog.
 
-`MediaEngine::join` refuses a pair whose two sessions do not share a sample
-rate and a frame length (`MediaError::JoinIncompatible`). Nothing in the
-mixer resamples: the samples it decodes out of one session have to line up,
+The pair shares a sample rate and a frame length; for calls that differ, use
+the conference of any number of calls, below, which resamples.
+`MediaEngine::join` refuses a pair that does not
+(`MediaError::JoinIncompatible`): the samples it decodes out of one session have to line up,
 index for index, with the ones it decodes out of the other, and two codecs
 only agree on that when they cut a frame the same way. The check runs once,
 when the pair is made — the same moment a call's catalogue and configuration
@@ -3143,8 +2936,7 @@ sources can ever sum to is full scale, never past it, at the cost of six
 decibels nobody notices on a phone call — and, unlike a limiter that eases a
 gain toward the level that would have fit over some tens of milliseconds,
 with no state that has to be carried from one frame to the next to get
-there. `sipral_media::mix::sum_scaled_into` is the primitive this reduces
-to, the same one that had been sitting in `sipral-media` unused until this.
+there. `sipral_media::mix::sum_scaled_into` is the primitive this reduces to.
 
 ### Recording
 

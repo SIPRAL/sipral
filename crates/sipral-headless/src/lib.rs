@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! Headless media endpoint.
+//! What an AI voice agent answers a phone call through: the call's PCM, raw
+//! frames in and raw frames out, with barge-in, straight between the agent's
+//! process and the call. No audio device and no media server in the path.
 //!
-//! Bidirectional PCM with no audio device and no media server in the path:
-//! raw frames in, raw frames out, and barge-in that does not wait on a room
-//! abstraction. This is what an AI voice agent answers a phone call through.
-//!
-//! The socket is the caller's, as everywhere else in this workspace. This
-//! crate has no dependencies and opens nothing; it frames and parses, and the
-//! bytes are carried by whatever the application binds — a local socket, a
-//! WebSocket, a pipe.
+//! The crate frames and parses, with no dependencies, and the bytes are
+//! carried by whatever the application binds: a local socket, a WebSocket, a
+//! pipe.
 //!
 //! Protocol in `docs/07-headless.md`.
 

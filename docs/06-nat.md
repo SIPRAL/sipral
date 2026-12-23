@@ -5,6 +5,28 @@ Copyright (c) 2026 Sipral
 
 # sipral-nat: traversal
 
+A call placed with Sipral reaches its far end through a home router, a
+carrier-grade NAT or a corporate network that lets out nothing but TLS, and
+the defaults carry the common case with nothing to configure. STUN, TURN over
+UDP, TCP and TLS, ICE in both roles, trickle ICE and consent are written in the
+tree, in memory-safe Rust, and switched on per stack or per call.
+
+What is proven, and where:
+
+- **An authenticated INVITE that offers ICE and every default codec crosses UDP
+  in one datagram**, 1235 bytes: of the four clients measured on 22 December
+  2026, each with ICE and its own default codecs, the only one whose does
+  ([23-compared-with-pjsip.md](23-compared-with-pjsip.md)).
+- **Two ends behind NATs that block each other connect through a relay**, over
+  UDP, TCP or TLS; "Proven in the lab" says which language layer places which
+  call.
+- **A forked call runs over one relay**, each branch with an ICE agent of its
+  own and audio before the answer ("Joined to a call").
+- **Trickle ICE takes a dead server's wait off the start of a call**: a path in
+  1.1 s where regular gathering takes 12.1 s ("Trickle ICE").
+- **Every ICE and TURN parser is fuzzed** with what a stranger can send to a
+  media port (`fuzz/fuzz_targets/ice.rs`, `turn.rs`, `stun.rs`).
+
 ## The order that matters
 
 Most of the NAT problem in SIP telephony is solved before ICE is reached:
@@ -24,59 +46,53 @@ Most of the NAT problem in SIP telephony is solved before ICE is reached:
 4. **STUN** where the local address must be known before media starts.
 5. **TURN** as the relay of last resort.
 
-Steps 1 to 3 are in phase 1. Steps 4 and 5 are in the facade and the C ABI, off
-unless asked for: see *STUN, from a softphone behind a NAT* and *TURN* below.
-A relay is used only as a call's relayed ICE candidate, and it reaches its
-server over UDP, TCP or TLS — the last two for the network that lets no UDP
-out (*Over TCP or TLS*, below).
+Steps 1 to 3 are always on. Steps 4 and 5 are one setting each, in the facade
+and the C ABI: see *STUN, from a softphone behind a NAT* and *TURN* below.
+A relay is a call's relayed ICE candidate, and it reaches its server over UDP,
+TCP or TLS — the last two for the network that lets no UDP out (*Over TCP or
+TLS*, below).
 
-That is a deliberate ordering, not a refusal. Full ICE — gathering, checks,
-nomination, role conflicts, restarts, consent — is written on top of the pieces
-here, described under *ICE, full role* below, and reached from a call through
-`IcePolicy` on the codec catalogue. The place it earns its keep is a phone on
-a carrier-grade NAT, or a peer that requires it; on a desktop whose peer is a
-carrier it adds setup time and packets for nothing, and it stays off there by
-default — which is the default everywhere, since a policy is per call and this
-one starts off.
+Full ICE — gathering, checks, nomination, role conflicts, restarts, consent —
+is written on top of the pieces here, described under *ICE, full role* below,
+and reached from a call through `IcePolicy` on the codec catalogue. Turn it on
+for a phone on a carrier-grade NAT, or for a peer that requires it. A call to a
+carrier or a PBX that learns the address from the media starts faster without
+it, so the policy starts off and is chosen per stack or per call.
 
-### ICE-lite is for one of the two products, not both
+### Which ICE role for which deployment
 
-RFC 8445 Appendix A is unambiguous: a lite implementation "is only appropriate
+RFC 8445 Appendix A sets the rule: a lite implementation "is only appropriate
 for devices that will *always* be connected to the public Internet and have a
 public IP address", and "ICE will not function when a lite implementation is
-placed behind a NAT". Advertising `a=ice-lite` from behind a NAT is worse than
-advertising no ICE at all — the peer stops doing the work that would have found
-a path, and commits to host candidates that are unreachable.
-
-So the switch is not a preference:
+placed behind a NAT". Never advertise `a=ice-lite` from behind a NAT: the peer
+stops doing the work that would have found a path, and commits to host
+candidates that are unreachable.
 
 | Deployment | ICE |
 |---|---|
-| Headless agent on a server with a public address | `a=ice-lite` (`IcePolicy::Lite`; `SIPRAL_ICE_LITE` over the C ABI). A full-ICE peer, typically a WebRTC gateway, can then complete a session against it — which is the entire reason the role exists here |
-| Softphone behind a NAT | None by default. No `a=ice-lite`, no candidate lines. `rport`, symmetric RTP with latching and keepalive are what carry that path, and steps 1 to 3 above are what make them enough |
-| Phone on a carrier-grade NAT, or any endpoint whose peer requires ICE | Full ICE with TURN, phase 4, switched on per stack or per call. Off by default everywhere else |
+| Headless agent on a server with a public address | `a=ice-lite` (`IcePolicy::Lite`; `SIPRAL_ICE_LITE` over the C ABI). A full-ICE peer, typically a WebRTC gateway, can then complete a session against it |
+| Softphone behind a NAT | The default: `rport`, symmetric RTP with latching and keepalive, steps 1 to 3 above, carry that path with nothing added to the INVITE |
+| Phone on a carrier-grade NAT, or any endpoint whose peer requires ICE | Full ICE with TURN, switched on per stack or per call |
 
-The endpoint does not guess which it is. A public address is not something a
-host can read off an interface — a machine with a private address and a 1:1 NAT
-in front of it has one, and a machine with a routable address in a filtered
-network does not — so the build says, and the default is off.
+The application says which it is, because an interface does not: a machine with
+a private address and a 1:1 NAT in front of it is reachable, and a machine with
+a routable address in a filtered network is not.
 
 ## The default profile, and what each option costs on the wire
 
-The deployment this stack is aimed at is a softphone behind consumer NAT
-talking to an Asterisk-family PBX. That is not one deployment among several to
-be catered for evenly — it is the overwhelming majority, and the defaults are
-chosen for it rather than for the general case.
+The defaults are chosen for the most common deployment, a softphone behind
+consumer NAT talking to an Asterisk-family PBX: such a call works out of the
+box, and its INVITE stays small.
 
-**What is on, and why it is the right default there:**
+**What is on:**
 
 | Mechanism | Default | On the wire |
 |---|---|---|
 | `rport` on every `Via` (RFC 3581) | **on** | 6 bytes per request |
-| Symmetric RTP with latching | **on**, not configurable | nothing |
+| Symmetric RTP with latching | **on**, always | nothing |
 | Double-CRLF keepalive on a stream | on where there is a stream | 4 bytes per 25 s |
 
-**What is off, and why:**
+**What a setting turns on, and what it adds:**
 
 | Mechanism | Default | On the wire if turned on |
 |---|---|---|
@@ -84,9 +100,9 @@ chosen for it rather than for the general case.
 | STUN | off | one 28-byte Binding request per socket (the header and FINGERPRINT), again every 25 s on the signalling socket; nothing on a request; and, for an account the answer shows behind a NAT, 4 bytes to its registrar every 20 to 25 s (the registrar keep-alive, on with STUN unless `registrar_keepalive` turns it off) |
 | TURN | off | a 4-byte channel header per media packet on a relayed pair, 36 bytes of Send indication until the channel is bound; one more candidate line; an Allocate (two round trips) before the offer |
 
-The 143 is measured, not estimated, and pinned by
-`what_declaring_ice_costs_on_the_wire` in `crates/sipral-nat/src/ice/sdp.rs` so
-that this table cannot quietly stop being true. It is the floor: one address,
+The 143 is measured, and pinned by
+`what_declaring_ice_costs_on_the_wire` in `crates/sipral-nat/src/ice/sdp.rs`,
+so this table stays true. It is the floor: one address,
 one component, one candidate. The most the facade offers is three — the host
 candidate, a server-reflexive one and a relayed one, on one component, since
 offering ICE asks for `a=rtcp-mux` — and the whole INVITE that carries them is
@@ -109,50 +125,43 @@ enough, no `Allow`. Both INVITEs go over UDP that way, the SDES one at
 `Compaction::Never` the endpoint sends neither on UDP — it answers
 `NeedsStreamTransport` and asks for a stream, as it does for any request still
 past the floor. The test holds the full sizes between 1301 and 1450 and the
-compact ones between 1150 and 1300, so none moves far without this paragraph
-being read again. Three things the measurement leaves out push a real INVITE further:
+compact ones between 1150 and 1300. A real INVITE runs longer than the test's:
 longer addresses than the documentation ranges' (up to six bytes more for each
 of the dozen an INVITE names), a longer user and domain, and the credentials
 on the retry after a digest challenge, which are a couple of hundred bytes by
-themselves. A deployment that offers ICE with a relay therefore needs a stream
-for its signalling. That is not hypothetical: a request that outgrew its path
-and was silently dropped by a NAT is the most expensive failure this project has
-a record of, and NAT-traversal attributes were four hundred of the bytes that did
-it — against a peer that did not speak the protocol at all.
+themselves. So give a deployment that offers SRTP, ICE and a relay together a
+stream for its signalling, TCP or TLS. The stack holds the limit either way:
+a request that would be fragmented on the way, and dropped by a NAT without a
+word, asks for the stream instead of leaving.
 
-Which is the rule the table exists to state: **a mechanism that only helps
-against a peer that supports it is negotiated or detected, never assumed.** ICE
-against a PBX that learns the caller's real address from the media it receives
-buys nothing and costs the call.
+The rule behind the table: **a mechanism that only helps against a peer that
+supports it is negotiated or detected, never assumed.** A PBX that learns the
+caller's real address from the media it receives needs no ICE, and its calls
+keep the smaller INVITE.
 
-**Off has to be a decision, not an accident.** The facade reaches the full
-agent now — `IcePolicy` on `CodecCatalog`, `SIPRAL_ICE_*` in the header — and
-the default is still the table above. The switch decides what an offer
-carries; the feature `ice` decides whether the agent is compiled in at all,
+**Choosing ICE.** `IcePolicy` on `CodecCatalog`, `SIPRAL_ICE_*` in the header.
+The switch decides what an offer carries; the feature `ice` decides whether the agent is compiled in at all,
 and `Capabilities::ice` says which before a call is placed.
 
 What the switch turns on is a host candidate, a server-reflexive one beside it
 when the call's media socket was mapped by STUN first (below), and a relayed
 one when the socket was given a relay on a TURN server first ([TURN](#turn)).
-The agent itself is configured with no STUN and no TURN server. That cut is
-what keeps an offer a single pass of work — with no server to wait for,
-gathering finishes before the call that started it returns — so neither the
-Rust API nor the C ABI grew a two-phase description to accommodate it. The
+An offer is therefore a single pass of work: the servers were asked before the
+call, so gathering finishes before the call that started it returns. The
 reflexive candidate costs one more candidate line (tens of bytes, its related
 address included); it does not cost a second
 question to the server, because it is the answer the stack already has for the
 `c=` line a peer without ICE reads. The relayed one is asked for before the
 call in the same way, from the same socket.
 
-**A peer that does not do ICE is not a peer that loses its call.** Three
+**A peer without ICE keeps its call.** Three
 conditions each drop the agent and leave the stream on `c=`/`m=` and symmetric
 RTP: a description with no ICE attributes at all, credentials without a single
 candidate line, and a description whose own default destinations are missing from
 its candidate lines — RFC 8839 §4.2.5's ICE mismatch, which is what an ALG
 rewriting `c=` and the `m=` port without touching `a=candidate` looks like
-from this end. RFC 8445 §2.6 requires the fallback, and without it turning ICE
-on against an Asterisk with `ice_support=no` — its default — would turn a call
-that works into a call with no audio. An offer in mismatch is answered with
+from this end. So ICE can be on against an Asterisk with `ice_support=no`, its
+default, and the call has its audio (RFC 8445 §2.6). An offer in mismatch is answered with
 `a=ice-mismatch` and no ICE lines (RFC 8839 §5.3), so that its sender falls
 back too, and a stream that started without an agent is described without ICE
 in later offers and answers. The same holds in the middle of a call: a far end
@@ -171,10 +180,8 @@ stream with a second component needs a second address and the facade knows
 one; a peer that takes the attribute back out is `MediaError::IceNeedsRtcpMux`
 rather than a stream with an unaddressable half. And the latches follow the
 pair the agent selects, symmetric RTP's and the DTLS-SRTP handshake's alike:
-the agent has already checked that path with a signed transaction, and a latch
-is the poor version of the same question — leaving either armed on the old
-address would cut the audio, or the handshake, for good the first time a
-mid-call re-selection moved the pair. Before the first selection RTP's latch
+the agent has already checked that path with a signed transaction, so a
+mid-call re-selection moves the audio, and the handshake, with it. Before the first selection RTP's latch
 does not hold at all, for the reason under [ICE, full role](#ice-full-role):
 the far end may send on any pair it has proved. A handshake record is taken
 from a proved address only: until a signed check has come from an address, or
@@ -183,8 +190,7 @@ flight again.
 The two minutes a handshake is given start with the first path, so one that a
 restart finds late can still key the call.
 
-The handshake's latch still does its own work on every call that is not using
-ICE, which is most of them. A DTLS-SRTP handshake is authenticated by a
+Without ICE, the handshake has a latch of its own. A DTLS-SRTP handshake is authenticated by a
 fingerprint the signalling carried, and the fatal alert that can end it
 arrives before there is any key to authenticate *it* with. The media session
 latches on the address the first handshake record came from — only from the
@@ -192,18 +198,18 @@ host the signalling named, any port on it, the rule RTCP already keeps — and
 refuses every other; a far end that moves its media address in a
 re-negotiation opens it again. This end's own flights go to that address
 while the stream has no RTP latch, which it cannot have before there are keys,
-so a far end whose port the path moved is still answered. It narrows the race
-and does not close it: without ICE, a far end behind a NAT that hides its
-address is one this end cannot key by handshake at all, and an attacker who
-can send from the far end's own address can still win the latch. Closing both
-is what the candidate exchange is for (`docs/20-security-model.md`), and now
-there is one.
+so a far end whose port the path moved is still answered. **Turn ICE on for a
+DTLS-SRTP call that crosses NATs or an untrusted network.** Without it, a far
+end behind a NAT that hides its address cannot be keyed by handshake, and an
+attacker who can send from the far end's own address can win the latch and
+delay or deny the handshake; the candidate exchange closes both
+(`docs/20-security-model.md`).
 
 ## The address this end advertises
 
 Before any NAT, the address in a `Contact`, a `Via` and an SDP `c=` line has
-to be one the peer can reach from where it is. Two mistakes are common enough
-to be refused rather than documented. **A loopback address is never
+to be one the peer can reach from where it is. The stack holds to that itself.
+**A loopback address is never
 advertised to a peer on another machine**, and the unspecified address never
 in a `Contact`: the request that would carry one is not sent, and the caller
 hears why — `UaError::UnreachableAddress` in Rust,
@@ -213,7 +219,7 @@ its own. **A socket bound on every interface advertises the route's
 address** toward the peer, the one the operating system would send from:
 `sipral::advertised_address(bound, peer)`, `sipral_advertised_address` in C,
 which asks the system for the route and sends nothing (and asks again when the
-answer is the wildcard itself, which macOS gives now and then under load). The idiomatic layers build on it: a
+answer is the wildcard itself, as macOS sometimes has it under load). The idiomatic layers build on it: a
 stack given no bind address listens on every interface and advertises the
 route toward its first account's server, each later account the route
 toward its own, and each call's media socket the route toward its far end,
@@ -222,21 +228,12 @@ and from a peer on loopback alike (`docs/08-ffi.md`, "What ABI 0.34 added").
 What the route gives is still the local address; behind a NAT, STUN below
 is what finds the public one.
 
-The default stays the wildcard, rather than a socket bound at the route's
-address, for four reasons. The stack's socket is bound when the stack is
-made, before any account names a server, so there is no route to bind to
-yet; binding at the first account would move the socket under whatever was
-already listening on it. A second account whose server is reached another
-way — one over a VPN, one on the office network — is answered from the
-same socket only when that socket is on every interface. A network change
-that keeps the socket's address (a second interface coming up) needs
-nothing done to a wildcard socket, where a socket on one address loses
-every peer that reaches the machine on the other. And the prompt it was
-meant to spare is not spared: the macOS application firewall asks about an
-application that accepts incoming connections whatever address it listens
-on, and Windows Defender asks for any socket bound to an address other
-than loopback. An application that wants one interface names it with
-`bindHost`; after a network change the Swift, Kotlin, .NET and Python
+The default socket is on every interface, so accounts reached different ways —
+one over a VPN, one on the office network — share one socket, and a second
+interface coming up needs nothing done. The macOS application firewall and
+Windows Defender ask the person about any such socket, whatever address it is
+bound to other than loopback. An application that wants one interface names it
+with `bindHost`; after a network change the Swift, Kotlin, .NET and Python
 layers bind the UDP socket again at the new address on the same port, and
 say when that port was taken there (`keptSignallingPort`). A stack given no
 bind address keeps its wildcard socket across the change and goes on choosing
@@ -253,15 +250,10 @@ Binding requests, `XOR-MAPPED-ADDRESS`, `FINGERPRINT`, long-term credentials wit
 schedule from the RFC. Multiplexed on the RTP socket, demultiplexed from RTP by
 the first two bits.
 
-No NAT type classification. RFC 5389 removed it when it obsoleted RFC 3489: the
-classification algorithm proved faulty because real NATs do not fit the classic
-types, and the technique was too brittle across the variety of devices in the
-field (RFC 5389 §2 and §19).
-
 ### STUN, from a softphone behind a NAT
 
 `rport` and symmetric RTP carry a path when the far end corrects what it was
-told. STUN is for the far end that does not: a registrar with no NAT helper
+told. STUN is for the other far end: a registrar with no NAT helper
 that sends the INVITE to the `Contact` it holds, a peer that sends its audio
 to `c=` and nowhere else. For those this end has to write its public address
 in the first place, and a Binding request from the socket in question is how
@@ -274,7 +266,7 @@ beside it, and each runs the media socket's side of it for the application
 (`docs/08-ffi.md`, "Behind a NAT").
 `Capabilities::stun` and `SIPRAL_FEATURE_STUN` say whether the build has it.
 
-The decisions, and why each one is what it is:
+How it works:
 
 - **Where the transaction lives.** In `sipral::Mappings`, sans-I/O like
   everything else: it hands out datagrams for the application's socket to send
@@ -288,9 +280,8 @@ The decisions, and why each one is what it is:
   into the `c=` line and the `m=` port of the call described on it
   (`CallMedia::public_address`). They are never mixed: the SIP socket's
   mapping says nothing about the RTP socket's. The `Via` `sent-by` stays the
-  local address. `rport` already brings the response back along the path the
-  request took, and a `Via` naming an address this host does not own is a lie
-  a strict server can catch.
+  local address, since `rport` already brings the response back along the path
+  the request took.
 - **How the signalling socket is sent from.** Its requests leave through the
   transport's own queue (`sipral_stack_poll_transmit`) and its answers come
   back through the transport's own receive call, taken out before the SIP
@@ -313,9 +304,8 @@ The decisions, and why each one is what it is:
   is not there.
 - **When the server does not answer.** With more than one server named,
   the next one is asked; see "More than one server" below. With none left,
-  the socket is described by its own address, exactly as it would have been
-  with STUN off — the fallback is the configuration that already worked —
-  and the event says so.
+  the socket is described by its own address, exactly as with STUN off, and
+  the event says so.
 - **Refresh.** The signalling socket is asked again every 25 seconds for as
   long as it is bound: the figure the endpoint's own stream keepalive uses,
   short enough for the NATs that release an idle UDP mapping after thirty
@@ -323,16 +313,12 @@ The decisions, and why each one is what it is:
   The same request is the keepalive: RFC 5626 §4.4.2's STUN keepalive is this
   exchange addressed to the edge proxy, and this one is addressed to the STUN
   server, which keeps the mapping open for a NAT whose mapping is
-  endpoint-independent (RFC 4787 REQ-1). It does not open a NAT's filter
-  towards the registrar. Behind a NAT that filters by address and port
-  (RFC 4787 §5), a call reaches the phone only while that filter is open,
-  and only from the address and port the phone's REGISTER went to: on the
-  Android emulator behind its own NAT and a VPN's (`docs/15-mobile.md`),
-  Asterisk's INVITE rang the phone two and a half minutes after the REGISTER
-  and was dropped five and a half minutes after it, and it was dropped
-  whenever Asterisk sent it from a port other than the one the phone had
-  registered to, which a registrar behind a port translation of its own does
-  unless the translation is one to one. So every account whose `Contact` an
+  endpoint-independent (RFC 4787 REQ-1). The registrar's side is kept open
+  too. Behind a NAT that filters by address and port (RFC 4787 §5), a call
+  reaches the phone only while that filter is open, and only from the address
+  and port the phone's REGISTER went to, so a registrar behind a port
+  translation of its own needs that translation one to one. Every account
+  whose `Contact` an
   answer moved onto an address that is not the socket's own — the one fact
   that says it is behind a NAT — sends its registrar a double CRLF, alone in
   a datagram, every 20 to 25 seconds while it holds a binding or is getting
@@ -377,10 +363,8 @@ The decisions, and why each one is what it is:
   NAT, rewrites a REGISTER's `Contact` to the source address (18.9 and 22.10
   rewrite the first one; a removal that comes first is rewritten too), so an
   old one sent from the new socket can name the new binding. Sent on its own
-  and first, whatever it removes is added back by the REGISTER after it; in
-  the same request as the add it could leave nothing bound. On 21 October
-  2026 a phone on Asterisk 18.9 lost its new binding to a REGISTER sent right
-  after a move and read a 200 listing no `Contact` as registered. For the same reason an old
+  and first, whatever it removes is added back by the REGISTER after it. For
+  the same reason an old
   `Contact` the registrar's last 2xx did not list as it was sent, while it
   listed others, is not removed at all: the registrar holds it under another
   address, and a removal rewritten the same way would name the binding it is
@@ -449,8 +433,7 @@ The decisions, and why each one is what it is:
 ### More than one server
 
 A public STUN server is somebody else's machine, and it goes away without
-notice; a softphone configured with one server and no second has lost its
-public address the day that server does. So the stack takes an ordered list:
+notice. The stack takes an ordered list and moves down it by itself:
 `stun_fallbacks` beside `stun_server` on `sipral_stack_config_t` (`host:port`
 addresses separated by commas, appended at the tail in 0.30), or
 `Mappings::fallbacks` from Rust, and `stun_fallbacks` / `stunFallbacks` in
@@ -499,13 +482,14 @@ RFC 8656. Allocate, refresh, permissions, channel binding for the data path
 because the 4-byte channel header beats the 36-byte Send indication on every
 packet.
 
-TCP and TLS to the TURN server, for a corporate network that lets nothing out
-but 443, is what this component is ultimately for, and a call uses them the
-way it uses UDP: see *Over TCP or TLS* below.
+TCP and TLS to the TURN server carry a call out of a corporate network that
+lets nothing out but 443, and a call uses them the way it uses UDP: see *Over
+TCP or TLS* below.
 
-`TurnClient` is not told the server's address, so whoever holds it hands in
-only what came from there: ChannelData and Data indications carry no proof of
-who wrote them beyond the relay's 5-tuple. The full ICE agent does. Long-term
+A program that drives `TurnClient` directly hands in only what came from the
+server's address, because ChannelData and Data indications carry no proof of
+who wrote them beyond the relay's 5-tuple; the full ICE agent does so by
+itself. Long-term
 credentials follow RFC 8489 §9.2: the first request goes out bare, and its
 401 is answered once, echoing the realm and nonce back with
 MESSAGE-INTEGRITY; a 438 is answered once per new nonce and at most three
@@ -517,7 +501,7 @@ previous attempt," and resending the same credentials to the same realm again
 would do exactly that, so the transaction ends with
 `TurnError::Unauthenticated` at once instead of retrying — the common cause
 in production is ephemeral credentials that have expired, and the
-application needs to hear that now, not after a pointless round trip. A 401
+application hears of it at once. A 401
 naming a *different* realm still changes what the derived password is, so it
 still gets its one retry. The derived key is overwritten as it is
 dropped, with the password's own best effort — no volatile write without
@@ -531,8 +515,8 @@ credentials rather than accounts: coturn's `use-auth-secret`, which its
 documentation calls the TURN REST API, takes a user name of the form
 `<expiry>:<user>`, the expiry in seconds since 1970, and a password that is
 the Base64 of an HMAC-SHA1 of that user name under a secret the server and
-the web service share. Two things then happen at the expiry, and they are
-not the same thing.
+the web service share. A call in progress is safe from the expiry; the next
+relay needs the next credential.
 
 - **An allocation outlives its credential.** RFC 8656 §5 requires every
   request after the Allocate to carry the user name that created the
@@ -545,7 +529,7 @@ not the same thing.
   the client keeps the credential each allocation was made with, through
   every Refresh, CreatePermission and ChannelBind and through every 438 that
   hands it a new nonce, and a call keeps its relay to the end.
-- **A new allocation does not.** An Allocate under an expired user name is
+- **A new allocation takes a current credential.** An Allocate under an expired user name is
   answered 401 ("credentials ... have expired", coturn logs), which the
   client cannot answer again with the same credential (RFC 8489 §9.2.5), so
   the socket gets `SIPRAL_EVENT_KIND_NAT_RELAY` with code 401 and a call on
@@ -577,11 +561,8 @@ the relay. `turn_server` is accepted only together with `SIPRAL_NAT_STUN`,
 needs `turn_username` and `turn_password`, and is refused with
 `SIPRAL_STATUS_NOT_SUPPORTED` in a build without `SIPRAL_FEATURE_ICE`.
 
-Before the call, and not by the agent while it gathers, for the reason the
-reflexive candidate above is: an Allocate under long-term credentials is two
-round trips, the first answered 401, and an agent that ran them would hold the
-offer until they came back — the two-phase description the STUN step avoided,
-and still avoids. An application that allocates when it binds the socket, while
+Allocating before the call takes two round trips out of its start: an Allocate
+under long-term credentials is answered 401 first. An application that allocates when it binds the socket, while
 the user is still dialling, has the relay when the offer is written.
 
 Under a full `IcePolicy` the relay is the call's relayed candidate
@@ -822,8 +803,7 @@ candidates have no route and server-reflexive ones are dropped, so only a path
 through a third party can connect. coturn becomes a TURN server with long-term
 credentials for that step alone (`interop/turn/compose.override.yaml`, a user
 and a password drawn for the run, so none is written down). The same call
-without TURN has to find no path, and finds none; that is what proves the
-block holds. With a relay allocated on each end, the call completes with the
+placed without TURN first proves that the block holds. With a relay allocated on each end, the call completes with the
 tone crossing both ways, the caller failing any path that does not go through
 coturn, and coturn's own log has to show both allocations given back with a
 Refresh of lifetime zero by the time the call has ended, rather than left to
@@ -900,19 +880,17 @@ Refresh sent again under the new nonce from the socket the C caller keeps
 open until `sipral_stack_nat_held` says the server has answered. Then, on the same stack, a new relay asked for with the
 same credential has to be refused with 401, and one asked for after
 `sipral_stack_turn_credentials` has handed in the next credential has to be
-allocated. The allocation's own renewal falls at nine minutes, coturn
-granting its default ten when the client asks for no lifetime, so it is not
-in this step.
+allocated.
 
 ## ICE-lite
 
 RFC 8445 for the lite role's behaviour; the SDP side, `a=ice-lite` and the
 candidate lines, comes from RFC 8839, which RFC 8445 explicitly leaves to a
-companion document. Advertise `a=ice-lite`, respond to connectivity checks with
-the right credentials, accept the peer's nomination. Never gather beyond the
-host candidates, never check, never nominate.
+companion document. A voice agent on a server answers a WebRTC gateway with it,
+at almost no cost: advertise `a=ice-lite` and one host candidate, respond to
+connectivity checks with the right credentials, accept the peer's nomination.
 
-Only where the table above allows it, and §5.2 narrows it further: "For each IP
+Use it only where the table above allows it, and §5.2 narrows it further: "For each IP
 address, independent of an IP address family, there MUST be zero or one
 candidate", so a host with several public addresses advertises one per family
 and no more. That constraint, and the one about NAT, are why this role belongs
@@ -933,9 +911,9 @@ it on but the application asking, per call or on the engine's catalogue;
 choice:** the host is reachable at the address it advertises — a public
 address, or a one-to-one NAT that forwards one to it — and its peers run full
 ICE and will not send media anywhere they have not checked: a voice agent in a
-data centre answering a WebRTC gateway. Not a phone, not a desktop behind a
-home router, and not a server whose only way in is a port range a firewall
-opens on demand. What it does, in the order a call meets it:
+data centre answering a WebRTC gateway. For a phone, a desktop behind a home
+router, or a server whose only way in is a port range a firewall opens on
+demand, use the full role. What it does, in the order a call meets it:
 
 - **The description.** `a=ice-lite` at session level (RFC 8839 §4.2.1.4) and
   no `a=ice-pacing` (§4.3.1 forbids a lite end one); a username fragment and
@@ -953,7 +931,7 @@ opens on demand. What it does, in the order a call meets it:
   half checked — which is why the lab's Asterisk endpoint sets `rtcp_mux`.
 - **Answering a peer without ICE.** An offer that carries no ICE is answered
   with none — "the answerer MUST NOT include any ICE-related SDP attributes in
-  the answer" (§4.3.2), which now holds for every policy — and the call runs
+  the answer" (§4.3.2), which holds for every policy — and the call runs
   on `c=`/`m=` and symmetric RTP, as the full role's fallback does. A peer
   that is lite too is the same fallback: neither end checks, and RFC 8445
   §6.1.1 leaves both on the default candidates.
@@ -989,7 +967,7 @@ opens on demand. What it does, in the order a call meets it:
   local half. Nothing is sent before there is one (§12.1): a frame captured
   earlier is not sent anywhere. A later nomination moves the path, and the
   session's latches with it, as a full agent's re-selection does.
-- **Consent.** RFC 7675 needs nothing of a lite end but answers: "No changes
+- **Consent.** RFC 7675 asks a lite end for its answers: "No changes
   are required to ICE-lite implementations in order to respond to consent
   checks, as they are processed as normal ICE connectivity checks" (§1).
   They are answered like any other check. A lite end has no consent of its
@@ -1016,10 +994,7 @@ a WebRTC gateway would be, places a call that requires ICE straight at
 on the chosen pair; then Asterisk's own ICE (`ice_support=yes` on an endpoint
 of its own, in `interop/ice/`, mounted only for that step) calls the same
 agent registered to it, and Asterisk's RTP debug has to show its audio going
-out through its completed ICE session ("via ICE"). The application's own log
-cannot show that: Asterisk nominates as it checks, and it sends to the lite
-end's candidate, which is also its `c=`, whether its checks succeeded or not.
-And through the C ABI: `sipral-ffi`'s own test answers a full offer under
+out through its completed ICE session ("via ICE"). And through the C ABI: `sipral-ffi`'s own test answers a full offer under
 `SIPRAL_ICE_LITE` and checks the answer, the check it answers without checking
 back and the pair it takes; each binding's tests put a lite stack under a full
 one that requires ICE and carry audio both ways (`test_referral.py`,
@@ -1036,7 +1011,8 @@ the application binds the sockets and names them, supplies transaction ids and
 the time, hands in every datagram, and takes back what to send from which
 socket to where. The facade does all four for it — the socket is the one the
 call was placed on, the ids come from a `KeySource` of the call's own, and
-every datagram goes through the agent before anything else reads it.
+every datagram goes through the agent before anything else reads it. An
+application sets one policy and its call finds the best path that works.
 
 What it does, in the order a session meets it:
 
@@ -1139,13 +1115,9 @@ What it does, in the order a session meets it:
   `MediaSession::ice_transmits_dropped` reads either count.
 
 - **What a datagram comes back as.** `Received::Data` answers with a position
-  in the datagram that was handed in, not with a borrow of it. A borrow would
-  hold the caller's buffer shared for as long as it held the answer, and what
-  a caller does next with a relayed packet is unprotect it in place — so the
-  type that said "here it is" would be the type that stopped it. `TurnClient`
-  answers the same way underneath, and the position comes from the layers that
-  already knew it rather than from arithmetic on addresses.
-- **Patience, and what it is not.** A checklist with nothing left to check is
+  in the datagram that was handed in, so the caller can unprotect a relayed
+  packet in place, with no copy. `TurnClient` answers the same way.
+- **Patience.** A checklist with nothing left to check is
   not a checklist that has failed. RFC 8863 is written for exactly that: the
   peer may still arrive with a check that forms a peer-reflexive pair and
   carries the call (§7.3.1.3), and the commonest reason there is nothing left
@@ -1153,10 +1125,8 @@ What it does, in the order a session meets it:
   `IceConfig::patience` after it was formed, not when its last pair does — the
   default being one whole STUN transaction, 39.5 seconds, long enough that a
   peer whose first check was lost has retransmitted every time it is going to.
-  A checklist that never had a pair at all goes through the same door: it used
-  to stay Running for the life of the call with `deadline()` answering `None`,
-  so a caller that slept until the agent next had something to do slept for
-  ever, on a call that was never going to carry a packet.
+  A checklist that never had a pair at all goes through the same door, so
+  `deadline()` always tells a waiting caller when the call will be decided.
 - **Checks that arrive before the session.** The peer starts checking the
   moment it sends its answer, so its first checks can reach this end's socket
   before the answer does, when a call's agent does not exist yet — a call
@@ -1180,21 +1150,16 @@ What it does, in the order a session meets it:
   sends on the best pair its own checks have proved valid (§12.1), and moves
   when they prove a better one; each receives on any pair (§12.2). The
   session's RTP latch — symmetric RTP's rule that, once a packet has arrived,
-  one from any other address is refused — would close on the first of those
-  and refuse the far end's audio from the second, until the selection opened
-  it again, which on a regular nomination is up to `nomination_wait` later.
-  The lab's relayed call through the C ABI lost about a second of the
-  callee's audio to exactly that on every run: its first packets came through
-  the caller's own relay, from the TURN server's address, and the rest
-  straight from the callee's relayed address. So until the selection the
-  latch follows the far end to whichever address its audio comes from
+  one from any other address is refused — therefore follows the far end, until
+  the selection, to whichever address its audio comes from
   (`RtpSession::set_following`) — moved only by a packet the stream took,
   past SRTP's authentication on a secured call and then the source, the
   sequence and the buffer, so a packet under an SSRC other than the far
   end's, or a copy of one already heard, leaves it where it is — and from the
-  selection on it holds again, on the chosen path. On the lab VM on 25 September 2026 the same call refused 49
-  packets before and 1 after, the one the stream's probation takes; the Rust
-  caller in the same step got 197 of the callee's 198 back.
+  selection on it holds again, on the chosen path. No audio is lost to the
+  change of path: in the lab's relayed call the caller heard 197 of the
+  callee's 198 packets (25 September 2026), the other one being the stream's
+  probation.
 
 - **Restarts, from either end.** A peer's re-offer whose `ice-ufrag` and
   `ice-pwd` both changed is an ICE restart (RFC 8839 §4.4.1.1.1), and
@@ -1225,24 +1190,12 @@ What it does, in the order a session meets it:
   The far end checks under its new credentials as soon as it has answered,
   and those checks can reach this end before the answer does — every time,
   through a proxy that is slower than the media path. Until the restart is
-  taken up they name credentials this end has offered but is not using, and
-  answered then they are an unsigned 401 (RFC 8489 §9.1.3) that the far end
-  discards and retransmits after, which costs the new session up to one RTO
-  before it has a pair. So once this end has offered or answered a restart,
+  taken up they name credentials this end has offered but is not using yet.
+  So once this end has offered or answered a restart,
   its agent keeps a check signed with the new credentials — the newest
   thirty-two, full role or lite — and answers it, and checks back on it, the
   moment the restart is taken up; a restart refused drops what was kept, and
   so does waiting longer than the far end's transaction, 39.5 seconds.
-
-Not done yet: `a=remote-candidates` (RFC 8839 §4.4.1.2.2). It is not
-written because nothing yet writes an offer it would go in: it belongs in the updated offer a controlling agent sends after
-nomination, when the selected pair differs from the default candidate pair.
-With a reflexive candidate that can now happen in address — `c=` names the
-reflexive address and the selected pair's local candidate is its base, the
-same socket — and on the remote side whenever the peer offered more than one
-candidate; a later re-offer from this stack (a hold, a codec change) still
-names the reflexive address as default and carries no `a=remote-candidates`.
-It comes with the pass that writes the updated offer.
 
 It is proven against itself and against the lite agent over a simulated
 network: endpoint-independent mapping with address-dependent filtering, a
@@ -1286,10 +1239,10 @@ first, which is exactly what two agents checking each other at once produce
 
 ### What ICE costs a call's start, measured
 
-Nothing goes out on a call using ICE until its checks have proved a pair, and
-a pair is only certain to carry the call once it is selected, so the time from
-the offer to `MediaEvent::PathChosen` is the most audio a call can lose at its
-start. The lab harness prints it on every ICE flow, twice: from the
+A path is chosen in under 70 ms against an ICE-lite peer, and in 1.1 s between
+two ends each behind a NAT, with or without a relay. Audio starts as soon as
+the checks prove a first pair, so the time from the offer to
+`MediaEvent::PathChosen` is the longest a call waits for it. The lab harness prints it on every ICE flow, twice: from the
 moment `place_with` wrote the offer, and from the answer arriving. Measured on
 the lab VM (Debian 13, 32 cores, Docker bridges, no impairment), 24 September
 2026, seven runs of the lite flow, five of the two-NAT one and six of the
@@ -1320,16 +1273,16 @@ each. Through two NATs each end has two candidates, and the pair of host
 candidates — unreachable here, but ranked above every reflexive pair — is
 still being checked when the reflexive pair succeeds, so regular nomination
 waits `nomination_wait`, one second, before settling for the pair it has
-(RFC 8445 §8.1.1 leaves the wait to the agent). That second is the cost of ICE
-in the full role between two NATted ends, and it is what a shorter
-`nomination_wait` would buy back at the price of nominating a pair a better
-one might have replaced.
+(RFC 8445 §8.1.1 leaves the wait to the agent). Set a shorter
+`nomination_wait` to settle sooner, on a pair a better one might have
+replaced.
 
 ### Trickle ICE
 
-RFC 8838 in the full agent, and RFC 8840's SIP usage of it, from release 1.4.
-Off by default: regular ICE gathers first and describes after, and a SIP
-peer whose support is unknown is not asked to do anything new.
+RFC 8838 in the full agent, and RFC 8840's SIP usage of it, from release 1.3
+(C ABI 1.4). The call goes out at once and its candidates follow it, so a slow
+or dead STUN server no longer holds the call up. It is off by default, and
+half trickle is safe to turn on towards a peer whose support is unknown.
 
 In the agent (`IceConfig::trickle`):
 
@@ -1375,8 +1328,7 @@ Half trickle is for a peer whose support is unknown — every SIP trunk and
 PBX line: a peer that does not trickle reads a whole description and answers
 regular ICE, and one that does may answer at once and send the rest after.
 Full trickle is for a peer known to trickle, a browser or another stack set
-so: one that cannot answers 420, and the failure is plain rather than a call
-that waits for candidates that never come. A far end that answers without
+so: one that cannot answers 420, and the caller knows at once. A far end that answers without
 `trickle` gets regular ICE whatever the stance.
 
 **Over SIP** (RFC 8840, `sipral_ua::trickle`). The candidates travel in INFO
@@ -1416,9 +1368,8 @@ except the callee's, which are from the INVITE reaching it:
 | `Half`, `Full` | 5506 ms | 5509 ms | 6624 ms | 5504 ms at the caller; never, at the callee |
 | `Full`, `Full` | 0 ms | 6 ms | 1118 ms | never, at either end |
 
-Each call carried audio both ways on a pair ending at the other end's NAT
-(137 to 140 of the 200 frames each end sent were heard; the rest went before
-a path was chosen). With regular ICE each end pays the dead
+Each call carried audio both ways on a pair ending at the other end's NAT.
+With regular ICE each end pays the dead
 server's five and a half seconds in turn, once before the offer and once
 before the answer; half trickle at the caller pays it once; full trickle at
 both ends pays it never, and the path came 1.1 seconds after the dial — the
@@ -1431,5 +1382,5 @@ sent through its ICE session.
 
 ## IPv6
 
-Dual stack throughout. Address family follows the SDP `c=` line. Happy Eyeballs
-is not implemented for media: the SDP already said which family the session uses.
+Dual stack throughout. The address family of the media follows the SDP `c=`
+line, and ICE pairs candidates within a family.

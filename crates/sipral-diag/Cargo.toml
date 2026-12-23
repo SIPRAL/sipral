@@ -1,6 +1,6 @@
 [package]
 name = "sipral-diag"
-description = "Turns a D2 replay recording into pcapng, and redacts personal data out of a SIP message before it leaves the organisation."
+description = "SIP call diagnostics for Sipral: a recorded session as pcapng for Wireshark, with personal data and credentials redacted."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["sip", "pcapng", "wireshark", "redaction", "voip"]
 categories.workspace = true
 publish = true
 

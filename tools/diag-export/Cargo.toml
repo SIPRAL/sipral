@@ -1,6 +1,6 @@
 [package]
 name = "sipral-diag-export"
-description = "Turns a D2 replay recording (.sipralrec) into a pcapng file a NOC can open in Wireshark, optionally redacting personal data first."
+description = "Turns a recorded SIP session (.sipralrec) into a pcapng file that opens in Wireshark, with personal data redacted on request."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

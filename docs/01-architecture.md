@@ -5,6 +5,19 @@ Copyright (c) 2026 Sipral
 
 # Architecture
 
+One stack serves a softphone, a mobile app and a voice agent: signalling,
+media, encryption and NAT traversal in memory-safe Rust, behind one Rust crate
+and one C ABI, with the audio on the platform's devices, in the application's
+hands as PCM, or on a socket to an agent. No media server stands in between.
+The core performs no I/O, so every timer and every race is a unit test, and a
+recorded field session replays ([18-replay.md](18-replay.md)).
+
+What this structure has been measured to give: 10 000 concurrent calls held in
+one process at about 72 KB each, 5 000 calls with every audio packet on time
+([19-numbers.md](19-numbers.md)), and the least memory and the least processor
+time per call of the four SIP clients measured side by side
+([23-compared-with-pjsip.md](23-compared-with-pjsip.md)).
+
 ## The one decision everything follows from
 
 **The protocol core performs no I/O and owns no time.**
@@ -39,11 +52,13 @@ Consequences, in the order they matter:
 4. **Platform code is isolated.** Audio devices and TLS live at the edges, and
    the headless build simply does not link them.
 
-The cost is honest: the caller writes the event loop. `sipral-ua` ships a
-reference loop for people who do not want to, off by default and described
-below. The bindings ship more than the declarations: each has a handwritten
-idiomatic layer over the printed C ABI (Swift classes and async events, a C#
-layer over P/Invoke, Kotlin coroutines, Python, Dart), and `bindings/react-native`
+The event loop comes ready made at every level. Each language package runs it:
+a handwritten idiomatic layer over the printed C ABI (Swift classes and async
+events, a C# layer over P/Invoke, Kotlin coroutines, Python, Dart, Node.js). A
+C, C++ or Rust program takes it from the networking component
+([26-network.md](26-network.md)), and `sipral-ua` ships a reference loop, off
+by default and described below. An application with a runtime of its own drives
+the five calls itself. `bindings/react-native`
 is a React Native TurboModule over the Swift and Kotlin layers rather than
 over the ABI — `bindings/README.md` lists
 which files are generated and which are written by hand, and
@@ -52,7 +67,7 @@ which files are generated and which are written by hand, and
 ## Layers
 
 ```
-                    sipral-ffi          C ABI, Swift / .NET / Kotlin / Python / Dart
+                    sipral-ffi          C ABI, Swift / .NET / Kotlin / Python / Dart / Node.js
                         │  └──── sipral-audio   the built-in engine: devices
                         │                       opened and pumped (device mode)
                      sipral             the facade, and the one crate an
@@ -99,8 +114,8 @@ feature (off by default, unlike `dtls`, `ice`, `stun` and `stir`, which are on) 
 on it,
 to carry PCM between this protocol's queues and a live `MediaSession` — the
 [facade's own section](#the-facade) below and
-[07-headless.md](07-headless.md#real-media) say what that join does and does
-not do. It is still one edge pointing down and not a cycle:
+[07-headless.md](07-headless.md#real-media) say what that join does. It is
+one edge pointing down and not a cycle:
 `sipral-headless` depends on nothing above it in return, so an application
 that links only `sipral-headless` — the agent build described above — still
 names no Sipral crate but this one, exactly as before.
@@ -112,28 +127,22 @@ passes between them is a description — `MediaPlan` out of the negotiation and
 `MediaCapabilities` back into it, both in `sipral-core::sdp` and both written
 out in [05-media.md](05-media.md) — and something carries it across.
 
-The crate that carries it is [`sipral`](#the-facade), below, and until 9
-September 2026 it did not: `MediaPlan` and `MediaCapabilities` were used
-nowhere outside `sipral-core::sdp` and its own tests, so the two halves were
-not loosely coupled but unconnected, and an application that wanted both wrote
-the join itself. It is written now. The rule above is unchanged and is the
-reason the join lives there and only there — `sipral-rtp` and `sipral-media`
-still name no Sipral crate in their manifests, and `sipral-ua` still reaches
-into neither.
+The crate that carries it is [`sipral`](#the-facade), below, and the join
+lives there and only there: `sipral-media` names no Sipral crate in its
+manifest, `sipral-rtp` only `sipral-core`, and `sipral-ua` reaches into
+neither.
 
 The consequence one layer up is the same shape: `sipral-ffi` names `sipral`
-first in its manifest, with `sipral-core` and `sipral-ua` beside it for the
-places the facade has no opinion about — binding a transport, a timer, an
-in-dialog INFO — and `sipral-audio` for device mode. So **the C ABI carries
-media as well as signalling**: a client
-on the other side of it hands a datagram in and gets PCM back, rather than
-bringing a second stack to parse its own SDP and run its own RTP. That half of
-the boundary is `crates/sipral-ffi/src/media.rs`, and it is written out in
+first in its manifest, with `sipral-core` and `sipral-ua` beside it for
+binding a transport, a timer, an in-dialog INFO, and `sipral-audio` for device
+mode. So **the C ABI carries media as well as signalling**: a client on the
+other side of it hands a datagram in and gets PCM back, with the SDP and the
+RTP done for it. That half of the boundary is
+`crates/sipral-ffi/src/media.rs`, and it is written out in
 [08-ffi.md](08-ffi.md).
 
-The reason for the rule is the build standing outside the picture: an agent
-that puts PCM on a socket links no media pipeline at all, and a `sipral-ua`
-that reached into one could not be built without it.
+What the rule buys is a small build: signalling links with no media pipeline at
+all, and media with no signalling.
 
 ### Who owns the sockets, the resolver and TLS
 
@@ -158,28 +167,23 @@ the name is looked up again when they have all failed or the answer's
 time-to-live runs out, so a PBX that changes address is followed without a
 restart.
 
-`sipral-ua` ships a reference loop for callers who do not want to write one. It
-is deliberately the plainest thing that works — `std::net`, blocking sockets,
-one thread each, UDP and TCP — and it is **off by default**, behind the
-`reference-loop` feature, because two things it cannot do are things a real
-deployment needs:
+A deployment has two ready choices for this work:
 
-- **NAPTR and SRV.** `std::net` resolves a name to addresses and nothing else,
-  so the reference loop answers `ResolveNeeded` with an A lookup and takes what
-  it gets, and answers an account's NAPTR and SRV queries with nothing, which
-  leaves the locator the host's own addresses. A deployment that has to reach a carrier through SRV supplies its own
-  resolver — the platform has one, and on mobile it is the only one allowed to
-  answer while the radio is asleep.
-- **TLS.** No TLS implementation is linked into the core, so an embedder keeps
-  the one its platform trusts. `TransportProtocol::Tls` describes a transport
-  the caller has already secured, and the caller supplies the connection; the
-  Swift, Kotlin, .NET, Python and Dart bindings do that with the platform's own
-  TLS. A client certificate a server asks for is presented by that same TLS,
-  its key held where the platform keeps keys, and the stack hears only why a
-  connection failed (`22-tls.md`, "A client certificate").
+- **`sipral-net`** for NAPTR, SRV and TLS with no networking code in the
+  application.
+- **The platform's own TLS and resolver.** The core links no TLS
+  implementation, so an embedder keeps the one its platform trusts.
+  `TransportProtocol::Tls` describes a transport the caller has already
+  secured, and the caller supplies the connection; the Swift, Kotlin, .NET,
+  Python, Dart and Node.js bindings do that with the platform's TLS. A client
+  certificate a server asks for is presented by that same TLS, its key held
+  where the platform keeps keys, and the stack hears why a connection failed
+  (`22-tls.md`, "A client certificate").
 
-`sipral-net` does both, and is what a deployment that wants neither limit and
-no networking code of its own uses instead.
+`sipral-ua` also ships a reference loop to read and to start from, off by
+default behind the `reference-loop` feature: `std::net`, blocking sockets, one
+thread each, over UDP and TCP, with addresses from A lookups. Use `sipral-net`
+where the server is reached over TLS or found by NAPTR and SRV.
 
 ### sipral-core
 
@@ -230,8 +234,8 @@ device build links `sipral-io-coreaudio`, `sipral-io-wasapi`,
 `sipral-io-pipewire` or `sipral-io-aaudio`. An agent build links `sipral-headless` and touches no audio API at
 all.
 
-That second build is not a stripped-down first build. It is why the audio device
-layer was kept out of the core in the first place.
+That second build is why the audio device layer stays out of the core: a voice
+agent on a server links signalling and media with no audio API.
 
 Neither device backend depends on `sipral` either — the same rule that keeps
 `sipral-media` and `sipral-rtp` from naming `sipral-ua` keeps a device backend
@@ -249,19 +253,16 @@ Three things in a device backend are not about the device, and they are the
 three that are hard to get right: the lock-free ring where the thread the
 system will not wait for meets an ordinary one, the gate that says when that
 thread is out of our memory before the memory is freed, and volume, mute and
-the meter. They were written twice, once per backend, and the second copy's
-own documentation said it was the first copy's. They are `sipral-io-common`
-now — one file each, compiled and tested on every platform the workspace
-builds on rather than once per backend — so that PipeWire and AAudio were not
-the third and fourth copy.
+the meter. They are written once, in `sipral-io-common` — one file each,
+compiled and tested on every platform the workspace builds on — and shared by
+all four backends.
 
-What stayed behind in each backend is what is genuinely its own, and the
-counters are the clearest case of the difference. All three keep the same four
-numbers — samples captured, dropped, played and invented — and then CoreAudio
-counts the times `AudioUnitRender` refused while WASAPI counts buffer gaps,
-refused `GetBuffer` calls, and a buffer-ready event that did not arrive, and
-PipeWire counts the cycles `pw_stream_dequeue_buffer` had no buffer for. Those
-are not one measurement with three names, so they are not shared.
+Each backend keeps what is its own, its counters among it. CoreAudio, WASAPI
+and PipeWire keep the same four numbers — samples captured, dropped, played and
+invented — and add their platform's: CoreAudio counts the times
+`AudioUnitRender` refused, WASAPI buffer gaps, refused `GetBuffer` calls and a
+buffer-ready event that did not arrive, and PipeWire the cycles
+`pw_stream_dequeue_buffer` had no buffer for.
 
 ### sipral-audio
 
@@ -310,8 +311,8 @@ re-exported under one name.
 It is the crate an application names on crates.io, and from 1.2.0 its Rust
 API carries the same promise between 1.x releases as the C ABI (`08-ffi.md`,
 "The Rust crates"); the workspace crates it depends on are published beside it
-at the release's exact version, as parts it does not promise
-(`11-testing.md`, "Releasing"). What it now also carries is the join:
+at the release's exact version, as its parts (`11-testing.md`, "Releasing").
+It also carries the join:
 
 - **`CodecCatalog` and `Codec`** — what this build actually contains, in the
   order it is offered, and what one live call settled on. A name the build has
@@ -328,13 +329,11 @@ at the release's exact version, as parts it does not promise
   hold, resume and a re-negotiated codec, and lets it go when the call ends,
   with what it cost.
 
-The rule above stays exactly as it is: `sipral-ua` names no media crate in its
-manifest and no media crate names `sipral-ua`. This one names both, which is
-what makes it the seam rather than a hole in the wall. `MediaEngine` therefore
-takes a `&mut UserAgent` on the three operations that genuinely need both
-halves — placing a call, answering one, and draining the events — rather than
-wrapping the user agent, whose sixty-odd methods would each be a place to get
-registration or transfer subtly wrong on the way through.
+The rule above holds: `sipral-ua` names no media crate in its manifest and no
+media crate names `sipral-ua`. This one names both, which makes it the seam.
+`MediaEngine` takes a `&mut UserAgent` on the three operations that need both
+halves — placing a call, answering one, and draining the events — and leaves
+the whole of the user agent's own API directly in the application's hands.
 
 The same pattern joins a third thing, behind its own `headless` feature:
 `sipral::HeadlessSession` pairs one call's `MediaSession` with one session of
@@ -345,9 +344,9 @@ state carried across, described in full in
 Sipral crate of its own, the same way `sipral-ua` and the media crates still
 do not name each other; only the facade's manifest grows an edge.
 
-All of `sipral-nat` is joined now. The RFC 7983 demultiplexing rule, the full
+All of `sipral-nat` is joined here: the RFC 7983 demultiplexing rule, the full
 agent, the lite one behind `IcePolicy::Lite`, the STUN Binding client and the
-TURN client are — the STUN client through `sipral::Mappings`, which asks where
+TURN client — the STUN client through `sipral::Mappings`, which asks where
 each socket appears from and hands the answer to `UserAgent::readdress` for the
 `Contact` and to `CallMedia::public_address` for `c=`, `m=` and the reflexive
 candidate, and the TURN client through `sipral::Relays`, which allocates a
@@ -355,22 +354,19 @@ relay from a media socket before its call and hands it to `CallMedia::relay`,
 where the full agent takes it over as the relayed candidate. The mapping
 crosses `sipral-ua` as a `SocketAddr`; `sipral-ua` still names no NAT crate.
 
-## What is not in the tree
+## What the structure guarantees
 
-- **No WebRTC peer yet.** A PBX WebRTC line and a browser at the other end,
-  through a SIP over WebSocket server, both came in 1.3 (`10-roadmap.md`,
-  "Phase 7"); a peer that talks to a browser with no SIP between them does not.
-- **No video yet.** The audio path came first and is deep; video is planned for
-  2.0 ([`10-roadmap.md`](10-roadmap.md)), on top of it rather than instead of it.
-- **No global state, no singletons, no ambient logger.** Multiple independent
-  stacks in one process must not interfere. The one exception is at the C
-  boundary, where a handle has to be checked against something before it can
-  be trusted: `sipral-ffi` keeps a process-wide table of live stacks and the
-  256 tags that make a handle name only the stack that minted it. Nothing below
-  the ABI reads either.
-- **No `unsafe`**, except inside `sipral-ffi` and the platform I/O crates, where
-  it is unavoidable. The workspace denies it everywhere else, and those two
-  crates re-enable it explicitly in their own manifests.
+- **Independent stacks in one process.** No global state, no singletons, no
+  ambient logger. At the C boundary `sipral-ffi` keeps a process-wide table of
+  live stacks and the 256 tags that make a handle name only the stack that
+  minted it; nothing below the ABI reads either.
+- **Memory safety by default.** The workspace denies `unsafe` everywhere but in
+  `sipral-ffi` and the platform I/O crates, which re-enable it explicitly in
+  their own manifests, where C and the devices are.
+- **Browsers over SIP.** A PBX WebRTC line, and a browser at the other end
+  through a SIP over WebSocket server, since 1.3 (`10-roadmap.md`, "Phase 7").
+- **Room to grow.** Video is planned for 2.0, on top of the same audio path
+  ([`10-roadmap.md`](10-roadmap.md)).
 
 ## Errors and panics
 
@@ -386,6 +382,7 @@ Errors are typed per layer and do not leak the layer below.
 ## Allocation
 
 The parse path borrows from the input buffer and does not copy header values
-unless the caller keeps them. Buffers are reused across packets. This is not
-premature optimisation: a stack embedded in a mobile app on battery, or handling
-hundreds of concurrent agent sessions in one process, is judged on exactly this.
+unless the caller keeps them. Buffers are reused across packets. That is what a
+mobile app on battery, and a process with hundreds of concurrent agent sessions,
+gain most from: under 1 µs per G.711 frame with two hundred calls on four
+threads ([19-numbers.md](19-numbers.md)).

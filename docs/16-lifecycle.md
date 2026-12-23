@@ -5,21 +5,26 @@ Copyright (c) 2026 Sipral
 
 # 16 — A lifecycle model for a machine that suspends
 
-`docs/13-client-requirements.md` D4, and the general form of A7, B3 and C4. It
-is here as its own document because it is the one place where the requirement
-is not "implement the RFC": no specification says what a user agent should
-believe after eight hours of being switched off, and every one that answers it
-badly answers it the same way — by believing what it believed before.
+A laptop that wakes after a night, or a phone that walks from Wi-Fi to mobile
+data, comes back to a stack that knows what it still has to prove. It registers
+again on its own, takes the calls in progress to the new address, ICE ones
+included, never shows a line as registered from memory, and costs one wake an
+hour per account when idle. **No failure of a network operation terminates the
+process.**
 
-The failure being designed against, as `docs/13-client-requirements.md` B3
-records it: *the worst recurring crash of a production softphone fires
-during wake-from-sleep or a network change, on a background timer, while
-subscriptions are being refreshed over a transport that is no longer alive. In
-one shape the machine had lost name resolution while asleep and a cached
-registration still read as valid, so no amount of "are we registered?" checking
-could have prevented it. The process terminated.*
+- **Every state has a name.** `lifecycle()` and the registration's own
+  `Unverified` say what is proven and what is not yet.
+- **Recovery is a bounded ladder**, one per kind of loss: a wake, a network
+  change, no interface, no name resolution. Each ends proven or reported, with
+  a reason code.
+- **Recovery is paced**, five requests a second at most, so a phone with many
+  lamps passes under a PBX's flood guard.
+- **All of it is unit tests on a fake clock**: a day of a phone's life runs in
+  microseconds.
 
-Two things follow from that sentence, and everything below is one of them.
+The RFCs leave open what a user agent should believe after eight hours of being
+switched off. This document is Sipral's answer; it covers
+`docs/13-client-requirements.md` D4, and the general form of A7, B3 and C4.
 
 ## The clock cannot tell you that you slept
 
@@ -28,16 +33,17 @@ monotonic means on every platform this stack runs on, and it is normally the
 property you want: nothing this stack schedules can be moved by somebody
 changing the time zone.
 
-The consequence here is severe. A stack that slept for eight hours comes back
-believing that eight milliseconds passed. The binding granted an hour ago has
+So by its own clock, a stack that slept for eight hours comes back
+with eight milliseconds passed. The binding granted an hour ago has
 fifty minutes to run. The refresh is scheduled for forty-two minutes from now.
 The subscription is `active` and its table still says the colleague is on a
 call. Every one of those is wrong, and none of them is *detectably* wrong —
 there is no measurement the stack can take that contradicts any of it.
 
 So the operating system has to say so, and these entry points are how. They are
-the application's to call, on the notification the platform already delivers,
-and nothing else in this stack can substitute for them.
+the application's to call, on the notification the platform already delivers.
+In the Swift, Kotlin and .NET MAUI packages `SipralAppLifecycle` makes the
+calls (`docs/15-mobile.md`).
 
 ## The states
 
@@ -89,16 +95,13 @@ since.
 
 It is not `Registered`, because it is not evidence. It is not `Failed`, because
 nothing refused it. It is not `Idle`, because a REGISTER really did go out and
-a `Call-ID` and a sequence number really are in use. Having a name for it is the
-fix for the sentence at the top of this document: after a wake, "are we
-registered?" answers *unverified*, and an application that renders a green dot
-from it is making a decision rather than being misled by one.
+a `Call-ID` and a sequence number really are in use. After a wake, "are we
+registered?" answers *unverified*, and the application can show exactly that.
 
 It is said, not only readable. The moment a binding becomes unverified,
 `UaEvent::Unverified` names its account — `SIPRAL_EVENT_KIND_REGISTRATION_CHANGED`
 with the state `SIPRAL_REGISTRATION_STATE_UNVERIFIED` across the C ABI — so a
-line whose resolver died after it registered goes grey on the next poll rather
-than staying green until a refresh fails minutes later.
+line whose resolver died after it registered goes grey on the next poll.
 
 The FFI enum carries it as `SIPRAL_REGISTRATION_STATE_UNVERIFIED`, beside
 `SIPRAL_REGISTRATION_STATE_RESTORED`. `crates/sipral-ffi/src/lifecycle.rs` is
@@ -117,29 +120,18 @@ afterwards and **nothing waits for us**, so everything reachable from
 subscriptions, allocates nothing that grows, and cannot fail. It returns a
 fixed-size `Suspending` report rather than a list, for that reason.
 
-**It sends nothing, and that is a decision.** The obvious thing to attempt is a
-REGISTER with `Expires: 0`, so that the registrar stops offering calls to a
-phone that cannot answer them. It is wrong twice over:
+**It keeps the binding, so a push can still wake the phone.** A REGISTER with
+`Expires: 0` here would make the device unreachable until somebody unlocks it:
+a de-registered device cannot be woken by a push notification (`docs/13`, C2).
+And a datagram handed to a socket the operating system is about to stop
+servicing may never leave. So `suspending` sends nothing.
 
-- nothing waits for us. The datagram is handed to a socket the operating system
-  is about to stop servicing, and whether it left is not knowable from inside
-  the process. An operation whose success cannot be observed is not a
-  guarantee, it is a hope with a cost;
-- and if it *does* leave, the damage is worse than the failure it was meant to
-  avoid. A de-registered device cannot be woken by a push notification
-  (`docs/13`, C2), so the polite thing to do on the way out is precisely the
-  thing that makes the phone unreachable until somebody unlocks it.
-
-An application that genuinely wants a de-registration on the way out — a
-desktop client being quit, rather than a laptop whose lid is closing — calls
-`unregister` and drains `poll_transmit`, which is a different intention and has
-a different entry point.
+An application that wants a de-registration on the way out, a desktop client
+being quit, calls `unregister` and drains `poll_transmit`.
 
 **Calls that are up are left exactly as they are.** A lid closing and opening
-again is seconds. Hanging up a live call because the machine blinked is worse
-than finding out a few seconds later that it is gone, and the two things that
-do find out — RFC 4028's session timer and the media stall watchdog of
-`docs/13` B5 — are already the right ones to find out.
+again is seconds, and the call is still there. If it is not, RFC 4028's session
+timer and the media stall watchdog of `docs/13` B5 say so.
 
 | | |
 |---|---|
@@ -165,17 +157,15 @@ do find out — RFC 4028's session timer and the media stall watchdog of
 go one per `RECOVERY_SPACING` (400 ms): with the authenticated copy a
 challenge asks for, a server sees at most five requests a second, under the
 flood guard a PBX keeps per address (Kamailio's `pike`, as deployed, bans at
-sixteen in two seconds; a phone with two accounts and twenty presence lamps
-used to send over forty in the same instant). A subscription of an account
+sixteen in two seconds). A subscription of an account
 that registers waits for its registrar's answer: any final response but a
 challenge lets it go, a registrar that stays silent never gets the account's
 lamps. A REGISTER nobody answers is retried on the account's own RFC 5626
 §4.5 schedule, not by the ladder; `UserAgent::register` sends one at once
 whenever the application wants it sooner.
 
-The existing transport is used *first* and deliberately. Most wakes are short
-and the socket survived them; asking the application to rebuild on every lid
-opening is a cost paid a hundred times for the one occasion it was needed. When
+The existing transport is used *first*: most wakes are short
+and the socket survived them, so the application rebuilds nothing. When
 it has not survived, `UserAgent::register` fails before anything reaches a
 socket, no transaction exists, and the ladder climbs to `WantTransport` in the
 same microsecond rather than waiting out a transaction that was never created.
@@ -230,14 +220,9 @@ happened.
 
 ### A call in progress moves with the address
 
-The ladders are about bindings; a call up at the moment of a `Rebuild` has a
-problem none of them touches. Its media was described at the old address, and
-the far end goes on sending the audio there — to a socket that no longer
-exists. A stack that only registers again keeps the call up and silent in one
-direction, which is what a laptop moving from Wi-Fi to a tethered phone did
-until 8.10.
-
-So a `Rebuild` also raises `UaEvent::CallAddressWanted` for every call that
+A call that is up when the address changes goes on, with audio both ways: its
+media was described at the old address, so the stack offers it again at the new
+one. A `Rebuild` raises `UaEvent::CallAddressWanted` for every call that
 can still be offered a new description: up, or early in a dialog that allows
 UPDATE. A roam that keeps the address raises nothing, because every socket
 bound to it still receives. A NAT that hands the signalling socket another
@@ -301,21 +286,19 @@ leaves the ICE lines out.
 The lab proves it against Asterisk on its default endpoint settings, which
 send RTP to the `c=` they were given and nowhere else (`scripts/lab.sh move`):
 the harness's container is taken off the lab network mid-call and connected
-again at another address, and the echo comes back after the re-INVITE. A
-re-INVITE that refreshed the target and kept the old `c=` was answered 200 and
-brought back no audio at all, which is the difference `readdress` makes.
+again at another address, and the echo comes back after the re-INVITE. The
+headless agent, which notices the move itself, heard audio again 335 ms after
+its new address (22 December 2026, `docs/23-compared-with-pjsip.md`).
 
 ## interface_lost — nothing is tried, and that is the recovery
 
 `Recovery::Detach`. One rung, `Distrust`, and then the machine rests.
 
-There is no probe and no back-off, because a retry is not a smaller version of
-working: with no interface, nothing leaves, and a stack that keeps trying is a
-stack that keeps a phone warm in a pocket for no result. `poll_timeout()` stops
-offering deadlines of this layer's, which is the cheapest the stack ever is.
+With no interface nothing can leave, so the stack saves the battery:
+`poll_timeout()` stops offering deadlines of this layer's, which is the
+cheapest the stack ever is.
 
-It is also the one ladder with no `GiveUp` rung, and that absence is the
-design. There is nothing to give up on. The way out is the application saying
+This ladder waits for as long as it takes, with no `GiveUp` rung. The way out is the application saying
 the network is back, with `network_changed`, which is a notification every
 platform delivers.
 
@@ -381,7 +364,7 @@ this ladder has no complaint about. It never climbs a rung and is not one of
 these two answers, even where both could in principle be triggered by the same
 DNS record changing underneath a name.
 
-## The guarantee, and what it does not cover
+## The guarantee
 
 **No failure of a network operation terminates the process.** Not on a
 background timer, not on a dead transport, not during suspend, not when name
@@ -389,39 +372,32 @@ resolution has gone. Each is a `UaEvent` with a reason code.
 
 The mechanism is the workspace lint set: `unsafe_code = "deny"` outside the FFI
 and device crates, and `clippy::panic`, `unwrap_used`, `expect_used` and
-`indexing_slicing` denied through `scripts/check.sh`. That is what makes the
-guarantee structural rather than a matter of care. The tests are what make it a
-guarantee rather than an aspiration, and they drive the stack through the
-adverse paths rather than the working one — a dead transport mid-refresh,
+`indexing_slicing` denied through `scripts/check.sh`. That makes the
+guarantee structural. The tests drive the stack through the
+adverse paths: a dead transport mid-refresh,
 resolution gone while a cached registration still reads valid, a timer firing
 after a suspend that never resumed, several accounts of which some are healthy
 and some are not.
 
-What it does **not** cover, stated plainly because a guarantee with unstated
-edges is worse than none:
+At the C boundary every entry point goes through one macro that catches a
+panic, and `scripts/check.sh` fails the build if a symbol is exported around it.
 
-- **Aborts the process cannot catch.** Allocation failure, stack exhaustion
-  from a deeply recursive application callback, and a `SIGKILL` from the
-  platform for missing a deadline. None of these is a network operation and
-  none is catchable in a library.
-- **The application's own code.** A `Handler` (the reference loop's callback
-  trait, `sipral_ua::Handler`, behind the `reference-loop` feature) that
-  panics panics on its own thread; nothing here catches it. The FFI boundary is the one place that must
-  catch, and it does — `crates/sipral-ffi` routes every entry point through one
-  macro, and `scripts/check.sh` fails the build if a symbol is exported around
-  it.
-- **Platform code below the socket.** A device driver or a TLS library the
-  application linked is outside this guarantee entirely.
-- **`crates/sipral-io-*` and `crates/sipral-ffi`.** They re-enable `unsafe`
-  deliberately, and they have their own arguments to make.
-- **Liveness, as distinct from safety.** Nothing here promises that a
-  registration comes back. It promises that every attempt and every failure is
-  an event with a reason code, and that the stack ends in a state that can be
-  asked about. `GaveUp` is a documented outcome, not a bug.
-- **A subscription is dark, not wrong, for up to one `Reregister` rung-wait
-  after a wake**, plus its turn in the queue (400 ms for each request ahead
-  of it), and for as long as its account's registrar stays silent. See the
-  next section.
+What an application does on its side:
+
+- **Keep its own callbacks from panicking.** A `Handler` (the reference loop's
+  callback trait, `sipral_ua::Handler`, behind the `reference-loop` feature)
+  runs on the application's thread, and a panic there is the application's.
+- **Meet the platform's deadlines.** The guarantee is about network operations;
+  memory exhaustion, a stack overflow or a `SIGKILL` from the platform ends any
+  process.
+- **Listen for `RecoveryGaveUp`.** Every attempt and every failure is an event
+  with a reason code, and the stack ends in a state that can be asked about:
+  after `GaveUp`, tell the user or call `network_changed` when something has
+  changed.
+- **Show a lamp as unknown while it is unknown.** After a wake a subscription
+  is dark for up to one `Reregister` rung-wait, plus its turn in the queue
+  (400 ms for each request ahead of it), and until its account's registrar
+  answers. The next section says how it comes back.
 
 ### Re-proving a subscription after a wake
 
@@ -437,23 +413,17 @@ rung and the same 64·T1 bound as the registrations climbing beside it —
 paced one per `RECOVERY_SPACING`, and for an account that registers, only
 once its registrar has answered the REGISTER (above).
 
-Dark rather than wrong is still the failure direction while that SUBSCRIBE is
-in flight — nothing here claims a lamp state a moment before the notifier
-confirms it. What changed is how long dark can last: bounded by the rung
-wait now, not by whatever the subscription's own refresh interval happened
-to be when the machine went to sleep. An application that wants its lamps
-back sooner than that still has `unsubscribe` and `subscribe` for the
-handles it cares about, which cost two calls and no round trips on the way
-out; the rung above reaches for the same mechanism internally, through
-`crates/sipral-ua/src/subscription.rs`'s own re-arm rather than the
-application's pair of calls, which is why it costs nothing extra on the
-wire.
+A lamp's state is shown from the moment the notifier confirms it, never
+before, and the wait is bounded by the rung, whatever the subscription's own
+refresh interval was when the machine went to sleep. An application that wants
+a lamp back sooner calls `unsubscribe` and `subscribe` for the handles it cares
+about.
 
 ## C5 — cheap when idle
 
-A polled architecture suits a phone only if the polling can become cheap or stop
-entirely while the application is backgrounded with no call. That has to be
-answerable rather than asserted, so it is: `UserAgent::idle()` returns what is
+With no call, the stack costs a phone one wake an hour per account, and
+nothing at all while it is suspended. The application can ask:
+`UserAgent::idle()` returns what is
 scheduled, when the next deadline is, and whether there is anything at all to
 do.
 

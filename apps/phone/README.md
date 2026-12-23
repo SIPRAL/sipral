@@ -1,8 +1,16 @@
 # Sipral Phone
 
-Sipral Phone is a free SIP softphone for iPhone and Android, built on the Sipral SIP stack to show what it does in everyday use. It holds one SIP account, typed in by hand, and does the basics well: it registers fast and stays registered while it is open, carries clear audio, keeps a call going when the phone moves between Wi-Fi and cellular, and carries a call on through the lock screen, Bluetooth, the car and a cellular call arriving during it, on the system's own call screen (CallKit on iOS, Telecom on Android). It has a keypad, Recents, the phone's contacts (read only), blind transfer, voicemail with a message-waiting count, and errors written in plain words. Calls reach it while the app is open: it uses no push service, so when it leaves the screen with no call up it unregisters, and callers reach voicemail instead of a phone that cannot ring; it registers again when it comes back. It sends nothing anywhere except the log a person chooses to share.
+Your PBX extension on your iPhone or Android phone, free. Type in the account your PBX or provider gave you and call: Sipral Phone is a SIP softphone built on the Sipral stack, and the full source of a working app for anyone building their own.
 
-The app is English only and identified as `org.sipral.phone` on both platforms.
+- **Calls on the system's own screen:** CallKit on iOS, Telecom on Android, so a call goes on through the lock screen, Bluetooth, the car and a cellular call arriving during it.
+- **Calls that move with you:** a call keeps going when the phone moves between Wi-Fi and cellular.
+- **Encrypted where the PBX is:** SIP over TLS, and SRTP offered or required.
+- **What a phone needs:** a keypad, Recents, the phone's contacts, blind transfer, voicemail with a message count, and errors written in plain words.
+- **Private:** beyond your own server, it sends nothing anywhere except the log you choose to share. Contacts are read, never changed.
+
+It holds one SIP account and rings while it is open. When it leaves the screen with no call up it unregisters, so that callers reach your voicemail at once, and it registers again when you come back.
+
+The app is in English and is identified as `org.sipral.phone` on both platforms.
 
 ## iOS
 

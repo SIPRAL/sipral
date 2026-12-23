@@ -3,9 +3,69 @@ SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 Copyright (c) 2026 Sipral
 -->
 
-# The Python binding
+# Sipral for Python
 
-Two layers, the way every binding here is two layers:
+A phone line for a voice agent, or a softphone, in Python: accounts, calls,
+audio, encryption and NAT traversal with `asyncio` queues, and no media server
+in between. In application mode each call hands you its audio as PCM, at the
+rate your speech service wants; in device mode, on macOS and Windows, the
+library runs the microphone and the loudspeaker itself, with the platform's
+echo cancellation.
+
+```sh
+pip install sipral          # or sipral-opus, the same package with Opus in it
+```
+
+A first call:
+
+```python
+import asyncio
+from sipral import Stack
+
+async def main():
+    with Stack(loop=asyncio.get_running_loop()) as stack:
+        account = stack.add_account(
+            "sip:alice@example.com",
+            registrar_address="203.0.113.10:5060",
+            registrar="sip:example.com",
+            auth_user="alice",
+            auth_password="secret",
+        )
+        account.register()
+        call = stack.place_call(account, "sip:bob@example.com")
+        while not call.ended:
+            print((await call.events.get()).kind_name)
+
+asyncio.run(main())
+```
+
+What comes with it:
+
+- **Voice agents, ready to configure.**
+  [`sipral-agents`](https://github.com/SIPRAL/sipral/blob/main/integrations/agents/README.md)
+  joins calls to five realtime speech services, and
+  [`sipral-pipecat`](https://github.com/SIPRAL/sipral/blob/main/integrations/pipecat/README.md)
+  makes each call a Pipecat transport.
+- **Everything a call needs.** DTMF three ways, transfer, local conferences,
+  answering-machine detection, recording to WAV, Ogg Opus or a SIPREC server,
+  presence and real-time text.
+- **Encryption and NAT.** TLS, SRTP, DTLS-SRTP, STIR/SHAKEN, client
+  certificates; STUN, TURN and ICE.
+- **No compiler at install.** The wheels carry the native library, and `cffi` is
+  the one dependency.
+- **One API for the 1.x line.** An application built on 1.0 runs with every
+  later 1.x library
+  ([`docs/08-ffi.md`](https://github.com/SIPRAL/sipral/blob/main/docs/08-ffi.md)).
+- **A licence for closed applications.** AGPL-3.0, or a commercial licence at
+  one price per company, with no royalties
+  ([`LICENSING.md`](https://github.com/SIPRAL/sipral/blob/main/LICENSING.md)).
+
+`examples/agent.py` is a voice agent in one file and `examples/softphone.py` a
+terminal softphone.
+
+## How the binding is built
+
+Two layers, as in every Sipral language package:
 
 - `sipral/_sipral_cffi.py` — printed by `tools/abi-gen`'s Python back end
   from `sipral_ffi::abi::SURFACE`, the same declarations the header and the
@@ -29,9 +89,9 @@ Two layers, the way every binding here is two layers:
 pip install sipral          # or sipral-opus, the same package with Opus in it
 ```
 
-The wheels carry the native library for macOS (arm64, x86_64), Windows (x64,
-arm64) and Linux (x86_64 and aarch64, manylinux 2.28; `sipral-opus` on
-x86_64). From a checkout instead:
+Python 3.9 or later. The wheels carry the native library for macOS (arm64, x86_64), Windows (x64,
+arm64) and Linux (x86_64 and aarch64, manylinux 2.28), with Opus and without.
+From a checkout instead:
 
 ```sh
 cd bindings/python
@@ -39,7 +99,7 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
 ```
 
-`cffi` is the only dependency. The native library is found through
+The native library is found through
 `SIPRAL_LIBRARY` (a path to the file itself, or to the directory holding
 it), then beside this package, then the repository's own `target/release`
 and `target/debug` — build it first with `cargo build --release -p
@@ -104,18 +164,19 @@ a call of the application's own with `stack.accept_transfer_placed(event, call)`
 
 That is a whole softphone on macOS and Windows: the stack is in **device
 mode** there by default, so the library opens the machine's own microphone
-and loudspeaker and pumps the call through them, and the code above has no
-audio in it at all. `stack.audio` is what a person still decides (see "The
-devices" below). Where the library has no audio backend — Linux, or a build
-without one; `sipral.features()` has `Feature.AUDIO_DEVICE` exactly where it
-does — the default is **application mode**, and so is
-`Stack(audio=AudioMode.APPLICATION)` anywhere: the frames are the
+and loudspeaker and pumps the call through them, and the code above needs no
+audio in it. `stack.audio` is what a person still decides (see "The
+devices" below). On Linux the default is **application mode**
+(`sipral.features()` has `Feature.AUDIO_DEVICE` where device mode runs), and
+`Stack(audio=AudioMode.APPLICATION)` chooses it anywhere: the frames are the
 application's, which is what a voice agent, a recorder or a server wants:
 
 ```python
         call.media.send_audio(pcm_bytes)      # 16-bit mono, one call at a time
         frame = await call.media.frames.get()  # the far end's own audio back
 ```
+
+A `numpy` array of 16-bit samples goes in as `samples.tobytes()`.
 
 The frames are at the codec's rate unless the application asks for its own:
 `call.media.set_app_rate(24000)` (8000, 16000, 24000 or 48000; 0 is the
@@ -210,9 +271,10 @@ answers an incoming call 302 with a `Diversion`.
 `session_interval_seconds` (RFC 4028), `privacy` (`Privacy.ID` places every
 call anonymous in `From`) and `trusted_peers`, the addresses whose asserted
 identity the account believes and toward which alone it asserts its own.
-`unsolicited_mwi=True` (off by default, against RFC 6665 §4.1.3 on purpose)
+`unsolicited_mwi=True`
 accepts the `message-summary` NOTIFY a PBX sends from the account's server
-without a subscription, as `EventKind.MESSAGES_WAITING` with no subscription.
+without a subscription, as `EventKind.MESSAGES_WAITING` with no subscription;
+off by default, when it is refused 481 as RFC 6665 §4.1.3 asks.
 `subscription_retry_max_seconds=120` caps how long a failed subscription of
 the account waits before trying again (from 30 seconds; `0` keeps RFC 5626's
 1800), for busy lamps back within minutes.
@@ -355,14 +417,16 @@ for a REGISTER it sends on its own.
 URI whose host RFC 3263 locates, in place of `registrar_address`; exactly
 one of the two is given. The stack's `resolver` answers each
 `SIPRAL_EVENT_KIND_LOOKUP_WANTED` on a thread of its own:
-`sipral.locate.lookup` by default, which asks `socket.getaddrinfo` for A and
-AAAA records and answers SRV and NAPTR "nothing" — this package depends on
-no DNS library, and the procedure then goes on to the host's own addresses.
-An application whose server publishes SRV records passes a resolver that
+`sipral.locate.lookup` by default, which finds the host's own A and
+AAAA records with `socket.getaddrinfo`.
+When the server publishes SRV records, pass a resolver that
 reads them (dnspython's, say): a callable `(name, record) -> (answer,
 records)`, each record its time-to-live and its data as a zone file writes
 it. `LOCATED` says where the server was found (`account.registrar_address`
-follows it) and `LOCATE_FAILED` why not (`LocateFailure`).
+follows it) and `LOCATE_FAILED` why not (`LocateFailure`). A dialog stays on
+the path its INVITE took, the one a NAT keeps open; an application that looks
+the far end's `Contact` up itself answers `SIPRAL_EVENT_KIND_RESOLVE_NEEDED`
+with `sipral_stack_resolved`.
 
 `keepalive_ms` keeps an account's flow to its server open whatever STUN
 found, for a NAT that forgets a flow sooner than the REGISTER refresh comes
@@ -376,7 +440,7 @@ that runs the account's TLS itself.
 answers an RTP/SAVP offer with 488; `srtp_suites` names the suites every
 call offers. `path_mtu` tells RFC 3261 §18.1.1 the path's MTU, and
 `datagram_without_stream_bytes` sends a request over UDP anyway once no
-stream to a UDP-only server can be had — a deliberate deviation, written to
+stream to a UDP-only server can be had, and writes it to
 `stack.diagnostics_json()` as `transport.kept.datagram`.
 `pseudonym_salt` keys the log's pseudonyms so that two runs compare, and
 `diagnostic_trace` (or `stack.set_diagnostic_trace(True)`) writes whole SIP
@@ -477,8 +541,8 @@ a real-time text stream (RFC 4103, T.140 with redundancy) beside the audio:
 far end typed with BACKSPACE, LINE SEPARATOR and a REPLACEMENT CHARACTER per
 lost block left in, and `event.text` has the same with `missing` counted. A
 call that agreed no text stream answers `send_text` with
-`Status.NOT_NEGOTIATED`; one keyed by SRTP or gathering ICE never offers
-one. `feedback=True` offers RTP/AVPF with Generic NACKs and reduced-size
+`Status.NOT_NEGOTIATED`. Text travels in the clear, so it is offered on plain
+RTP calls and left out of one keyed by SRTP or gathering ICE. `feedback=True` offers RTP/AVPF with Generic NACKs and reduced-size
 RTCP (RFC 4585, RFC 5506): `info()` says `feedback`, `generic_nack` and
 `reduced_size`, and `statistics()["feedback"]` counts the NACKs and early
 packets, `None` on a call that runs none. `focus=True` answers (or places)
@@ -640,8 +704,8 @@ such a stack an account's own certificate raises `ValueError` unless the
 account has a `tls_pin` (which gets a context of its own); the stack's
 `tls_client_certificate` is the one it carries. The files are read again before every connection,
 so a certificate renewed on disk is the one the next connection presents.
-Python's `ssl` takes keys from files only: the key sits in a file this
-process can read, and a key that has to stay in a platform key store (the
+Python's `ssl` takes keys from files, so keep the key in a file this
+process alone can read; a key that has to stay in a platform key store (the
 Secure Enclave, Android Keystore, the Keychain, CNG) is for the Swift,
 Kotlin and .NET layers.
 
@@ -660,17 +724,14 @@ handshake is over (RFC 8446 Section 4.4.2) and refuses it with an alert
 after it, so after a TLS 1.3 handshake this package waits for the server's
 first records, for twice what connecting took (a quarter of a second at
 least, three seconds at most), before any request goes out, whether or not
-a certificate is configured (Python's `ssl` cannot tell whether the server
-asked for one): the session tickets of a server
+a certificate is configured: the session tickets of a server
 that took the certificate end the wait at once, and the alert of one that
-did not is reported as above. What Python's
-`ssl` cannot say is whether the server asked for a certificate: a TLS 1.2
-server that wanted one and got none usually answers `handshake_failure`,
-which stays `TlsFailure.HANDSHAKE_REFUSED`, with OpenSSL's sentence in
-`fields["detail"]`. A certificate loaded into a `TlsTrust.from_context`
-context of the application's own is presented, but the package does not
-know of it, so a refusal of it reads as `CLIENT_CERTIFICATE_REQUIRED`; pass
-it as `tls_client_certificate` instead.
+did not is reported as above. A TLS 1.2
+server that wanted a certificate and got none usually answers
+`handshake_failure`: `TlsFailure.HANDSHAKE_REFUSED`, with OpenSSL's sentence in
+`fields["detail"]`. Pass a certificate as `tls_client_certificate` rather than
+loading it into a `TlsTrust.from_context` context, where a refusal of it reads
+as `CLIENT_CERTIFICATE_REQUIRED`.
 
 `stack.settings()` reads back what the stack runs with, every default
 filled in (`sipral.Settings`): the timers, the codecs' count, the SRTP
@@ -690,7 +751,7 @@ twenty a second.
 python3 -m unittest discover -s tests
 ```
 
-Standard library `unittest` only, no `pytest`. `tests/test_abi.py` needs
+The standard library's `unittest` runs them all. `tests/test_abi.py` needs
 `bindings/c/include/sipral.h` and `bindings/c/abi-sizes.txt` from this
 checkout; `tests/test_call.py` runs two stacks against each other on
 `127.0.0.1`, with no registrar and no network beyond loopback.
@@ -724,14 +785,4 @@ after, and reads the suite a DTLS-SRTP call settled on.
 `examples/agent.py` is also run by the interop lab (`scripts/lab.sh`), as
 its own docstring says to run it: registered at the lab's Asterisk, called
 by it, hearing a tone, echoing it back and hanging up on the `#` the
-dialplan sends. It runs in application mode on purpose, being a voice agent
-in a container with no sound device.
-
-## What is not here
-
-`numpy` support
-for `call.media` (accepted wherever `bytes`/`memoryview` is, but never
-required — `array.array('h', ...)` or a `numpy` array's `.tobytes()` work
-today); a DNS resolver for `SIPRAL_EVENT_KIND_RESOLVE_NEEDED`, which is
-delivered and left unanswered, so that a dialog stays on the path its
-INVITE took (see `Stack._on_event`).
+dialplan sends, in application mode as a voice agent runs.

@@ -8,13 +8,13 @@ build-backend = "hatchling.build"
 [project]
 name = "sipral-pipecat"
 version = "1.4.1"
-description = "Sipral for Pipecat: a SIP phone call as a Pipecat transport, for AI voice agents."
+description = "Put your Pipecat agent on a phone line: each SIP call a Pipecat transport, on any PBX, trunk or registrar, with no media server in between."
 readme = "README.md"
 # Pipecat itself needs 3.11
 requires-python = ">=3.11"
 license = "AGPL-3.0-only OR LicenseRef-Sipral-Commercial"
 authors = [{ name = "Sipral" }]
-keywords = ["sip", "voip", "telephony", "pipecat", "voice-agent"]
+keywords = ["sip", "voip", "telephony", "pipecat", "voice-agent", "pbx", "asterisk"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",

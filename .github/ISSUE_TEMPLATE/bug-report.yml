@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Sipral
 
 name: Bug report
-description: Something in Sipral does not do what the documentation says
+description: Something behaves differently from what the documentation says
 labels: [bug]
 body:
   - type: markdown
@@ -21,7 +21,7 @@ body:
     id: platform
     attributes:
       label: Platform and language binding
-      placeholder: "iOS 18, Swift / Android 15, Kotlin / Linux, Python ..."
+      placeholder: "iOS, Swift / Android, Kotlin / Linux, Python ... with the system's version"
     validations:
       required: true
   - type: input

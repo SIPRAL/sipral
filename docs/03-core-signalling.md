@@ -5,8 +5,21 @@ Copyright (c) 2026 Sipral
 
 # sipral-core: signalling
 
-Four sublayers, bottom to top: syntax, transport rules, transactions, dialogs.
-Plus SDP and authentication, which sit beside them.
+SIP signalling that holds up on a public port and against real PBXs: a
+zero-copy parser with every length bounded, requests written small enough to
+cross UDP whole, dead connections found and reported, and forks, crossings and
+retransmissions handled as RFC 3261 and its corrections ask.
+
+What proves it: every RFC 4475 torture message is asserted, one by one
+(`11-testing.md`, "Corpus"); the project's fuzz targets have run about 61
+billion executions with no crash (`20-security-model.md`); and, measured
+against pjsua, baresip and linphonec on 22 December 2026, Sipral's INVITE with
+ICE, sent again with credentials and each client at its default codecs, was
+the only one of the four to cross UDP in one datagram, at 1235 bytes
+(`23-compared-with-pjsip.md`).
+
+There are four sublayers, bottom to top: syntax, transport rules,
+transactions, dialogs. SDP and authentication sit beside them.
 
 ## 1. Syntax
 
@@ -21,7 +34,7 @@ Two levels of strictness, chosen by the caller:
 - **Lenient** (default for received traffic). Accept anything that can be
   understood. Unknown headers are preserved as opaque and passed through in
   responses where the RFC requires. Real deployments emit malformed messages
-  daily, and a stack that rejects them loses calls a competitor completes.
+  daily, and the call still completes.
   One thing is refused here too: a CR in the head of a message that neither
   ends a line nor begins a fold. It has no reading, and a request carrying one
   could never be answered, because the response copies the fields it sits in
@@ -31,8 +44,7 @@ Two levels of strictness, chosen by the caller:
 
 What a public SIP port receives is hostile by default. The parser is written on
 that assumption: no recursion on untrusted input, every length checked, no
-panic path, bounded work per message. Fuzzing is a phase 1 exit criterion, not
-a phase 3 nicety.
+panic path, bounded work per message, and fuzzed from the first phase on.
 
 ### Limits, and what a refused message gets
 
@@ -42,8 +54,7 @@ payload there is, so no datagram is refused for its size alone. The value
 bound is sized for the longest fields real traffic puts on one line — an RFC
 8224 `Identity` carrying a full PASSporT with rich call data, a `History-Info`
 that has been through a few dozen retargets, a display name the caller's
-switch filled — with room to spare, and still a quarter of the message. It
-was 4,096 until an INVITE with a 6,000-byte display name was refused outright.
+switch filled — with room to spare, and still a quarter of the message.
 All three are `EndpointConfig::limits`, and a deployment that wants them
 tighter sets them there.
 
@@ -64,8 +75,8 @@ the ones it did not:
   Fields (limit 128)`, `Content-Length Exceeds Message` (§18.3's own SHOULD
   for a datagram shorter than its `Content-Length`), `Malformed Header Line`.
 
-The field that was too long can be one of the five — the display name in
-`From` is exactly where the 6,000 bytes above were — and it goes back whole,
+The field that was too long can be one of the five — a display name in `From`,
+say — and it goes back whole,
 because a response that changed it would match nothing at the client. Inside
 a dialog the answer carries the dialog's own tags and the dialog stands;
 nothing about the call changes because one request in it could not be read.
@@ -112,7 +123,7 @@ a request bound for a datagram that is over the line §2 below draws (or for
 every datagram, when the deployment asks): what is still over after that is
 moved to a stream transport, in full.
 
-### The things that are always got wrong
+### The details that decide interoperability
 
 - Header names are case-insensitive, and compact forms (`i`, `m`, `e`, `l`,
   `c`, `f`, `t`, `v`, `k`, `s`) are the same headers.
@@ -191,12 +202,12 @@ the socket.
   not receive every client's ping at the same instant. The bound is 25 s by
   default rather than the 120 s the RFC suggests, because that figure assumes
   a network which leaves an idle TCP connection alone for over two minutes and
-  carrier-grade NATs routinely do not; a softphone that notices a dead flow
-  two minutes late has missed the call it exists for. The cost is four bytes
-  per connection per interval. Tunable per endpoint. The core owns the CRLF
-  timer and emits the keepalive as a `Transmit`. There is no `OPTIONS`
-  keepalive and no per-account keepalive policy; on UDP, a flow is kept open
-  only by registration refreshes (and the STUN refresh when STUN is on).
+  carrier-grade NATs routinely do not. Four bytes per connection per interval
+  keep the next call able to arrive. Tunable per endpoint. The core owns the
+  CRLF timer and emits the keepalive as a `Transmit`. On UDP a flow is kept
+  open by registration refreshes, by the STUN refresh when STUN is on, by the
+  double CRLF an account behind a NAT sends its registrar, and by an account's
+  own `keepalive` interval (`06-nat.md`).
 - **Dead-flow detection**, which is what the keepalive is for. §4.4.1: "If a
   pong is not received within 10 seconds after sending a ping ... then the
   client MUST treat the flow as failed." The framer counts the answering CRLF
@@ -210,9 +221,8 @@ the socket.
   still go (RFC 3261 §7.5 allows them on any stream) and keep the NAT binding
   open. Each ping also closes the framer's CRLF run, so the pong to the next
   one is not paired with the pong to this one and read as a ping.
-  The ten seconds are not configurable — the interval between pings is a
-  trade-off the RFC leaves open and this is the MUST, and a setting for it would
-  be a setting that turns conformance off. Opening the replacement flow is the
+  The ten seconds are fixed, because they are the RFC's MUST; the interval
+  between pings is yours to set. Opening the replacement flow is the
   caller's, here as everywhere; `sipral-ua` puts the registration that was on it
   back on the §4.5 back-off rather than retrying at once.
 - **A ceiling on what a peer can make the endpoint hold.** Once the parser has
@@ -278,9 +288,8 @@ sees every SIP message whole, as bytes, and keeps it, replaces it or drops it
 `Stack.set_message_hook`, in Swift `SipralStack.setMessageHook(_:)`, in
 Kotlin `SipralClient.setMessageHook`, in .NET `SipralStack.SetMessageHook`,
 in Dart `SipralStack.setMessageHook`, in Node.js `Stack.setMessageHook`, in
-C++ `sipral::Stack::set_message_hook`). React Native's JavaScript answers too
-late to decide inside the stack, so it sets rules the native half's hook
-applies there (`client.setMessageRules`: set, add or remove fields, by
+C++ `sipral::Stack::set_message_hook`). In React Native, JavaScript sets rules
+the native half's hook applies inside the stack (`client.setMessageRules`: set, add or remove fields, by
 direction and method) and reads every message after the fact
 (`client.watchMessages`). `scripts/lab.sh`, beside Asterisk,
 shows it on the wire: a REGISTER Asterisk received with the header the hook
@@ -307,9 +316,9 @@ added, the `Max-Forwards` it changed and without the `Expires` it took away.
   hook that makes a request much larger over UDP is answerable for it. An
   empty replacement is refused (`SIPRAL_STATUS_INVALID_ARGUMENT` in C) and
   the message kept: dropping is what drops one.
-- The far end it is told is where a message goes or came from, except for
-  a message that came in on the stack's own TCP, TLS or WebSocket transport,
-  whose far end the endpoint is not told: that one names this end's address.
+- The far end it is told is where a message goes or came from. For a message
+  that came in on the stack's own TCP, TLS or WebSocket transport it is this
+  end's address: that transport has one far end, the server it was opened to.
 
 In C the hook runs inside the stack's lock, like the screening policy, and a
 call back into the same stack from inside it is answered
@@ -360,29 +369,25 @@ INVITE server transaction gets no such deadline: it already counts against
 `max_dialogs` from the moment its INVITE is let in, which is the ceiling for
 exactly this failure mode.
 
-Two cases that must be right from the first version because they are the ones
-that break in production:
+Two cases every deployment meets, and how they are answered:
 
 - **Forking.** One INVITE, several provisional and final responses, distinct
   `To` tags. Each becomes its own early dialog. The stack must not confuse them.
-- **`CANCEL` racing a `200 OK`.** The RFC prescribes the answer; the test suite
-  contains it as a scripted scenario from day one.
+- **`CANCEL` racing a `200 OK`.** The RFC prescribes the answer, and the test
+  suite runs it as a scripted scenario.
 
 A request with the cookie is matched by branch, sent-by and method, and for
 every method but INVITE by its `CSeq` number too. §17.2.3 does not ask for the
 number, since a branch is unique to its request; Asterisk's `chan_sip`
-nonetheless sends a subscription's NOTIFYs under one branch, and without the
-number the second was taken for a retransmission of the first and answered
-with the first's `200 OK`, which `chan_sip` does not accept, so it resent the
-NOTIFY and no change ever reached the subscriber. A retransmission repeats its
-number, so nothing a compliant peer sends is matched differently.
+sends a subscription's NOTIFYs under one branch, and matching on the number as
+well delivers each of them to the subscriber. A retransmission repeats its
+number, so everything a compliant peer sends is matched as the RFC says.
 
 A request without the RFC 3261 magic cookie — a peer that predates it —
 falls back to §17.2.3's field-by-field match, one rule for the INVITE that
 created the transaction, one for the ACK that follows it, one for every
 other method; `crates/sipral-core/src/transaction/matching.rs` documents
-which fields each of the three compares and the two simplifications made
-deliberately rather than silently. A branch that is the cookie and nothing
+which fields each of the three compares. A branch that is the cookie and nothing
 after it (RFC 4475 §3.2.1) takes the same fallback, since it identifies
 nothing and every request its sender writes the same way would otherwise be
 one transaction. A `From` with no tag is matched as a tag of null rather than
@@ -411,20 +416,17 @@ tag, even one naming no dialog here, is §12.2.2's case rather than this one.
 
 ### PRACK
 
-RFC 3262 reliable provisional responses. Not needed for FreeSWITCH, where 100rel
-is off by default. Needed for carriers that mandate it, which is why it is in
-phase 1 rather than deferred. `100rel` in `Supported` or `Require`, `RSeq` and
+RFC 3262 reliable provisional responses, for the carriers that mandate them.
+Offered on every INVITE and used when the far end asks for it. `100rel` in `Supported` or `Require`, `RSeq` and
 `RAck` accounting, and the retransmission of the reliable provisional response
 until PRACK arrives, doubling from T1 with no cap — unlike a 2xx, because a
 PRACK is not triggered by receiving one.
 
-One reading is written down rather than left implicit. §4 keeps the received
-sequence number "for the initial request", which predates a clean answer for
-forking: one INVITE that a proxy forks is answered by several user agents, each
-numbering its own series from its own transaction (§3: "The RSeq numbering space
-is within a single transaction"). Kept per request, two branches would look to
-each other like a series full of gaps and every response after the first would
-be discarded, so it is kept per dialog instead.
+Forked calls work with it too. One INVITE that a proxy forks is answered by
+several user agents, each numbering its own series from its own transaction
+(§3: "The RSeq numbering space is within a single transaction"), so the
+received sequence number is kept per dialog, and every branch's reliable
+responses are followed on their own.
 
 ## 4. Dialogs
 
@@ -476,9 +478,8 @@ Offer/answer per RFC 3264, as a value type: parse, inspect, build. No policy.
 `sipral` (the facade: `MediaEngine` and its `CodecCatalog`) decides which
 codecs to offer; `sipral-core` only encodes the result.
 
-Every line is kept, including the ones this stack has no use for: a body
-travels through a call inside messages that get forwarded, and a stack that
-drops what it does not understand breaks the next extension somebody adds.
+Every line is kept, including the ones this stack has no use for, so an
+extension somebody adds later travels through a forwarded body untouched.
 Attributes are held generically — name and value — with typed access for the
 ones the stack acts on.
 
@@ -492,16 +493,12 @@ the key parameter, and the lifetime and key identifier that travel beside them.
 exactly as the value stands, and **every** line is kept rather than the first:
 RFC 8122 §5 lets a description carry one per hash function so that a peer
 which knows only one of them can still check it, and taking the first would
-fail a call over which hash the other end happened to write first. Nothing
-here acts on them — no handshake, no certificate, no key lives in this crate —
-but the facade does, behind its `dtls` feature (`docs/05-media.md`).
+fail a call over which hash the other end happened to write first. The facade
+acts on them, behind its `dtls` feature (`docs/05-media.md`).
 
-Carried but not typed here: the `a=candidate` lines ICE needs. They survive a
-parse and a round trip like every other attribute, and reading one still means
-reading a name and a value. The typed reading belongs to the crate that acts on
-them, and that is where it is: `sipral-nat` writes and reads them over this
-model ([06-nat.md](06-nat.md)). Writing a second one here would be an accessor
-with no caller.
+The `a=candidate` lines ICE needs survive a parse and a round trip like every
+other attribute, and `sipral-nat`, the crate that acts on them, writes and
+reads them typed over this model ([06-nat.md](06-nat.md)).
 
 Hold is `a=sendonly` with `a=recvonly` in the answer. The `c=0.0.0.0` form is
 accepted on receive because old equipment sends it, and never sent. On a

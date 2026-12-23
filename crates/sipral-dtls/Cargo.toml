@@ -1,6 +1,6 @@
 [package]
 name = "sipral-dtls"
-description = "DTLS 1.2 for DTLS-SRTP: the record layer, handshake framing and messages, key derivation and self-signed certificates."
+description = "DTLS 1.2 for DTLS-SRTP in Rust, client and server, sans-I/O: the handshake, fingerprint-checked certificates and the exported SRTP keys."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["dtls", "srtp", "dtls-srtp", "webrtc", "voip"]
 categories.workspace = true
 publish = true
 

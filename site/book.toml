@@ -8,7 +8,7 @@
 [book]
 title = "Sipral"
 authors = ["Sipral"]
-description = "Design documents for Sipral, a clean-room SIP stack in Rust"
+description = "Build a softphone or a voice agent on Sipral: guides, the API, interoperability results and measurements of a memory-safe SIP client stack in Rust"
 language = "en"
 src = "src"
 

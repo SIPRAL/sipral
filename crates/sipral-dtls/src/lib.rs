@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! DTLS 1.2, for keying SRTP.
+//! DTLS 1.2 for keying SRTP: the handshake browsers and PBXs speak, in both
+//! roles.
 //!
-//! Written for one purpose: the DTLS-SRTP handshake of RFC 5764, with the one
-//! cipher suite WebRTC peers are required to support,
+//! Written for one purpose, and small for it: the DTLS-SRTP handshake of RFC
+//! 5764, with the cipher suite WebRTC peers are required to support,
 //! `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` (RFC 8827 §6.5), and self-signed
-//! certificates checked against `a=fingerprint` (RFC 8122) and against nothing
-//! else. No renegotiation, no session resumption, no DTLS 1.3.
+//! certificates checked against `a=fingerprint` (RFC 8122). Each call makes a
+//! full handshake of its own, with no session resumption, and a request to
+//! renegotiate is refused (RFC 8827 §6.5).
 //!
 //! # What is here
 //!

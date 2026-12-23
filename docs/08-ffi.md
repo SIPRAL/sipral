@@ -5,13 +5,40 @@ Copyright (c) 2026 Sipral
 
 # sipral-ffi and the language bindings
 
-Codes such as B7, D5 or D6 are requirements in
+One C ABI puts the whole SIP client — signalling, media, encryption, NAT
+traversal, audio devices and conferences — in the hands of C, C++, Swift,
+Kotlin and Java, .NET, Python, Dart, Node.js and React Native. An application
+built on 1.0 runs with every later 1.x library, unchanged. Of the seven
+open-source Rust SIP stacks
+[compared on 15 December 2026](https://sipral.org/compare/rust-sip-stacks/),
+Sipral is the only one that documents a C ABI and bindings.
+
+What stands behind that:
+
+- **One declaration.** The C header, six bindings and the JNI shim are printed
+  from the same Rust declarations, and the gate fails when a printed file and
+  the declarations differ ("One declaration, and every printed file").
+- **A frozen surface.** Every name, number, struct layout and ownership rule of
+  ABI 1.0 stands for all of 1.x, and later minors only append ("The freeze").
+  The gate holds every pinned length and every member's offset, on three memory
+  layouts, and compiles the layout assertions for six targets.
+- **A check at load.** Every binding asks the library whether it serves the ABI
+  the binding was printed from, and names both versions when it does not.
+- **An idiomatic layer per language** that runs the sockets, the threads and
+  the event loop, so an application writes calls and events rather than glue.
+- **A crash-safe boundary.** Every entry point catches unwinding, checks every
+  handle for its stack, its kind and its age, and answers with a status.
+
+The C ABI is at 1.17, in release 1.4.1. How to read this page: "The shape" and
+"Handles" are the rules every caller follows, the sections after them take the
+surface by subject, then come the languages, the versioning rules, and what
+each minor added. Codes such as B7, D5 or D6 are requirements in
 [`docs/13-client-requirements.md`](13-client-requirements.md).
 
 ## The shape
 
-One narrow C ABI, and one idiomatic wrapper per language written on top of it.
-The C layer is not meant to be pleasant. It is meant to be stable and small.
+One narrow C ABI, stable and small, and one idiomatic wrapper per language
+written on top of it.
 
 Rules for the ABI:
 
@@ -34,7 +61,7 @@ Rules for the ABI:
   with `panic = "abort"` there is nothing to catch, and Cargo does not allow a
   per-crate override of that setting.
 
-  Held up by two things rather than by care. The `entry!` macro is the only way
+  Two things hold it. The `entry!` macro is the only way
   to declare an entry point, and each of its three shapes reaches for a
   wrapper that catches; a test panics inside one of each shape and asserts the
   status that comes back instead. And `scripts/check.sh` fails if any file
@@ -64,8 +91,8 @@ Rules for the ABI:
   callback, or from a second thread while another poll is delivering, still
   does the stack's work, and leaves what it raised to the delivery already
   under way — so events arrive in the order they were raised and one at a time,
-  and such a poll returns before its own events have been heard. The other
-  price is that the stack may have moved past an event by the time it is read:
+  and such a poll returns before its own events have been heard. The stack may
+  have moved past an event by the time it is read:
   a call whose media started and ended inside one poll is already gone when its
   first event arrives, and asking about it then answers
   `SIPRAL_STATUS_STALE_HANDLE`.
@@ -78,10 +105,8 @@ Rules for the ABI:
   pass left something behind says so in its result, with `has_deadline` set
   and `next_poll_in_ms` zero, so a caller that sleeps until input arrives or
   the deadline passes polls again at once rather than leaving those events
-  until something else wakes it. Nothing here
-  loops for as long as other threads keep posting behind it, which is what
-  used to let one slow callback hold every thread on the stack open
-  indefinitely. And the queue itself holds at most `OUTBOX_CEILING` — four
+  until something else wakes it. One slow callback therefore never holds
+  another thread on the stack open. The queue itself holds at most `OUTBOX_CEILING` — four
   thousand and ninety-six — events at once: a poll that finds it already full
   drops what it would have added rather than growing the queue or waiting for
   room, since signalling must never block on the application's callback, and
@@ -126,8 +151,8 @@ Rules for the ABI:
   other for the length of one frame's work, and that work waits for nothing
   else; a recording adds its write to the frame of the call being recorded and
   to no other. No call waits on another call's media, and none waits on
-  signalling or on the callback — with one exception, named because it is
-  one: `sipral_media_mix` takes two media handles and holds both sessions'
+  signalling or on the callback. `sipral_media_mix` is the one call that takes
+  two media handles, and holds both sessions'
   locks for the length of one mixed frame, in a fixed order (by handle value,
   never by which one was named first) so that two threads mixing the same
   pair cannot deadlock against each other. So `SIPRAL_STATUS_BUSY` from a
@@ -158,8 +183,8 @@ Rules for the ABI:
   from the one that polls, and a reading a millisecond behind the last poll is
   not a caller bug.
 
-  Signalling makes a smaller version of the same allowance rather than none at
-  all. It *is* checked against the stack's own clock — `sipral_stack_poll` and
+  Signalling makes a smaller version of the same allowance. It *is* checked
+  against the stack's own clock — `sipral_stack_poll` and
   every other signalling entry point that takes `now_ms` still refuse a caller
   whose reading has gone backwards; the media entry points above, and
   `sipral_account_freeze`, which only stamps a snapshot, read it unchecked —
@@ -177,27 +202,20 @@ Rules for the ABI:
   clock exactly where it was, because validating `now_ms` and committing it are
   two separate steps in `crates/sipral-ffi/src/stack.rs`.
 
-  **Why a handle, and not a lock per session found through the stack.**
-  Finding the session through `stack` and `call` means taking the stack's lock
-  on every frame, however briefly, and a frame that can meet the stack's lock
-  can meet whatever is holding it. The handle is the one shape in which a frame
-  never does. What it costs is a second handle a binding keeps beside its call,
-  fetched when media starts rather than when the call is placed.
+  **What the media handle buys.** Finding a session through `stack` and `call`
+  would take the stack's lock on every frame. With a handle of its own a frame
+  never meets that lock, whatever is holding it. A binding keeps the handle
+  beside its call and fetches it when media starts.
 
-  **Why `Processor` is `Send`.** A session is now reached from the threads that
-  carry its audio as well as from the one that polls, and an echo canceller
-  attached to it goes where it goes. The alternative was the library declaring
-  in an `unsafe` block that an object it did not write may cross threads — a
-  promise about somebody else's code that nothing here can keep. Every serious
-  audio API already asks a processing object to move from the thread that
-  builds it to the one that runs it.
+  **`Processor` is `Send`.** A session is reached from the threads that carry
+  its audio as well as from the one that polls, and an echo canceller attached
+  to it goes where it goes, so write one that may move between threads.
 
-  **What is still shared.** Media handles live in one table for the process,
-  and resolving one takes that table's own lock for an index and a reference
-  count — never for a frame, and never while waiting for anything else. That is
-  the whole of what hundreds of calls in one process have in common on the
-  media path; if it ever shows up in a measurement, the table can be split
-  without a signature changing.
+  **What calls share on the media path.** Media handles live in one table for
+  the process, and resolving one takes that table's own lock for an index and a
+  reference count — never for a frame, and never while waiting for anything
+  else. That is the whole of what hundreds of calls in one process have in
+  common.
 - **Nothing is added to a released ABI except at the end of a struct**, guarded
   by the `size` field, or as a new function. Nothing is removed or reordered.
   Ever. `sipral_abi_struct_size` answers what this build compiled a named struct to,
@@ -213,58 +231,20 @@ Rules for the ABI:
   by appearing in the list, and a generated assertion says the list runs
   `1, 2, 3, …` with nothing repeated, nothing moved, and no hole.
 
-  The hole is what this exists to close. Two features written in two branches
-  each take the number after the last kind, each builds, and the one that lands
-  second has quietly renumbered an event that a shipped binding already knows —
-  B7's failure, one layer down, and permanent because the number is the ABI. So
-  the numbers of the features already committed to are spent now, as `reserved`
-  lines naming the requirement each belongs to. Taking one means turning that
-  line into a kind in place: the number is read rather than chosen, and two
-  features cannot read the same one.
-
-  Live and reserved lines interleave, in number order, in one run. That is what
-  makes "in place" literal, and it is not cosmetic: a list that made every live
-  kind come first would force a feature that wants the sixth reserved number to
-  also take the five in front of it, and a number taken by a feature that does
-  not exist is exactly the lie the reservation was meant to prevent. The media
-  surface took 17 and 19 this way and left 15, 16, 18 and 20 where they were.
-  18 has since turned into `SIPRAL_EVENT_KIND_TRANSPORT_WANTED`, in place,
-  and so have 15 (`..._SUBSCRIPTION_CHANGED`) and 20
-  (`..._ANNOUNCED_CALL_MISSING`); 16 is still reserved.
-  27, 28 and 29 were held the same way for three events no requirement numbers
-  but the C ABI already planned: a DTMF digit sent by SIP INFO being answered,
-  the stack recovering from a suspension or a network change, and a
-  destination the application is asked to resolve. All three have since been
-  taken where they stood — `SIPRAL_EVENT_KIND_DTMF_SENT` at 27,
-  `..._RECOVERY` at 28 and `..._RESOLVE_NEEDED` at 29 — and 16, for audio
-  devices, is the one number still held. `..._MEDIA_SECURED` took 32 and
-  `..._MEDIA_PATH_CHOSEN` took 33, both of which were nobody's and are the
-  ordinary way a number is spent: at the end of the run, because no
-  reservation named it. 34, 35 and 36 went the same way to
-  `..._MESSAGE_RECEIVED`, `..._MESSAGE_SENT` and `..._MESSAGES_WAITING`
-  (RFC 3428, RFC 3842), 37 to `..._QUALITY_REPORT_SENT` for the RTCP-XR
-  quality reports, and 38 to `..._MEDIA_UNJOINED` for the local conference's
-  own survivor notice. 39 and 40 went to `..._NAT_MAPPING` and `..._NAT_RELAY`,
-  and 41 to `..._REFERRAL`, a REFER outside any dialog. 42, 43, 45 and 46 went
-  to `..._TURN_STREAM`, `..._AUDIO_DEVICES_CHANGED`, `..._CALL_ADDRESS_WANTED`
-  and `..._STUN_SERVER`, with 44 held for audio devices. ABI 0.31 was written
-  in four branches at once, so its numbers were handed out before any of them
-  was: 47 is `..._CALLER_VERIFICATION`, 48 and 49 are `..._IN_BAND_DIGIT`
-  and `..._PROGRESS_DETECTED`, 50, 51 and 52 are `..._CONFERENCE_CHANGED`,
-  `..._TEXT_RECEIVED` and `..._PRESENCE_CHANGED`, and 53 is
-  `..._TRANSPORT_FAILED`. ABI 0.32 took 54, at the end of the run, for
-  `..._LOCAL_CONFERENCE_CHANGED`. The next free number is 55.
+  So an event number means one thing for the whole life of the ABI. Live kinds
+  run from 1 to 60 (`SIPRAL_EVENT_KIND_NETWORK_TEST`), and the two numbers held
+  as `reserved` lines, 16 and 44, are never raised and have no name:
+  `sipral_event_kind_name` treats them as it treats a number never spent. A
+  binding that meets a kind it has no case for skips it, since a newer library
+  may raise one it does not know.
 
   Where a number cannot be generated — `SipralStatus`, which C switches on and
   whose zero is load-bearing — the equivalent is a test that writes out every
   value rather than deriving it, so a declaration that moved would disagree with
   a test that did not.
 
-  `SipralStatus` has one hole, and it is permanent: 17 was passed over when
-  ABI 0.31 numbered its statuses, and it stays reserved and never used — no
-  build returns it, `sipral_status_name` has no name for it, and the
-  enumeration's own documentation says so in every printed binding. 23,
-  `SIPRAL_STATUS_CONFERENCE_REFUSED`, came at ABI 0.32.
+  `SipralStatus` 17 is reserved for good: no build returns it, and
+  `sipral_status_name` has no name for it.
 
 ## Handles
 
@@ -282,22 +262,13 @@ whoever adds a table.
   its top half in a 32-bit variable is refused before a slot is read — rather
   than working for the first call on the first stack and failing for every
   other.
-- **A handle names something only on the stack that minted it.** Every stack
-  numbers its accounts and its calls from the same first slot, so before the tag
-  the first call on one stack and the first call on a second were the same
-  number, and a hang-up passed to the wrong stack ended that stack's call and
-  answered `SIPRAL_STATUS_OK`. An account or call handle used with any other
-  stack is now `SIPRAL_STATUS_INVALID_HANDLE`, and the last error says it was
-  minted by another stack. The tag is checked where a stack's tables look a
-  handle up, `crates/sipral-ffi/src/names.rs`.
-- **A handle names something of the kind it was asked for.** The tag alone was
-  not the whole of the collision: every table starts its own slots at zero and
-  its own generation at one, so on the first stack of a process the stack
-  itself, its first account and its first call were *also* the same
-  number — tag 0, slot 0, generation 1 — and `sipral_call_hangup(stack, stack,
-  now)` reached whichever of the three sat in that slot, most often the account
-  or the call, and answered `SIPRAL_STATUS_OK` for a hang-up that named no call
-  at all. The four bits of kind are what a handle now carries to say which
+- **A handle names something only on the stack that minted it.** An account or
+  call handle used with any other stack is `SIPRAL_STATUS_INVALID_HANDLE`, and
+  the last error says it was minted by another stack: a hang-up passed to the
+  wrong stack ends nothing there. The tag is checked where a stack's tables
+  look a handle up, `crates/sipral-ffi/src/names.rs`.
+- **A handle names something of the kind it was asked for.** The four bits of
+  kind say which
   table it came from — a stack, an account, a call, a call's media, a
   subscription, an announced call, a message send, a dialog, or a local
   conference — and
@@ -314,18 +285,10 @@ whoever adds a table.
   one stack. Eight bits of tag is 256 stacks alive in one process, and that is
   the limit: the next `sipral_stack_create` is `SIPRAL_STATUS_EXHAUSTED` and
   writes no handle. Four bits of kind is sixteen values for the nine this
-  library mints; a tenth kind is still seven away. What is left for the
-  generation is twenty-eight bits rather than the thirty-two a handle with no
-  kind could give it: ten calls a second through one slot ran for about
-  thirteen and a half years on thirty-two bits and runs about three hundred and
-  ten days on twenty-eight. A generation that reaches the limit is retired rather
-  than wrapped: nothing here recycles it, because the only two values a wrap
-  could land on are zero, which is not a generation, and the first generation
-  the slot ever had, which would make its very first handle look live again.
-  Retiring the slot instead of wrapping it is what makes a spilled generation
-  merely wasteful rather than a handle answering to the wrong kind of thing —
-  `join` refuses one at or past the limit outright, so it can never reach into
-  the kind above it in the first place.
+  library mints. Twenty-eight bits of generation is ten calls a second through
+  one slot for about three hundred and ten days, and a slot whose generation
+  reaches the limit is retired rather than wrapped, so an old handle never
+  names a live thing.
 - **A tag is given back when the stack is gone, not when it is destroyed.** A
   stack takes the lowest free tag when it is created. It gives it back when the
   last share of it goes: inside `sipral_stack_destroy` for a stack nothing is
@@ -348,19 +311,14 @@ whoever adds a table.
   the generation high mark together for one table is `Mint`, and it holds a
   share of its stack's lease on the tag rather than a copy of the tag's byte.
   The tag is given back only when the last share goes — the stack's own and
-  every mint taken from it — so a mint kept somewhere that outlives its stack
-  keeps the tag from going to another stack for as long as it could still mint
-  with it, and no handle is ever minted under a tag another stack holds. Every
-  mint in the library today lives inside the stack whose tag it shares and goes
-  with it, so the tag is given back at the same moment as before.
+  every mint taken from it — so no handle is ever minted under a tag another
+  stack holds.
 
 ## Signalling across the boundary
 
-The ABI could describe a call, negotiate its audio, record it and report what it
-cost before it could place one. `sipral_stack_poll` counted the bytes the stack
-wanted written and threw them away, and there was no way to hand back what
-arrived — media I/O was ahead of signalling I/O, so the boundary carried a call's
-audio and not its INVITE. `crates/sipral-ffi/src/transport.rs` is the other half.
+Signalling crosses as bytes: the application owns the sockets and the library
+owns the protocol. `crates/sipral-ffi/src/transport.rs` is that half of the
+boundary.
 
 **A call event names both parties.** `sipral_call_event_t::from_uri`,
 `from_display`, `to_uri` and `call_id` are the `From` URI, the `From` display
@@ -383,14 +341,10 @@ and its own record forgotten, nothing but that delivery) owns the bytes, so a
 binding that wants them past the callback copies them the way it already
 copies `local_sdp` and `message`.
 
-Appending these four members to `sipral_call_event_t` grows the union they sit
-in and, with it, `sipral_event_t` itself — sixty-four bytes longer this build.
-That is not the growth the versioning rules below call out, because
-`sipral_event_t` carries no pinned length to begin with: it is the one struct
-the library alone fills in, handed to a callback as a `const` pointer that a
-caller reads no further into than the `size` member says, so a binding
-generated against last month's header still reads every member it knew about
-and never reaches for the four it did not.
+`sipral_event_t` carries no pinned length: the library alone fills it in and
+hands it to a callback as a `const` pointer. Read no further into it than its
+`size` member says, and a binding built against an older header keeps reading
+every member it knows.
 
 **Six calls, and no socket among them.** `sipral_stack_poll_transmit` takes what
 the stack wants written; `sipral_stack_receive_datagram` and
@@ -400,12 +354,9 @@ the stack wants written; `sipral_stack_receive_datagram` and
 which is the whole of what the core will hear. The loop is poll, drain, read,
 repeat, and it is written out in C in that module's documentation.
 
-**What the stack produced waits until it is taken.** A poll no longer empties the
-queue on its way past, because the messages a poll produces are the ones the
-caller is about to write; a queue drained by the thing that fills it cannot be
-read. `sipral_poll_result_t::transmits_discarded` stays where it is and reads
-zero — a released member is never removed, and a build that has to drop a message
-again has somewhere to say so.
+**What the stack produced waits until it is taken.** The messages a poll
+produces stay in the queue for `sipral_stack_poll_transmit` to hand over.
+`sipral_poll_result_t::transmits_discarded` reads zero.
 
 **A message that does not fit is kept, not dropped.** Outgoing bytes go into a
 buffer the caller brings, as in the media path, but with one difference that
@@ -459,21 +410,16 @@ changed.
 
 **A table of transports, and the main one still published.**
 `SIPRAL_TRANSPORT_MAIN` is the transport a stack is created with, and every
-call still names it by default — a caller that never binds a second one sees
-exactly the surface this crate always had. `sipral_stack_transport_bind` may
-now bind more: the number beyond the main one is the caller's own to choose,
-the same way `TransportId` one crate down already documents itself as "named
-by the caller" and never interpreted, and `out_transport_id` hands the same
-number back so a caller always has one place to read the id it is about to
-put in `sipral_account_config_t::transport` or `sipral_call_config_t::transport`
-— the two new members that say which transport an account's REGISTER, or a
-call's INVITE, goes out on, with zero meaning `SIPRAL_TRANSPORT_MAIN` in both,
-so a caller that fills neither in gets exactly what it always got. A call's
-own `transport` is read only together with an explicit `destination`: with
-neither given the call already goes where its account does, over the
-account's own transport, and there is nothing to combine a bare `transport`
-with. This is also where the §18.1.1 promotion onto a stream now lands,
-described two paragraphs on: it spends event number 18, previously reserved.
+call names it by default. `sipral_stack_transport_bind` binds more: the number
+beyond the main one is the caller's own to choose and is never interpreted, and
+`out_transport_id` hands the same number back so a caller always has one place
+to read the id it is about to put in `sipral_account_config_t::transport` or
+`sipral_call_config_t::transport` — the two members that say which transport an
+account's REGISTER, or a call's INVITE, goes out on, with zero meaning
+`SIPRAL_TRANSPORT_MAIN` in both. A call's own `transport` is read only together
+with an explicit `destination`: with neither given the call goes where its
+account does, over the account's own transport. The §18.1.1 promotion onto a
+stream, two paragraphs on, uses the same table.
 
 **A transport that failed is retired, not forgotten.** Both the failure and an
 orderly close fail every transaction on the transport and unbind it, which is
@@ -486,8 +432,8 @@ time. An account whose transport is retired this way is untouched by it: it is
 a fact about the transport, and the account starts sending again the moment
 the same id is bound.
 
-**The stream path is carried, and the promotion onto it is now too.**
-TCP and TLS work end to end: bytes go in as fragments, the layer
+**Streams, WebSockets, and the promotion of a large request.**
+TCP and TLS are carried end to end: bytes go in as fragments, the layer
 below frames them on `Content-Length` (§18.3), and a connection that closes
 retires its transport. A WebSocket is the stack's when its TCP or TLS
 connection is bound as `SIPRAL_TRANSPORT_WS` or `SIPRAL_TRANSPORT_WSS` with
@@ -523,27 +469,23 @@ when that fits; otherwise the call ends with
 `SIPRAL_CALL_END_REASON_UNREACHABLE`, `status_code` and `cause_sip` 513 and
 a `cause_text` naming the size and the limit, and a registration fails as
 unreachable with a 513. An application that says nothing gets the same ten
-seconds after the event. The four idiomatic layers answer the event
-themselves (`stream_fallback`, on by default, and `stream_server` for a
+seconds after the event. The Swift, Kotlin, .NET, Python and Node.js layers answer the
+event themselves (`stream_fallback`, on by default, and `stream_server` for a
 server that takes TCP on another port than UDP). The stream stays open for
 the rest of the dialog and is pinged like any other (RFC 5626 §4.4.1), but
-held to the ten-second pong only once it has answered one: Asterisk answers
-none, and a call over its TCP would otherwise lose its connection half a
-minute in. A stream the stack does call dead is raised as
+held to the ten-second pong only once it has answered one, so a call over a
+server that answers none keeps its connection. A stream the stack does call dead is raised as
 `SIPRAL_EVENT_KIND_TRANSPORT_FAILED` with `SIPRAL_TRANSPORT_ERROR_TIMED_OUT`:
 the stack has let it go, the socket is the application's to close, and the
-four layers close theirs, so that the next `TRANSPORT_WANTED` to the same
+layers close theirs, so that the next `TRANSPORT_WANTED` to the same
 place opens a new one.
-`sipral_transmit_t::protocol` is still the seam that made this possible
-without a second `sipral_stack_poll_transmit`: it says what the message went
-out over rather than what the socket is, which is what lets one account's
-REGISTER and another's leave on two different transports through the one
-queue.
+`sipral_transmit_t::protocol` says what each message goes out over, so one
+account's REGISTER and another's leave on two different transports through the
+one queue.
 
 **Header fields go in as an array and come out as offsets.** An application
-that labels a call, asserts an identity or reads a carrier's `Diversion` needs
-fields this ABI has no member for, and a binding that writes its own SIP parser
-to reach them is exactly what the library exists to spare it. `sipral_header_t`
+labels a call, asserts an identity or reads any field a carrier sends, with no
+SIP parser of its own. `sipral_header_t`
 is a name and a value. `headers` and `headers_len` sit at the tail of
 `sipral_call_config_t`, for the INVITE, and of `sipral_account_config_t`, for
 every REGISTER. `sipral_call_set_headers` sets the fields for what a call sends
@@ -585,11 +527,8 @@ has a shape for a third. Names match the way the parser matches them, without
 regard to case, and a compact form is the field it abbreviates (§7.3.3).
 
 **A binding takes a list of header fields, and C is handed the list's own
-count.** A pointer and a length taken separately from the caller are a length
-nothing checked against the pointer: the first Swift and .NET wrappers printed
-for `sipral_call_set_headers` took one `sipral_header_t` and the caller's
-`headers_len`, so any length above one read the memory after it. The generator
-reads the shape off the declarations instead — a `const` pointer to a record,
+count**, so a caller can never pass a length that disagrees with the pointer.
+The generator reads the shape off the declarations — a `const` pointer to a record,
 followed by the `usize` named for it with `_len`, is an array of records going
 in, whether the two are parameters or members of a struct going in — and each
 binding builds the array itself:
@@ -669,12 +608,11 @@ an incoming call 3xx with the comma-separated `targets` in `Contact` and, when
 
 `sipral_account_config_t` grows at its tail too: `session_timer` (a
 `sipral_session_timer_t`: default, off, or `session_interval_seconds`, at
-least 90) — the per-account session timer the Rust `Account` always had and
-C did not; `privacy`, the `SIPRAL_PRIVACY_*` bits every call the account
+least 90), the per-account session timer; `privacy`, the `SIPRAL_PRIVACY_*` bits every call the account
 places asks for, anonymous in `From`; and `trusted_peers`, the comma-separated
 addresses whose asserted identities the account believes and toward which
 alone it asserts its own. `SIPRAL_FEATURE_CALLER_IDENTITY` (`1 << 12`) says
-the build has all of this. SRTP per account came at 0.31, below.
+the build has all of this. SRTP per account is below.
 
 ### Who is calling, as a signature says (STIR/SHAKEN)
 
@@ -819,7 +757,7 @@ before it). **`sipral_stack_stun_servers(stack, list, len, now_ms)`** replaces
 the list on a running stack, starts STUN on one created without it, and with
 an empty list stops it; `docs/06-nat.md`, "More than one server".
 
-The **signalling socket** asks for nothing new. Its Binding request is the
+The **signalling socket** is handled by the loop above. Its Binding request is the
 first thing `sipral_stack_poll_transmit` hands out, on the transport it is
 about, and the answer goes back in through `sipral_stack_receive_datagram`,
 where it is taken before the parser sees it. Every UDP transport
@@ -908,11 +846,9 @@ when its branch ends, and the last to let go gives it back
 (`docs/06-nat.md`). A loop with one socket per call and one handle per
 socket loses nothing by going on as before.
 
-Three entry points rather than a second use of the two signalling ones,
-because a media socket is not a transport: a STUN request for it that came out
-of `sipral_stack_poll_transmit` would be sent from the SIP socket by every loop
-that ignores `source` on a request — every one written so far — and would
-learn the SIP socket's mapping instead, silently.
+These three entry points are the media sockets' own. Send each request from the
+socket its `source` names: a request sent from the SIP socket learns the SIP
+socket's mapping.
 
 **`turn_server`, `turn_username` and `turn_password`** (appended
 at the tail after `stun_server`; `MIN_SIZE` unmoved) add a TURN server
@@ -952,7 +888,7 @@ nothing else. `SIPRAL_STATUS_NOT_SUPPORTED` in a build without
 only with its `ice-lite` feature (or `headless` beside `ice`), which this crate
 turns on; nothing of `sipral-headless` comes with it.
 
-Nothing new to call. The Allocate and its authenticated second attempt come
+The same calls carry the relay. The Allocate and its authenticated second attempt come
 out of `sipral_stack_poll_stun` after the Binding request, and the answers go
 back through `sipral_stack_receive_stun`, which hands each to the transaction
 it answers even when one server answers both. What the server said arrives as
@@ -1014,9 +950,8 @@ an allocation by the 5-tuple it was made on:
   rather than `_UDP`, `destination` the server, and the socket the one the
   record names or the call's own. Written as they are and in order: they
   are whole messages already framed, a ChannelData message padded as RFC 8656
-  §12.5 asks on a stream. A binding that sends every packet as a datagram
-  sends these as datagrams too, to a server that is not listening for them,
-  which is why the member is read before the address.
+  §12.5 asks on a stream. Read `protocol` before `destination`, so that each
+  packet goes on the connection or the socket it is for.
 - Everything the connection delivers goes to **`sipral_stack_turn_receive(stack,
   local, len, data, len, now_ms)`**, in whatever pieces it arrived in, for as
   long as it is open: before the call, while the call waits for its session,
@@ -1066,8 +1001,8 @@ and sends their farewells, calls `sipral_stack_nat_unmap` for every socket
 still named and sends what `sipral_stack_poll_stun` hands out, and destroys
 the stack after that.
 
-All four idiomatic layers -- Swift, Kotlin, .NET and Python -- run all of
-this for the application: given a STUN server they name each call's media
+The Swift, Kotlin, .NET and Python layers run all of this for the application,
+as the Node.js layer does ("Node.js", below): given a STUN server they name each call's media
 socket before describing the call, wait for the mapping (and the relay),
 read the socket for the stack until the call's media handle exists, send
 every request from the socket `sipral_stack_poll_stun` names to the address
@@ -1087,8 +1022,8 @@ against a TURN server on TCP and on TLS, trusted and not.
 
 ### Limits, and what went out twice
 
-ABI 0.30 hands the application the ceilings every endpoint underneath already
-had, and the counters that say how close to them a stack runs.
+The application sets the ceilings on what a stack holds, and counters say how
+close to them it runs.
 `SIPRAL_FEATURE_LIMITS` (`1 << 15`) is set in every build.
 
 `sipral_stack_config_t` has four members after `audio_device_rate_hz` for
@@ -1171,11 +1106,10 @@ one more every two seconds (`SIPRAL_INVITE_LIMIT_BURST`,
 `480 Temporarily Unavailable` before any policy sees it, and counted in
 `sipral_counters_t::screened_refused_by_rate`; nothing is raised for it,
 because an event queue anybody on the internet can fill is the same attack
-one layer up. It is loose on purpose, since a phone's calls all arrive from
-the one proxy it registered with. A voice agent or a headless answering
-service is the case it does not fit: every call comes from one trunk, dozens
-at once when a campaign starts, and the twelfth caller would be answered
-`480`. `sipral_stack_invite_limit(stack, SIPRAL_INVITE_LIMIT_VOICE_AGENT_EVERY_MS,
+one layer up. The default suits a phone, whose calls all arrive from the one
+proxy it registered with. Raise it for a voice agent or a headless answering
+service, where every call comes from one trunk, dozens at once when a campaign
+starts. `sipral_stack_invite_limit(stack, SIPRAL_INVITE_LIMIT_VOICE_AGENT_EVERY_MS,
 SIPRAL_INVITE_LIMIT_VOICE_AGENT_BURST)` is the preset for it — a hundred and
 twenty-eight at once, the default `max_dialogs`, so that a rush meets the
 ceiling's `503` before the rate's `480`, then twenty a second. `Rate::voice_agent()`
@@ -1184,14 +1118,11 @@ constructor argument (`invite_limit` / `inviteLimit`).
 
 ### When a transport fails, and why
 
-The stack opens no socket and links no TLS library (`22-tls.md`; the optional
-networking component of `26-network.md` is the one exception, and reports its
-refusals the way this section describes), so a TLS connection that is refused
-is refused in the application's code, and until
-ABI 0.31 the stack heard only that its transport failed. Every layer on top
-then reported "the connection to the server closed" whether the server was
-down, its certificate was self-signed, it named another host or it had
-expired.
+An application can tell its user why a server cannot be reached: down, a
+certificate nobody vouches for, one that names another host, one that has
+expired. Whoever runs the TLS — the application, a language layer or the
+networking component of `26-network.md` — hands the reason to the stack, and
+it comes back on the event below (`22-tls.md`).
 
 `sipral_stack_transport_failed_with(stack, &failure, now_ms)` is
 `sipral_stack_transport_failed` with the reason carried along. The caller fills
@@ -1223,9 +1154,6 @@ is wrong. A registration already running is not lost meanwhile: it goes to
 `SIPRAL_REGISTRATION_STATE_RETRYING` and its back-off carries on, so a
 REGISTER due while the connection is being made again waits for the next
 rung, and one asked for after `sipral_stack_transport_bind` goes at once.
-
-Event 53 came in the same minor as events 47 to 52, which belong to other
-features of it.
 
 ### The log, the state snapshot and the RTP port range
 
@@ -1407,16 +1335,11 @@ in the recording session's INVITE (RFC 7866 §12.2), and a stream the server
 will not take that way gets nothing. `sipral_account_config_t` appends
 `recording_in_clear`, a `SipralToggle` off by default: on, the account's
 encrypted calls are recorded as plain RTP, as an unencrypted call always is.
-It is 64 bits wide, unlike every other toggle, because the struct's 0.31
-length of 384 bytes ended in four bytes of padding after `stir_attestation`:
-a 32-bit member would have sat in them, read from bytes a 0.31 caller may
-never have written, and declared the same length. A member appended to a
-released struct starts at or past the struct's released length, never in its
-tail padding. The keys ride in the recording session's signalling, which is one more reason
-to send it over TLS.
+It is 64 bits wide, unlike every other toggle, so that it starts past the
+struct's 0.31 length. The keys ride in the recording session's signalling, so
+send it over TLS.
 
-`sipral_call_answer_with` is the answer `sipral_call_ring_media` always had
-the configuration for: `sipral_call_answer_media` with the call's own
+`sipral_call_answer_with` is `sipral_call_answer_media` with the call's own
 `srtp`, `codecs`, `ice`, `text_address`, `feedback` and `focus`.
 
 `sipral_call_config_t`, `sipral_media_info_t` and `sipral_stream_stats_t`
@@ -1425,17 +1348,15 @@ entry point, struct and name above.
 
 ## Media across the boundary
 
-The ABI is built over `crates/sipral`, the facade that joins signalling to
-media, and not over `sipral-ua` alone. Until it was, a client on the other side
-of this boundary had to parse its own descriptions, run its own RTP and own its
-own audio — which is to say it had to bring a second stack in order to use this
-one.
+Hand the library a datagram and get PCM back. The SDP, the RTP, the encryption,
+the jitter buffer and the codecs run inside, because the ABI is built over
+`crates/sipral`, the facade that joins signalling to media.
 
 **A call is described one way or the other, never both.** Set `media_address` in
 `sipral_call_config_t` and the offer is written from this stack's codec order,
 the answer is read, and the call gets a media session; answer an incoming one
 with `sipral_call_answer_media` for the same. Set `sdp` instead and the
-application describes its own session and runs its own audio, exactly as before.
+application describes its own session and runs its own audio.
 Setting both is `SIPRAL_STATUS_INVALID_ARGUMENT`: two descriptions of one
 session is one too many.
 
@@ -1447,10 +1368,7 @@ application hears the outcome as `SIPRAL_EVENT_KIND_MEDIA_CHANGED` when the
 re-offer actually moves the session it is running — a different codec, a
 different address, a different direction. One that adds nothing this stack's
 catalogue would pick, or otherwise repeats what is already running, reports
-nothing: the codec order was answered from and the media itself never moved,
-and an event for a change that was not one would be the same false signal
-`ring`/`ring_with` learned not to send on the ACK that merely confirms a call
-already settled.
+nothing: it is answered, and the media itself never moved.
 
 A call the application describes hears as `SIPRAL_EVENT_KIND_SESSION_OFFERED`
 every re-offer this stack cannot answer for it: a codec change, a stream
@@ -1518,20 +1436,17 @@ that survivor, rather than being left to find out only when a later
 stack's lock, like `sipral_call_change_codecs`, because pairing two calls is
 a fact about the stack, and both are `SIPRAL_STATUS_WRONG_STATE` for a call
 this stack writes no description for, one with no session yet, or — `join`
-only — one already in a pair, or two calls whose sessions would decode at
-different rates or cut audio into frames of different lengths (nothing here
-resamples).
+only — one already in a pair, or two calls whose sessions decode at
+different rates or cut audio into frames of different lengths. For those, use
+the local conference below, which resamples.
 
 Driving a frame of the pair is a different entry point, and does not take
 the stack: `sipral_media_mix(media_a, media_b, ...)` takes two *media*
 handles, the same kind `sipral_media_playback`/`sipral_media_capture` do,
 decodes both, mixes what each of the three parties is owed, and sends the
-two frames the far ends are owed. It does not check that `sipral_call_join`
-was ever called on the pair it is handed — that would mean taking the
-stack's lock on every frame, which is exactly what a media handle exists to
-avoid — so it trusts the caller the same way every other media entry point
-already does. What it does check, because two sessions have to be locked
-together rather than one, is the order it locks them in: by handle value,
+two frames the far ends are owed. Hand it only a pair `sipral_call_join` has
+joined: it takes no stack lock on a frame, so it does not ask the stack. It
+locks the two sessions in a fixed order, by handle value,
 never by which one the caller named first, so that two threads mixing the
 same pair with the arguments swapped wait for each other instead of
 deadlocking.
@@ -1583,17 +1498,13 @@ called from inside `sipral_media_playback` and `sipral_media_capture`, on
 whichever thread the application called those from, with the phone call's
 media locked for the duration of that one entry point — the same footing
 `sipral_screen_callback_t` stands on, and the opposite of every other
-callback in this ABI. Two consequences follow directly from that lock:
-`process` must not call back into the media handle it was attached through,
-on this thread or on any other, because every media entry point takes its
-session's lock without waiting and answers `SIPRAL_STATUS_BUSY` rather than
-block — so the call would not deadlock, it would just be refused, but it is
-refused outright rather than a caller being invited to rely on it. And
-`process` must not unwind past this boundary, the same rule every callback
-here is held to: a panic that reached C uncaught would abort the host
-process rather than fail one call. A *different* call's media, and this
-stack's own entry points reached through `sipral_stack_config_t`, are both
-unaffected — the lock is the one session's, not the stack's.
+callback in this ABI. Two rules follow. From inside `process`, call nothing on
+any media handle or on this call's stack: such a call answers
+`SIPRAL_STATUS_BUSY`, which is what keeps two processors on two calls from ever
+waiting for each other. And `process` must not unwind past this boundary, the
+same rule every callback here is held to: a panic or an exception that reached
+C uncaught would abort the host process. Keep `user_data` alive until
+`sipral_media_detach_processor` returns or the media handle is released.
 `sipral_media_reset_processor` calls `process` the same way, from whichever
 thread called it, with `sipral_processor_frame_t::reset` set instead of a
 frame to run.
@@ -1623,17 +1534,15 @@ answers whether this path exists in the build at all, from the same
 every build, because SDES keying is compiled in unconditionally and not behind
 a Cargo feature.
 
-The choice between SDES and DTLS-SRTP grew into the same member, as that
-paragraph said it could: `SIPRAL_SRTP_DTLS` and `SIPRAL_SRTP_DTLS_REQUIRED`
+The same member chooses between SDES and DTLS-SRTP: `SIPRAL_SRTP_DTLS` and `SIPRAL_SRTP_DTLS_REQUIRED`
 are two more values of `srtp` rather than a second member, and
 `SIPRAL_FEATURE_DTLS_SRTP` says whether this build has a handshake behind
 them. Both numbers are in every header — a value that has left it is spent for
 good — and a build without the feature answers `SIPRAL_STATUS_NOT_SUPPORTED`
 rather than placing the unencrypted call the policy was chosen to prevent.
 
-**A DTLS-SRTP call has one obligation no other call has**, and an application
-that does not meet it gets a call that rings, answers and carries nothing:
-`sipral_media_poll_transmit` must be drained to empty, after every
+**A DTLS-SRTP call needs one more call in the loop**, and its audio starts only
+with it: `sipral_media_poll_transmit` must be drained to empty, after every
 `sipral_media_receive` that answered `SIPRAL_ARRIVAL_HANDSHAKE` and at every
 deadline `sipral_stack_poll` names. It is the fifth media call, beside
 receive, capture, playback and `poll_rtcp`, and it exists because the key
@@ -1660,7 +1569,7 @@ exactly what leaving it alone does.
 `sipral_call_config_t::codecs` overrides it for one call — the same
 comma-separated list of names, refused the same way for a stray comma, a name
 given twice, or a name this build has no encoder for. Two accounts on two
-codec policies no longer need two stacks, and the override is derived from the
+codec policies share one stack, and the override is derived from the
 stack's catalogue rather than from a fresh one, so everything the call said
 nothing about — frame length, named events, multiplexing, and SRTP where the
 call's own `srtp` does not override it — is what the stack was configured
@@ -1742,9 +1651,8 @@ follows, and the 183 goes reliably exactly when `sipral_call_ring` would send
 one reliably (RFC 3262 §3, decided from the INVITE's own `Require` or
 `Supported`, not from anything this entry point reads). `config.srtp`
 overrides the stack's own SRTP policy for the call, applied through the
-facade the same way `sipral_call_place` applies it — the one way an incoming
-call can choose its own SRTP policy at all, since `sipral_call_answer_media`
-takes no configuration of its own and so could not before this. `config.codecs`
+facade the same way `sipral_call_place` applies it; `sipral_call_answer_with`
+takes the same for a call answered without ringing it. `config.codecs`
 overrides the stack's codec order for the same call over the same window, and
 what `sipral_call_ring_media` settles is what `sipral_call_answer_media`
 keeps. Every other
@@ -1773,7 +1681,7 @@ has to be that same one; after a `sipral_call_ring` that sent none it is
 not — see `docs/05-media.md`, "Ringing with media", for the reasoning in
 full.
 
-**`sipral_call_accept_transfer` takes a `sipral_call_config_t` now**,
+**`sipral_call_accept_transfer` takes a `sipral_call_config_t`**
 and places the call a REFER asked for the way `sipral_call_place`
 places one: `media_address` for an offer this stack writes and runs the
 audio of, `sdp` for a description the application wrote and runs its own,
@@ -1789,10 +1697,7 @@ and this ABI has no way to hand one back from there. `target` is the one
 member this call does not read: the far end already said where the transfer
 goes, and a target of the caller's own would be a second one contradicting
 it, so a non-empty `target` is `SIPRAL_STATUS_INVALID_ARGUMENT` naming it —
-nothing sent. The signature changed outright rather than growing a
-`sipral_call_config_t *` beside the old parameters, because nothing outside
-this tree calls it yet and a fifth parameter nobody could set would be a
-promise this ABI cannot keep before the offer this task exists to carry.
+nothing sent.
 `sipral_call_reject_transfer` takes a refusal, 300 to 699: a 1xx or 2xx would
 tell the far end the REFER was taken, and is `SIPRAL_STATUS_INVALID_ARGUMENT`
 with nothing sent.
@@ -1864,18 +1769,10 @@ call this stack was running media on, and keep calling until it answers a
 `len` of zero — a goodbye that is never polled is a far end left to wait out
 its own timeout. A call whose media never ran leaves nothing here.
 
-**The queue behind it has a ceiling, the same shape `events_dropped` already
-has for the outbox.** An application that never calls
-`sipral_stack_poll_farewell` — including one built against a header from
-before this entry point existed — would otherwise keep every ended call's
-goodbye in memory for as long as the stack lives. Past
-`FAREWELL_CEILING` (256, `crates/sipral-ffi/src/stack.rs`) the oldest queued
-goodbye is dropped to make room for the one that just arrived, because a
-stale goodbye is worth less than a recent one — the far end it was owed to
-has almost always timed the dialog out on its own by the time a queue that
-deep would be reached — and each drop is counted in
-`sipral_counters_t::farewells_dropped`, appended at the struct's tail the
-same way `events_dropped` was.
+**The queue behind it is bounded**, as the outbox is. Past `FAREWELL_CEILING`
+(256, `crates/sipral-ffi/src/stack.rs`) the oldest queued goodbye makes room
+for the one that just arrived, and each drop is counted in
+`sipral_counters_t::farewells_dropped`.
 
 **A buffer that ran dry is a count a C caller reads, not only a score that
 fell.** `sipral_stream_stats_t::frames_underrun`, appended at the tail at
@@ -1893,9 +1790,8 @@ Python's two dicts, and the struct's own member in Swift and Kotlin
 
 **Recording is where a path becomes a file**, and the file belongs to the media
 session from then on. C never sees the file handle, so it cannot leak it or
-close it underneath the stack. The one thing that had to be arranged rather than
-inherited is the WAVE header: it carries two lengths that are not known until
-the recording stops, so every way a recording can end closes it properly —
+close it underneath the stack. A WAVE header carries two lengths that are not
+known until the recording stops, and every way a recording can end writes them —
 `sipral_media_record_stop`, the call ending, and the stack being destroyed,
 including from inside its own event callback. Destroying a stack mid-recording
 leaves a playable file, not a repair job.
@@ -1934,9 +1830,8 @@ off for none). A digit heard in the audio is
 `sipral_progress_event_t` whose `what` says which members mean anything.
 `SIPRAL_DTMF_IN_BAND` (4) sends digits as tones on any call, and
 `SIPRAL_DTMF_RTP` does so by itself on a call that negotiated no telephone
-event, where it used to be `SIPRAL_STATUS_NOT_SUPPORTED`.
-`SIPRAL_FEATURE_IN_BAND_SIGNALS` (`1 << 18`) says the build has all three.
-Event 47, in the same minor, is the caller-identity verdict.
+event. `SIPRAL_FEATURE_IN_BAND_SIGNALS` (`1 << 18`) says the build has all
+three.
 
 **Configuration is answered, never absorbed.** A codec name this build has no
 encoder for is `SIPRAL_STATUS_NOT_SUPPORTED` where the order is set, with the
@@ -1949,13 +1844,14 @@ cannot otherwise tell "off" from "nothing was said", and
 
 ### The built-in audio engine (device mode)
 
-Everything above pumps frames: the application takes them from whatever
-device it opened and hands them to `sipral_media_capture`, and takes what
-`sipral_media_playback` gives it to the device. That stays, unchanged, as
-**application mode** — what a zeroed `sipral_stack_config_t` says, and what
-every caller compiled against an earlier header therefore keeps. **Device
-mode** is the other answer to `sipral_stack_config_t::audio` (appended after
-`turn_transport`, ABI 0.29, `MIN_SIZE` unmoved): `SIPRAL_AUDIO_DEVICE` has
+In device mode a softphone needs no audio code at all: the library opens the
+microphone, the loudspeaker and the ringer and carries every call through
+them. In **application mode**, which is what everything above describes and
+what a zeroed `sipral_stack_config_t` says, the application takes frames from
+whatever source it likes and hands them to `sipral_media_capture`, and does as
+it likes with what `sipral_media_playback` gives it. **Device
+mode** is the other answer to `sipral_stack_config_t::audio`:
+`SIPRAL_AUDIO_DEVICE` has
 the library open the platform's own devices — `sipral-io-coreaudio`'s
 voice-processing unit on macOS and iOS, `sipral-io-wasapi`'s communications
 streams on Windows, through the `sipral-audio` crate that sits beside the
@@ -1970,14 +1866,15 @@ required with `SIPRAL_AUDIO_DEVICE`, and a platform this build has no backend
 for answers `SIPRAL_STATUS_NOT_SUPPORTED`, which
 `SIPRAL_FEATURE_AUDIO_DEVICE` (2048) says before a stack is created: set on
 macOS, iOS and Windows, and on Android from API level 28, where the answer
-is the phone's and not the build's (AAudio, `docs/15-mobile.md`); clear on
-Linux, where `sipral-io-pipewire` would link a library the packaged wheel
-must not require, and on an older Android phone, whose calls the Kotlin
-layer's own `CallAudio` carries over `AudioRecord` and `AudioTrack`.
+is the phone's and not the build's (AAudio, `docs/15-mobile.md`). On Linux
+the packages run application mode with no audio library to install, and a Rust
+desktop application links `sipral-io-pipewire`; on an older Android phone the
+Kotlin layer's own `CallAudio` carries calls over `AudioRecord` and
+`AudioTrack`.
 
-The engine keeps eleven rules a softphone on another stack has been bitten by,
-each tested against a platform made of fakes (`crates/sipral-audio/src/tests.rs`)
-and again through this ABI (`crates/sipral-ffi/src/audio.rs`):
+What the engine does for every softphone, each rule tested against a platform
+made of fakes (`crates/sipral-audio/src/tests.rs`) and again through this ABI
+(`crates/sipral-ffi/src/audio.rs`):
 
 - **A device's id is the engine's, never reused, and survives a refresh.**
   `sipral_audio_refresh` asks the platform again; a device seen before keeps
@@ -2045,10 +1942,9 @@ and again through this ABI (`crates/sipral-ffi/src/audio.rs`):
   The last call's media ending lets the devices go on the engine's own
   thread, after the poll has returned, so the BYE `sipral_call_hangup`
   queued is in `sipral_stack_poll_transmit` as soon as that poll is over.
-  This is what an application that hangs up on its main thread and then
-  waits there needs: the voice unit's teardown on macOS has been seen to
-  wait for the main thread, and it now does so without holding the BYE, the
-  un-REGISTER, or the stack's lock. `sipral_audio_deactivate` waits for the
+  So an application may hang up on its main thread and wait there: the
+  platform's teardown holds neither the BYE, nor the un-REGISTER, nor the
+  stack's lock. `sipral_audio_deactivate` waits for the
   teardown at most `audio_probe_ms`, so even one made from the main thread
   returns.
 - **Other applications' sound is lowered only in a call.** On macOS and
@@ -2061,16 +1957,13 @@ and again through this ABI (`crates/sipral-ffi/src/audio.rs`):
   plain integer arithmetic; `scripts/check.sh` refuses a `target-cpu` or
   `target-feature` in any build configuration in the tree, so a packaged
   library runs on the oldest machine its target names.
-- **Echo cancellation is reported, not assumed.** `sipral_audio_info` says
-  whether the platform's own processing sits behind the microphone
-  (`system_echo_cancellation`: the voice-processing unit on Apple's
-  platforms, which cancels; a communications stream Windows accepted, which
-  applies whatever processing the endpoint has — a virtual cable has none,
-  and the lab's measurement through VB-CABLE reads 0 dB of echo return loss
-  with the flag set) and what the devices report as `render_delay_ms`; the
-  application that wants the echo gone regardless attaches a canceller to
-  each call through `sipral_media_attach_processor` as before, and the engine
-  tells every managed call that delay itself, again after every device
+- **The platform's echo cancellation is used, and reported.**
+  `sipral_audio_info` says whether the platform's own processing sits behind
+  the microphone (`system_echo_cancellation`: the voice-processing unit on
+  Apple's platforms; on Windows a communications stream, which applies the
+  processing the endpoint has) and what the devices report as
+  `render_delay_ms`. For an endpoint with no processing of its own, attach a
+  canceller to each call through `sipral_media_attach_processor`; the engine tells every managed call that delay itself, again after every device
   change.
 
 All four idiomatic layers choose device mode by default wherever
@@ -2080,21 +1973,18 @@ sections below say how each carries the rest. The Swift and Kotlin layers
 name that default `AudioMode.platformDefault` and
 `SipralAudioMode.platformDefault`, with the engine behind
 `SipralStack.audio` and `SipralClient.audio` and the transmit callback
-sending from each call's own socket; on Android, whose devices the library
-does not open, the Kotlin telecom helper's `SipralCallAudios` runs every
-call's `AudioRecord`/`AudioTrack` instead.
+sending from each call's own socket; on an Android phone without the engine
+the Kotlin telecom helper's `SipralCallAudios` runs every call's
+`AudioRecord`/`AudioTrack` instead.
 
 ## One declaration, and every printed file (the header, the six bindings and the JNI shim)
 
-B7's failure is a C seam declared in several places that have to agree: a
-function added to the Rust and forgotten in one binding produced a build that
-compiled and failed at run time, on one platform, in the field. The answer here
-is that the header and the six bindings — Swift, .NET, Kotlin, Python, Dart
-and Node.js — are not declarations at all. They are
-printed, by `tools/abi-gen`, from what `crates/sipral-ffi` declares, and they
-are committed — a consumer of a released library must not have to run a
-generator — and `scripts/check.sh` prints them again and fails when what is
-committed is not what came out.
+A feature that exists in C exists in every language, on the same day, with the
+same types. The header and the six bindings — Swift, .NET, Kotlin, Python, Dart
+and Node.js — are printed by `tools/abi-gen` from what `crates/sipral-ffi`
+declares, which answers requirement B7. They are committed, so a consumer of a
+released library runs no generator, and `scripts/check.sh` prints them again
+and fails when what is committed is not what came out.
 
 ```sh
 cargo run -p sipral-abi-gen             # write them
@@ -2105,9 +1995,8 @@ cargo run -p sipral-abi-gen -- --check  # what the gate runs
 crossing the boundary emits the Rust item exactly as it would have been written
 by hand and, beside it, a `const` saying what it emitted: the name, the members,
 their types and the documentation, all built out of the very tokens the
-declaration is made of. `entry!` already wrapped every entry point, so it gained
-the recording without a single invocation changing; `record!` and `codes!` do
-the same for the structs and the enumerations, `constants!` and `alias!` for
+declaration is made of. `entry!` does it for every entry point, `record!` and
+`codes!` for the structs and the enumerations, `constants!` and `alias!` for
 what is left, and `event_kinds!` hands over its reserved numbers along with its
 kinds. `crates/sipral-ffi/src/abi.rs` is where those macros and the descriptors
 live, and `abi::SURFACE` is what the generator reads. Nothing reads Rust source.
@@ -2117,77 +2006,48 @@ integer, which `codes!` names through the `Enumerated` trait it implements, so
 the Rust reads a number exactly as before, and the spelling carries the name
 the header prints the `typedef` from.
 
-**Two other designs, and why not.** A generator that parses the Rust would be
-a second compiler with a worse front end: the first `cfg`, the first type alias,
-the first macro that declares an item, and it is either wrong or it is rustc.
-This one cannot be wrong about what was declared, because the compiler is what
-read it. Declaring the surface in a data file that the Rust is checked against
-is the other real option, and it fails on documentation rather than on
-correctness — the header's audience is an application developer, the prose is
-most of what they read, and a data file means writing every paragraph twice and
-watching the two drift. Carrying the documentation from the declaration is the
-whole reason the descriptor is built by the macro rather than beside it.
+The compiler reads the declarations, so the generator is right about every
+`cfg`, alias and macro by construction, and the documentation a developer reads
+in the header and in each binding is the text beside the declaration, written
+once.
 
-A `cbindgen.toml` used to sit in `crates/sipral-ffi`, configuring a generator
-nothing ever ran and that would have printed the header alone. It is gone. Two
-generators configured for one header is the drift this arrangement exists to
-remove, and the second of them was the one no gate would have noticed going
-stale.
-
-**The failure mode this choice has, because every one has one.** A macro cannot
-enumerate its own invocations, so something has to list them: `abi::SURFACE` is
-one line per item, written by hand, and that line is the thing a person can
-forget. Three things close it and none of them is the list itself. The
-descriptor beside an unlisted item is dead code, and this workspace builds with
-`-D warnings`, so forgetting the line fails the build before it fails anything
-else. `scripts/check.sh` compares the entry points and the types the modules
-declare against the lines in `abi.rs` and names the difference in both
-directions. And the generator refuses to print a surface in which one type is
-reachable from another that is not listed.
-
-The hole left under those is a declaration made where the macros never see it —
-a `#[repr(C)]` or a `pub const SIPRAL_…` written out by hand. That is covered by
-two more scans in `scripts/check.sh`, and they are text scans looking for a
-declaration at the left margin, which is the weakest link in the arrangement: a
-type declared inside a `mod` block, indented, would slip past them. It would
-still have to reach C somehow, and the only way to do that is `entry!`, which
-`scripts/check.sh` already insists is the only thing that may export a symbol.
+**Nothing declared can be left out.** `abi::SURFACE` lists the items, one line
+each, and three checks hold the list complete. The descriptor beside an
+unlisted item is dead code, and this workspace builds with `-D warnings`, so a
+forgotten line fails the build. `scripts/check.sh` compares the entry points
+and the types the modules declare against the lines in `abi.rs` and names the
+difference in both directions. And the generator refuses to print a surface in
+which one type is reachable from another that is not listed. Two more scans
+look for a `#[repr(C)]` or a `pub const SIPRAL_…` written outside the macros,
+and `entry!` is the only thing that may export a symbol.
 
 **What the descriptor records is the spelling, not the layout.** `usize` becomes
-`size_t` by a rule in the generator, `*const c_char` becomes `const char *`, and
-a rule that is wrong is wrong in the header and all six bindings at once — the
-gate would compare wrong output against wrong output and pass. That is the
-price of one source of truth, and it is the right price: a mistake that is
-everywhere is a mistake somebody finds, where a mistake in one binding of five
-is the failure B7 exists for.
+`size_t` by a rule in the generator, and `*const c_char` becomes `const char *`,
+one rule for the header and all six bindings. The layouts are asserted by the C
+compiler and by each binding's own size test ("Versioning", below).
 
 **The names are read back after they are derived.** Each back end makes names
 of its own: `out_state` becomes `state` in C# and in Kotlin, a struct the
 library fills in becomes a `long[]` beside the locals the JNI shim writes
 around it, and a constant becomes `featureOpus`, `FeatureOpus`,
 `FEATURE_OPUS` or `SIPRAL_FEATURE_OPUS` depending on who is reading. Two
-declarations whose derived names land on the same word produce a file that
-does not compile, or — worse, and this happened — one that does: Swift
-printed `var call` beside a parameter called `call` and passed a zeroed handle
-where the caller's was meant to go. So every identifier each back end will
+declarations whose derived names landed on the same word would collide, so
+every identifier each back end will
 print is claimed first, in the scope it will sit in, and a second claim on the
 same word stops the generator with both declarations named. The same pass
 carries a reserved-word list per language. Three of the four can be made to
 take one of their own keywords — `@event` in C#, backticks in Swift and in
 Kotlin — and they do; C cannot, and the header is also a C++ header, so a
 member called `class` or `switch` stops the generator rather than reaching a
-consumer. The callback goes through the same walk as everything else: it is
-the one signature that is not an entry point, it is printed into the header
-as a function pointer and into the .NET binding as a delegate, and its
-parameters were the last names in the surface nothing read back.
+consumer. The callbacks go through the same walk as everything else.
 `tools/abi-gen/src/names.rs` is the pass, and `tools/abi-gen/golden/` holds a
-small synthetic surface printed as the seven files the generator writes — the
+small synthetic surface printed as the eight files the generator writes — the
 header, the Swift binding, the .NET binding, the Kotlin binding with the
-JNI shim beside it, the Python binding and the Dart binding — so a change to an emitter shows up there rather than
-buried in `bindings/`. "Small" and "reaches every emitter path" pull against
-each other, so the second one is counted rather than claimed: a test takes
-the shapes of the real surface and the shapes of the synthetic one and fails
-naming each shape the golden files do not reach.
+JNI shim beside it, the Python binding, the Dart binding and the Node.js
+binding — so a change to an emitter shows up there rather than
+buried in `bindings/`. A test takes the shapes of the real surface and the
+shapes of the synthetic one and fails naming each shape the golden files do not
+reach.
 
 **The conventions are load-bearing now.** The generator reads the ABI's own
 shapes off the parameter lists: a pointer followed by a length is one buffer
@@ -2197,12 +2057,9 @@ library fills, a writable pointer named `out_…` is one value coming back, a
 pointer to a versioned struct is a struct going in, coming back, or both,
 according to which way it points and whether the struct holds buffers of the
 caller's, and a callback followed by a `*mut c_void` is one listener — the
-same pair a struct going in has always meant by those two members, read the
-same way when they are parameters of their own. So a new parameter called
-`blob` beside `blob_size` rather than `blob_len` is not a naming preference:
-it is a binding that hands over a raw pointer instead of a string, and a
-callback taken without the pointer after it is refused by name rather than
-printed as a listener nothing could reach again.
+same pair a struct going in means by those two members. Name a length `_len`
+and it becomes a string or an array in every language; a callback taken without
+the pointer after it is refused by name.
 `tools/abi-gen/src/model.rs` is where those six rules are written down.
 
 **A callback may answer, and the answer is a plain integer or nothing.**
@@ -2210,8 +2067,8 @@ printed as a listener nothing could reach again.
 on — but a policy callback, one the library asks a question it must wait for
 the answer to before it goes on, has to return a value. `alias!` takes that
 return type straight off the declaration: `pub type X = fn(a: A, b: B) ->
-u32;` is a callback that answers a `u32`, and leaving the `-> …` off, as every
-callback declared today does, is a callback that answers nothing. Both are
+u32;` is a callback that answers a `u32`, and leaving the `-> …` off is a
+callback that answers nothing. Both are
 printed in all four languages — `void` becomes the answer's C type, its C#
 delegate return, and a return on the Kotlin listener's method — from the one
 declaration, the same way everything else here is. An answer that is not a
@@ -2220,13 +2077,10 @@ the four languages, is refused by name: `tools/abi-gen/src/model.rs` reads it
 off the declaration once, rather than leaving each back end to find out on
 its own that it cannot spell what a listener would have to return.
 
-Zero is the answer that fails closed, for every answering callback this ABI
-declares, by the declaration's own choice rather than a rule the generator
-imposes: a policy callback is declared so that zero means refuse, matching
-`SipralToggle::Off` and every other yes/no answer in this ABI. It matters
-because it is also what a listener that throws instead of answering is read
-as — Kotlin's, and no other language here builds a listener of its own to
-throw from. See "Kotlin" below for what that costs.
+Zero is the safe answer for every answering callback this ABI declares: the
+screening policy reads it as a refusal, and the message hook as "keep the
+message as it is" (`SIPRAL_HOOK_KEEP`). It is also what a Kotlin listener that
+throws instead of answering is read as ("Kotlin", below).
 
 ### What the gate catches
 
@@ -2251,10 +2105,10 @@ point `abi.rs` lists present in `libsipral_ffi.dylib` and in
 points and no more, and nothing else leaving the shared library under a name a
 C linker could collide with.
 
-### What it does not catch
+### What the gate builds, and what to know when linking
 
-**A missing toolchain is a named skip, not silence.** `scripts/check.sh` has a
-step, `the bindings compile`, that builds every one of the three generated
+**The bindings are compiled, and run.** `scripts/check.sh` has a
+step, `the bindings compile`, that builds the Swift, .NET and Kotlin
 bindings: `dotnet build -c Release` on `bindings/dotnet/Sipral`; `kotlinc` over
 every `.kt` file it finds under `bindings/kotlin` except the Android-only
 `bindings/kotlin/android`, which needs the Android SDK and is built by
@@ -2264,54 +2118,23 @@ default swift build` on `bindings/`. Kotlin goes further than a compile: once
 -Wall -Wextra -Werror` checks `sipral_jni.c` against that JDK's own headers,
 the shim and a small test helper are then linked against the shared library
 built earlier in the gate, and `BindingCheckKt` runs against the two on a JVM
-under `-Xcheck:jni`, so a native crash or a JNI warning fails the step and not
-only a compiler would have. `xcrun --toolchain default` on the Swift line is
-not decoration: a bare `swift build` resolves to whatever toolchain answers to
-`swift` on `PATH` — a version manager such as swiftly, where one is installed,
-rather than the toolchain the Xcode Command Line Tools ship — and a mismatched
-one can fail on the package's declared `tools-version` instead of building it;
-`xcrun --toolchain default` names the Command Line Tools' own toolchain, so
-the gate builds with that one regardless of what else answers to `swift`.
-None of the three is assumed present: a machine with no .NET SDK, no
-`kotlinc`, no JDK carrying `include/jni.h`, or Command Line Tools with no
-`PackageDescription` module for `swift package dump-package` to read first,
-prints `skip` naming exactly what is missing, rather than staying quiet about
-that language. The header remains the one binding compiled unconditionally
-rather than skippably: `bindings/c/smoke.c` includes it, compiles under
+under `-Xcheck:jni`, so a native crash or a JNI warning fails the step.
+`xcrun --toolchain default` names the toolchain the Xcode Command Line Tools
+ship, so the gate builds Swift with that one whatever else answers to `swift`
+on `PATH`. A machine without one of the toolchains gets a `skip` that names
+exactly what is missing. The C header is compiled every time:
+`bindings/c/smoke.c` includes it, compiles under
 `-std=c11 -Wall -Wextra -Werror`, links the shared library and runs, in the
 gate; `bindings/c/sipral.c` compiles it a second time as the Swift package's
 own translation unit.
 
-**It says nothing about meaning.** A member that keeps its name and its type and
-starts meaning something else travels into every printed file intact. So does a
-function whose behaviour changed under a signature that did not.
-
-**The built library is checked on this platform and no other.** The gate reads
-the symbols out of the `.dylib` and the `.a` it just built, so a symbol dropped
-on a target nobody here builds is still between `entry!` and that linker.
-
-**A Rust-to-Rust coupling is outside it entirely.** `crates/sipral-ffi/src/event.rs`
-destructures `sipral_ua::UaEvent` variant by variant, and a variant destructured
-without a `..` rest pattern makes adding a field to it a build failure over
-here. That is loud rather than silent, so it is not B7's failure — but it is a
-coupling this gate has no view of, and it has already cost one feature its
-shape. The arms use `..`.
-
-**The static archive carries its dependencies, and their names.** An archive
-is the objects that went into it, so `libsipral_ffi.a` holds libopus and
-compiler-rt as well as this library, and exports around seven hundred
-unmangled C names that are not the ABI's — `opus_decode`, `celt_fatal`,
-`alg_quant`, the `__udivti3` family, the LTO symbols. The gate counts the
-names leaving the shared library and not those, because they belong to the
-projects they came from and their number moves with a dependency version. It
-is not a defect and nothing here will remove them: a consumer that links this
-archive into a program that also links libopus of its own has two definitions
-of each of those names for its linker to settle, and has to know that before
-it gets there. Link the `.dylib`, or link the archive knowing what is in it.
-
-**The packaging is written by hand.** `Package.swift`, the `.csproj`,
-`bindings/python/pyproject.toml`, the readmes, `bindings/c/sipral.c` and
-`bindings/c/smoke.c` are not printed and not compared. What they build is.
+**Link the shared library, unless you want the archive's contents too.**
+`libsipral_ffi.a` holds libopus and compiler-rt as well as this library, and
+exports around seven hundred unmangled C names of theirs — `opus_decode`,
+`celt_fatal`, `alg_quant`, the `__udivti3` family, the LTO symbols. A program
+that links the archive beside a libopus of its own has two definitions of each
+of those names for its linker to settle; the shared library exports the ABI's
+names alone.
 
 ## Swift
 
@@ -2327,8 +2150,8 @@ with its `size` already set. Nothing in
 the printed surface is a raw pointer except the three structs a caller
 part-fills with its own buffers, which are `inout` and typed.
 
-What is not printed is the platform work, and it is what the binding earns its
-place for: `SipralStack`, `Account` and `Call` (`swift/Sources/Sipral/`), one
+Over it sits a handwritten layer that does the platform work:
+`SipralStack`, `Account` and `Call` (`swift/Sources/Sipral/`), one
 POSIX socket per stack and per call's media (`UDPSocket.swift`, `Darwin` or
 `Glibc` directly rather than `Network.framework`, so the module also builds
 and runs on Linux) — or, for SIP over TCP or TLS, one connection to the
@@ -2372,11 +2195,7 @@ does, takes the referral and returns that call as a `Call`, while
 An empty string passed where the library reads an optional address — `to`
 on `sipral_stack_receive_datagram`, `remote` on
 `sipral_stack_transport_bind` — is left out, like every optional text in the
-ABI: a length of zero is absent whatever the pointer, since
-`Array("".utf8).withUnsafeBufferPointer`'s `baseAddress` for an empty array
-is not a null pointer. Up to minor 32 such an empty `to` was refused.
-`SipralStack.run()` passes its own `bindAddress` explicitly all the same.
-The generated wrappers that install a listener take an optional callback
+ABI: a length of zero is absent whatever the pointer. The generated wrappers that install a listener take an optional callback
 and an optional `userData`, so `stackLog` and `stackScreen` with `nil`
 remove what was installed.
 
@@ -2391,11 +2210,10 @@ pins itself; `Sipral` is the layer above, where a status becomes a
 records becomes an array of tuples, and everything written back becomes what
 the call returns.
 
-What is not printed: the native assets for `osx-arm64`, `osx-x64`, `win-x64`,
-`win-arm64` and `linux-x64` (`linux-arm64` is: `scripts/package/nuget.sh
-collect --rid linux-arm64` cross-compiles it, no arm64 hardware needed), the
-`Task`-based surface, `IAsyncEnumerable` for event streams, and the
-`SafeHandle` that makes a missed `Dispose` a leak rather than a crash.
+The package carries the native library for `osx-arm64`, `osx-x64`, `win-x64`,
+`win-arm64`, `linux-x64` and `linux-arm64` (`scripts/package/nuget.sh`), and
+over the printed file a handwritten layer with a `Task`-based surface,
+`IAsyncEnumerable` for event streams, and a `SafeHandle` behind every handle.
 
 `SipralStack`, `Account`, `Call` and `CallMedia`, in `bindings/dotnet/Sipral/`,
 are written against `NativeMethods`/`Sipral` by hand, the way
@@ -2418,10 +2236,7 @@ on one callback" for the first and staying off that thread entirely for the
 second. `SipralErrors.Call` retries an ordinary `SIPRAL_STATUS_BUSY` for up
 to half a second, the same allowance `sipral.errors.call` gives it, and
 also retries `SIPRAL_STATUS_CLOCK_BEHIND`, the signalling clock's own "more
-than the ABI's slack behind this stack's last reading" — by its status,
-where up to minor 32 it had to read the English of an
-`SIPRAL_STATUS_INVALID_ARGUMENT` for it. This layer
-always reads `now_ms` fresh right before the call, so what beat it there is
+than the ABI's slack behind this stack's last reading". This layer always reads `now_ms` fresh right before the call, so what beat it there is
 the OS scheduler on the calling thread, not a stale value, and the stack's
 high-water mark only ever advances, so a retry with a later reading is
 never refused for the same reason twice. `Call.WaitForConfirmedAsync` and
@@ -2444,19 +2259,16 @@ behaviour, and in practice the CLR's own fatal-exception handling for one,
 which would take the whole process down over one subscriber's bug rather
 than only the thread it ran on.
 
-`SipralStack`'s constructor grew `ice`, `nat`, `stunServer`, `turnServer`,
-`turnUsername`, `turnPassword` and `g729AnnexB`, all defaulting to
-today's behaviour, and `PlaceCall` grew `ice`, the same additions
-`bindings/python/sipral/stack.py`'s own `Stack.__init__`/`place_call`
-made, kept to the same option names in each language's own idiom.
-`SipralEventArgs` grew `Nat`/`Relay`, decoding
-`SipralEventKind.NatMapping`/`NatRelay`'s payloads the same way every
-other kind already there does. It grew `Referral` the same way, and the
-constructor `referrals` (off by default), with `AcceptReferral` — a media
+`SipralStack`'s constructor takes `ice`, `nat`, `stunServer`, `turnServer`,
+`turnUsername`, `turnPassword` and `g729AnnexB`, all optional, and `PlaceCall`
+takes `ice`, under the same option names as
+`bindings/python/sipral/stack.py`'s own `Stack.__init__`/`place_call`, in each
+language's own idiom. `SipralEventArgs` carries `Nat` and `Relay`, the payloads
+of `SipralEventKind.NatMapping`/`NatRelay`, and `Referral`; the constructor
+takes `referrals` (off by default), with `AcceptReferral` — a media
 socket opened and the referral taken, the placed call returned as a `Call` —
-and `RejectReferral` beside `AnswerCall` and `RejectCall`. A media socket is the harder half, since
-it is the application's own and exists before its call: `SipralStack`
-tracks every one `sipral_stack_nat_map` names — from `PlaceCall` or
+and `RejectReferral` beside `AnswerCall` and `RejectCall`. A media socket
+exists before its call, so `SipralStack` tracks every one `sipral_stack_nat_map` names — from `PlaceCall` or
 `AnswerCall`, once built with `nat: SipralNat.Stun` — in a
 `Dictionary<string, Socket>` the poll thread's own loop folds into the
 `Socket.Select` it already runs its main socket through each pass,
@@ -2502,10 +2314,9 @@ and `sipral_account_rebind` for every account with a default `Contact`) and
 `sessionIntervalSeconds`, `privacy` and `trustedPeers`.
 `Sipral.Tests/AudioEngineTests.cs`, `IdentityTests.cs` and `MoveTests.cs`
 prove them; the one test that opens real devices runs only with
-`SIPRAL_AUDIO_DEVICES=1`, and passed on the Windows lab machine's virtual
-cable. Windows routes no datagram between a socket bound to loopback and
-one bound to the machine's own LAN address, so the move from one to the
-other is proved on macOS and Linux only.
+`SIPRAL_AUDIO_DEVICES=1`. The move from a loopback address to the machine's
+own LAN address is proved on macOS and Linux, which route datagrams between the
+two.
 
 ## Kotlin
 
@@ -2560,9 +2371,8 @@ attached later looks classes up through the system class loader, which on
 Android cannot see the application's. The listener is let go of by
 `stackDestroy`, whatever that answers — a handle destroy refuses names no stack
 that could still call back — so an event from a poll still running when its
-stack went away finds no listener rather than a freed one. The cost is that a
-Kotlin listener, unlike a C callback, hears nothing from its stack after the
-destroy. A `stackCreate` that makes no stack lets its listener go as well, and
+stack went away finds no listener rather than a freed one. A Kotlin listener
+hears nothing from its stack after the destroy. A `stackCreate` that makes no stack lets its listener go as well, and
 that includes one that throws rather than answers — a native library that did
 not load, or one that serves another ABI — because the listener is kept as the
 last thing before the call and settled in a `finally` around it.
@@ -2604,15 +2414,11 @@ thread's own handler is the wrong answer for it.** `deliver` does not catch
 for one of these: what a listener throws is left to propagate out of the call
 and across the JNI boundary, rather than sent to a handler that could end the
 process over a question the library only needs a yes or a no from. The
-landing function reads it there instead — the same `ExceptionCheck` it already
-made for a call that only reports, which used to see nothing but a JVM
-failure such as an array it could not make. Whatever is pending, from either
-cause, is cleared, described to `stderr` for whoever is watching, and the
-answer is set to zero: the library gets the refusal every answering callback
-here is declared to mean by zero, never a value read off a call that did not
-finish making one. **An application author reading this is owed one
-sentence, so here it is: a listener that throws is a listener that refused,
-not a listener that crashed anything, and the library goes on as if it had.**
+landing function reads it there instead, with the same `ExceptionCheck` it makes
+for a call that only reports. Whatever is pending is cleared, described to `stderr` for whoever is watching, and the
+answer is set to zero, the safe answer every answering callback here defines.
+**A screening policy that throws has refused the call; a message hook that
+throws has kept the message.** The library goes on either way.
 
 **A listener that answers returns a `Long` rather than nothing** — `Long`
 because every integer crosses this boundary as one, the same rule
@@ -2652,15 +2458,15 @@ an array the caller brought, and read back through `SipralStreamStats.of`.
 first touch of the binding surfaces as the cause of an
 `ExceptionInInitializerError`.
 
-**What still crosses as an address.** `sipral_media_packet_t` and
-`sipral_transmit_t`, and `sipral_path_candidate_t` beside them, the structs a
-caller part-fills with buffers the library writes into, cross as a `Long`, so
-`mediaCapture`, `mediaMix`, `mediaPollRtcp`, `mediaPollTransmit`,
+**Packets and paths go through `org.sipral.idiomatic`.**
+`sipral_media_packet_t`, `sipral_transmit_t` and `sipral_path_candidate_t`,
+the structs a caller part-fills with buffers the library writes into, cross the
+generated shim as a `Long`. For the calls that take them — `mediaCapture`,
+`mediaMix`, `mediaPollRtcp`, `mediaPollTransmit`,
 `mediaPollText`, `mediaPollRecording`, `stackPollTransmit`, `stackPollStun`,
 `stackPollFarewell`, `localConferencePollTransmit` and
-`mediaPathCandidateAt` cannot be called from Kotlin alone through the
-generated shim; `org.sipral.idiomatic` reaches all of them through a second,
-hand-written one (`idiomatic_media.c`) linked into the same library, and
+`mediaPathCandidateAt` — use `org.sipral.idiomatic`, which reaches all of them
+through a hand-written shim (`idiomatic_media.c`) linked into the same library.
 `SipralClient.open` takes `ice`, `stunServer`, `turn` and `g729AnnexB` and runs
 the media-socket loop "Behind a NAT" describes. It takes `referrals` as well,
 off by default; `referralOf` reads `SIPRAL_EVENT_KIND_REFERRAL`'s payload, and
@@ -2702,8 +2508,7 @@ might be (`SIPRAL_LIBRARY`, then beside the package, then a checkout's own
 `target/release` and `target/debug`), `ffi.dlopen`, and a call to
 `sipral_abi_check` against the major and minor this file was printed from,
 raising `OSError` on a mismatch the same way every other binding's load
-check does — see "Checked at load is a promise four runtimes keep four
-different ways" below.
+check does — see "How each runtime checks at load" below.
 
 `sipral.stack.Stack`, `sipral.account.Account` and `sipral.call.Call`, in
 `bindings/python/sipral/`, are written against `ffi`/`lib` by hand, the way
@@ -2739,14 +2544,11 @@ shape signalling has: `sipral_media_receive`, `sipral_media_playback`,
 — `Media.send_audio` queues 16-bit mono PCM of any length, cut to one
 frame at a time as it is sent, and `Media.frames` is the far end's own
 audio, one frame per item, decoded the moment `sipral_media_playback`
-answers it. `SIPRAL_EVENT_KIND_RESOLVE_NEEDED` is delivered and not
-answered: this package wires no DNS resolver of its own, and the dialog
-stays on the flow its INVITE took, as `docs/12-core-api.md` says the
-endpoint keeps it — the same choice the Swift and .NET packages make, and
-the one `sipral_ua::Runtime` makes for a literal address. Answering with
-the far end's `Contact` as a literal would move the rest of the call onto
-it, and behind a registrar reached through a port mapping or a NAT the BYE
-would then go where nothing answers. `sipral_stack_poll_farewell`'s own
+answers it. `SIPRAL_EVENT_KIND_RESOLVE_NEEDED` is delivered to the
+application, and the dialog stays on the flow its INVITE took
+(`docs/12-core-api.md`), as in the Swift and .NET packages: that is the path
+that keeps working behind a port mapping or a NAT.
+`sipral_stack_poll_farewell`'s own
 goodbye is drained on the same poll thread and sent through the ending
 call's own media socket, to the last address that socket actually heard
 from, since nothing in this ABI hands an address back for it any other way
@@ -2774,7 +2576,6 @@ definition of it. `bindings/python/tests/test_call.py` is what
 loopback, with no registrar, placing a call, answering it, exchanging
 audio and DTMF, and reading back what it cost.
 
-What is not here: a real resolver for `SIPRAL_EVENT_KIND_RESOLVE_NEEDED`.
 `sipral.events._decode_payload` reads the payload of every event kind this
 ABI declares, and `bindings/python/tests/test_events.py` holds it to
 `EVENT_KIND_ARMS` in `crates/sipral-ffi/src/event.rs`; a kind from a newer
@@ -2783,13 +2584,10 @@ library it has no case for is still a whole `Event`, with `kind`,
 Swift, .NET and Kotlin layers read every arm too (`SipralEvent`'s typed
 views, `SipralEventArgs`'s, and the flattened `SipralEvent` respectively).
 
-A platform wheel with the native library bundled in — the one thing this
-list used to name as missing — is `scripts/package/wheels.sh`: it builds
-`sipral-ffi`, places the shared library beside this package the same way
-`_candidates` already looks for one there, and retags the ordinary wheel
-`pyproject.toml`'s own `hatchling` backend built. Nothing above changes to
-make that true; a wheel built this way loads exactly the `cdef` and the
-load-and-check boilerplate this section describes. On macOS the library is
+The wheels carry the native library, so `pip install sipral` needs no compiler.
+`scripts/package/wheels.sh` builds `sipral-ffi`, places the shared library
+beside this package, where `_candidates` looks for one, and retags the ordinary
+wheel `pyproject.toml`'s own `hatchling` backend built. On macOS the library is
 built for macOS 12.0 and later — the minimum every Apple artefact shares,
 set once in `scripts/package/apple.sh` — and the platform tag is read back
 from the library's own load command rather than from the machine that built
@@ -2798,21 +2596,18 @@ library runs on.
 
 `Stack.__init__`'s `ice`, `nat`, `stun_server`, `turn_server`,
 `turn_username`, `turn_password`, `g729_annex_b` and `referrals` set the
-matching `sipral_stack_config_t` fields, all defaulting to today's behaviour
-(everything off). `Stack.accept_referral` and `Stack.reject_referral` take and
+matching `sipral_stack_config_t` fields, each optional.
+`Stack.accept_referral` and `Stack.reject_referral` take and
 refuse the `SIPRAL_EVENT_KIND_REFERRAL` that last one lets through, the first
 opening the placed call's media socket the way `place_call` does. `sipral.enums.Ice`/`Nat`/`NatMapping`/`NatRelay` are
-built the same reflective way every other enum here is, and
-`sipral.events._decode_payload` grew the two cases `sipral_nat_event_t`
-and `sipral_nat_relay_event_t` need. The harder half is a *media* socket:
-it is the application's own and exists before its call, so `Stack`
+built the same reflective way every other enum here is. A *media* socket is the
+application's own and exists before its call, so `Stack`
 tracks every one `sipral_stack_nat_map` names — from `place_call` or
 `answer_call`, when the stack was built with `nat=Nat.STUN` — in the poll
 thread's own selector alongside the signalling socket, reading what
 arrives on it into `sipral_stack_receive_stun` and sending what
 `sipral_stack_poll_stun` hands out for it from that socket and no other,
-exactly as "Three entry points rather than a second use of the two
-signalling ones" above requires. `place_call`/`answer_call` themselves
+as "Behind a NAT" above requires. `place_call`/`answer_call` themselves
 block the *calling* thread — never the poll thread, which keeps polling
 throughout — until the socket's own `SIPRAL_EVENT_KIND_NAT_MAPPING`
 arrives (and, with `turn_server` set, its `SIPRAL_EVENT_KIND_NAT_RELAY`
@@ -2872,10 +2667,11 @@ printed `SipralEvent`, while it is still the library's, for any payload arm
 the typed copy does not carry. The application carries each call's audio,
 as in application mode everywhere. Signalling is the stack's UDP socket,
 with an account's own TCP or TLS connection beside it when the account asks
-for one (`streamProtocol`, `bindings/dart/README.md`). Unlike the four layers
-above, this one does not answer a `SIPRAL_EVENT_KIND_TRANSPORT_WANTED` for a
-request that outgrew a datagram, so such a request gets the ten seconds an
-application that says nothing gets. `bindings/dart/test/loopback_test.dart`
+for one (`streamProtocol`, `bindings/dart/README.md`). Give an account whose
+INVITEs outgrow a datagram a `streamProtocol`, so that its requests have a
+stream from the start; on the UDP socket such a request waits ten seconds for a
+stream and is then settled as the section on transports above describes.
+`bindings/dart/test/loopback_test.dart`
 places a call between two stacks on loopback, and `scripts/check.sh`'s `the
 dart bindings` step runs every test file under `bindings/dart/test` against
 the library it built.
@@ -2891,7 +2687,7 @@ enumeration's width is a `koffi.alias`, each record a `koffi.struct` or
 `koffi.union`, each callback a `koffi.proto`, and every entry point a member
 of `Sipral` built from its C prototype, loaded by `Sipral.open()` and refused,
 like every other binding, when `sipral_abi_check` says the library cannot
-serve the ABI the file was printed from. Two departures, both about koffi's
+serve the ABI the file was printed from. Two spellings follow koffi's
 conversions: a pointer member of a record is declared `void *`, because koffi
 reads a `char *` member as a string up to its first zero and the ABI's text is
 a pointer and a length with no zero promised; and a callback parameter is a
@@ -2922,13 +2718,9 @@ request too large for a datagram or for an account's own TCP or TLS
 with back-off, a lookup through the application's resolver or the
 platform's, a media socket mapped through STUN, a TURN server reached over
 TCP or TLS. In application mode `Media` emits `frame` with the far end's PCM
-and takes this end's with `sendAudio`. Device mode needs one thing no other
-layer does: koffi runs a JavaScript callback on the thread that registered
-it and holds the calling thread until it returns, so an
-`audio_transmit_callback` registered on the application's thread would hold
-the engine while that thread waits on the engine -- a stack destroyed, the
-devices closed -- for ever. It is registered on a worker thread that never
-calls the library, copies each packet out, posts it to the stack's thread and
+and takes this end's with `sendAudio`. In device mode the engine never waits
+for the application's thread: `audio_transmit_callback` is registered on a
+worker thread that never calls the library, copies each packet out, posts it to the stack's thread and
 returns. `bindings/node/src/test/` runs every part against two stacks on
 loopback or this test's own registrar, compositor, notifier, STUN server and
 TLS server (certificates made with `openssl`); `scripts/check.sh --only node`
@@ -2936,8 +2728,7 @@ runs them against the library it built.
 
 ## React Native
 
-`bindings/react-native` is not a back end: nothing in it is printed,
-and none of it calls the ABI. It is a TurboModule whose native halves are
+`bindings/react-native` is a TurboModule whose native halves are
 written over the Kotlin layer on Android (`SipralClient`, `SipralAccount`,
 `SipralCall`) and the Swift layer on iOS (`SipralStack`, `Account`, `Call`),
 so it speaks whatever ABI those two speak and moves when they do.
@@ -2949,8 +2740,8 @@ type, flattened, whose kind and states are the library's names in lower
 camel case (`SIPRAL_CALL_STATE_EARLY_MEDIA` is `earlyMedia`). The typed API
 above it keeps each call's state from those events and refuses what the
 state does not allow before crossing, with the status the library would
-answer. Audio is device mode on both phones, never application mode: nothing
-in JavaScript could carry a call's frames. Each half's logic is a class with
+answer. Audio is device mode on both phones, so a call's frames stay in native
+code and never cross to JavaScript. Each half's logic is a class with
 nothing of React Native in it (`SipralReactCore`, in Kotlin and in Swift),
 which `scripts/check.sh` runs over real stacks on loopback; the TurboModule
 around it only moves arguments and promises. `bindings/react-native/README.md`
@@ -2975,8 +2766,7 @@ raises the library version and leaves the ABI's where it was, and a release
 that grows the surface raises both, each by its own rule. A library version
 says which release a package came from; the ABI version says which header it
 speaks. The promise 1.0 makes is stated against the second: for every 1.x
-release, ABI 1.0 — the surface frozen at 0.33, as 0.36 left it ("The
-freeze" and "ABI 1.0", below) — stands, a later ABI minor only appends to
+release, ABI 1.0 ("The freeze" and "ABI 1.0", below) stands, a later ABI minor only appends to
 it, and a binding built against any 1.x minor keeps loading against every
 later 1.x library.
 
@@ -2987,9 +2777,10 @@ Rust, under the library version: a program that builds against `sipral` 1.k
 builds against every later 1.x. What is promised is everything this crate
 names and documents: its root, `sipral::ua` (the whole user agent),
 `sipral::sdp` and `sipral::stir`, and every type their functions, fields and
-events hand over, each of which has a name an application can write. What is
-not: an item hidden from the documentation (`#[doc(hidden)]`), which is there
-for the workspace's own layers and reaches the SIP core's own types --
+events hand over, each of which has a name an application can write. Leave
+alone an item hidden from the documentation (`#[doc(hidden)]`): it is there for
+the workspace's own layers, reaches the SIP core's own types, and is outside
+the promise --
 `UserAgent::endpoint` and `endpoint_ref`, `UserAgent::hand_over_info`,
 `UaEvent::Unclaimed`, `OwnedMessage::as_raw`, a recording's replay frames,
 the PUBLISH machine's request and response hooks, `BearerChallenge::read`,
@@ -3009,10 +2800,10 @@ one every variant of which a stack has to handle for its security to hold
 
 The other crates of the workspace that `sipral` depends on (`sipral-core`,
 `sipral-ua`, `sipral-rtp` and the rest) are published because crates.io
-needs every dependency there, and each says it is part of `sipral`: their own
-APIs promise nothing between releases, and `sipral` depends on each at its
-exact release (`=1.2.0`), so a program never meets a newer one under an older
-`sipral`. `scripts/check.sh` holds the promise: `cargo-semver-checks` reads
+needs every dependency there, and each says it is part of `sipral`. Build
+against `sipral`, which carries the promise; it depends on each of the others
+at its exact release (`=1.2.0`), so a program never meets a newer one under an
+older `sipral`. `scripts/check.sh` holds the promise: `cargo-semver-checks` reads
 `sipral` against the newest release tag from `v1.2.0` on and fails on any
 change a program built against that release would not survive
 (`11-testing.md`, "Releasing").
@@ -3028,18 +2819,11 @@ is what they mean:
   `sipral_abi_check` takes any minor up to the library's own, so a binding
   printed at 1.k loads against a library at 1.m for every m ≥ k, and one
   printed at a later minor than the library's is refused, since it may call
-  or fill in what that library does not have. While the major was 0 the
-  check took an exact minor and promised nothing between two of them; the
-  library's 1.0.0 release is at ABI 1.0, and the major refuses every binding
-  printed at 0.x, 0.36's included.
+  or fill in what that library does not have.
 - **minor**, for anything the header gains: a function, a struct member, an
   enumerator, a published constant, a type alias — everything the generator
-  prints, and not only the function and the struct member the rule used to
-  name. `sipral_abi_check` compares the major and the minor, and does not ask about the patch, so a
-  surface that grew without the bump is a surface no load-time check can tell
-  from the one before it: a binding generated against the grown header loads
-  happily against a library built before the addition, and finds the symbol
-  or the member missing at the first call that wants it.
+  prints. `sipral_abi_check` compares the major and the minor, so every
+  addition is visible at load.
 - **patch**, for a fix that changes no declaration, once a release has been
   published; before the first release it stays 0. It is not asked for at
   load, because it cannot make two builds disagree.
@@ -3056,26 +2840,14 @@ appended member is genuinely additive: the old caller's smaller `sizeof` is
 still at or above the pin, so it is still accepted, and the members it never
 sent come back zero.
 
-There are two ways to get this wrong, and the crate has made both. Written
-as `size_of::<Self>()`, the pin tracks the current build, and the first
-appended member turns away every caller compiled against yesterday's header.
-Written as a literal read off a 64-bit build, which is what every pin was up
-to minor 32, it is one number on every target while the length it describes
-is not: on 32-bit ARM `sipral_abi_version_t` is 20 bytes and the literal said
-24, so the library refused every caller doing exactly what its own header
-said — 27 structs on every 32-bit target. A const assertion beside every pin
-now refuses, when the crate is compiled for any target, a pin longer than
-the struct it pins.
+A const assertion beside every pin refuses, when the crate is compiled for any
+target, a pin longer than the struct it pins.
 
 **No struct ends in padding, on any target.** Padding after the last member
 is where the next appended member would start on that target, and a caller
-compiled against the shorter header declares a length that includes it and
-never wrote those bytes: the library would read whatever its stack held
-there as a value the caller set. Up to minor 32 seven members were appended
-that way, and fifteen structs ended in padding on 64-bit targets, on 32-bit
-ARM or on both. At minor 33 fourteen of them carry an explicit `reserved`
-member and the fifteenth had a member moved, and three checks keep it so: the
-`record!` macro asserts, when
+compiled against the shorter header would declare a length that includes bytes
+it never wrote. Explicit `reserved` members fill it: set them to zero, as
+zeroing the struct does. Three checks keep it so: the `record!` macro asserts, when
 the crate is compiled, that a struct with a size ends where its last member
 does on that target; `tools/abi-gen` refuses to print a surface in which one
 ends in padding on any of the three layouts below; and `scripts/check.sh`
@@ -3098,27 +2870,17 @@ on. The gate also holds the pins to the last commit: a pin that moved or went
 away within one major fails it. And it holds every member's offset, on every
 layout, to the last commit's `abi-layout.c`: a member that moved or went away
 fails it, and so does a new member that starts inside the length the struct
-had there. That is the one fault the three checks above cannot see — a member
-slipped into a hole between two others changes no length and no pin, and the
-assertions are printed again with it — and it is the tail-padding fault over
-again: a caller built against the header before it never wrote those bytes.
+had there.
 
-Turning a caller away is still the right answer when the member is one the
-call cannot proceed without: `media_seed` is one of those, and
-`sipral_stack_create` says `SIPRAL_STATUS_INVALID_ARGUMENT` rather than
-running with one key generator where there should be two.
+Fill in `media_seed`: `sipral_stack_create` answers
+`SIPRAL_STATUS_INVALID_ARGUMENT` without it, because media keys come from a
+generator of their own.
 
-Growing the surface is a minor bump in the same change as the addition, next
-to the regenerated `bindings/`. The gate forces the regeneration — committed
-output against what the declarations print — and nothing but a reader forces
-the bump, which is why the rule is written here rather than left to be
-inferred from the constant. Within one block of surface work the bump is
-taken **once, at the end**: nothing is published before the block is, so no
-build in the world is on an intermediate minor, and a bump per task costs a full gate run and a
-regenerated binding set for a version nobody can have.
+Growing the surface is a minor bump, released together with the regenerated
+`bindings/`.
 
-**Checked at load is a promise four runtimes keep four different ways, not
-one mechanism.** .NET's `Sipral` gets a static constructor, printed by
+**How each runtime checks at load, and what a mismatch looks like.** .NET's
+`Sipral` gets a static constructor, printed by
 `tools/abi-gen`'s C# back end rather than written into `SipralAbi.cs` by
 hand — the CLR guarantees it runs before the class's first use, which is the
 nearest a managed assembly has to "at load" without asking every caller to
@@ -3162,24 +2924,17 @@ mismatch — the same statement that loaded `lib` is the one that checked
 it, so there is no later call, no wrapped exception type, and no second
 touch that skips the check the way .NET's and Kotlin's both do.
 
-Skipping it is not safe on any binding, and on Swift it is not something a
-caller can do at all: there is no call into `Sipral` that reaches C without
-going through `ensureAbi()` first. The `size` every versioned struct carries
-settles how long a struct is, not what is in it: a header and a library that
-disagree about the order or the meaning of members can still agree about the
-length, and then every size rule passes while the library reads a pointer out
-of whatever the caller put in its place. No entry point can catch that,
-because whether a pointer is readable for the length beside it is the
-caller's promise in every Safety section, not something the library can
-check. The version check is the one call that finds the disagreement before
-anything is read.
+A C program calls `sipral_abi_check` itself, first, with the two constants of
+the header it was compiled against. The `size` every versioned struct carries
+settles how long a struct is; the version check is what confirms, before
+anything is read, that the header and the library agree about what is in it.
 
 ## The freeze (ABI 0.33)
 
-Minor 33 froze the surface: what it prints is what the 1.0 release promises,
-and every minor after it — 34 is the first, below — only adds to it, under
-these rules. From the library's 1.0.0 release on, for every 1.x release (the
-library's version, not the ABI's — "Two numbers, not one", above):
+Build against the C ABI once and keep the binary: this is the list of what
+stands. The surface was frozen at minor 33, ABI 1.0 carries it, and every minor
+since only adds to it. For every 1.x release of the library ("Two numbers, not
+one", above):
 
 - **Names stand.** Every entry point, struct, member, parameter, enumeration,
   enumerator, constant and callback keeps the name it has at 0.33, and every
@@ -3201,95 +2956,47 @@ library's version, not the ABI's — "Two numbers, not one", above):
   held while it does, what it may call, and how long its `user_data` must
   live.
 
-A header from before 0.33 is refused at load, as every 0.x header is now
-that the ABI is at major 1 ("ABI 1.0", below), and a
-struct as long as a pre-0.33 header declared it is refused by its pin: the
-oldest version of every struct the frozen ABI serves is minor 33's. The
-sections above that tell how a member was appended "with the pin unmoved"
-describe how the ABI grew before the freeze.
+Compile against a header of the 1.x line. The oldest version of every struct
+the ABI serves is minor 33's, and a 0.x header is refused at load ("ABI 1.0",
+below).
 
-What changed at 0.33, against the audit of 30 September 2026:
+**The conventions that stand**, the same in every entry point:
 
-- The pins are members, not literals (see Versioning), and hold on 32-bit
-  targets; fourteen structs gained a `reserved` member and
-  `sipral_stack_config_t::dtmf_detection` moved before `stun_fallbacks`, so
-  no struct ends in padding anywhere.
-- `SIPRAL_STATUS_NOT_AFOCUS` is `SIPRAL_STATUS_NOT_A_FOCUS`, the name every
-  sentence already used; the rule that turns a Rust name into a C one now
-  starts a word at a capital that a lower-case letter follows.
-- `sipral_call_attach_processor`, `_detach_processor` and `_reset_processor`
-  take a media handle and are `sipral_media_attach_processor`,
-  `sipral_media_detach_processor` and `sipral_media_reset_processor`; the
-  callback parameter is `callback`, as it is everywhere else.
-- `sipral_call_identity_text` takes `index` before `which`, as
-  `sipral_subscription_dialog_text` and `sipral_subscription_conference_text`
-  do: the entry first, then the piece of it.
-- `sipral_stack_transport_failure` is `sipral_stack_transport_failed_with`,
-  the richer form of `sipral_stack_transport_failed` in the `_with` pattern
-  `sipral_call_answer_with` and `sipral_media_record_start_with` set.
-  `sipral_stack_state` is `sipral_stack_state_text`: it copies text, where
-  every other `_state` returns an enumerator.
-- Text out is one family: `out_needed` everywhere (it was `out_len` on five
-  calls), null accepted everywhere (four calls refused it), the NUL written
-  and counted everywhere — `sipral_audio_device_at` wrote neither, and wrote
-  its struct even when it answered `SIPRAL_STATUS_BUFFER_TOO_SMALL`; it now
-  writes nothing then. The .NET, Python and Dart layers each read one byte too
-  many of the last error and handed the NUL on in every exception message.
-- `SIPRAL_STATUS_CLOCK_BEHIND` (24) is what a `now_ms` more than fifty
-  milliseconds behind the stack's last reading answers; it was
-  `SIPRAL_STATUS_INVALID_ARGUMENT`, which a binding could only tell apart by
-  reading the English. `SIPRAL_STATUS_EXHAUSTED` is documented as what it
-  already was: no room, in a table, a port range or a queue.
-- An optional address (`to` on `sipral_stack_receive_datagram`, `remote`
-  on `sipral_stack_transport_bind`) and
-  the `sdp` beside a `media_address` are absent when their length is zero,
-  whatever the pointer, like every other optional text: a binding that hands
-  every string over as a buffer had no way to leave one out. The members
-  `sipral_call_ring_media` and `sipral_call_accept_transfer` refuse as "not
-  read here" count as set by the same rule, their length, and not by their
-  pointer.
-- Every callback crosses the generated .NET binding as a function pointer
-  (`IntPtr`), in a struct and as a parameter, so no struct holds a delegate;
-  the generated Swift wrappers take an optional callback and an optional
-  `user_data`, so a log or a screening policy can be removed through them;
-  the Kotlin layer reaches `sipral_media_mix` through its own shim.
-- Safety: a datagram longer than the caller's packet buffer is refused rather
-  than copied past it; `sipral_media_mix` builds no slice over a null
-  pointer; every media entry point called from inside a frame of any call's
-  media is `SIPRAL_STATUS_BUSY`, which rules out two processors each waiting
-  on the other's call; a poll never waits for the audio engine; and
-  `sipral_stack_destroy` from the audio transmit callback is
-  `SIPRAL_STATUS_BUSY` rather than a thread waiting for itself to end.
-- `stdbool.h` is no longer included: nothing in the surface is a `bool`.
-- Every parameter and member that holds an enumeration's number is declared
-  with that enumeration's `typedef` — `sipral_call_state(..., sipral_call_state_t
-  *out_state)`, `sipral_codec_info_t::codec` as a `sipral_codec_t` — where it
-  was a `uint32_t` with the enumeration named only in its comment. The
-  declaration in `crates/sipral-ffi` says it with `Number<E>`, which is `E`'s
-  integer and nothing else, so a number no enumerator has is still read as a
-  number and refused where it is used; a test fails the build for a `u32`
-  member whose documentation names an enumeration. The typedef is the same
-  width, so nothing a caller or a binding hands over changed; the generated
-  Swift, .NET, Kotlin and Dart wrappers keep the plain integer, and the name
-  travels in the generator's model for a binding that wants to type it.
-- The header speaks C: a link's path into the crate is taken off, a type
-  named in code quotes is spelled the C way (`sipral_toggle_t`, not
-  `SipralToggle`), and `tools/abi-gen` refuses to print a header that still
-  names a module, a macro or a crate below this one.
-- The generated Swift `SipralError` carries the number it was thrown with,
-  `code`, and a `status` that is nil for a number a newer library returned
-  and this binding has no name for; it used to call every such status
-  `.panic`.
+- **Text out is one family.** The length comes back in `out_needed`, a null
+  buffer is accepted, and the NUL is written and counted. A call that answers
+  `SIPRAL_STATUS_BUFFER_TOO_SMALL` has written nothing else.
+- **Optional text is absent when its length is zero**, whatever the pointer:
+  `to` on `sipral_stack_receive_datagram`, `remote` on
+  `sipral_stack_transport_bind`, the `sdp` beside a `media_address`, and the
+  members an entry point refuses as "not read here".
+- **A richer form of a call ends in `_with`**:
+  `sipral_stack_transport_failed_with`, `sipral_call_answer_with`,
+  `sipral_media_record_start_with`. A call that copies text ends in `_text`.
+- **The entry comes first, then the piece of it**: `index` before `which` in
+  `sipral_call_identity_text`, `sipral_subscription_dialog_text` and
+  `sipral_subscription_conference_text`.
+- **A number that belongs to an enumeration is declared with its `typedef`**:
+  `sipral_codec_info_t::codec` is a `sipral_codec_t`. A number no enumerator
+  has is refused where it is used.
+- **Statuses say which kind of failure it was.** `SIPRAL_STATUS_CLOCK_BEHIND`
+  (24) is a `now_ms` more than fifty milliseconds behind the stack's last
+  reading; `SIPRAL_STATUS_EXHAUSTED` is no room, in a table, a port range or a
+  queue.
+- **Safety.** A datagram longer than the caller's packet buffer is refused.
+  Every media entry point called from inside a frame of any call's media, and
+  `sipral_stack_destroy` called from the audio transmit callback, answers
+  `SIPRAL_STATUS_BUSY`. A poll never waits for the audio engine.
+- **A binding hands on a status it has no name for.** The generated Swift
+  `SipralError` carries the number as `code`, with a nil `status`, when a newer
+  library returns one.
 
 ## What ABI 0.34 added
 
 The first minor after the freeze, grown the way the freeze allows and no
 other: every member is appended after the last one its struct had at 0.33,
 every number is the next free one, and the gate held every pin and every
-member's offset on all three layouts to the 0.33 tree. A 0.33 header is
-refused at load by the exact-minor rule, as any header of another minor is;
-a struct declared at its 0.33 length is still taken, its new members read as
-zero.
+member's offset on all three layouts to the 0.33 tree. A struct declared at
+its 0.33 length is still taken, its new members read as zero.
 
 **Stack configuration** (`sipral_stack_config_t`, after `rtp_port_max`):
 
@@ -3298,8 +3005,8 @@ zero.
 - `path_mtu` — the path MTU toward the server when the deployment knows it,
   zero for unknown; under 576 is refused. RFC 3261 §18.1.1 moves a request
   to a stream within 200 bytes of it rather than past 1300 bytes.
-- `datagram_without_stream_bytes` — a deliberate deviation from §18.1.1 for
-  a server that takes SIP over UDP alone: once the application says the
+- `datagram_without_stream_bytes` — for a server that takes SIP over UDP
+  alone, a chosen exception to §18.1.1: once the application says the
   stream `SIPRAL_EVENT_KIND_TRANSPORT_WANTED` asked for is not coming
   (`sipral_stack_transport_failed` on the number it would have bound) or the
   wait runs out, what was waiting goes over UDP up to this size. Zero is off;
@@ -3317,13 +3024,9 @@ zero.
 answer takes a line, plain when it takes none, for a PBX that answers an
 `RTP/SAVP` offer with 488 (`docs/05-media.md`).
 
-The signal that a request went over UDP past the line is not an event. No
-event this ABI has carries a reason a transport choice could be written in —
-`SIPRAL_EVENT_KIND_TRANSPORT_WANTED` asks the application for a stream, and
-`SIPRAL_EVENT_KIND_TRANSPORT_FAILED` says one was lost — and reusing either
-would have an application open a connection or mourn one that nothing
-lost. It is the decision `transport.kept.datagram`, with the request's size
-and the limit, in the call's diagnostic record
+A request that went over UDP past the line is recorded as the decision
+`transport.kept.datagram`, with the request's size and the limit, in the call's
+diagnostic record
 (`sipral_call_record_json`, `sipral_stack_diagnostics_json`).
 
 **Account configuration** (`sipral_account_config_t`, after
@@ -3381,7 +3084,7 @@ anywhere.
 log at `SIPRAL_LOG_LEVEL_TRACE`, every message the endpoint frames off a
 TCP or TLS connection is traced whole, one line per message, with the far
 end the connection was bound to, or "on a connection" for one bound without
-it; the byte count of each read is no longer written.
+it.
 
 **In the layers.** Every idiomatic layer takes the 0.34 surface, and each
 binding's readme has its spelling:
@@ -3410,17 +3113,15 @@ binding's readme has its spelling:
   diagnostic record as JSON; the pseudonym salt and the diagnostic trace, at
   creation and while the stack runs; and the new statuses, registration
   failure and events decoded. The React Native client takes them in
-  `Sipral.open` and `addAccount`. What a layer leaves out is in its readme:
-  Dart opens no TLS and no stream, and React Native exposes the stack's pin
-  but not an account's, and no settings readback.
+  `Sipral.open` and `addAccount`. Each layer's readme lists the options it
+  takes.
 
 ## What ABI 0.35 added
 
 Grown as 0.34 was: every member appended after the last one its struct had,
 every pin and every 0.34 member's offset where it was on all three layouts,
-and the new entry points at the end of the surface. A 0.34 header is refused
-at load by the exact-minor rule; a struct declared at its 0.34 length is taken,
-its new members read as zero.
+and the new entry points at the end of the surface. A struct declared at its
+0.34 length is taken, its new members read as zero.
 
 **An account on a connection of its own** (`sipral_account_config_t`, after
 `reserved`):
@@ -3438,7 +3139,7 @@ its new members read as zero.
   again, and a call the account places is `SIPRAL_STATUS_TRANSPORT_DOWN`. One
   that never registers asks when it is added; any account asks again at once
   when its connection fails or closes, a registered one by registering
-  again. It is the event the four layers that open streams already answer
+  again. It is the event the layers that open streams already answer
   for §18.1.1 (`stream_fallback`), so a per-account transport in a layer is
   that handler opening the protocol the event names and the account config
   carrying the member.
@@ -3466,8 +3167,7 @@ after `reserved`):
   `AudioCategory_Communications` with `AUDCLNT_STREAMOPTIONS_RAW`, a call for
   routing and ducking past the endpoint's processing; Android opens the
   microphone with `AAUDIO_INPUT_PRESET_VOICE_RECOGNITION`, which has no
-  canceller, rather than `VOICE_COMMUNICATION`; Linux has no device-mode
-  backend and nothing to turn off. `sipral_audio_info_t::system_echo_cancellation`
+  canceller, rather than `VOICE_COMMUNICATION`. `sipral_audio_info_t::system_echo_cancellation`
   says what the platform did. For a headset, which has no echo to cancel and
   whose voice the processing only colours, and for an application that runs
   a canceller of its own on each call. A running stack switches it with
@@ -3508,13 +3208,10 @@ whole now, after `sipral_stack_diagnostic_trace`; and
 
 **Behaviour below the same declarations:**
 
-- **A new stack's device list is complete on its first read.** An engine's
-  list started empty and filled only on a refresh, a platform notice, or an
-  activation that opened a device it had not met; a second stack whose
-  platform's announcement another engine had taken listed what it happened
-  to open. `sipral_audio_device_count` and `sipral_audio_device_at` now ask
-  the platform first when nothing has; `sipral_audio_refresh` is for a
-  settings screen opening again.
+- **A new stack's device list is complete on its first read.**
+  `sipral_audio_device_count` and `sipral_audio_device_at` ask the platform
+  first when nothing has; call `sipral_audio_refresh` when a settings screen
+  opens again.
 - **SRTP best effort never ends in a plain call nobody chose.** An answer
   whose `a=crypto` lines give no key ends the call with a 488 reason;
   answering, an offer on `RTP/AVP` whose lines this end cannot take is
@@ -3530,9 +3227,8 @@ whole now, after `sipral_stack_diagnostic_trace`; and
 **In the layers.** Every idiomatic layer spells the four: an account's
 stream protocol, opened by the layer when the stack asks and held to the
 account's pin for TLS; a call's own gain, mute and meter beside the
-engine's stack-wide ones (Swift, Kotlin, .NET, Python and React Native — the
-Dart layer runs every call's audio in the application, where there is no
-engine to ask); the echo switch at creation; and the settings read back,
+engine's stack-wide ones (Swift, Kotlin, .NET, Python and React Native; in
+Dart a call's frames are the application's own to scale); the echo switch at creation; and the settings read back,
 the suites as `sipral_srtp_suite_t` values in order. Each layer's README says
 how.
 
@@ -3540,9 +3236,8 @@ how.
 
 Grown as 0.35 was: every member appended after the last one its struct had,
 every pin and every 0.35 member's offset where it was on all three layouts,
-one event kind and one union arm added, and nothing removed. A 0.35 header is
-refused at load by the exact-minor rule; a struct declared at its 0.35 length
-is taken, its new members read as zero.
+one event kind and one union arm added, and nothing removed. A struct declared
+at its 0.35 length is taken, its new members read as zero.
 
 **The realms a password answers** (`sipral_account_config_t`, after
 `reserved_35`):
@@ -3582,20 +3277,16 @@ fails.
 
 - **A registrar that moves to another realm is followed.** A challenge to
   the account's own REGISTER is always answered, whatever realm it names,
-  and its realms join the ones the account answers; the first realm taken
-  used to be kept for the life of the account.
+  and its realms join the ones the account answers.
 - **The account's server is compared in canonical form**: an IPv4 address
   and its IPv4-mapped IPv6 form are one server.
 - **A PASSporT is a replay in another request, not on another line.**
   STIR's replay check remembers the request a PASSporT came in and the
   account it reached, so a branch of one INVITE that reaches a second
-  account of the stack after the first branch's transaction is gone
-  verifies there, while the same PASSporT in another request is still
-  refused. At 0.36 a branch arriving while that transaction was kept
-  (parallel forking, or a hunt within five seconds over UDP) was still
-  answered 482 by RFC 3261 §8.2.2.2; from release 1.1.0, with no ABI change,
-  the core refuses a merged copy only on the same line, and such a branch
-  rings and verifies on its own (`docs/04-ua.md`).
+  account of the stack rings and verifies there, by parallel forking or by a
+  hunt, while the same PASSporT in another request is refused. From release
+  1.1.0 the core refuses a merged copy (RFC 3261 §8.2.2.2) only on the same
+  line (`docs/04-ua.md`).
 
 **In the layers.** Every idiomatic layer spells the three: the realms as a
 list on adding an account, joined one per line on the way down; the held
@@ -3607,17 +3298,11 @@ event on the client and the account).
 
 ## ABI 1.0
 
-ABI 1.0 is 0.36's surface under a new number, and the version the 1.0.0
-release ships at. Nothing was added, removed or reshaped: every name,
-number, member, offset and pin is where 0.36 had it, and
-`bindings/c/abi-sizes.txt` did not change. What moved is the three version
-constants and the rule `sipral_abi_check` applies to them. One behaviour
-on the wire moved with it, and no declaration: an INVITE that arrives past
-`sipral_stack_config_t::max_dialogs` is answered `503` with `Retry-After: 2`,
-where 0.36 sent the 503 with none, so a far end that honours it tries again
-shortly rather than treating the stack as broken. The application sees the
-same thing it saw at 0.36, which is nothing: the call is refused before it
-rings.
+ABI 1.0 is the version the 1.0.0 release ships at: 0.36's surface, name for
+name and offset for offset, under a number that carries a promise. An INVITE
+that arrives past `sipral_stack_config_t::max_dialogs` is answered `503` with
+`Retry-After: 2`, so a far end that honours it tries again shortly; the call is
+refused before it rings, and the application hears nothing of it.
 
 **What 1.x promises.** A binding built against ABI 1.k loads against a
 library at 1.m for every m ≥ k, and works there as it did against 1.k: what
@@ -3629,11 +3314,8 @@ that reaches for what that library lacks. The pins stay where minor 33 put
 them, so a struct a caller declares at any length a 1.x header gave it is
 taken, and the members it did not send read as zero.
 
-**Every 0.x binding is refused**, 0.36's included, although its surface is
-this one: 0.x promised nothing between two minors, and a package that went
-out against one is matched with its own release's library rather than taken
-on trust. A C caller that never asks `sipral_abi_check` and declares its
-structs at their 0.33 to 0.36 lengths is still served by the pins.
+**A 0.x binding is refused at load**: use it with its own release's library,
+or move to a 1.x package, which every later 1.x library serves.
 
 **What would be a 2.0**: a published declaration that changes meaning,
 changes shape or goes away — a member removed, moved or retyped, an
@@ -3659,8 +3341,8 @@ fills and `sipral_media_capture` takes in application mode, whatever rate the
 codec runs at: 8000, 16000, 24000 or 48000, or 0 for the codec's own, which
 is where every call starts. A speech service wants its own rate whatever the
 far end negotiated — 24 kHz for one, 16 kHz in and 24 kHz out for another —
-and a call settles on 8 kHz for G.711 or 48 kHz for Opus; without this every
-application carried a resampler of its own, in every language.
+and a call settles on 8 kHz for G.711 or 48 kHz for Opus; the library
+resamples between the two, so the application needs no resampler of its own.
 
 - The frame keeps the call's duration: 20 ms of G.711 at 24 kHz is 480
   samples, of Opus at 16 kHz 320. `sipral_media_info_t::sample_rate` and
@@ -3706,8 +3388,8 @@ length and is refused as `wrongState` on a phone's own devices.
 `sipral_stack_config_t::system_echo_cancellation` does at creation, without
 a new stack: `on` is a `sipral_toggle_t`, and zero leaves the setting as it
 is, as `sipral_stack_diagnostic_trace` takes it. A headset plugged in
-mid-call, or a canceller of the application's own attached, no longer means
-tearing the stack and its registrations down.
+mid-call, or a canceller of the application's own attached, leaves the stack,
+its registrations and its calls up.
 
 - It takes effect at once. With the devices open, the engine reopens the
   microphone and the loudspeaker with or without the platform's processing —
@@ -3753,10 +3435,9 @@ a 1.1 library, with both versions named.
 **OAuth 2.0 at the account's server (RFC 8898).** A server that signs its
 users in with OAuth challenges with `Bearer` (`WWW-Authenticate: Bearer
 realm=..., scope=..., authz_server="https://..."`) and takes the access token
-as `Authorization: Bearer <token>` (RFC 6750 §2.1). The library does not
-fetch tokens: the exchange with the authorization server is the
-application's, which RFC 8898 §2.1.1 also gives the list of servers it
-trusts.
+as `Authorization: Bearer <token>` (RFC 6750 §2.1). Fetch the token in the
+application, which also keeps the list of authorization servers it trusts (RFC
+8898 §2.1.1), and hand it to the stack.
 
 - `SIPRAL_EVENT_KIND_TOKEN_REQUIRED` (59, with
   `sipral_event_payload_t::token`, a `sipral_token_event_t`): the account's
@@ -3807,8 +3488,7 @@ Android and iOS halves).
 `websocket_resource` with their lengths: the `Host` (`host[:port]`) and the
 resource (a path from `/` with any query) the handshake of the account's own
 WebSocket asks for, when `stream_protocol` is `SIPRAL_TRANSPORT_WS` or
-`_WSS`. Null keeps the far end's address and `/ws`, as before, so a caller
-compiled against the shorter struct is unchanged. Given with any other
+`_WSS`. Null means the far end's address and `/ws`. Given with any other
 `stream_protocol`, a resource that does not start with `/` or holds a space,
 a control character or a `#`, or a host that is empty, holds a `/` or such a
 character, is `SIPRAL_STATUS_INVALID_ARGUMENT` with the member named. The
@@ -3879,27 +3559,26 @@ The facade carries the same as `UserAgent::probe_server` with
 `client.networkTest` and the client's `networkTest` event (TypeScript,
 Android and iOS halves).
 
-**Answering-machine detection on the calls an agent places.** No new entry
-point: `sipral_call_detect_progress` already decides who answered and hears
+**Answering-machine detection on the calls an agent places.**
+`sipral_call_detect_progress` decides who answered and hears
 the machine's beep (`SIPRAL_PROGRESS_KIND_ANSWERED_BY`, `_BEEP`), with every
-limit configurable per call (`docs/05-media.md`, "Call progress and who answered"). What is new
-is above the ABI, in `sipral-agents`: `dial` places a call and joins it to
+limit configurable per call (`docs/05-media.md`, "Call progress and who answered").
+In `sipral-agents`, `dial` places a call and joins it to
 the agent only as its `MachinePolicy` says — on a machine, hang up (the
 default), connect at the beep so that a message is left, or connect anyway —
 and the bridge's configuration file carries the policy per account
 (`[accounts.machine]`, `python -m sipral_agents bridge.toml --dial TARGET
 --from AOR`; `docs/24-voice-agents.md`).
 
-**What a bridge between two calls needs.** Three gaps a bridge from a PBX to
-a voice agent ran into, filled without a new event kind:
+**What a bridge between two calls has**, from a PBX to a voice agent for one:
 
 - A REFER this end sent and the far end refused outright (4xx–6xx, RFC 3515
-  §2.4.2) opens no subscription, so no NOTIFY would ever report it; it is now
+  §2.4.2) is
   `SIPRAL_EVENT_KIND_TRANSFER_DONE` with the refusal's `status_code`, and one
   nobody answered is the same with 408, or 503 when its transport failed. The
-  call stays as it was and may transfer again. Before, nothing came at all.
+  call stays as it was and may transfer again.
 - `SIPRAL_EVENT_KIND_CALL_ENDED` of a call the far end hung up carries the
-  BYE (or the CANCEL) in `message`, where a refusal already travelled, so a
+  BYE (or the CANCEL) in `message`, as it carries a refusal, so a
   field of the far end's own on it — an outcome, a disposition — is read with
   `sipral_message_header`. Null still when this end ended the call.
 - `sipral_call_accept_transfer_placed(stack, call, placed, now_ms)` takes the
@@ -3921,9 +3600,8 @@ entry point through their printed bindings.
 multiple of its alignment. Nonzero, a call `sipral_call_place` (or
 `sipral_call_consult`) places that is answered 3xx goes on to the targets the
 `Contact` names, as RFC 3261 §8.1.3.4 describes and `docs/04-ua.md`
-("Following a call sent somewhere else") details. Zero — the default, and what
-a caller built against 1.1 sends, its `size` stopping short of the member —
-leaves the 1.0 contract as it was: `SIPRAL_EVENT_KIND_CALL_ENDED` with the
+("Following a call sent somewhere else") details. Zero, the default, is
+`SIPRAL_EVENT_KIND_CALL_ENDED` with the
 3xx's `status_code` and the response in `message`, its `Contact` read with
 `sipral_message_header`, for an application that redirects by itself. Any
 value other than 0 or 1 is `SIPRAL_STATUS_INVALID_ARGUMENT`. The layers place
@@ -3984,7 +3662,7 @@ printed at 1.4 is refused by a 1.3 library, with both versions named.
   alignment.
 
 An offer that bundles is answered as RFC 8843 asks on every account, the
-setting or not: that part needed nothing at the boundary. The facade carries
+setting or not. The facade carries
 the setting as `AccountSrtp::webrtc` (`MediaEngine::set_account_srtp`) and,
 per call, `CodecCatalog::with_webrtc`.
 
@@ -4111,11 +3789,10 @@ out of it with no stack:
   calling), copied out with its NUL the way `sipral_call_identity_text`
   copies.
 
-**What this end sends.** No ISUP. RFC 3372 §4.1 makes generating it the
-gateway's work and "not the responsibility of an IP endpoint like a SIP
-phone"; the gateway at the far end writes the REL for a BYE itself (RFC 3398
-§10.1). A 415 now lists `application/sdp, application/isup, multipart/mixed` in
-`Accept`, and an INFO's 415 adds `application/isup`.
+**What the gateway writes.** Generating ISUP is the gateway's work (RFC 3372
+§4.1): end the call as any other, and the gateway writes the REL for the BYE
+itself (RFC 3398 §10.1). A 415 lists `application/sdp, application/isup,
+multipart/mixed` in `Accept`, and an INFO's 415 adds `application/isup`.
 
 A binding printed at 1.3 loads against a 1.4 library and works as it did; one
 printed at 1.4 is refused by a 1.3 library. The Swift and Kotlin layers carry
@@ -4149,25 +3826,17 @@ events the loss caused. A number past 8 is still
 1.4 library and never sends them; one printed at 1.4 is refused by a 1.3
 library at load, so no 1.3 library is ever handed one.
 
-**Why nothing more crosses the boundary.** The certificate, its key and the
-handshake belong to whoever runs the TLS, which is never this library
+**The private key never leaves the platform.** The certificate, its key and the
+handshake belong to whoever runs the TLS
 (`01-architecture.md`, "Who owns the sockets, the resolver and TLS"): the C
-caller supplies the connection, and each binding opens it with the
+caller supplies the connection, or hands the networking component its
+certificate and key, and each binding opens it with the
 platform's TLS, the key held where the platform keeps it — the Secure
-Enclave or the Keychain, Android Keystore, CNG. Presenting a certificate
-changes no SIP message either: the server matches it to the account itself,
-and neither RFC 3261 §26 nor RFC 5922 carries the client's TLS identity in
-SIP. So an account member naming the identity it uses would be a field the
-library stores and never reads, and an entry point to hand the library a
-key would contradict the point, which is that the key never leaves the
-platform. What the stack could not do without help is say why a
-connection failed when the failure was this end's certificate — before
-these values every layer reported it as `HANDSHAKE_REFUSED`, or as nothing
-at all for a TLS 1.3 server, which refuses after the client's handshake is
-over and so on the connection's first read. That is the one thing the C
-caller needs, and it needs no new event: the reason travels the path event
-53 already gives it. Event kind 61 and status 27, set aside for this work,
-were not used.
+Enclave or the Keychain, Android Keystore, CNG. The server matches the
+certificate to the account itself, so no SIP message changes. A TLS 1.3 server
+refuses after the client's handshake is over, on the connection's first read:
+report that read's alert too, and the reason reaches the application on event
+53.
 
 **From C.** `interop/tls/client-cert.c` is a complete client with OpenSSL:
 the certificate and key loaded with `SSL_CTX_use_certificate_chain_file`
@@ -4189,7 +3858,7 @@ and `SipralTurnServer`); .NET `SipralClientCertificate`
 (`tls_client_certificate` on the stack and `add_account`,
 `turn_tls_client_certificate`); Dart `SipralClientCertificate`
 (`clientCertificate` on `addAccount` and `SipralStack.open`), whose
-`SipralStackEvent` now reads event 53 as well; and Node.js
+`SipralStackEvent` reads event 53 as well; and Node.js
 `ClientCertificate` (`clientCertificate` on the stack and the account,
 `turnClientCertificate`). Each reports the four values the same way, and their
 READMEs have the details.
@@ -4252,18 +3921,16 @@ real resolver for every `SIPRAL_EVENT_KIND_LOOKUP_WANTED`, a socket for each
 call's media, and the loop above written once, so that a C or C++ program has
 none of it to write. `docs/26-network.md` has the whole of it: the trust
 choices, which name a certificate is checked against, the failures and their
-reasons, and what is not done yet.
+reasons, STUN and TURN.
 
-**Why the entry points are in every build and the component is not.** It
-links rustls, a resolver and a runtime under the resolver, which no binding
-needs: each opens its own connections with the platform's APIs. So it is
-`sipral-ffi`'s one feature that is off by default, `network`, and the
-libraries the bindings package leave it out. The header does not branch on
-it, as it branches on nothing: a library without it answers every
+**Build `sipral-ffi` with the `network` feature to have it.** It
+links rustls, a resolver and a runtime under the resolver, so it is off by
+default, and the bindings, which open their own connections with the platform's
+APIs, stay small without it. The header is the same either way: a library
+without it answers every
 `sipral_network_*` call with `SIPRAL_STATUS_NOT_SUPPORTED`, and
 `SIPRAL_FEATURE_NETWORK` says so before a stack is made. The printed bindings
-carry the declarations like every other; their idiomatic layers do not call
-them.
+carry the declarations like every other.
 
 **How it sees the events.** It reads every event before the callback does,
 through an observer the stack holds while the component runs, and acts on four
@@ -4292,9 +3959,9 @@ one sealed for the application may not open on the device, yet iOS still
 makes the application show it as a call. The INVITE with `call_id` on the
 account is the announced call when one carries it; else the oldest INVITE on
 the account that no announcement naming its caller takes, since one that
-names the caller always goes first. Two calls ringing together on one account
-may be matched the other way round, which nothing in such a push can prevent.
-A `call_id_len` of zero means none; the binding refresh, the two outputs and
+names the caller always goes first. Put the `Call-ID` in the push, and two
+calls ringing together on one account are told apart; without it they may be
+matched the other way round. A `call_id_len` of zero means none; the binding refresh, the two outputs and
 the two events are those of `sipral_account_announce`. `docs/15-mobile.md`,
 "The matching rule", has the reasoning. The facade carries it as
 `UserAgent::announce_any` and `Announcement::names_caller`, the caller of such
@@ -4340,7 +4007,7 @@ header moved, and its pinned length stays where 1.6 ended it. A binding
 printed at 1.8 loads against a 1.9 library and works as it did; one printed at
 1.9 is refused by a 1.8 library, with both versions named.
 
-On a stack with `SIPRAL_NAT_STUN`, the component now does for each media
+On a stack with `SIPRAL_NAT_STUN`, the component does for each media
 socket what this document has an application do: it names the socket with
 `sipral_stack_nat_map` at the turn after `sipral_network_media_open`, sends
 what `sipral_stack_poll_stun` queues from the socket it names, hands what the
@@ -4361,9 +4028,8 @@ is checked against the platform's trust store. `26-network.md`, "STUN and
 TURN", has the rest.
 
 Bytes off a connection, the SIP servers' as well as the TURN server's, are
-now handed in again for up to half a second while another thread is inside
-the stack (`SIPRAL_STATUS_BUSY`) rather than dropped, which had left a hole
-in the stream.
+handed in again for up to half a second while another thread is inside
+the stack (`SIPRAL_STATUS_BUSY`), so the stream stays whole.
 
 ## What ABI 1.10 added
 
@@ -4399,10 +4065,10 @@ unsolicitedMwi)`, .NET `AddAccount(..., unsolicitedMwi: true)`, Python
 unsolicitedMwi: true)`, Node `stack.addAccount(aor, {unsolicitedMwi: true})`
 and C++ `AccountOptions::unsolicited_mwi`. The event reaches each as any
 messages-waiting event does, with the account and no subscription; Dart's
-`SipralStackEvent.messageSummary` now carries the counts, which its layer had
-not read before. Each layer's tests have a fake PBX on loopback send the
+`SipralStackEvent.messageSummary` carries the counts. Each layer's tests have a
+fake PBX on loopback send the
 unasked `NOTIFY` and read 200 and the event with the option, 481 and nothing
-without it. React Native, which has no subscriptions, does not take it.
+without it.
 
 ## What ABI 1.11 added
 
@@ -4421,14 +4087,11 @@ versions named.
 
 ### One TLS connection per identity
 
-A TLS connection is checked against one name and one pin, and until 1.11
-every layer that opened the stack's connections itself opened one per
-address: a multi-tenant PBX serving a SIP domain per tenant from one address
-had every tenant's account on the first tenant's connection, held to the
-first tenant's domain. `sipral-ua` keeps accounts of different identities
-apart on connections said to be checked against one before they are bound
-(`04-ua.md`), which only the networking component could say. Now any layer
-can:
+A multi-tenant PBX can serve a SIP domain per tenant from one address, and
+each tenant's account gets a connection checked against its own domain. A TLS
+connection is checked against one name and one pin, and `sipral-ua` keeps
+accounts of different identities apart on connections said to be checked
+against one before they are bound (`04-ua.md`):
 
 - `sipral_transport_wanted_event_t` gains `server_name` and `server_name_len`,
   the name the server's certificate must carry, lowercase: the host of the
@@ -4450,8 +4113,7 @@ can:
   datagram protocol, a missing destination, a name or a pin on TCP or WS, a
   pin that is not a SHA-256 fingerprint or a name that is not UTF-8 is
   `SIPRAL_STATUS_INVALID_ARGUMENT`. A connection bound with nothing said of
-  it is any account's, as it was at 1.10, so a layer that never calls this
-  works as it did.
+  it is any account's.
 
 **In the layers.** Swift, Kotlin and the JVM jar on the same sources, .NET,
 Python, Dart and Node each key the connections they open by destination,
@@ -4467,8 +4129,8 @@ new members (Swift `TransportWantedEventData.serverName` and `.tlsPinSha256`,
 Each layer's tests run one TLS server on loopback whose certificate names one
 SIP domain, and two accounts that SRV places at its address: the first
 registers, the second is refused for the name and never reaches the server,
-and the first one's call still goes over its own connection. Dart, which
-trusts no private authority, tells two pins apart instead of two domains.
+and the first one's call still goes over its own connection. Dart's test tells
+two pins apart in the same way.
 React Native rides on the Swift and Kotlin layers. `bindings/c/smoke.c` hands
 the new struct over at every length.
 
@@ -4501,8 +4163,7 @@ reasoning.
 - `reserved_1_11`, zero, which keeps the struct a whole multiple of its
   alignment.
 
-**In the layers.** Every layer that runs its own TLS for SIP and called the
-1.8 check now calls this one with the chain its platform gives: Swift the
+**In the layers.** Each hands over the chain its platform gives: Swift the
 chain `SecTrust` built, the anchor included; Kotlin and the JVM jar the
 `X509Certificate[]` the server sent; .NET the elements of the `X509Chain`
 that was built; Python the chain OpenSSL verified, from 3.10 on (on 3.9 a
@@ -4510,12 +4171,11 @@ that was built; Python the chain OpenSSL verified, from 3.10 on (on 3.9 a
 certificate. Each layer's tests serve, on loopback, a certificate that names
 the domain only by a `sip:` URI under an intermediate constrained to
 `corp.test`, which is refused as a name mismatch under either rules, and one
-whose URI is inside `corp.test`, which is taken. Dart verifies with
-`dart:io` alone and does not call either check; C++ does not wrap them.
-.NET's `SipralTlsTrust.PrivateAuthority` now builds a chain the platform
-refused again through the intermediates the server sent, so a private authority
-that signs through an intermediate is trusted beside the platform's anchors
-as it already was alone. `cause_coding` reaches each generated binding with
+whose URI is inside `corp.test`, which is taken. Dart verifies the name with
+`dart:io`, which reads a `dNSName`; a C++ program calls the C entry point.
+.NET's `SipralTlsTrust.PrivateAuthority` builds the chain through the
+intermediates the server sent, so a private authority that signs through an
+intermediate is trusted, alone or beside the platform's anchors. `cause_coding` reaches each generated binding with
 the struct; `bindings/c/smoke.c` reads a national cause.
 
 ## What ABI 1.12 added
@@ -4545,12 +4205,9 @@ and the event's new members go unread. One printed at 1.12 is refused by a
 
 A TLS connection presents one client certificate, and a server that admits
 clients by certificate (RFC 8446 §4.4.2) takes every request on a connection
-as from the user that certificate names. At 1.11 the identity a connection
-was held to was its name and pin alone, so two accounts at one server with
-one name and one pin and client certificates of their own both went over the
-connection that presented the first one's, and the server took the second
-account's REGISTER as from the first user. `sipral-ua` now keeps accounts of
-different identities — name, pin and client certificate — apart on
+as from the user that certificate names. So two accounts at one server with
+client certificates of their own each get a connection that presents their
+own. `sipral-ua` keeps accounts of different identities — name, pin and client certificate — apart on
 connections said to be checked against one before they are bound
 (`04-ua.md`):
 
@@ -4582,19 +4239,18 @@ stack names it, so accounts that give different tags still get connections
 of their own there, each presenting that one certificate.
 
 **In the layers.** Swift, Kotlin and the JVM jar on the same sources, .NET,
-Python, Dart and Node now key the connections they open by the client
+Python, Dart and Node key the connections they open by the client
 certificate tag beside the destination, name and pin, present the certificate
-of the accounts whose tag it is (the stack's own for an empty tag) rather
-than the first account's at that destination, and say the tag with
+of the accounts whose tag it is (the stack's own for an empty tag), and say the
+tag with
 `sipral_stack_stream_opening`. Each gives an account with a client
 certificate of its own a tag derived from it: Swift the SHA-256 of the
 leaf's DER, or of the Keychain label for `ClientIdentity.keychain(label:)`;
 Kotlin the SHA-256 of the leaf for `SipralClientCertificate.keyStore`, or of
 the alias for `.androidKeystore`; .NET the SHA-256 of the leaf; Python the
 SHA-256 of the two files' absolute paths; Node the SHA-256 of `cert`, or of
-`pfx`; Dart, whose `dart:io` has no SHA-256, a number each
-`SipralClientCertificate` object is given, so accounts share a connection
-when given the same object. Each layer's event carries the new member
+`pfx`; Dart a number each `SipralClientCertificate` object is given, so give
+accounts the same object for them to share a connection. Each layer's event carries the new member
 (Swift `TransportWantedEventData.tlsClientTag`, .NET
 `SipralTransportWantedEventInfo.TlsClientTag`, Python
 `fields["tls_client_tag"]`, Node `fields.tlsClientTag`, Kotlin's generated
@@ -4603,8 +4259,8 @@ client certificate and records which one each connection presented, and two
 accounts at its address, one name and one pin, with certificates of their
 own, the stack given a third: each account's REGISTER arrives on a
 connection that presented its own. React Native rides on the Swift and
-Kotlin layers. C++'s `AccountOptions` does not take the tag: its connections
-are the networking component's. `bindings/c/smoke.c` hands
+Kotlin layers, and C++'s connections are the networking component's.
+`bindings/c/smoke.c` hands
 `sipral_stream_opening_t` over at both lengths, with a tag.
 
 ## What ABI 1.13 added
@@ -4630,9 +4286,8 @@ with both versions named.
   wait starts under 30 seconds and its bound doubles with each failure in a
   row, up to RFC 5626 §4.5's 1800 seconds, which zero keeps; anything under
   30 is taken as 30, and a `Retry-After` the notifier sent still wins over
-  it (`04-ua.md`, "Subscriptions"). For a busy-lamp panel that would rather
-  ask a failing notifier again within minutes than leave a lamp dark for
-  half an hour.
+  it (`04-ua.md`, "Subscriptions"). Lower it for a busy-lamp panel, so that a
+  failing notifier is asked again within minutes.
 - `sipral_account_config_t::reserved_1_13`: zero.
 
 **In the layers.** Each takes it on the account in whole seconds, as it takes
@@ -4678,7 +4333,7 @@ under `PushKitBridge.handle(push:stack:)` and
 `receive(_:mustReport:stack:)`; Kotlin `SipralClient.announce(caller,
 callId, target)`, under `TelecomBridge.pushArrivedOnEveryAccount` and
 `wakeForPush(client, accounts, ...)`; Node `Stack.announce(caller, callId,
-target)`. The other layers announce nothing, on one account or several.
+target)`. Every other printed binding carries the entry point.
 
 ## What ABI 1.15 added
 
@@ -4711,10 +4366,9 @@ number; Kotlin `placeCall(caller, privacy)` and `SipralCall.consult`, an
 empty set showing it, and on Android `TelecomBridge.placeCall(caller,
 privacy)` through `SipCallChoices`; .NET `SipralCallOptions.Caller` and
 `Privacy`; Python `place_call(caller=, privacy=)`; Node `CallOptions.caller`
-and `privacy`, with the `SIPRAL_PRIVACY_*` constants now exported; Dart
+and `privacy`, with the `SIPRAL_PRIVACY_*` constants exported; Dart
 `placeCall(caller:, privacy:)`. In each, zero or an empty set shows the
-number and nothing keeps the account's. C++'s `Account::place_call` takes a
-target and a media address only, as before; a call with options of its own
+number and nothing keeps the account's. A C++ call with options of its own
 fills `sipral_call_config_t` itself.
 
 ## What ABI 1.16 added
@@ -4735,8 +4389,8 @@ keeps its stack longer than a credential lasts hands in the next one before
 then. Relays already asked for, waiting for their call or held by a call keep
 the credential they were made with, through every Refresh, CreatePermission
 and ChannelBind: RFC 8656 §5 requires every request on an allocation to carry
-the user name that created it, and a server answers another with 441. They do
-not need another one either: coturn keeps a session's original password for
+the user name that created it, and a server answers another with 441. That one
+is enough for the whole call: coturn keeps a session's original password for
 as long as the session is kept up, and `scripts/lab.sh turn-expiry` holds a
 relayed call three minutes past its credential's expiry, the permission
 installed again under a new nonce and the relay given back, all under the
@@ -4751,14 +4405,13 @@ copied and wiped when it is replaced or the stack goes.
 No declaration changes. `SIPRAL_EVENT_KIND_CALL_ADDRESS_WANTED` is raised too
 for each call that can take a new offer on an account whose signalling
 mapping a STUN refresh found moved from one public address to another: the
-NAT handed the socket another port, the far end still sends its requests to
-the old `Contact` and its audio to the old media mapping, and nothing else
-would tell it. The answer is the one a network change takes, without the
+NAT handed the socket another port, and the far end still sends its requests to
+the old `Contact` and its audio to the old media mapping. The answer is the one a network change takes, without the
 transport bind and the rebind, which the moved mapping has already done: a
 new media socket named with `sipral_stack_nat_map`, and
 `sipral_call_media_readdress` with its public address once
 `SIPRAL_EVENT_KIND_NAT_MAPPING` has said it (`06-nat.md`, "When the mapping
-changes"). An application that ignores the event is where it was before.
+changes").
 
 A binding printed at 1.15 loads against a 1.16 library and works as it did.
 One printed at 1.16 is refused by a 1.15 library, with both versions named.
@@ -4766,8 +4419,7 @@ One printed at 1.16 is refused by a 1.15 library, with both versions named.
 **In the layers.** Swift `SipralStack.setTurnCredentials(username:password:)`,
 Kotlin `SipralClient.setTurnCredentials(username, password)`, .NET
 `SipralStack.SetTurnCredentials`, Python `Stack.set_turn_credentials`. The
-Dart, Node, C++ and React Native layers reach it through their printed
-bindings only. In Rust it is `sipral::Relays::set_credentials`.
+Dart, Node and C++ layers reach it through the entry point itself. In Rust it is `sipral::Relays::set_credentials`.
 
 ## What ABI 1.17 added
 
@@ -4780,10 +4432,8 @@ A relay goes back to its TURN server with a Refresh of lifetime zero (RFC
 8656 §8), among an ended call's farewells or, after
 `sipral_stack_nat_unmap`, in `sipral_stack_poll_stun`. A server whose nonce
 went stale since the call's last request answers it with a 438, and §8.3 has
-the client send it again under the new nonce. Until 1.16 nothing heard that
-answer, the socket being closed with the call, and the allocation lapsed at
-the end of its lifetime, holding the account's quota for up to ten minutes.
-From 1.17 the stack follows the deletion until the server answers it:
+the client send it again under the new nonce. The stack follows the deletion
+until the server answers it, so the relay leaves the account's quota at once:
 `sipral_stack_nat_held(stack, local, local_len, out_held)` sets `*out_held`
 to 1 while it waits, and the application keeps the socket open meanwhile,
 hands what arrives on it to `sipral_stack_receive_stun` — an ended call's
@@ -4795,15 +4445,15 @@ That is usually one round trip, two after a 438, and never more than the
 new relay with `sipral_stack_nat_map` meanwhile is allocated once the old
 one is gone, the server knowing an allocation by its 5-tuple.
 
-An application that closes the socket at once, as before, is where it was:
-the deletion still leaves, and only a 438 to it goes unanswered. A binding
+An application that closes the socket at once still sends the deletion; keep
+the socket open to have a 438 answered too. A binding
 printed at 1.16 loads against a 1.17 library and works as it did. One printed
 at 1.17 is refused by a 1.16 library, with both versions named.
 
-**In the layers.** The Python, .NET, Kotlin and Node.js layers keep a call's
-media socket open after the call while the stack waits, hand what arrives to
-the stack and close it once the server has answered; so does the networking
-component (`sipral_network_media_close`, and an ended call's socket). Swift
-and Dart run no STUN or TURN of their own. In Rust it is
+**In the layers.** The Swift, Kotlin, .NET, Python and Node.js layers keep a
+call's media socket open after the call while the stack waits, hand what
+arrives to the stack and close it once the server has answered; so does the
+networking component (`sipral_network_media_close`, and an ended call's
+socket). In Rust it is
 `MediaEngine::poll_releasing_relay`, `Relays::see_off` and `Relays::holds`
 (`06-nat.md`).

@@ -5,35 +5,29 @@ Copyright (c) 2026 Sipral
 
 # 14 — The diagnostic record
 
-`docs/13-client-requirements.md` calls this D1 and says of it: if one thing in
-that document gets built, it is this one. This is what got built.
+When a call fails, the stack already knows why, and it tells you: every decision
+it took about that call, in order, each with a stable reason code, as JSON that a
+user can send without reading it first, because it holds no message, no
+credential and no audio. From the same session you get a pcapng your NOC opens
+in Wireshark, with a GDPR redaction built in. What a log leaves you to
+infer is written down here, reason and all.
 
-## The problem it replaces
+## What it gives support
 
-A call failed. Diagnosing it today means asking somebody who does not read logs
-for a text log, often megabytes of it, then reading timestamps by eye until the
-shape of the failure appears. The expensive part of a support incident is that
-reconstruction, not the bug at the end of it.
-
-So the stack writes down what it decided, as it decides it. Every call carries
+The expensive part of a support incident is reconstructing what happened from
+megabytes of text log. Here the stack writes down what it decided, as it decides it. Every call carries
 an ordered **record**; every entry is a **decision** with a machine-readable
 **reason**, the message that caused it, how far into the call it happened, and
 the sizes and addresses it turned on. The record is readable while the call is
 still up, it outlives the call, and it serialises to JSON that goes into a bug
 report unchanged.
 
-**This is not a message trace.** A trace says what arrived, and a packet
-capture says that better. A record says what was *decided* about it, which
-nothing else says at all. The two numbers from the incident B1 describes — a
-request of 1785 bytes against the 1300 §18.1.1 allows before a stream is
-required — are one entry here and are in no log anywhere. Note that they are
-not the physical path: that was a 1500-byte link, and the reason the request
-fragmented rather than being refused is that nothing was applying the smaller
-number the RFC names. The record carries the number the decision was taken on,
-which is the one worth having.
+**A packet capture says what arrived; the record says what was *decided* about
+it.** An authenticated request that outgrew a datagram — 1785 bytes against the
+1300 RFC 3261 §18.1.1 allows before a stream is required — is one entry here,
+with both numbers: the size, and the limit the decision was taken on.
 
-Most of this is not new work. The decisions were already made and already
-named; what was missing was that the naming be stable and the memory bounded.
+`docs/13-client-requirements.md` calls the record D1.
 
 ## What a stable reason code means
 
@@ -55,18 +49,17 @@ rule seen from the other side: a number has to be looked up in a table that
 matches the build, and the build is the one thing a bug report never comes
 with.
 
-**Adding one** is deliberately cheap, because the layers above `sipral-core`
-will each want their own. `Reason` is `#[non_exhaustive]`, so a new variant
+**Adding one** is cheap, so each layer above `sipral-core` can have its own.
+`Reason` is `#[non_exhaustive]`, so a new variant
 does not break a caller that matches on it. Adding one is: a variant, an arm in
 `Reason::as_str` whose string is not already in the list, and a row in the
 table below. Nothing else moves, and nothing that already exists is touched.
 
 ## The vocabulary `sipral-core` emits
 
-Twenty-four codes, every one of them written at the decision site it names.
-The two `unreadable` ones came with the answer the endpoint gives a message
-its parser refuses; `request.refused.malformed` is the answer to one the
-parser took and whose fields could not be read.
+Every code is written at the decision site it names. The two `unreadable` ones
+are for a message the parser refuses; `request.refused.malformed` is the answer
+to one the parser took and whose fields could not be read.
 
 | Code | The decision |
 |---|---|
@@ -98,14 +91,12 @@ parser took and whose fields could not be read.
 | `failure.timeout` | Nothing came back within 64·T1. |
 | `failure.transport` | The transport could not deliver. |
 
-Two of these carry the numbers B1 asks for, and one of them answers B1's
-literal requirement: **the on-wire byte size of every request this endpoint
+What it adds up to: **the on-wire byte size of every request this endpoint
 emits is in the record**, without a capture and without the application having
 to instrument its own socket writes.
 
-`sipral-ua` and the facade add their own codes as they are written; the phases
-are in `docs/10-roadmap.md`. Registration, subscription and media decisions do
-not appear here because `sipral-core` does not make them.
+These are the decisions `sipral-core` takes; the layer above adds its own,
+below.
 
 ## The vocabulary `sipral-ua` emits
 
@@ -132,15 +123,14 @@ then whichever of these the decision turned on:
   the on-wire byte count;
 - a **socket address**, and the **transport protocol** that was going to carry
   it;
-- a **size and a limit**, together and never apart. A size on its own says
-  nothing, which is exactly how a request that fragmented read as
-  "authentication is broken" for two days.
+- a **size and a limit**, always together, so an entry about size explains
+  itself.
 
 The offset is a `Duration` from the record's own first entry, not an instant.
 Nothing in the protocol crates reads a clock (`docs/11-testing.md`), so the
 time comes from the caller: every entry point that takes a `now` stamps it, and
-every decision made during that call into the endpoint shares it. That is not
-an approximation — inside one call into a sans-I/O core, no time passes. The
+every decision made during that call into the endpoint shares it, which is
+exact: inside one call into a sans-I/O core, no time passes. The
 resolution is the millisecond, the unit `now_ms` crosses the C ABI in, and
 nothing between it and an event rounds it: an event whose deadline is a given
 millisecond is raised by the first poll at that millisecond and never by the
@@ -159,31 +149,25 @@ A decision is a hundred and twenty bytes and holds no message, so the
 whole thing is about a quarter of a megabyte at the defaults. A caller on a
 device where that matters turns them down; a media server turns them up.
 
-**What is dropped is counted, and the count is in the JSON.** A record that
-quietly forgot its first twenty entries and said nothing would answer "what
-happened first?" with a lie, and a diagnostic that can lie is worse than none.
-`Record::dropped` counts decisions lost from one record;
+**What is dropped is counted, and the count is in the JSON**, so a reader always
+knows whether the first entry is the beginning. `Record::dropped` counts decisions lost from one record;
 `Endpoint::records_dropped` counts whole records evicted.
 
 One record is never evicted: the endpoint's own, which is where anything that
 belongs to no call is written — a transport that failed before a call existed,
-a keep-alive flow that died, a stranger refused for want of room. That last one
-is deliberate rather than incidental. A scanner arrives with a fresh `Call-ID`
-every time, and refusals that made records of their own would be exactly the
-eviction the scanner was after.
+a keep-alive flow that died, a stranger refused for want of room. A scanner
+that arrives with a fresh `Call-ID` every time therefore cannot push a real
+call's record out.
 
 ## The JSON
 
-Written by hand: this crate has no dependencies and is not growing one for a
-format that fits on a page. Quotation marks, reverse solidi and control
+The document always parses: quotation marks, reverse solidi and control
 characters are escaped as RFC 8259 §7 requires, and a `Call-ID` byte that is
-not valid UTF-8 becomes U+FFFD — a `Call-ID` is a `word` in the grammar and is
-ASCII in every message anybody has sent, but the parser is lenient by
-configuration and a diagnostic that will not parse is no diagnostic.
+not valid UTF-8 becomes U+FFFD. The writer is in the tree, so the core stays
+without dependencies.
 
 `Endpoint::diagnostics_json()` is the whole endpoint as one document;
-`Record::to_json()` is one call. Below is the shape of the B1 story, with
-numbers of its own: a REGISTER that fitted, a challenge, and the retry with
+`Record::to_json()` is one call. An example: a REGISTER that fitted, a challenge, and the retry with
 credentials that did not fit and was therefore never emitted.
 
 ```json
@@ -199,8 +183,7 @@ credentials that did not fit and was therefore never emitted.
 Whitespace added here for the page; the output is one line. The last two
 entries are the refusal: 1478 bytes against a limit of 1300, and the 262 bytes
 between the first REGISTER and the retry are the credentials. Reading that
-takes seconds. In the incident B1 records, inferring the same thing from a log
-took two days.
+takes seconds.
 
 `at_us` is microseconds from the record's first entry. `dropped` and
 `records_dropped` are always present, whatever their value. A field that does
@@ -231,25 +214,21 @@ least recently written first, so the front of it is what the endpoint is about
 to forget.
 
 The fields of `Decision` are public, so a binding walks them without going
-through JSON. There is no public constructor: a decision this crate did not
-make is not a decision.
+through JSON. Only the stack makes one, so every decision in a record is one it
+took.
 
-## What it deliberately does not contain
+## Safe to send unread
 
-No message bodies. No headers. No credentials, no nonce, no `Authorization`.
-No SDP, no addresses out of a session description, no audio. A record names a
-method, a status, a size, a socket address and a `Call-ID`, and that is the
-whole list.
+A record names a method, a status, a size, a socket address and a `Call-ID`,
+and that is the whole list. No message bodies, no headers, no credentials, no
+nonce, no `Authorization`; no SDP, no addresses out of a session description,
+no audio. A user can forward it without reading it first. The socket addresses
+and the `Call-ID` are the caller's to pseudonymise where a policy asks for it
+("Handing a call's diagnostics over redacted", below).
 
-The reason is the use it is for. It is meant to be sent by a user who cannot be
-asked to read it first, which means it has to be safe to send **without** being
-read. Anything that would make somebody check before forwarding it does not
-belong in it.
-
-It is also not a replacement for a capture, and does not try to be. D2 in
-`docs/13-client-requirements.md` — the recorded session that replays
-deterministically — is the artefact that holds messages, and it is a separate
-thing with a separate format and its own rules about what it may carry.
+When the messages themselves are wanted, take a recording: the session that
+replays deterministically (`docs/18-replay.md`), with its own rules about who
+may see it.
 
 ## Exporting a call for a NOC: pcapng out of D2
 
@@ -265,20 +244,17 @@ diag-export --redact --key-file org.key session.sipralrec session.pcapng
 diag-export --redact --delete session.sipralrec session.pcapng
 ```
 
-**What is in the file, precisely.** A D2 recording holds what *arrived* at
-the recorded stack and nothing this end sent — `sipral_stack_recording_start`
-is never offered a transmitted byte to keep — so `diag-export`, which reads
-the file alone, writes the far end's half of the conversation: every
+**From the file alone: what the far end sent.** A recording holds what
+*arrived* at the recorded stack, so `diag-export` writes the far end's half of
+the conversation, and a replay adds this end's (next paragraph). Every
 `Arrival::Datagram` and `Arrival::StreamData` frame becomes one UDP or TCP
 packet, addressed from the recorded remote to the recorded local (a
 `TransportBound` frame supplies a stream's addresses, since a `StreamData`
 frame carries none of its own), timestamped from the recording's own offsets
 and marked inbound in its `epb_flags` option (pcapng §4.3.1), which Wireshark
-shows and filters on as `frame.packet_flags_direction`. A recording never
-carries RTP either (above), so there is no RTP or RTCP summary to place in the
-pcapng — `sipral_diag::export::export`'s match over `Arrival` is exhaustive,
-so the day the format gains one, this stops compiling until it is taught what
-to do with it, rather than silently dropping it.
+shows and filters on as `frame.packet_flags_direction`. The file holds
+signalling alone: a recording never carries RTP, so no call audio leaves with
+it.
 
 **Both directions, from a replay.** `sipral_diag::export_replayed` writes the
 whole session: it feeds the recording back into a live layer —
@@ -293,11 +269,9 @@ layer implements `sipral_diag::Replayed` — `Driven` plus `poll_transmit` and
 `cue` — and `Endpoint` already does. `cue` is where the application does
 again what the recording labelled it doing (`Recorder::cue`): placing the
 call, answering it, registering the account. Only the application knows what
-its labels mean, which is why the two-way export is a Rust entry point
-(`sipral::replayed_capture` beside the redacted exports below) and not a
-`diag-export` switch: a tool that cannot perform the cues would replay a
-session in which the application never acted, and the capture would show
-exactly that. A frame the layer refuses stops the export with
+its labels mean, so the two-way export is a Rust entry point you call with a
+layer that answers the cues (`sipral::replayed_capture`, beside the redacted
+exports below). A frame the layer refuses stops the export with
 `ExportError::Replay` rather than leaving a hole; a message this end writes on
 a transport the recording never bound has no address to be sent from and is
 left out rather than given an invented one. The file the recording in
@@ -327,16 +301,14 @@ dialog's own messages to remain a call flow — and so is a domain name that is
 not a literal address. `sipral_diag::redact::redact_message` is the Rust
 function behind both modes; it takes one message's bytes and a `Redactor`.
 The redacted pcapng still decodes as SIP: `tshark -r out.pcapng -Y sip` finds
-every message, by method and status, same as the unredacted one — checked
-against `tshark` itself, not only against this crate's own tests, on the lab
-VM.
+every message, by method and status, same as the unredacted one, checked with
+`tshark` itself in the lab.
 
 ## Handing a call's diagnostics over redacted, from an application
 
 The `sipral` crate offers both artefacts redacted, in Rust, behind its
-`redaction` feature (on by default; there is no C entry point for this, and
-`sipral-ffi` leaves the feature off, so a binding exports through
-`diag-export` or its own Rust shim). The feature is what brings `hmac` and
+`redaction` feature (on by default; from a binding, export the recording with
+`diag-export --redact`, or through a Rust shim of your own). The feature is what brings `hmac` and
 `sha2` into a build without `dtls`:
 
 ```rust
@@ -359,7 +331,7 @@ above.
 - **`redacted_call_record`** is the call's D1 record as the JSON under "The
   JSON", with every IP literal pseudonymised — the address on each decision
   and any address the `Call-ID` was written with. The record carries nothing
-  else from GDPR's list (see "What it deliberately does not contain"), so
+  else from GDPR's list (see "Safe to send unread"), so
   nothing else changes: reasons, offsets, sizes, limits, methods and statuses
   read exactly as they did. `None` once the call is gone, since the record
   is found through the call's `Call-ID`. `sipral_diag::redact_record_json`

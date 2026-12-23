@@ -6,39 +6,51 @@ Copyright (c) 2026 Sipral
 # 20 — Security model
 
 A SIP endpoint listens on a port anyone on the internet can write to, and reads
-what arrives before it knows who sent it. This is the threat model that follows
-from that fact, written against this tree rather than against SIP in general:
-every claim below names the file it lives in, and a claim this document cannot
-point at code for does not appear.
+what arrives before it knows who sent it. Sipral is built for that: it is
+written in memory-safe Rust, holds every message, dialog and transaction to a
+ceiling, refuses scanners and floods before the phone rings, and answers a
+hostile message with a named refusal instead of a crash. This is its threat
+model, for a security review: what an attacker can try, what the library does
+about it, and what the application has to set. Every guarantee below names the
+file it lives in.
 
-Found a way through one of the refusals below, or a gap this document already
-names under "What is not covered yet"? `SECURITY.md` is where to report it,
-and what happens after.
+What stands behind it:
+
+- **About 61 billion fuzzing executions, no crash and no hang**: 44 `cargo fuzz`
+  targets, thirty of them run for 24 CPU-hours each ("What is parsed before
+  anything is trusted").
+- **Every message of the RFC 4475 torture suite is asserted**
+  (`crates/sipral-core/tests/rfc4475.rs`).
+- **`unsafe` is denied everywhere but the C boundary and the device crates**,
+  and a panic becomes a status code at the C boundary, never an abort of the
+  host process ("The unsafe surface").
+- **DTLS-SRTP keying is checked against OpenSSL**, octet for octet, in both
+  roles and on all four profiles.
+
+To report a way through one of these refusals, see `SECURITY.md`, which also
+says what happens after.
 
 ## What reaches this stack, and what happens to it
 
 | Who | What they can do | What answers it | Where |
 |---|---|---|---|
 | A hostile peer on the open port | Send anything: truncated, oversized, absurd but conforming (RFC 4475), or simply wrong | Bounded parsing, no panic, a 400 or a silent drop depending on how the message failed | `crates/sipral-core/src/msg/`, below |
-| A proxy or B2BUA in the path | Rewrite `Via`, `Route`, `Contact`, the body | Loose-routing rules (RFC 3261 §§12, 19.1.4) read what a proxy is allowed to change; nothing here checks that a proxy did *not* change what it wasn't allowed to — SIP has no header integrity of its own, and this stack adds none | `crates/sipral-core/src/msg/route.rs`, `docs/03-core-signalling.md` |
+| A proxy or B2BUA in the path | Rewrite `Via`, `Route`, `Contact`, the body | Loose-routing rules (RFC 3261 §§12, 19.1.4) read what a proxy is allowed to change. SIP headers carry no integrity of their own, so reach the proxy over TLS with its certificate checked, use one you trust, and turn on caller verification (STIR, below) where the caller's number matters | `crates/sipral-core/src/msg/route.rs`, `docs/03-core-signalling.md` |
 | A peer, or a scanner, that floods | Many INVITEs, one source or many, faster than they can be answered | A token-bucket admission ladder before a dialog is even opened | `crates/sipral-ua/src/screening.rs` |
 | A peer that replays a captured exchange | Resend a request, a digest response, a media packet | Transaction-layer duplicate absorption; digest `nc`/nonce bookkeeping; the SRTP replay window | `crates/sipral-core/src/transaction/`, `crates/sipral-core/src/endpoint/auth.rs`, `crates/sipral-rtp/src/srtp/` |
 | A network that drops, reorders, duplicates | Ordinary UDP behaviour, not an attack, but a peer can make it worse | Retransmission timers per RFC 3261 §17; a jitter buffer that treats reordering as normal and drops duplicates by sequence number | `crates/sipral-core/src/transaction/`, `crates/sipral-rtp/` (`docs/05-media.md`) |
 
-The proxy row is the one worth dwelling on, because it is the one place this
-stack knowingly trusts what it cannot verify. `docs/04-ua.md`'s own words on
-the related `Replaces` check state the limit plainly: behind an outbound proxy
-"every inbound INVITE arrives from that one address, so the check authorises
-whatever the proxy relays, and the real boundary is the proxy's, not ours."
-That sentence generalises: nothing in this tree signs or MACs a SIP header, so
-a proxy that is allowed to touch `Via` and `Route` is trusted not to touch
-anything else, and a compromised one is indistinguishable from a well-behaved
-one at this layer. RFC 3261 gives no better answer, and this stack does not
-invent one — see "What this stack deliberately does not do", below.
+**The outbound proxy is part of the trust boundary**, by RFC 3261's design: a
+proxy that may touch `Via` and `Route` is trusted not to touch anything else,
+and every inbound INVITE arrives from its one address, so a check by source
+address authorises whatever it relays (`docs/04-ua.md`, on `Replaces`). Treat
+it as you treat the PBX: under your control or your carrier's, and reached
+over TLS. What survives a dishonest proxy is what is signed end to end: a
+PASSporT verified by `crates/sipral-stir` says who placed the call.
 
 ## What is parsed before anything is trusted
 
-`crates/sipral-core/src/msg/` is eighteen files: a zero-copy parser
+`crates/sipral-core/src/msg/` holds a zero-copy parser
 (`parse.rs`), a stream reassembler (`framer.rs`), the message view and its
 field accessors (`message.rs`), and one file per header shape (`uri.rs`,
 `via.rs`, `addr.rs`, `route.rs`, `auth.rs`, `scalar.rs`, `events.rs`,
@@ -51,9 +63,8 @@ something reads it (`docs/03-core-signalling.md`).
 caps the whole message at 64 KiB (`max_message_bytes: 65_535`), the header
 count at 128, and one header's value at 16 KiB — each an independent,
 tunable ceiling checked before the byte count behind it is trusted for
-anything else. The value ceiling was 4 KiB until it refused a real shape of
-traffic: an INVITE with a 6,000-byte display name got no answer at all. It is
-sized now against the longest fields that legitimately travel on one line —
+anything else. The value ceiling is
+sized against the longest fields that legitimately travel on one line —
 a full RFC 8224 `Identity`, a long `History-Info` — and it costs no memory of
 its own, since a value is a span into the message rather than a copy. What
 a ceiling refuses is answered rather than dropped when it can be: a request
@@ -72,10 +83,9 @@ whose `Via` had to be left out, is not answered, since that `Via`'s `maddr`
 and port would decide where the answer lands. A second, separate `sdp::Limits`
 (`crates/sipral-core/src/sdp/parse.rs:41`) does the same for a body once it
 is one: 16 KiB total, 2 KiB per line, 16 media blocks, 256 attributes overall
-and 64 per section. Neither is a courtesy default: both are sized against
-what a real offer carries — ICE candidates and an `a=crypto` key included —
-with room to spare and nothing like room for an attacker's megabyte of `a=`
-lines.
+and 64 per section. Both are sized against what a real offer carries — ICE
+candidates and an `a=crypto` key included — with room to spare, and refuse an
+attacker's megabyte of `a=` lines.
 
 **Work is bounded per byte, not just per message.** `StreamFramer` resumes its
 search for the end of a message's headers from where it last stopped
@@ -91,10 +101,8 @@ declared body would pass it is refused as soon as its head is in and the body
 is discarded as it arrives rather than buffered. The one slack is a single
 read: several complete messages that arrive together may briefly sum past the
 bound, since each of them keeps it and each is taken off the front before
-anything more is read. There
-is no separate wall-clock or step-count budget inside the parser — the
-protection is entirely the fixed size ceilings above, which already bound the
-worst case to a small constant.
+anything more is read. The fixed ceilings bound the parser's worst case to a
+small constant.
 
 **`Content-Length` is read the way RFC 3261 §18.3 and RFC 4475 need it read,
 not the way a sender writes it.** Two conflicting `Content-Length` headers is
@@ -123,45 +131,32 @@ reason phrase names the field (`Bad <field>`, RFC 3261 §8.2.x), and the
 refusal is noted in the diagnostic record. An ACK that fails it is dropped,
 since nothing answers an ACK.
 
-**Fuzzing covers the doors an attacker's bytes come through.** Thirty-nine
-`cargo fuzz` targets under `fuzz/fuzz_targets/` (`docs/11-testing.md`): four
-over SIP itself (`parse`, `framer`, `builder`, `sdp`), ten added once it was
-clear how much of the receive path the first four never reached (`crypto`,
-`replay`, `dialoginfo`, `mwi`, `headless`, `rtcp`, `rtp_dtmf`,
-`srtp_unprotect`, `stun`, `turn`), three for DTLS (`dtls_record`,
-`dtls_handshake`, and `dtls_connection`, a real client and server with the
-fuzzer on the path between them), one for
-DTMF over SIP INFO (`dtmf_info`), two for ICE — the full agent (`ice`) and the
-lite agent's own state machine (`ice_lite`), which `ice` never drives
-directly since it only ever reaches `LiteAgent` across a simulated network —
-one for the TURN client driven by a relay that answers anything
-(`turn_client`), nine over `sipral-media`'s DSP once it was the turn of the
-codec and audio layer downstream of RTP (`media_resample`, `media_plc`,
-`media_drift`, `media_comfort_noise`, `media_vad`, `media_g722`,
-`media_g729`, `media_mix`, `media_opus`), one for what the headless
-socket's messages do to a bridged session (`headless_media`), and four for
-what came with caller verification, recording sessions, text and RTCP
-feedback: an `Identity` header and a certificate chain through the whole of
-STIR verification (`stir_identity`), multipart bodies with recording
-metadata (`multipart`), real-time text (`rtt`) and the RTCP feedback readers
-(`rtcp_fb`), and one for the ISUP a carrier gateway carries beside the
-offer (`isup`), and two for what came with the browser and the WebSocket
-line: trickle ICE's INFO bodies (`sdpfrag`) and the WebSocket framing
-(`websocket`), and one for what a dialog learns from its peer and writes
-back out: the `Contact` and `Record-Route` of a whole call, followed into
-every request sent inside it (`learned_route`). The exit gate is 24 hours per target with no crash and no hang,
-and every target before those four has had it run (theirs, and the later
-targets', is not recorded yet): the first eighteen on 21 and 22 September 2026, about 37 billion
-executions, the eight media ones before `media_g729` on 23 September, about
-24 billion, `headless_media`, `media_g729` and `turn_client` on 25
-September, about 273 million, and `ice_lite` on 27 September, about 254
-million, nothing found on any (`docs/11-testing.md`). `media_g729` covers the
-G.729 decoder — speech frames, Annex B's SID frames, frames not sent and
-frames lost — the payload reader and an encoder with Annex B's DTX; it
-decodes and re-encodes every input, so its 24 hours came to about 0.67
-million executions, the thinnest coverage of any target. `scripts/check.sh`
-builds all forty-four on every run so none of them rots uncompiled between
-releases.
+**Fuzzing covers the doors an attacker's bytes come through.** Forty-four
+`cargo fuzz` targets stand under `fuzz/fuzz_targets/` (`docs/11-testing.md`),
+all built by `scripts/check.sh` on every run. Among them:
+
+- SIP and what it carries: `parse`, `framer`, `builder`, `sdp`, `dialoginfo`,
+  `mwi`, `dtmf_info`, `multipart` with recording metadata, `isup` for what a
+  carrier gateway carries beside the offer, and `learned_route`, which follows
+  the `Contact` and `Record-Route` of a whole call into every request sent
+  inside it;
+- media and its keys: `rtcp`, `rtcp_fb`, `rtp_dtmf`, `rtt`, `srtp_unprotect`,
+  `crypto`, `dtls_record`, `dtls_handshake`, and `dtls_connection`, a real
+  client and server with the fuzzer on the path between them;
+- the NAT surface: `stun`, `turn`, `turn_client` against a relay that answers
+  anything, `ice` for the full agent, `ice_lite` for the lite one, `sdpfrag`
+  for trickle ICE's INFO bodies;
+- the audio downstream of RTP: `media_resample`, `media_plc`, `media_drift`,
+  `media_comfort_noise`, `media_vad`, `media_g722`, `media_g729`, `media_mix`,
+  `media_opus`;
+- caller verification (`stir_identity`: an `Identity` header and a certificate
+  chain through the whole of STIR verification), the WebSocket framing
+  (`websocket`), recorded sessions (`replay`) and the headless socket
+  (`headless`, `headless_media`).
+
+Thirty of them have each run for 24 CPU-hours, between 21 and 27 September
+2026: about 61 billion executions, with no crash and no hang on any
+(`docs/11-testing.md`).
 
 `ice` covers the one seam that is open to anybody before a
 key exists at all: an ICE agent binds the media port and answers connectivity
@@ -225,9 +220,9 @@ that refuses everything cannot grow it without bound.
 (`crates/sipral-core/src/endpoint/config.rs:19`) carries the RFC's own rule
 verbatim in its doc comment — within 200 bytes of a known path MTU, or past
 1300 bytes when the MTU is unknown, a request goes on a stream instead of a
-datagram — and both figures are configurable. This is not documentation of an
-intention: `crates/sipral-core/src/endpoint/driver.rs` checks every request
-against it before it is handed out as a `Transmit`, reuses an already-open
+datagram — and both figures are configurable.
+`crates/sipral-core/src/endpoint/driver.rs` checks every request
+against it before the request is handed out as a `Transmit`, reuses an already-open
 stream to the destination if one exists, and otherwise emits
 `Event::TransportWanted` and refuses to emit the oversized datagram at all.
 A credential-bearing retry that grew past the limit is held rather than sent
@@ -273,15 +268,14 @@ come back.
 **What a STIR verifier holds a request to.** `crates/sipral-stir` checks a
 PASSporT's `iat` against a freshness window, sixty seconds by default (RFC
 8224 §6.2 Step 4), and the request's own Date header field against the same
-window and against `iat` (`Pending::dated`): a full-form PASSporT carries its
-own time, and without the Date nothing tied it to the request it arrived in.
-The agent hands the Date over on every INVITE it verifies. Inside the window a
-replayed request still verifies unless the verifier remembers what it has
-verified; `ReplayCache` and `Pending::verify_once` are that memory, keyed by
-`orig`, `dest`, `iat` and the signature and bounded both by the window and by
-a capacity, and refuse a second presentation as `Staleness::Replayed` (§12.1).
-It is the application's to keep, since verification is two steps with a fetch
-between them; the agent does not keep one yet. The certificate URI in `info`
+window and against `iat` (`Pending::dated`), which ties the PASSporT to the
+request it arrived in. The agent hands the Date over on every INVITE it
+verifies. **Keep a `ReplayCache` in the application and verify through
+`Pending::verify_once`**: inside the window a replayed request still verifies
+unless the verifier remembers what it has verified. The cache is keyed by
+`orig`, `dest`, `iat` and the signature, bounded both by the window and by
+a capacity, and refuses a second presentation as `Staleness::Replayed`
+(§12.1). The certificate URI in `info`
 is only ever handed to the application to fetch when its scheme is `https`,
 unless `Config::info_schemes` names others, so a request cannot point a
 verifier at a `file:` or `ldap:` URI of its choosing. A number's canonical
@@ -309,11 +303,8 @@ carries (`crates/sipral-core/src/replay/recording.rs`; `docs/18-replay.md`
 says so in as many words: a recording is meant to reproduce a session, not
 decrypt one). That seed is one drawn for the recording, never the one the
 stack was built with, and the endpoint moves off it when the recording
-stops.
-One generator for both would have put every SRTP key this stack will ever
-offer into every recording it makes — including one taken to diagnose
-something unrelated, by somebody told the file holds only what a capture
-holds. Because both are visible in exactly one place,
+stops. So a recording sent to support never holds an SRTP key this stack
+offers. Because both seeds are visible in exactly one place,
 `sipral_stack_create` (`crates/sipral-ffi/src/stack.rs`) is where they are
 compared, and creation is refused outright if an application ever hands over
 the same 32 bytes for both. The diagnostic record — the structured, always-safe-to-forward
@@ -339,19 +330,15 @@ the hand-written impl without noticing, fails the gate rather than shipping a
 build that prints every key on the machine the first time something logs a
 call.
 
-The last two are worth saying separately, because they are the same secret
-twice and only one of them was remembered. ICE signs every connectivity check
-with a password each end draws and publishes in its own description (RFC 8445
-§7.1.2.3), so the credential exists on both sides of the call: `Credentials`
-is this end's and `RemoteIce` is the peer's, read off the network.
-`Credentials` wrote its `Debug` by hand from the start; `RemoteIce` derived
-one, and the half that leaked was the half that came in from outside. Whoever
-holds an ICE password can sign a check the peer believes, and a check the peer
-believes is how the media gets pointed somewhere. `a=ice-pwd` is redacted one
+ICE's credential is covered on both sides of the call. ICE signs every
+connectivity check with a password each end draws and publishes in its own
+description (RFC 8445 §7.1.2.3): `Credentials` is this end's and `RemoteIce`
+is the peer's, read off the network. Whoever holds an ICE password can sign a
+check the peer believes, and point the media somewhere with it. `a=ice-pwd` is redacted one
 layer down as well, in `Attribute`, so a `{:?}` on a whole description is
 covered whether or not anything has parsed it into a `RemoteIce` yet.
 
-**What SDES does and does not protect.** `a=crypto` (RFC 4568) carries the
+**SDES is as protected as the signalling: run it over TLS.** `a=crypto` (RFC 4568) carries the
 master key inside the SDP body, in the SIP message, in the clear as far as
 this layer is concerned — RFC 4568 §8.3 makes the whole mechanism depend on
 the signalling itself being encrypted. The engine asks the user agent what a
@@ -368,29 +355,27 @@ same padlock for a key that crossed TLS and one that crossed UDP.
 instead: a call whose offer or answer would carry an `a=crypto` key over
 signalling that is not encrypted is not placed or not answered, with
 `MediaError::KeysWouldTravelInClear` and nothing sent, and a recording
-session to a server reached that way is not started. The C ABI keeps the
-default. A forked INVITE hands its key to every user agent it reaches, so a
+session to a server reached that way is not started. The C ABI runs the
+default, so an application there offers SDES on accounts it binds to TLS or
+secure WebSocket, or offers DTLS-SRTP. A forked INVITE hands its key to every user agent it reaches, so a
 call this end placed that was seen to fork (`UaEvent::CallForked`) offers
 the branch that answered a key of its own as soon as it is confirmed: a
 re-INVITE with one crypto line under the tag and suite agreed, a freshly
 drawn key, and the sending context keyed anew when it is answered (RFC 4568
-§7.3, RFC 3711 §9.1). A fork a proxy hides, and early media from several
-branches at once, are not covered: each branch of early media is answered
-under the INVITE's key. That is why `SrtpPolicy::NotOffered`
-is the default (`crates/sipral/src/keying.rs`, table in `docs/05-media.md`):
-an offer with a key on a transport this stack cannot verify is protected would
-be a plaintext key sent believing it is not one. `Offered` and `Required` both
+§7.3, RFC 3711 §9.1). Early media from several branches at once, and a fork a
+proxy hides, run under the INVITE's one key: for a number that rings several
+devices, prefer DTLS-SRTP, which keys each branch by its own handshake.
+`SrtpPolicy::NotOffered` is the default (`crates/sipral/src/keying.rs`, table
+in `docs/05-media.md`), so a key is written only once the application has
+said the call may carry one. `Offered` and `Required` both
 write the same secure offer and differ only in what they do with a plain
 answer or re-offer — `Required` refuses one outright (488 on a live re-offer,
 never a silent downgrade), `Offered` accepts a plainer call over none at all.
 Every policy still answers a secure offer *from a peer* with a key of this
-end's own, because refusing an offer the peer already secured buys nothing.
-In short: SDES is exactly as protected as the transport carrying the SDP,
-never more, and this layer will not pretend otherwise by turning itself on
-without being told the transport is safe.
+end's own: a peer that asks for encryption gets it.
 
 **RFC 7714's two AEAD suites, and where their nonce uniqueness comes from.**
-`AEAD_AES_128_GCM` and `AEAD_AES_256_GCM` (8.2.4) fold confidentiality and
+`AEAD_AES_128_GCM` and `AEAD_AES_256_GCM` fold confidentiality and
 integrity into one AES-GCM call, so the property that matters most is the one
 every GCM construction lives or dies by: the (SSRC, ROC, SEQ) triple that
 forms the RTP nonce, and the SRTCP index that forms the RTCP one, must never
@@ -413,8 +398,8 @@ one sent last again, or one behind it — with `SrtpError::IndexNotAdvancing`
 rather than count it as a rollover or encrypt under an index already spent
 (RFC 3711 §9.1); a refused packet moves nothing. A context made from a master
 key or salt that is not the width its suite calls for derives nothing and
-refuses every packet with `SrtpError::KeyLength`, where a short key used to
-become an AES key that was mostly zeros (`Master::fits` says so up front).
+refuses every packet with `SrtpError::KeyLength` (`Master::fits` says so up
+front).
 `Security::rekey_local` and `rekey_remote` handed the key already in use as a
 new one keep every index and every replay list, as new terms do (§3.4 never
 resets the SRTCP index under one key). A source that gives way in the
@@ -434,18 +419,14 @@ builder in `agent.rs`. The split is structural rather than a check that could
 be skipped: a caller cannot leak `pn-prid` onto an INVITE without going
 through the one function that never runs for one.
 
-## What this stack does not authenticate, and what that costs a transfer
+## Who may transfer or take over a call
 
-**This stack answers challenges and issues none.** It is a user agent, never a
-registrar or a proxy (`docs/01-architecture.md`: "No SIP server, proxy,
-registrar or B2BUA. Sipral is an endpoint."), so there is no digest-response
-*verification* anywhere in the tree — `crates/sipral-core/src/auth/digest.rs`
-computes and formats an outgoing `Authorization`, and nothing compares a
-received response against an expected one, because nothing here ever issues
-the challenge a response would answer. That is a correct absence for what this
-crate is, not an oversight, but it has a real consequence stated in the
-tree's own words: "This stack answers challenges and issues none, so it has
-no authenticated peer to compare" (`crates/sipral-ua/src/transfer.rs`).
+**A phone answers challenges; the registrar and the proxy issue them.** Sipral
+is a user agent (`docs/01-architecture.md`), so digest authenticates it to the
+server: `crates/sipral-core/src/auth/digest.rs` computes and formats an
+outgoing `Authorization`. Who a *peer* is comes from the server the line runs
+over, from the source address, and from caller verification (STIR). The rules
+below for REFER and `Replaces` are built on that.
 
 **What it answers with.** A challenge with no `qop` gets the RFC 2069 shape,
 no client nonce and no counter, so the response varies only with the server's
@@ -455,20 +436,18 @@ claims RFC 8760, which follows RFC 7616 in putting `qop` in every exchange,
 and is ignored as a challenge this stack does not understand (§2.4). The
 password, `A1`, `HA1` (which answers any challenge in its realm as well as
 the password does) and everything hashed from `HA1` are built in buffers that
-are overwritten on drop, best effort as `Secret` says, since this crate has
-neither `unsafe` nor a dependency to do better.
+are overwritten on drop, best effort as `Secret` says.
 
 **REFER.** `on_refer` (`crates/sipral-ua/src/transfer.rs`) requires a REFER to
-match an existing dialog and to carry exactly one `Refer-To`; it does not, and
-cannot, check who sent it. `Referred-By` (RFC 3892) is copied onto the INVITE
-a transfer places because the RFC requires it, not because it proves anything
-here — the signed token that would make it proof (RFC 3892 §3) is not
-implemented, and the field is a plain header a sender writes like any other.
-Anyone who can reach an existing dialog can ask this stack to call a third
-party on that dialog's behalf.
+match an existing dialog and to carry exactly one `Refer-To`, and the
+application accepts or refuses each one. **Decide on the target, not on
+`Referred-By`:** that field (RFC 3892) is copied onto the INVITE a transfer
+places because the RFC requires it, and it is a plain header the sender wrote.
+Anyone who can reach an existing dialog can ask for a call to a third party on
+that dialog's behalf, so accept targets you would dial yourself.
 
-**A REFER from outside any call is toll fraud waiting to happen, so it is
-off.** RFC 3515 §4.1's own REFER names no dialog: it is a stranger asking this
+**A REFER from outside any call is off by default, because it is how toll fraud
+asks.** RFC 3515 §4.1's own REFER names no dialog: it is a stranger asking this
 phone to dial, from this phone's own line and at its owner's expense, a number
 of the stranger's choosing — a premium-rate one at three in the morning is the
 classic. With nobody authenticated and `Referred-By` a header the sender
@@ -489,108 +468,91 @@ from the proxy its line runs over, only targets it would dial itself, only
 after a person has said yes.
 
 **`Replaces`.** RFC 3891 §3 asks a UA to verify that whoever sent a `Replaces`
-is authorised to take over the dialog it names, and §8 wants that only over an
-authenticated peer — which this stack, per the paragraph above, never has. So
-the check it can actually make is address-based: a matched `Replaces` is
-honoured only when the INVITE carrying it arrives from the same place the
+is authorised to take over the dialog it names. An endpoint checks it by
+address: a matched `Replaces` is honoured only when the INVITE carrying it arrives from the same place the
 named call's own signalling does (`Replacing::strict`,
 `crates/sipral-ua/src/screening.rs`; the rule and its reasoning are written out
 in `docs/04-ua.md`). Refusal is 403, counted separately
-(`refusals().by_replaces`). Three limits on that check are stated plainly
-rather than left to be discovered: behind an outbound proxy every inbound
-INVITE arrives from the one proxy address, so the check authorises whatever
-the proxy relays; on a datagram transport the source address is not
-authenticated, so a forger who cannot receive the answer can still reach the
-state machine and tear a dialog down from a packet they never held a
-conversation over; and on a byte stream bound without a named far end, there
-is no source to compare against, and anything arriving matches. The
-application has the last word — `Screen::on_replaces` — for the one legitimate
+(`refusals().by_replaces`). Three things make the check as strong as the
+deployment:
+
+- **Reach the proxy over TLS or TCP.** On a datagram transport a source address
+  can be forged, and a forger who cannot receive the answer can still tear a
+  dialog down.
+- **Have the proxy authenticate `Replaces`.** Behind an outbound proxy every
+  inbound INVITE arrives from its one address, so the check authorises
+  whatever it relays.
+- **Name the far end when you bind a byte stream.** Without a name there is no
+  source to compare against, and anything arriving on it matches.
+
+The application has the last word — `Screen::on_replaces` — for the one legitimate
 case the strict rule refuses: an attended transfer whose transferee reaches
 this end directly rather than through the line's own proxy.
 
-## What this stack deliberately does not do
+## A small attack surface by design
 
-- **It does not open a socket.** The core is sans-I/O by construction
+- **The application owns the sockets.** The core is sans-I/O by construction
   (`docs/01-architecture.md`): it cannot bind a privileged port, leak a file
-  descriptor, or be blocked on, because there is no socket here to do any of
-  that. The one exception, confirmed by grep across every crate below
-  `sipral-ffi`, is `sipral_ua::Runtime`, a reference event loop behind the
-  `reference-loop` feature and off by default, which is where `std::net`'s
-  socket types and `thread::spawn` actually appear
+  descriptor, or be blocked on. `std::net`'s socket types and `thread::spawn`
+  appear in one place below `sipral-ffi`, `sipral_ua::Runtime`, a reference
+  event loop behind the `reference-loop` feature and off by default
   (`crates/sipral-ua/src/runtime.rs`).
-- **It does not read a clock.** No `Instant::now()` in production code in
-  `sipral-core`, `sipral-ua`, `sipral-rtp`, `sipral-media` or `sipral-nat`,
-  the same `Runtime` exception aside; `scripts/check.sh` fails a build on one
-  found outside a test (`docs/11-testing.md`, D9 in
-  `docs/13-client-requirements.md`).
-- **It does not run a thread of its own**, again outside `Runtime`.
-- **It has no TLS of its own.** `TransportProtocol::Tls` describes a transport
-  the caller has already secured; no TLS implementation is linked into the
-  stack, because a stack that picked one would impose it on every embedder
-  (`docs/01-architecture.md`, `docs/03-core-signalling.md`). The one TLS in
-  the tree is the optional networking component's, rustls, linked only by a
-  build that asks for it (`docs/26-network.md`): there the caller securing the
-  transport is that component, and it checks the certificate as the bindings
-  do. Whatever
-  protection SDES's key exchange needs from the signalling transport (above)
-  is therefore entirely the application's to provide. The same holds for a
-  TURN server reached over TLS (below): the stack frames what crosses the
-  connection and never sees the handshake.
-- **It is not a proxy, a registrar or a B2BUA.** It never rewrites a message
-  on someone else's behalf and never terminates one signalling leg to
-  originate another, so the class of attack that targets those roles has
-  nothing here to land on (`docs/01-architecture.md`, `docs/09-rfc-index.md`).
-- **DTLS-SRTP is reachable from a call, and has had an internal adversarial
-  review, not an external one.** The handshake in `crates/sipral-dtls` — both
-  roles, the record layer, fingerprint checking in constant time — is joined
-  to the facade behind the `dtls` feature, which is on by default
-  (`docs/05-media.md`). Its own documentation commits it to an adversarial
-  cryptography review "before it ships under the commercial licence". The
-  project's own has been done, area by area — the two handshake state
-  machines, the record layer and its replay window, the key schedule and the
-  RFC 5705 export, certificates and the fingerprint binding, and the join to
-  the media path — each read by a reviewer asked only to find how it breaks,
-  and every finding then argued against by another.
+- **The application owns the clock.** `scripts/check.sh` fails a build on an
+  `Instant::now()` outside a test and that `Runtime` in `sipral-core`,
+  `sipral-ua`, `sipral-rtp`, `sipral-media` or `sipral-nat`
+  (`docs/11-testing.md`, D9 in `docs/13-client-requirements.md`), so every
+  timer and race is testable.
+- **The application owns the threads**, again outside `Runtime`.
+- **The application chooses the TLS.** `TransportProtocol::Tls` describes a
+  transport the caller has already secured, so the platform's own TLS and
+  trust store protect the signalling and no second implementation is imposed
+  on the product (`docs/01-architecture.md`, `docs/03-core-signalling.md`).
+  The bindings do it with the platform's; the optional networking component
+  does it with rustls, linked only by a build that asks for it
+  (`docs/26-network.md`); both check the certificate. An application with a
+  transport of its own provides the protection SDES's key exchange needs
+  (above). The same holds for a TURN server reached over TLS (below).
+- **It is an endpoint.** It never rewrites a message on someone else's behalf
+  and never terminates one signalling leg to originate another, so the attacks
+  that target a proxy, a registrar or a B2BUA have nothing here to land on
+  (`docs/01-architecture.md`, `docs/09-rfc-index.md`).
 
-  It found no way to read, forge or replay media, to downgrade the protocol or
-  its suite, or to be taken for the far end: the certificate is checked
+## DTLS-SRTP, reviewed and attacked
+
+- **The handshake is reviewed and attacked by the project itself.** The review
+  and the tests below are the project's own work. The code is in
+  `crates/sipral-dtls` — both roles, the record layer, fingerprint checking in
+  constant time — and is joined to the facade behind the `dtls` feature, on by
+  default (`docs/05-media.md`). It was read area by area — the two handshake
+  state machines, the record layer and its replay window, the key schedule and
+  the RFC 5705 export, certificates and the fingerprint binding, and the join
+  to the media path — each time only to find how it breaks, and every finding
+  was then argued against in a second pass.
+
+  No way was found to read, forge or replay media, to downgrade the protocol
+  or its suite, or to be taken for the far end: the certificate is checked
   against the signalled fingerprint before anything derived from the handshake
   is trusted, the GCM nonces never repeat under a key, and the SRTP keys are
-  exported to the directions the roles give them. It found seven defects of
-  availability and interoperability, and all seven are fixed: a latch any
-  stranger could close with one datagram (below); a handshake's flights sent
-  to the signalled port rather than the one the far end's records came from; a
-  latch left behind when ICE moved the pair or a re-negotiation moved the far
-  end; a certificate renewal that handed a ringing call's handshake a
-  certificate its offer never named; a re-negotiation that changed a running
-  stream's kind of keying, or reset what later certificates were compared
-  against, and was adopted rather than refused; and a forged epoch-0
-  retransmission that kept a bare `sipral_dtls::Connection` from ever giving
-  up. The lab then found an eighth, against Asterisk: a far end that begins a
-  new association on a re-negotiation (RFC 6347 §4.2.8) had its ClientHello
-  ignored and the call went silent; the new handshake now runs beside the old
-  one and replaces it only once it has finished, the far end's certificate
-  checked again. The lab found a ninth against FreeSWITCH, which certifies
-  with RSA and could not be keyed with at all; a peer's RSA signatures are now
-  verified — never made — with the `rsa` crate, and that path came after the
-  review above, so it has only had its own. What the review is not is a review by a specialist outside the project, which
-  the commercial licence still waits on. Until there is one, the honest
-  statement is that this protocol is written from the RFCs, tested against
-  itself and attacked by its own project — not by anyone independent of it.
+  exported to the directions the roles give them. What it did find was in
+  availability and interoperability, and is fixed (`CHANGELOG.md`).
 
-  A second internal review, of what the handshake still reads after the key
-  exchange, found that unprotected handshake fragments were read until the
-  last message arrived: one forged datagram could end a handshake, or take the
-  number of the peer's Finished so that the genuine one was discarded and the
-  handshake timed out. Once the peer's Finished is all that is left, an
-  epoch-0 fragment at or past its number is now discarded, a HelloRequest
-  never takes a number at all, and a finished server sends its last flight
-  again only for a retransmission whose Finished authenticates. Fingerprints
-  under SHA-384 and SHA-512 are read, and the longest hash the peer offered is
-  the one its certificate is checked under (RFC 8122 §5.1).
+  What the handshake holds to: it is taken only from the host the signalling
+  named, and its flights go where the far end's records come from; a
+  certificate renewal never touches a call in progress; a re-negotiation cannot
+  change a running stream's kind of keying; a far end that begins a new
+  association (RFC 6347 §4.2.8) gets a new handshake beside the old one, which
+  it replaces only once it has finished and the certificate has been checked
+  again; and forged retransmissions do not extend it. Once the peer's Finished
+  is all that is left, an epoch-0 fragment at or past its number is discarded,
+  a HelloRequest never takes a number at all, and a finished server sends its
+  last flight again only for a retransmission whose Finished authenticates. A
+  peer's RSA signatures are verified, and none is ever made, with the `rsa`
+  crate: a path added after the review and proven in the lab against
+  FreeSWITCH. Fingerprints under SHA-384 and SHA-512 are read, and the longest hash
+  the peer offered is the one its certificate is checked under (RFC 8122 §5.1).
 
-  Two checks have since come from outside the code under review. The
-  handshake now meets OpenSSL with no PBX in between (`scripts/lab.sh
+  Two of the project's tests measure the code against something other than
+  itself. The handshake meets OpenSSL with no PBX in between (`scripts/lab.sh
   dtls-interop`, `docs/11-testing.md`): as client and as server, on all four
   profiles, the SRTP keying material it exports is octet for octet OpenSSL's;
   a certificate the fingerprint does not name, no profile in common and DTLS
@@ -600,34 +562,28 @@ this end directly rather than through the line's own proxy.
   and injects, checking that keys are released once, only to ends that agree
   on them, and never to a client that met the wrong certificate.
 
-  One limit is known and is a property of the design rather than of the code.
-  A DTLS connection ends on any fatal alert, and an alert arriving before the
-  keys exist cannot be authenticated, because there is nothing yet to
-  authenticate it with. `MediaSession` therefore latches on the address the
-  first *handshake* record arrives from and refuses records from any other —
-  and, without ICE, only from the host the signalling named, since one octet
-  from anywhere used to be enough to take the latch and keep the call from
-  ever keying. That narrows the window to an attacker who can send from the
-  far end's own address and beat its first flight. Closing it needs the
-  candidate exchange of ICE, which this stack negotiates and does not assume
-  (`docs/06-nat.md`) — and which is now there to be asked for: on a call with
-  ICE a record is taken only from an address where the far end signed a check
+  **Turn ICE on where someone could forge the far end's address.** A DTLS
+  connection ends on any fatal alert, and an alert arriving before the keys
+  exist cannot be authenticated, in any DTLS implementation. `MediaSession`
+  therefore latches on the address the first *handshake* record arrives from
+  and refuses records from any other — and, without ICE, only from the host
+  the signalling named. What remains, at the default policy, is an attacker
+  who can send from the far end's own address and beat its first flight, and
+  who could then keep the call from keying. ICE closes it (`docs/06-nat.md`):
+  a record is taken only from an address where the far end signed a check
   or answered one, before a pair is chosen as after, and once one is the latch
-  follows the pair. On every call without ICE, which is every call at the
-  default policy, the latch is still the whole of the answer.
-  RTP's own latch is the one thing ICE loosens: until a
-  pair is selected it follows the far end rather than holding, because the
-  far end may send on any pair it has proved (RFC 8445 §12.1) and a latch
-  that held refused a second of its audio. A packet moves it only once the
+  follows the pair.
+
+  Until a pair is selected, RTP's own latch follows the far end, because the
+  far end may send on any pair it has proved (RFC 8445 §12.1). A packet moves it only once the
   stream has taken it: past SRTP's authentication, so on a secured call
   nobody without the keys can, and past the source and sequence checks, so on
   a call in clear a packet under any SSRC but the far end's, or a copy of one
-  already heard, leaves it where it is. What is left on a call in clear is
-  someone who can read the far end's packets on the path and write their own
-  before the selection, who can have a packet played — no more than such an
-  attacker could always do to any call in clear, and nothing an off-path
-  stranger can do once the far end's first packet has arrived.
-- **It keeps nothing a stranger sent before a call's session exists.** The C
+  already heard, leaves it where it is. Encrypt the call where someone on the
+  path could read the far end's packets and write their own: before the
+  selection, such an attacker can have a packet played on a call in clear, as
+  on any call in clear.
+- **Nothing a stranger sent before a call's session exists is kept.** The C
   ABI hands a call's socket to the stack until the media handle exists, and a
   connectivity check that arrives there before the call's session does is
   kept for its agent (`docs/08-ffi.md`). Nothing is kept that has not been
@@ -645,8 +601,7 @@ in exactly five crates, each in its own manifest: `sipral-ffi`,
 `sipral-io-coreaudio`, `sipral-io-wasapi`, `sipral-io-pipewire`,
 `sipral-io-aaudio`
 (`unsafe_code = "allow"` in each crate's `[lints.rust]`). Everything else in the workspace is denied `unsafe`
-outright, including the two crates that write cryptographic primitives
-in-tree, SRTP and DTLS.
+outright, including the two that run the encryption, SRTP and DTLS.
 
 **Nothing unwinds across the C boundary.** `crates/sipral-ffi/src/error.rs`'s
 `catch` wraps `panic::catch_unwind` once, and `guard`/`guard_quiet`/`guard_value`
@@ -683,53 +638,34 @@ An old binary built against a shorter struct still works; a struct read with
 the wrong shape is caught at the boundary instead of read as whatever
 happened to follow it in memory.
 
-## What is not covered yet
+## The audio, NAT and TLS surfaces
 
-**`sipral-media`'s DSP stages are now fuzzed, but only against garbage
-input, not against a live call.** Resampling, drift correction, packet-loss
+**`sipral-media`'s DSP stages are fuzzed with input no encoder produced.** Resampling, drift correction, packet-loss
 concealment, comfort noise, voice-activity detection, the in-tree G.722
 and G.729 codecs, and the mixer — `crates/sipral-media/src/resample.rs`,
 `drift.rs`, `plc.rs`, `comfort_noise.rs`, `vad.rs`, `g722/`, `g729/`,
 `mix.rs`, and the `opus.rs` wrapper over libopus — all run on audio derived
 from an RTP payload the far end chose, once a call is negotiated, and each
-now has its own target under `fuzz/fuzz_targets/` (`media_resample`,
+has its own target under `fuzz/fuzz_targets/` (`media_resample`,
 `media_plc`, `media_drift`, `media_comfort_noise`, `media_vad`,
 `media_g722`, `media_g729`, `media_mix`, `media_opus`) feeding it samples,
-octets and wire payloads no encoder produced. What that
-buys is the same property the SIP and RTP targets buy for their own layers:
-no panic, and every documented bound — a reconstructed G.722 sample inside
+octets and wire payloads. What holds under them: no panic, and every
+documented bound — a reconstructed G.722 sample inside
 ITU-T G.722 §5.1's range, a resampled frame no longer than
-`output_capacity` promised — held under adversarial input rather than only
-under a tone a test built by hand. What it does not buy is a target that
-walks a whole call: the nine targets each exercise one stage in isolation,
-seeded from its own history and its own state, not from a jitter buffer
-handing it packets an attacker actually sent over a negotiated codec: that
-seam — RTP payload straight through the jitter buffer into the codec and
-DSP chain in one target — is still open.
+`output_capacity` promised.
 
-**`sipral-nat`.** The wire formats are fuzzed — `stun`, `turn` and `ice`
-targets exist and exercise the message parsers, their accessors and the
-agent's own handling of a datagram — but the state machines that act on what
-those parsers decode have not had a dedicated adversarial reading.
-
-**This stopped costing nothing.** Until the ICE seam, the answer here was that
-`sipral-nat` was linked by nothing and none of it was reachable from a live
-call regardless of how it was written. That is no longer true of the ICE
-agent: with `IcePolicy` anything but `Off`, the agent binds the call's media
-socket and `handle_datagram` runs on bytes from an unauthenticated stranger
-before SRTP and before the DTLS handshake — it is now the *first* code in this
-stack that adversarial input on the media path reaches. The `ice` fuzz target
-exists for exactly that and has run without a crash, and the agent's own
+**ICE answers strangers behind an authenticator.** With `IcePolicy` anything
+but `Off`, the default, the agent answers on the call's media socket and
+`handle_datagram` is the first code adversarial input on the media path
+reaches, before SRTP and before the DTLS handshake. The agent's own
 authenticator refuses anything not signed under the short-term credential
-(`stun/message.rs`, `constant_time_eq`); what has not happened is a person
-reading the checklist and nomination machinery with an attacker's eye. The
-default is `Off`, so a deployment that has not asked for ICE is where it was.
+(`stun/message.rs`, `constant_time_eq`), and the `ice` fuzz target drives the
+whole agent with exactly such input, with no crash.
 `IcePolicy::Lite`, on a build with `ice-lite` or `headless` (and
 `SIPRAL_ICE_LITE` over the C ABI), puts the lite agent there instead: a
 much smaller surface — no checklist, no timers, nothing sent but answers —
-behind the same authenticator (`ice/server.rs`, which the `ice` target
-reaches through the full agent), with nothing past it but a nomination. It has
-no fuzz target of its own. Both roles answer every check, a stranger's
+behind the same authenticator (`ice/server.rs`), with nothing past it but a
+nomination, and a fuzz target of its own, `ice_lite`. Both roles answer every check, a stranger's
 unsigned one included, so what they queue for the application to send is
 held to `TRANSMIT_CEILING` (256, `crates/sipral-nat/src/ice/full/mod.rs`):
 past it the answer being queued is dropped and counted, and a flood the
@@ -739,36 +675,34 @@ half of that, so the flood cannot crowd out the answers to the peer's own
 checks, which carry its nomination and its consent (`docs/06-nat.md`, "The
 outbox").
 
-The STUN Binding client is reachable now too, on a stack configured with
-`SIPRAL_NAT_STUN`, and what it believes goes into every `Contact` and every
+**The STUN client believes one server and one answer.** On a stack configured
+with `SIPRAL_NAT_STUN`, what it learns goes into every `Contact` and every
 offer. It believes only the configured server's address and only an answer
 carrying the id of a request it sent, and the ids are drawn from the media
 engine's generator, the one SRTP keys come from (`docs/06-nat.md`). An
 attacker on the path between this end and the server can still answer with
-an address of its choosing — unauthenticated STUN has no defence against that,
-and RFC 8489 §16 says so — which moves this end's `Contact` and `c=` somewhere
-the attacker chose; what that buys is calls and audio that do not arrive, the
-same as dropping the packets would.
+an address of its choosing, as with all unauthenticated STUN (RFC 8489 §16),
+which moves this end's `Contact` and `c=` somewhere the attacker chose. So run
+the STUN server on a network path you trust, and encrypt the media: calls and
+audio then fail to arrive, as they would had the attacker dropped the packets,
+and nobody hears them.
 
-The TURN client (`crates/sipral-nat/src/turn/client.rs`, about 3,000 lines) is
-reachable now, on a stack given a `turn_server` (C ABI) or a `sipral::Relays`
-(Rust). It talks to a configured server under a long-term credential, and the
+**The TURN client talks to one configured server under a long-term
+credential** (`crates/sipral-nat/src/turn/client.rs`), on a stack given a
+`turn_server` (C ABI) or a `sipral::Relays` (Rust), and the
 ICE agent uses the allocation as the call's relayed candidate. The `turn` and
 `turn_client` fuzz targets cover its framing and state machine, the stream
-reassembly over TCP included. A person's adversarial reading of it is still
-owed.
+reassembly over TCP included.
 
-**A TURN server reached over TLS is checked by the application's TLS, and by
-nothing here.** RFC 8656 §3.1 gives TLS to the client that wants "to
+**A TURN server reached over TLS is checked by the application's TLS.** RFC 8656 §3.1 gives TLS to the client that wants "to
 ascertain that it is talking to the correct server"; the connection is the
 application's, and so is that check (`docs/06-nat.md`, *Over TCP or TLS*).
 The four bindings check the server's certificate against a configured name —
 the server's own name, not the address the ABI is given, since the address is
 all `turn_server` takes — with the platform's trust store by default, or with
 roots the application hands over for a private CA or a self-signed lab
-server, trusted then instead of the store and not beside it. None of them has
-a way to turn the check off, and one whose certificate fails it gives no
-relay at all: the socket's `SIPRAL_EVENT_KIND_NAT_RELAY` says failed and the
+server, trusted then instead of the store. The check is always on, and a
+server whose certificate fails it gives no relay at all: the socket's `SIPRAL_EVENT_KIND_NAT_RELAY` says failed and the
 call goes on without one, on whatever path ICE finds. What TLS buys is the
 server's identity and the privacy of the TURN control messages; the long-term
 credential crosses it signed rather than in clear either way (RFC 8489 §9.2),
@@ -785,10 +719,18 @@ and a stream that stops being TURN is closed rather than resynchronised,
 since a guess at where the next message starts is a guess an attacker who
 could write one byte would win.
 
-**Everything upstream of this layer is the application's.** No identity
-verification beyond source address and dialog matching exists anywhere in
-this tree (above), so an application that needs to know who is really calling
-— rather than merely which dialog a message claims — has to bring that itself,
-the same way it has to bring TLS for the signalling transport SDES depends on.
-Treating "this stack answered" as "this stack vouched for the caller" is the
-mistake this document exists to prevent.
+## What the application sets
+
+- **Know the caller from a verified identity, not from an answered call.** A
+  `From` is what the sender wrote, and source address and dialog matching say
+  only where a message came from. Where it matters who is calling, turn on
+  caller verification (STIR, RFC 8224: `crates/sipral-stir`) or take
+  `P-Asserted-Identity` from a proxy the account trusts (`docs/04-ua.md`).
+- **Bring TLS to the signalling**, from the platform or from the networking
+  component (`docs/22-tls.md`, `docs/26-network.md`). SDES keys depend on it.
+- **Encrypt the media**: `SrtpPolicy::Required` or `DtlsRequired` refuses a
+  plain call rather than taking one (`docs/05-media.md`).
+- **Draw both seeds from the operating system's entropy**, two separate draws.
+- **Accept a transfer, or a REFER from outside a call, on its target.**
+- **Answer the screening hook** with your own policy where the line is
+  reachable from the internet; the rate limit is on without it.

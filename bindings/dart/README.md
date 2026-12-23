@@ -3,10 +3,70 @@ SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 Copyright (c) 2026 Sipral
 -->
 
-# The Dart binding
+# Sipral for Dart and Flutter
 
-A Dart package, `sipral`, over the C ABI through `dart:ffi`, for a Dart
-program or a Flutter application.
+SIP calls in a Dart program or a Flutter application: accounts, calls, digits
+and SRTP as futures and streams, with each call's audio in your hands as 16-bit
+PCM, which is what a voice agent, a bridge or an application with its own audio
+wants.
+
+```sh
+dart pub add sipral
+```
+
+The package needs Dart 3.7 or later and the Sipral native library, which the
+application brings ([The library](#the-library)). For a Dart program on macOS,
+Windows or Linux, the Python wheel carries it ready built; two commands fetch
+it and name it:
+
+```sh
+python3 -m pip install --no-deps --target native sipral   # or sipral-opus, with Opus
+export SIPRAL_LIBRARY="$PWD/native/sipral"                # PowerShell: $env:SIPRAL_LIBRARY = "$PWD\native\sipral"
+```
+
+A first call, as `bin/call.dart`, run with `dart run bin/call.dart`:
+
+```dart
+import 'package:sipral/sipral.dart';
+
+Future<void> main() async {
+  final stack = await SipralStack.open();
+  final account = stack.addAccount(
+    'sip:alice@example.com',
+    registrarAddress: '203.0.113.5:5060',
+    registrar: 'sip:example.com',
+    authUser: 'alice',
+    authPassword: 'secret',
+  );
+  await account.registered();
+  final call = await stack.placeCall(account, 'sip:bob@example.com');
+  await call.confirmed();
+  call.digits.listen(print);
+  call.sendDtmf('123#');
+  await call.whenEnded(timeout: const Duration(hours: 1));
+  await stack.close();
+}
+```
+
+What comes with it:
+
+- **Audio at your service's rate.** `setAppRate` converts both ways, whatever
+  the far end negotiated.
+- **Several PBXs from one stack.** An account on UDP beside accounts on TCP or
+  TLS connections of their own, each with its own certificate pin or client
+  certificate.
+- **Sign-in and checks.** OAuth 2.0 tokens (RFC 8898), voicemail counts, a
+  network test before the call, and a hook on every SIP message.
+- **The whole C ABI beneath.** `package:sipral/sipral_abi.dart` has every entry
+  point, hold and transfer among them, typed for `dart:ffi`.
+- **One API for the 1.x line.** An application built on 1.0 runs with every
+  later 1.x library
+  ([`docs/08-ffi.md`](https://github.com/SIPRAL/sipral/blob/main/docs/08-ffi.md)).
+- **A licence for closed applications.** AGPL-3.0, or a commercial licence at
+  one price per company, with no royalties
+  ([`LICENSING.md`](https://github.com/SIPRAL/sipral/blob/main/LICENSING.md)).
+
+## How the binding is built
 
 - `lib/src/sipral_abi.dart` is printed by `tools/abi-gen` from the same
   declarations as the header and the other bindings, and is never edited:
@@ -26,25 +86,7 @@ program or a Flutter application.
   poll, so any payload arm (a subscription, a message, a recovery) is read
   there before the library takes the struct back.
 
-```dart
-final stack = await SipralStack.open(bindHost: '192.0.2.10');
-final account = stack.addAccount(
-  'sip:alice@example.com',
-  registrarAddress: '203.0.113.5:5060',
-  registrar: 'sip:example.com',
-  authUser: 'alice',
-  authPassword: secret,
-);
-await account.registered();
-final call = await stack.placeCall(account, 'sip:bob@example.com',
-    mediaHost: '192.0.2.10');
-await call.confirmed();
-call.digits.listen(print);
-call.sendDtmf('123#');
-call.hangup();
-await call.whenEnded();
-await stack.close();
-```
+## Accounts, tokens and the network test
 
 A server that signs its users in with OAuth 2.0 (RFC 8898) challenges with
 `Bearer`; the stack raises `SipralEventKind.tokenRequired`, whose
@@ -100,19 +142,16 @@ again. A TLS one with a `tlsPin` trusts that certificate alone, by the
 library's own verdict (`checkCertificate`); without one, the platform's
 authorities under `SipralStack.open(tlsServerName:)`, else the domain of the
 account's `serverUri` (RFC 5922 §7.3), else the server's address, by the
-HTTPS rules `dart:io` applies. A certificate that names the domain only as a
-`sip:` URI is refused here, and RFC 5922's stricter reading is not offered:
-`dart:io` refuses a name before this layer could tell it from a refused chain
-(`docs/22-tls.md`). The stack names the domain and the pin with each ask, and
+HTTPS rules `dart:io` applies: the certificate names the domain as a
+`dNSName` (`docs/22-tls.md`), or give the account a `tlsPin`. The stack names the domain and the pin with each ask, and
 this layer opens one connection for each pair and says which before binding
 it (`sipral_stack_stream_opening`, ABI 1.11): two tenants of one PBX at one
 address are each checked against their own domain and pin, and accounts of
 the same domain and pin share one connection. From ABI 1.12 the ask names
 the client certificate as well: two accounts given different
 `SipralClientCertificate` objects each present their own on a connection of
-their own. A certificate is told apart by the object, not its contents:
-`dart:io` has no SHA-256 to digest it with, so give accounts that are to
-share a connection the same `SipralClientCertificate`.
+their own. Give accounts that are to
+share a connection the same `SipralClientCertificate` object.
 
 A server that requires a client certificate (mutual TLS) is given one as
 `clientCertificate`, on the account or, for every account that names none,
@@ -138,32 +177,28 @@ The last two are found before anything reaches the server. Under TLS 1.3
 the server's verdict comes a round trip after this end's handshake has
 finished, and a REGISTER written in that time would make a server that
 refused reset the connection and lose the alert; so a TLS connection is
-handed to the stack only once twice the handshake's time has passed quietly
-(250 ms at least, 3 s at most), and an alert in that time is named as
-above. Dart says neither the version negotiated nor whether the server
-asked for a certificate, so every TLS connection this layer opens waits so.
-A bare `handshake_failure` is not
-read as one, since Dart does not say whether the server had asked for a
-certificate; a TLS 1.2 server refusing a missing one sends just that. A
-server on Dart's own `SecureServerSocket` refuses a client without
-sending any alert, so a client of one sees only the connection closed.
+handed to the stack once twice the handshake's time has passed quietly
+(250 ms at least, 3 s at most), with or without a certificate, and an alert in
+that time is named as above.
+A bare `handshake_failure` is not one of these rows; a TLS 1.2
+server refusing a missing certificate sends just that. A
+server on Dart's own `SecureServerSocket` closes the connection without an
+alert.
 
-A request on the UDP socket that outgrows a datagram is another matter: the
-other idiomatic layers open a TCP connection for it, and this one does not,
-so such a request (most often the answer to a challenge on a call offering
-two SRTP suites) waits the stack's ten seconds for a stream and is then sent
-trimmed or ended with a 513, as `docs/08-ffi.md` describes for an
-application that says nothing.
+A request on the UDP socket that outgrows a datagram (most often the answer to
+a challenge on a call offering two SRTP suites) needs a setting: put the
+account on a TCP or TLS connection of its own, or raise
+`datagramWithoutStreamBytes`, which sends it over UDP up to that size.
+Otherwise it waits ten seconds for a stream and is then sent trimmed or ended
+with a 513 (`docs/08-ffi.md`).
 
 `stack.settings()` reads back what the stack runs with, every default
 filled in (`SipralSettings`): the timers, the codecs' count, the SRTP suites
 its calls offer in order, whether a pseudonym salt was given, and whether
 the diagnostic trace is whole now. The application runs every call's audio
-here, so the library opens no device: a call's own gain and mute and the
-platform's echo cancellation are the device engine's, and the application
-scales or mutes the PCM it hands `SipralMedia.sendAudio` itself;
-`setSystemEchoCancellation`, the switch every other layer has on a running
-stack (ABI 1.1), throws `wrongState` here for that reason.
+here: it scales or mutes the PCM it hands `SipralMedia.sendAudio`, and
+`setSystemEchoCancellation`, which acts on the library's own devices, throws
+`wrongState`.
 
 A stack holds 128 calls at once unless `maxDialogs` says otherwise: past
 it an incoming call is answered 503 with `Retry-After: 2` and `placeCall`
@@ -212,20 +247,18 @@ to advertise a loopback address to a peer elsewhere
 `addAccount(aor, serverUri: 'sip:pbx.example.com')` names the server by a URI
 whose host RFC 3263 locates, in place of `registrarAddress`. The stack's
 `resolver` answers each `lookupWanted`: `SipralDns.platform` by default.
-`dart:io` asks the platform for addresses only, so SRV and NAPTR are
-answered `nothing` there and the procedure goes on to the host's own
-addresses; an application whose server publishes SRV records passes a
+It finds the server by the host's own
+addresses; when the server publishes SRV records, pass a
 resolver that reads them. `located` (`event.locatedTargets`) says where the
 server was found and `locateFailed` (`event.locateFailure`) why not.
 
-`keepaliveMs` keeps an account's flow to its server open; this layer's only
-TLS is an account's own connection (above), and an account's `tlsPin` with
-`SipralAccount.checkCertificate` is the verdict there, as it is for an
+`keepaliveMs` keeps an account's flow to its server open. An account's `tlsPin`
+with `SipralAccount.checkCertificate` is the verdict on its own TLS connection
+(above), and for an
 application that runs the account's TLS itself. `srtp`
 (`SipralSrtp.bestEffort` offers SDES on plain RTP/AVP), `srtpSuites`,
-`pathMtu`, `datagramWithoutStreamBytes` (UDP anyway up to that size: this
-layer opens no stream for a request that outgrew a datagram, and
-`diagnosticsJson()` says `transport.kept.datagram`),
+`pathMtu`, `datagramWithoutStreamBytes` (UDP anyway up to that size, written to
+`diagnosticsJson()` as `transport.kept.datagram`),
 `pseudonymSalt` and `diagnosticTrace` (`setDiagnosticTrace`) reach the
 library as `sipral_stack_config_t` takes them.
 
@@ -236,6 +269,12 @@ without one it reads `SIPRAL_LIBRARY`, and without that it opens the library
 by name where the platform looks for libraries (the application's own
 `jniLibs` on Android), or finds it in the process on iOS, where the
 xcframework links it in.
+
+For macOS, Windows or Linux, build it from a checkout of
+[the repository](https://github.com/SIPRAL/sipral) with
+`cargo build --release -p sipral-ffi`. For Android the AAR on Maven Central
+(`org.sipral:sipral`) carries it for arm64-v8a, armeabi-v7a and x86_64, and for
+iOS `CSipral.xcframework` is an asset of each release.
 
 ## Tests
 

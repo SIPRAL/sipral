@@ -1,14 +1,18 @@
 {
   "name": "sipral",
   "version": "1.4.1",
-  "description": "Sipral - Session Initiation Protocol Rust Audio Layer. The SIP stack for Node.js: accounts, registration, calls, DTMF, transfer, presence, messages and conferences over UDP, TCP or TLS, with PCM media or the machine's own devices, over the C ABI.",
+  "description": "Sipral - Session Initiation Protocol Rust Audio Layer. A complete SIP stack for Node.js and TypeScript: calls, DTMF, transfer, presence and conferences over UDP, TCP or TLS, each call's audio as PCM for a voice agent or on the machine's own devices.",
   "keywords": [
     "sip",
     "voip",
     "rtp",
     "telephony",
     "softphone",
-    "voice-agent"
+    "voice-agent",
+    "srtp",
+    "pbx",
+    "asterisk",
+    "typescript"
   ],
   "license": "AGPL-3.0-only OR LicenseRef-Sipral-Commercial",
   "author": "Sipral",

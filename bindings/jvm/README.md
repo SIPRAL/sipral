@@ -5,7 +5,35 @@ Copyright (c) 2026 Sipral
 
 # Sipral for a server JVM
 
-One jar, `sipral-jvm-<version>.jar`, for a JVM on Linux: the Kotlin binding
+A phone line inside a Java or Kotlin server: a voice agent, a recorder or a
+dialler that registers on your PBX and takes each call's audio as PCM, at the
+rate your speech service wants, with no media server in between.
+
+```kotlin
+implementation("org.sipral:sipral-jvm:1.4.0")   // org.sipral:sipral-jvm-opus with Opus
+```
+
+One jar with the native library inside, for a JVM of Java 17 or later on Linux,
+x64 or arm64, with glibc 2.28 or later. Maven Central has 1.4.0 until early
+January 2027, when 1.4.1 follows. A first call from Java is under
+[From Java](#from-java); from Kotlin the API is the one in
+[`../kotlin/README.md`](../kotlin/README.md).
+
+- **Many calls in one process.** A stack takes 128 calls until you raise the
+  ceiling; one process of the library has held ten thousand, and five thousand
+  with every audio packet on time
+  ([`docs/19-numbers.md`](../../docs/19-numbers.md)).
+- **The whole stack.** DTMF, transfer, conferences, recording, SIPREC, SRTP,
+  DTLS-SRTP, STIR/SHAKEN, STUN, TURN and ICE.
+- **One API for the 1.x line.** An application built on 1.0 runs with every
+  later 1.x library ([`docs/08-ffi.md`](../../docs/08-ffi.md)).
+- **A licence for closed applications.** AGPL-3.0, or a commercial licence at
+  one price per company, with no royalties and no per-channel counting
+  ([`LICENSING.md`](../../LICENSING.md)).
+
+## How the jar is built
+
+`sipral-jvm-<version>.jar` is the Kotlin binding
 in `bindings/kotlin` compiled for a plain JVM (Java 17 bytecode, Kotlin 2.2
 metadata), with `libsipral_ffi.so` and `libsipral_jni.so` for linux-x64 and
 linux-arm64 inside it. Its dependencies are `kotlin-stdlib` and
@@ -55,9 +83,13 @@ whose optional arguments are Kotlin defaults, `suspend` waits (blocking, or a
 `CompletableFuture`), and event flows (a `Consumer` until closed).
 
 ```java
+import org.sipral.idiomatic.*;
+import org.sipral.jvm.SipralJava;
+
+// in a method that throws Exception; the address is this server's own
 try (SipralClient client = SipralJava.open("192.0.2.10")) {
     SipralAccount account = SipralJava.addAccount(client, "sip:agent@example.com", "203.0.113.5:5060",
-        "sip:example.com", "agent", secret);
+        "sip:example.com", "agent", "secret");
     SipralJava.registerAndWait(account, 10_000);
     SipralCall call = SipralJava.placeCall(client, account, "sip:bob@example.com", "192.0.2.10");
     SipralJava.waitConfirmed(call, 30_000);
@@ -70,8 +102,8 @@ try (SipralClient client = SipralJava.open("192.0.2.10")) {
 }
 ```
 
-A client opened here runs in application mode: a server has no sound card,
-and `SipralMedia` carries each call's PCM, at the codec's rate unless
+A client opened here runs in application mode:
+`SipralMedia` carries each call's PCM, at the codec's rate unless
 `media.setAppRate(24000)` (8000, 16000, 24000 or 48000; 0 is the codec's)
 asks the library to convert both ways for a speech service at its own rate;
 `getSampleRate()` and `getFrameSamples()` follow it. `SipralJava.addAccount`
@@ -110,9 +142,10 @@ out twice").
 
 ## Publishing
 
-Nothing here publishes. The POM carries what Maven Central asks for (name,
-description, URL, licences, developer, SCM, a sources jar) but no
-`distributionManagement`, no signing and no javadoc jar. The group id is
+The POM carries what Maven Central asks for (name,
+description, URL, licences, developer, SCM, a sources jar); the signatures and
+the javadoc jar are added when the bundle is assembled
+(`docs/11-testing.md`, "Releasing"). The group id is
 `org.sipral`, the property `sipral.groupId`, which the AAR's POM reads too
 (`-Dsipral.groupId=...`, or `SIPRAL_GROUP_ID` for `jvm.sh`, names another
 for one build); the artefact is `org.sipral:sipral-jvm`. Maven warns that

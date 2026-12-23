@@ -3,9 +3,72 @@ SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 Copyright (c) 2026 Sipral
 -->
 
-# The Swift binding
+# Sipral for Swift
 
-Two layers, the way every binding here is two layers:
+A SIP phone for iPhone, iPad and Mac in one Swift package: accounts, calls,
+audio, encryption and NAT traversal, with the system's own call screen
+through CallKit or LiveCommunicationKit and a sleeping phone woken by a VoIP
+push. The library opens the microphone and the loudspeaker itself, with the
+platform's echo cancellation. In application mode the same package hands over
+each call's PCM, for a voice agent or a recorder.
+
+Add the package by this repository's URL (iOS 15 or macOS 12, and later), in
+Xcode or in `Package.swift`, and its product to your target:
+
+```swift
+.package(url: "https://github.com/SIPRAL/sipral", from: "1.4.1")
+// in the target's dependencies:
+.product(name: "Sipral", package: "sipral")
+```
+
+A first call, heard on the device, as a command-line program's `main.swift` or
+in any `async` function (an iOS application declares
+`NSMicrophoneUsageDescription`):
+
+```swift
+import Sipral
+
+let stack = try SipralStack()
+let account = try stack.addAccount(
+    aor: "sip:alice@example.com",
+    registrarAddress: "203.0.113.10:5060",
+    registrar: "sip:example.com",
+    authUser: "alice",
+    authPassword: "secret"
+)
+try account.register()
+let call = try stack.placeCall(account: account, target: "sip:bob@example.com")
+for await event in call.events() {      // finishes when the call ends
+    if let kind = event.kind { print(kind) }
+}
+```
+
+What comes with it:
+
+- **The system call screen.** `CallKitAdapter` and `LiveCommunicationAdapter`
+  carry answer, end, hold, mute and digits between the system and the call.
+- **Calls that wake the phone.** `PushKitAdapter` reports each VoIP push as
+  iOS requires and matches it to its INVITE; several accounts can share one
+  push token.
+- **Calls that follow the phone.** `networkChanged(to:)` moves a live call to
+  the new network, one under ICE included.
+- **Keys that stay in the Secure Enclave.** A client certificate signs the
+  TLS handshake with a key the application never reads.
+- **More than one call.** Attended transfer, local conferences, recording to
+  WAV, Ogg Opus or a SIPREC server, presence, busy lamps and real-time text.
+- **One API for the 1.x line.** An application built on 1.0 runs with every
+  later 1.x library ([`docs/08-ffi.md`](../../docs/08-ffi.md)).
+- **A licence for closed applications.** AGPL-3.0, or a commercial licence at
+  one price per company, with no royalties
+  ([`LICENSING.md`](../../LICENSING.md)).
+
+`samples/SipralPhone` is a complete iPhone application over this package, and
+[Sipral Phone](../../apps/phone/README.md), a free SIP phone for iPhone and
+Android, is built on it.
+
+## How the package is built
+
+Two layers, as in every Sipral language package:
 
 - `Sources/Sipral/SipralAbi.swift` — printed by `tools/abi-gen`'s Swift back
   end from `sipral_ffi::abi::SURFACE`, the same declarations the header and
@@ -257,9 +320,8 @@ this machine's real devices. Listing, choosing, gain and mute ask the
 platform without opening anything and always run; what opens the devices —
 activation, the ring, a call in device mode — runs the voice-processing
 unit, which on macOS needs the microphone granted to the process running the
-tests: without it the unit fails inside the framework and takes the test
-process with it. Those run only when asked, from a Terminal the system has
-asked about the microphone once:
+tests. Those run when asked, from a Terminal that has been granted the
+microphone:
 
 ```sh
 SIPRAL_AUDIO_DEVICES=1 xcrun --toolchain default swift test --filter AudioDeviceModeTests
@@ -298,18 +360,15 @@ xcrun simctl delete "$UDID"
 `SIPRAL_WAIT_INCOMING_SECONDS` say the rest (the file's own comment says
 how). `xcodebuild` hands the test process every `TEST_RUNNER_<NAME>` it is
 given as `<NAME>`. `docs/15-mobile.md`, "The Swift package on iOS", has what
-ran on the iOS 26.5 simulator, against a peer on the same Mac and through
+ran on the iOS simulator, against a peer on the same Mac and through
 the lab's Asterisk.
 
-That package carries the library without Opus by default. From 1.3 on, the
-variant with it, `CSipral-opus.xcframework.zip`, is the package trait
-`Opus`: `.package(url: "https://github.com/SIPRAL/sipral", exact: "1.4.1",
-traits: ["Opus"])`, which needs Swift 6.1 (Xcode 16.3) or later. For v1.2.1
-to v1.2.3 that zip is an asset no `Package.swift` names, and an application
-keeps the `Sipral` module's sources from the same tag in a package of its
-own, over a `binaryTarget` with the zip's URL and checksum.
-`docs/15-mobile.md`, "Consuming the packages", has the manifests, what is
-published where, and what ran from them.
+Opus is a package trait, for releases from 1.3 on:
+`.package(url: "https://github.com/SIPRAL/sipral", exact: "1.4.1",
+traits: ["Opus"])` links the variant that carries it,
+`CSipral-opus.xcframework.zip`, and needs Swift 6.1 (Xcode 16.3) or later.
+The default variant is the smaller one, without Opus. `docs/15-mobile.md`,
+"Consuming the packages", has the manifests and what is published where.
 
 ## Use
 
@@ -396,11 +455,8 @@ connection to a TURN server); received packets go in as before. Where there
 is no engine -- Linux -- `.platformDefault` is `.application`.
 
 `stack.audio` is the engine: `refresh()` and `devices()` list the devices
-(`SipralAudioDevice`, which was `AudioDevice` until the name was prefixed
-so that it does not collide with another package's; the old name stays a
-deprecated alias for one minor release, as `Subscription` does for
-`SipralSubscription`, which Combine's protocol of that name collided with)
-with their channel counts under ids that survive a refresh and an unplug,
+(`SipralAudioDevice`; `AudioDevice`, and `Subscription` for
+`SipralSubscription`, are deprecated aliases) with their channel counts under ids that survive a refresh and an unplug,
 `select(_:for:)` puts the `.microphone`, the `.speaker` or the `.ringer` on
 one (or back on the system's route with `nil`), refused by status before
 anything opens (`.noSuchDevice`, `.deviceUnusable`, and `.notSupported`
@@ -444,9 +500,8 @@ silence, until they answer — and lets them go on its own thread when the
 last call's media ends, after the poll that ended it has returned; so
 `call.hangup()` and `account.unregister()` called on the main thread, which
 then waits there while the application shuts down, still have their BYE
-and un-REGISTER sent within a poll, though the voice unit's teardown on
-macOS has been seen to wait for the main thread. `audio.deactivate()` waits
-for that teardown at most the probe wait. `account.registrationState` reads
+and un-REGISTER sent within a poll. `audio.deactivate()` waits for the
+voice unit's teardown at most the probe wait. `account.registrationState` reads
 `.unregistered` from the moment `unregister()` returns, before the registrar
 has answered; the answer is the `.registrationChanged` event that follows,
 and an application that waits for the binding to be gone waits for that
@@ -518,8 +573,8 @@ sends no REGISTER, refuses them.
 subscription asked for, sent to the account from its `registrarAddress`, for
 a PBX that ties the mailbox to the extension, refuses a subscription to it
 and notifies unasked: it is answered 200 and raised as `.messagesWaiting`
-with the event's `account` set and no subscription. It departs from RFC 6665
-§4.1.3 on purpose and is off by default, when such a NOTIFY is answered 481.
+with the event's `account` set and no subscription. It is off by default:
+RFC 6665 §4.1.3 has such a NOTIFY answered 481.
 `addAccount(subscriptionRetryMaxSeconds: 120)` caps how long a failed
 subscription of the account waits before trying again (from 30 seconds;
 zero keeps RFC 5626's 1800), for busy lamps back within minutes.
@@ -705,8 +760,8 @@ the same verdict for an application that runs the account's TLS itself.
 RTP/SAVP offer with 488; `srtpSuites` names the suites every call offers.
 `pathMtu` tells RFC 3261 §18.1.1 the path's MTU, and
 `datagramWithoutStreamBytes` sends a request over UDP anyway once no stream
-to a UDP-only server can be had -- a deliberate deviation, written to
-`diagnosticsJson()` as `transport.kept.datagram`. `pseudonymSalt` keys the
+to a UDP-only server can be had, and writes it to `diagnosticsJson()` as
+`transport.kept.datagram`. `pseudonymSalt` keys the
 log's pseudonyms so that two runs compare, and `diagnosticTrace` (or
 `setDiagnosticTrace(true)`) writes whole SIP messages at the trace level,
 credentials and keys taken out.
@@ -748,8 +803,8 @@ host part of `address` when it is `nil` — with the system's trust, or, when
 `trustedCertificates` holds any DER certificates, with those roots and
 nothing else, which is how a private CA or a self-signed server is trusted.
 Apple's TLS refuses a server certificate without `serverAuth` among its
-extended key usages. Linux has no Network.framework: there the lab agent's
-build reaches a TURN server over TCP with a plain socket, and refuses TLS.
+extended key usages. TLS here is on Apple platforms; on Linux the TURN
+server is reached over UDP or TCP.
 `Tests/SipralTests/TurnStreamTests.swift` proves both against a TURN server
 on a TCP port inside the test, over TLS with a certificate trusted and not.
 
@@ -962,8 +1017,8 @@ both ends agree, `media.sendText(_:)` types (a new line and BACKSPACE
 included), `call.text()` reads what the far end typed, each piece a
 `TextEventData` with how many blocks were lost past recovery, and
 `media.hasText` says whether it was agreed -- `.notNegotiated` from
-`sendText` otherwise. It is not offered on a call keyed by SRTP or
-gathering ICE, where it would travel in the clear.
+`sendText` otherwise. Text travels in the clear, so it is offered on plain
+RTP calls and left out of one keyed by SRTP or gathering ICE.
 
 `feedback: true` offers RTP/AVPF with Generic NACKs and reduced-size RTCP
 (RFC 4585, RFC 5506); a far end that knows only RTP/AVP refuses the
@@ -1060,12 +1115,12 @@ on `"#"`), the Swift-layer equivalent of `bindings/python/examples/agent.py`.
 It is both a runnable example of the layer above and the agent
 `scripts/lab.sh` runs in the lab, headless, as `labuser-agent-swift`.
 
-`Sources/SipralSampleMac` — a SwiftUI skeleton (not a product) macOS app:
+`Sources/SipralSampleMac` — a SwiftUI macOS application to start from:
 registration, a call, hold/resume, DTMF, an incoming call shown with who the
 network says it is and rung on the library's ringer, a speaker picker,
 volume, microphone gain, mute and meters, and a call moved when the Mac
-changes network. It has no audio code of its own: the stack is in device
-mode. It binds where the Mac reaches the registrar from, and every field can
+changes network. The stack is in device mode, so the application needs no
+audio code. It binds where the Mac reaches the registrar from, and every field can
 come from the environment for a run from a Terminal (`AppModel.swift` names
 them; `SIPRAL_SAMPLE_CALL=1` places the call as it opens):
 
@@ -1090,24 +1145,20 @@ Diagnostics screen whose "Share log" hands over one timed file.
 exports it for TestFlight; `docs/15-mobile.md`, "The iPhone sample", says
 what ran and lists the steps on a real phone.
 
-## What is not here
+## Testing your application
 
-CallKit and PushKit delivered by the system: `CallKitAdapter` and
-`PushKitAdapter` are compiled only where `CallKit`/`PushKit` actually work,
-and `Tests/SipralTests/CallKitAdapterTests.swift` drives the adapter with
-CallKit's own action classes on iOS — but the iOS 26.5 simulator refuses
-every third-party `CXProvider`, so `reportNewIncomingCall` never completes
-there, and it registers no VoIP push without an `aps-environment`
-entitlement. The incoming-call screen and a real VoIP push need a device and
-its provisioning. `CallKitBridge` and `PushKitBridge`, the sequence that
-matters, are tested against a recording `CallKitProviding` on every
-platform. `LiveCommunicationAdapter` is built for iOS, the simulator and
-Mac Catalyst but driven by no test: `LiveCommunicationBridge` is, against a
-recording `LiveCommunicationProviding` (`Tests/SipralTests/LiveCommunicationBridgeTests.swift`). The system's own delivery of an audio interruption, a route
-change or a media services reset: the simulator raises none of them, so
-`AudioSessionObserverTests` posts each as the system does, and a carrier's
-call, a Bluetooth headset or CarPlay taking the route need a device. A DNS resolver for
-`SipralEventKind.resolveNeeded`: the event is delivered and left unanswered,
-so that a dialog stays on the path its INVITE took; an application with a
-real lookup answers it through `Sipral.stackResolved` — the same gap
-`bindings/python/README.md` states for its own layer.
+`CallKitBridge`, `PushKitBridge` and `LiveCommunicationBridge` run against a
+protocol, so an application's incoming-call logic is tested with no phone:
+this package's own tests do it with a recording `CallKitProviding` and
+`LiveCommunicationProviding` on every platform, and
+`Tests/SipralTests/CallKitAdapterTests.swift` drives the adapter with
+CallKit's own action classes on iOS. `AudioSessionObserverTests` posts each
+interruption, route change and media services reset as the system does.
+
+Use a device for the system's call screen, a VoIP push, a Bluetooth headset,
+CarPlay and a cellular call: the iOS simulator refuses every third-party
+`CXProvider`, and a VoIP push needs the `aps-environment` entitlement.
+
+A dialog stays on the path its INVITE took. An application that wants to
+look the next hop up again answers `SipralEventKind.resolveNeeded` through
+`Sipral.stackResolved`.

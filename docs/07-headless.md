@@ -7,20 +7,30 @@ Copyright (c) 2026 Sipral
 
 ## What it is for
 
-An AI voice agent needs three things from telephony: answer the call, hand me
-the caller's audio as it arrives, and play mine back with low enough latency
-that interrupting works. Everything else is overhead.
+A voice agent gets a phone line from one process: the call is answered, the
+caller's audio arrives as raw PCM a frame at a time, the agent's goes back the
+same way, and interrupting works. No media server, no room and no PBX of your
+own to run.
 
-The available options today all impose more than that. A media server with a
-room abstraction, or an entire PBX, or a hosted service. Each brings its own
-infrastructure, its own ports, its own operational surface, and its own latency
-budget, in exchange for features the agent does not use.
+What that has been measured to give ([19-numbers.md](19-numbers.md)):
+
+- **The first audio frame reaches the agent 31.5 ms after the INVITE
+  arrives**, and the agent's first frame is on the wire as RTP 20.4 ms after
+  it writes it: medians of 300 calls through Asterisk, over the socket
+  described here.
+- **A week of calls with no error**: 3,337 calls and 6,795 registrations in
+  168 hours against Asterisk, at about 2 % of one core and 6 MB of memory.
 
 An agent build is a SIP endpoint whose audio device is a socket, and
 `sipral-headless` is that socket's end of it: the framing, the control
-vocabulary and the session state, and nothing besides. No `CoreAudio`, no
-WASAPI, no device enumeration, no room, no Redis, no port range. One process,
-one call or many, raw frames both ways.
+vocabulary and the session state. One process, one call or many, raw frames
+both ways, with every codec Sipral speaks converted on the way.
+
+Three ways in, for three kinds of agent: the socket and the in-process path on
+this page for an agent of your own, [Pipecat](#pipecat) or the direct
+connectors for a speech service, and [the bridge](#bridging-a-call-to-a-voice-agent-that-speaks-sip)
+for an agent that has a SIP address. [24-voice-agents.md](24-voice-agents.md)
+says which one a given service takes.
 
 ## Interface
 
@@ -28,8 +38,8 @@ The transport is the application's: a local Unix domain socket, a TCP socket or
 a WebSocket, opened and accepted by whatever hosts the agent. This crate owns
 the framing and the control vocabulary on top of it, and they are the same on
 all three, so an agent written against one transport moves to another without
-touching the protocol. Nothing here opens a socket, for the reason
-[01-architecture.md](01-architecture.md) gives for the rest of the tree.
+touching the protocol. The application opens the socket, as it does for the
+rest of the tree ([01-architecture.md](01-architecture.md)).
 
 **Audio frames**, in both directions:
 
@@ -57,9 +67,9 @@ it, and a reader that meets the session's audio only in `SessionOpen` —
 `examples/agent.rs` — raises its `FrameDecoder` to that bound when it does,
 rather than refusing audio longer than a control message as final.
 
-Raw PCM rather than an encoded format is deliberate. The agent side is a speech
-model, and every transcode between it and the network costs latency and quality
-for no benefit. Sipral does the codec work once, at the RTP edge.
+The agent gets raw PCM, which is what a speech model reads. Sipral does the
+codec work once, at the RTP edge, so no second transcode adds latency or takes
+quality away.
 
 **Control messages** on the same socket, as a JSON object in the payload, told
 apart by the frame's kind byte: session open and its parameters, incoming call
@@ -83,9 +93,8 @@ call state changes, transfer, barge-in, voice activity, and an error channel.
 | 12 | VoiceActivity | `call_id`, `speaking` |
 
 Control and audio share a socket so ordering between "the caller stopped
-speaking" and the frames around it is preserved. A separate control channel
-makes that ordering ambiguous, and barge-in is exactly where the ambiguity
-hurts.
+speaking" and the frames around it is preserved, which is what barge-in
+depends on.
 
 A control message's JSON is at most `MAX_CONTROL_PAYLOAD` (8192) bytes, and
 that bound holds on the way out as well as on the way in: `encode_control`
@@ -107,63 +116,54 @@ decode plus one frame. From a frame written on the socket to it leaving as RTP:
 encode plus one frame.
 
 **Barge-in** is a control message that discards everything queued for playback
-immediately, without waiting for what is buffered to drain. Target under 100 ms
-from the request to silence on the wire. This is the number the whole component
-exists to hit, and it is measured in the test suite rather than asserted here.
-What is discarded includes audio already taken off the queue and resampled for
+immediately, without waiting for what is buffered to drain. The budget is
+100 ms from the request to silence on the wire. What is discarded includes audio already taken off the queue and resampled for
 the codec's next frame: the session counts every barge-in
 (`Session::barge_ins`), and the layer holding that audio drops it the next time
-it looks, so no tail of the interrupted sentence plays ahead of the next one.
+it looks, so no tail of the interrupted sentence plays ahead of the next one,
+and a test holds it to that.
 
-An agent does not have to wait for its own microphone to notice the caller
-started talking before it can act: **voice activity** is a control message
-this crate sends on its own, `speaking: true` the frame this call's own
+The agent is told the moment the caller starts talking: **voice activity** is a
+control message this crate sends on its own, `speaking: true` the frame this call's own
 voice-activity detector first reads the caller's decoded audio as speech and
 `speaking: false` the frame its hangover runs out, one message per transition
 rather than one per frame. An agent that wants to interrupt itself the moment
 the caller starts talking watches for `speaking: true` and answers with its
-own `BargeIn`; the two are separate messages because deciding to barge in is
-a policy this crate does not have an opinion about, and reporting activity is
-a fact it can state on its own.
+own `BargeIn`; the two are separate messages so that when to interrupt stays
+the agent's decision.
 
 ## Concurrency
 
-One process holds many independent sessions. No global state, no shared buffer
-pool that couples them, and no thread per call. A stalled agent on one session
-does not affect another; its frames are dropped, not queued forever, and the
-drop always takes the **oldest** frame a queue is holding rather than refusing
-the one that just arrived — a stale frame is worse to deliver than a recent
-one to have skipped, in both directions. Each queue counts how many frames it
+One process holds many independent sessions, with no thread per call and no
+state shared between them, so a stalled agent on one session leaves every other
+one as it was. A full queue drops its **oldest** frame to take the one that
+just arrived, in both directions, so what plays is always the most recent
+audio. Each queue counts how many frames it
 has had to evict this way, on its own session, so an application that wants to
 know its agent is falling behind reads the number, `Session::capture_dropped`
 and `Session::playback_dropped`, rather than parsing an error off every frame
-it sends. A queue opened with zero capacity — legal, if
-useless — drops every frame offered to it the same way, since there is no
-older frame in it to make room by.
+it sends. Give a queue a capacity above zero: one opened with none drops every
+frame offered to it.
+
+A stack holds 128 calls at once by default and answers the next one 503 with
+`Retry-After`; `max_dialogs` raises it (`maxDialogs` in the layers,
+`--max-calls` on the `headless-agent` example). Raised to fit, one process has held
+10 000 concurrent calls, about 72 KB each, and 5 000 with every audio packet on
+time ([19-numbers.md](19-numbers.md)).
 
 ## Real media
 
-This crate still opens nothing and still names no other Sipral crate — that
-has not changed, and will not: it is what lets the same protocol front a
-completely different stack later, and what keeps its own tests running in a
-millisecond with no call anywhere near them. What changed is that there is
-now somewhere the frames on this socket actually go.
-
-The join is [`sipral`](01-architecture.md#the-facade)'s, the same way the join
-between signalling and media already is. `sipral` is the one crate that
-depends on both `sipral-ua` and a media pipeline, so it is the one crate that
-can depend on this one too without pulling either into a build that does not
-want it — `sipral-headless` remains a leaf with nothing under it, so this is
-one more edge pointing down, not a cycle. It sits behind its own `headless`
-Cargo feature, off by default, unlike `opus`, `dtls`, `ice` and `stun`, which
-are on: a softphone build that never answers a call from an agent framework
-links none of this.
+`sipral-headless` is the protocol alone: it opens nothing and names no other
+Sipral crate, so it can front any stack and its tests run in a millisecond.
+The join to a real call is [`sipral`](01-architecture.md#the-facade)'s, the
+same way the join between signalling and media is. It sits behind its own
+`headless` Cargo feature, off by default: turn it on for an agent build, and a
+softphone build stays free of it.
 
 `sipral::HeadlessSession` (`crates/sipral/src/headless.rs`) is what a call
 looks like once this protocol's session is paired with one: it owns a
-`sipral_headless::Session` exactly as before, plus what pairing it with a
-live [`MediaSession`](../crates/sipral/src/session.rs) needs and this crate
-has no way to supply on its own —
+`sipral_headless::Session`, plus what pairing it with a live
+[`MediaSession`](../crates/sipral/src/session.rs) needs:
 
 - **Rate matching.** The socket's own rate is whatever `SessionOpen` agreed
   with the application — 8, 16, 24 or 48 kHz — and it does not have to be the
@@ -183,12 +183,10 @@ has no way to supply on its own —
   same resampler.
 - **Voice activity.** `HeadlessSession` runs its own
   `sipral_media::vad::Vad` over the caller's decoded audio — the same signal
-  [`MediaSession::playback`](../crates/sipral/src/session.rs) already
-  produces for the earpiece, read again rather than reached into, because
-  `sipral-media` and this crate still do not know about each other — once it
-  is resampled to the socket's rate, which is fixed for the session: a codec
-  change never restarts the detector, whose hangover would otherwise be lost
-  and the next quiet frame of a word read as its end. A transition becomes
+  [`MediaSession::playback`](../crates/sipral/src/session.rs) produces for the
+  earpiece — once it is resampled to the socket's rate, which is fixed for the
+  session: a codec change never restarts the detector, so a word that spans
+  one is read whole. A transition becomes
   the `sipral_headless::VoiceActivity` message above.
 - **DTMF.** A digit `sipral::MediaEvent::DigitReceived` reports becomes
   `sipral_headless::DtmfReceived` for the sixteen keys this protocol's
@@ -196,9 +194,8 @@ has no way to supply on its own —
   becomes a call to `MediaSession::send_dtmf`.
 - **Call state.** `sipral_ua::UaEvent::IncomingCall`, `CallConfirmed` and
   `CallEnded` become this protocol's own three-state
-  `sipral_headless::CallState` — session-local `Held` still has no wire
-  counterpart, for the reason `sipral_headless::SessionState`'s own
-  documentation gives.
+  `sipral_headless::CallState`; a hold stays in the session
+  (`sipral_headless::SessionState`).
 
 **Try it.** SIP side:
 `cargo run -p sipral --example headless-socket-agent --features headless -- --host 127.0.0.1 --port 5070 --socket 0.0.0.0:7001`
@@ -209,9 +206,7 @@ has no way to supply on its own —
 (`crates/sipral-headless/examples/agent.rs`), which echoes audio. The socket
 is TCP, one call at a time, at 16 kHz.
 
-What crosses the seam is PCM, in `i16`, and the handful of facts above —
-never a `MediaSession`, an `RtpSession` or a socket of any kind, which is
-what keeps this crate honest about naming no Sipral crate of its own. An
+What crosses the seam is PCM, in `i16`, and the handful of facts above. An
 application driving both ends on a real socket paces the two exactly as
 `crates/sipral/examples/common/media_socket.rs`'s own `MediaSocket::turn`
 paces `MediaSession` against a UDP one: on the media tick, decode this call's
@@ -258,26 +253,21 @@ tries another (RFC 3263 §4.3) and a caller retrying this one waits for a port
 to come free. An offer that cannot be answered is 488; anything else the
 application could not do is 500.
 
-`HeadlessSession` has no socket of its own either way — the paragraph above
-is the wiring an application writes, not something this type does for it —
-so an embedder with no socket at all, driving a call from Rust directly
-against `MediaEngine`, uses exactly the same object: it calls `hear` and
-`speak` itself, in place of what a socket loop would have decoded and framed,
-and reads or writes DTMF and call state as plain Rust values instead of JSON.
-That is the in-process path the socket path is built the same way as, not a
-second implementation of it.
+**In process, with no socket at all.** An application that drives its call from
+Rust directly against `MediaEngine` uses exactly the same object: it calls
+`hear` and `speak` itself, in place of what a socket loop would have decoded
+and framed, and reads or writes DTMF and call state as plain Rust values
+instead of JSON.
 
 ## On a public server: ICE-lite
 
 An agent answering a WebRTC gateway, or any peer that will send media only on
-a path it has checked, has to speak ICE. On a server with a public address it
-does not need the whole of it: it is the ICE-lite endpoint RFC 8445 describes,
-which advertises where it is, answers the checks the full peer sends, and
+a path it has checked, speaks ICE. On a server with a public address it is the
+ICE-lite endpoint RFC 8445 describes, which advertises where it is, answers the checks the full peer sends, and
 carries the audio on the pair that peer nominates. `sipral::IcePolicy::Lite`
 is that, on a call's codec catalogue, and it exists only in a build with
-`headless` (and `ice`) or the facade's own `ice-lite` — the softphone's build
-cannot turn it on, because behind a NAT it is worse than no ICE at all. An
-agent driven through the C ABI instead asks for it as `SIPRAL_ICE_LITE`, and
+`headless` (and `ice`) or the facade's own `ice-lite`: use it on a public
+address, and full ICE behind a NAT. An agent driven through the C ABI instead asks for it as `SIPRAL_ICE_LITE`, and
 brings none of `sipral-headless` with it. `docs/06-nat.md#ice-lite` has what
 it does on the wire, and why.
 
@@ -301,9 +291,9 @@ own ICE calling the agent registered to it.
 
 Some voice agents are SIP endpoints themselves: a hosted realtime model or
 an agent platform answers an INVITE at an address of its own and runs the
-whole conversation. For those nothing on this page is needed, and no vendor
-protocol either. The agent is a SIP address, and what sits between it and a
-PBX is a phone line that forwards its calls there:
+whole conversation. No vendor protocol is needed for those: the agent is a SIP
+address, and the bridge is a phone line on your PBX that forwards its calls
+there:
 
 1. Register on the PBX as an extension, or take what a trunk sends.
 2. On an incoming call, ring it (a plain 180, so the PBX plays its own
@@ -372,19 +362,18 @@ bridge over the C ABI, configured from the environment as `agent.py` is: `SIPRAL
 `SIPRAL_AGENT_ADDRESS` for the agent (TLS and TCP both), `SIPRAL_TLS_CA` to
 trust; `SIPRAL_TRANSFER`, `SIPRAL_OUTCOMES`, `SIPRAL_OUTCOME_URIS`
 (`callback=sip:800@pbx.example,...`), `SIPRAL_AGENT_MAX_SECONDS`,
-`SIPRAL_COPY_HEADERS` and `SIPRAL_INVITE_LIMIT=voice-agent`. The Python
-layer has no `ring`, `transfer` or `set_headers` on a call and no fields on
-`place_call`, though the C ABI has all four: that example answers at once
-and plays its own ringback, reaches `sipral_call_transfer` and
-`sipral_call_set_headers` through the layer's own C bindings, and prints the
-caller's context instead of sending it.
+`SIPRAL_COPY_HEADERS` and `SIPRAL_INVITE_LIMIT=voice-agent`. It answers the
+caller at once and plays a ringback tone of its own until the agent answers,
+and the caller's number, name and copied fields go on the INVITE to the
+agent. `python -m sipral_agents bridge.toml` runs it for many accounts from
+one configuration file ([`integrations/agents`](../integrations/agents/)).
 
 The lab runs the Rust bridge registered on its Asterisk, with the Python
 layer's `agent.py` as the agent, and then with many calls at once to the
 headless agent's echo (`scripts/lab.sh bridge`).
 
 Agents of this kind publish addresses of these forms (from their own
-documentation; not tested here):
+documentation; [24-voice-agents.md](24-voice-agents.md) has the full list):
 
 - OpenAI Realtime: `sip:<project id>@sip.api.openai.com;transport=tls`,
   on port 5061, the call accepted by the application through a webhook.
@@ -415,9 +404,9 @@ either side's end ending the other (`24-voice-agents.md`).
 ## Where the agent's work happens
 
 Speech recognition, synthesis, turn detection and the agent's logic run on the
-other end of the socket, so the component works with any model vendor. The
-connectors in `integrations/` reach the services that do them
-(`24-voice-agents.md`).
+other end of the socket, so Sipral works with any model vendor, and changing
+vendor leaves the telephony as it is. The connectors in `integrations/` reach
+the services that do them (`24-voice-agents.md`).
 
-The agent side is PCM in, PCM out, and no audio device is opened on any
-platform: the audio goes to the agent, not to a loudspeaker.
+The agent side is PCM in, PCM out, with no audio device opened, so an agent
+runs on a server that has none.

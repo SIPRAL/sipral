@@ -8,12 +8,12 @@ build-backend = "hatchling.build"
 [project]
 name = "sipral-agents"
 version = "1.4.1"
-description = "Sipral for voice-agent APIs: a SIP phone call joined to OpenAI Realtime, Gemini Live, ElevenLabs, Vapi or Deepgram over WebSocket."
+description = "Give your AI voice agent a phone line: SIP calls joined to OpenAI Realtime, Gemini Live, ElevenLabs, Vapi or Deepgram, with functions, transfer, call records and metrics, and no media server."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "AGPL-3.0-only OR LicenseRef-Sipral-Commercial"
 authors = [{ name = "Sipral" }]
-keywords = ["sip", "voip", "telephony", "voice-agent", "openai-realtime", "gemini-live", "elevenlabs", "vapi", "deepgram"]
+keywords = ["sip", "voip", "telephony", "voice-agent", "openai-realtime", "gemini-live", "elevenlabs", "vapi", "deepgram", "pbx", "asterisk"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",

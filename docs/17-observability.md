@@ -5,22 +5,23 @@ Copyright (c) 2026 Sipral
 
 # Observability: counters, capabilities, the log and the state snapshot
 
-Two questions an operator and an application ask that neither a log file nor
-a single call's statistics answers. "Is this deployment healthy" is D3, and it
-wants a handful of numbers read by asking rather than by grepping. "What can
-this build actually do" is D8, and it wants one answer an application reads
-once, at start-up, instead of shipping a control and finding out from a
-support ticket that it does nothing. Both live in `crates/sipral/src/counters.rs`
-and `crates/sipral/src/capabilities.rs`, carried across the C ABI by
-`crates/sipral-ffi/src/counters.rs` and `crates/sipral-ffi/src/capabilities.rs`.
+Run a fleet of phones or a server of agents and know, from inside the
+application, how it is doing. Four answers, each one call away in Rust and in C:
 
-Two more come after them, once something has already gone wrong in the field.
-"What was the stack doing" is the engine's log, handed to a callback the
-application installs; "what was it holding when it crashed" is one snapshot
-of its state, taken on demand from any thread. Both are in
-`crates/sipral/src/log.rs` and `crates/sipral/src/state.rs`, carried across the
-C ABI by `crates/sipral-ffi/src/log.rs`, and both are under "The engine's log"
-and "The state snapshot" below.
+- **Is this deployment healthy?** Health counters: registrations and calls by
+  the reason they failed or ended, media gaps, retransmissions, calls up. A
+  struct copy, cheap enough to ship as telemetry on a timer.
+- **What can this build do?** One capability report, read once at start-up, so
+  the application shows only the controls that work.
+- **What is the stack doing?** The engine's log, handed to your callback: free
+  when off, unable to stall the stack, and with no secret or person in any
+  line.
+- **What was it holding when it crashed?** One bounded, redacted snapshot of
+  its state, taken from any thread without waiting.
+
+The code is in `crates/sipral/src/` (`counters.rs`, `capabilities.rs`, `log.rs`,
+`state.rs`), carried across the C ABI by the files of the same names in
+`crates/sipral-ffi/src/`, the snapshot with the log.
 
 D3, D8, B1, B2 and B5 are requirement ids from
 [13-client-requirements.md](13-client-requirements.md), which says what each
@@ -32,8 +33,7 @@ one asks for.
 copy, cheap enough to sample on a timer and ship as telemetry, because nothing
 behind it walks the call table or a session to answer. It is fed from exactly
 the events `sipral::MediaEngine::poll_event` already drains, at the two
-places it hands one out: nothing here opens a second path to the layers below
-to learn something the event stream does not already say.
+places it hands one out, so a counter always agrees with the event stream.
 
 The full list, and what each one is:
 
@@ -55,39 +55,31 @@ The full list, and what each one is:
 | `calls_ended.expired` | counter | … `CallEndReason::Expired` |
 | `media_gaps` | counter | `MediaEvent::Stalled` (B5's watchdog) |
 | `jitter_buffer_events` | counter | `sipral_rtp::Quality::shrunk + Quality::stretched`, folded in from `MediaEvent::Ended` as each call finishes |
-| `stream_transport_wanted` | counter | `UaEvent::Unclaimed(sipral_core::endpoint::Event::TransportWanted { .. })` — B1. Named for what it counts: a request that would not fit a datagram **and had no stream to the destination to go on**. One promoted onto a connection that already existed raises nothing, because nothing was asked for; those are `transport.promoted.size` in the diagnostic record (`docs/14-diagnostics.md`). Read as "how often does promotion happen" it would read low and say the path is fine |
+| `stream_transport_wanted` | counter | `UaEvent::Unclaimed(sipral_core::endpoint::Event::TransportWanted { .. })` — B1. Named for what it counts: a request that would not fit a datagram **and had no stream to the destination to go on**. One promoted onto a connection that already existed raises nothing, because nothing was asked for; those are `transport.promoted.size` in the diagnostic record (`docs/14-diagnostics.md`), which is where to count promotions |
 | `active_calls` | gauge | `+1` on `MediaEvent::Started`, `-1` on `MediaEvent::Ended` |
 
 Across the C ABI, `sipral_stack_counters` writes the same numbers into a flat
 `sipral_counters_t`: the nested `registrations_failed.*` and `calls_ended.*`
-become `registrations_failed_rejected`, `calls_ended_local_hangup` and so on,
-because C has no tuple struct to nest one `struct` inside another for free
-and a longer field name costs nothing a binding was not already going to
-spend regrouping them.
+become `registrations_failed_rejected`, `calls_ended_local_hangup` and so on.
 
-Six members of `sipral_counters_t` have no `sipral::Counters` field behind
-them, each appended at the struct's tail when it was added. `events_dropped`
-and `farewells_dropped` count the C ABI's own queues, as above: neither comes
-from `MediaEngine::poll_event` — both are fed by `crates/sipral-ffi/src/stack.rs`
-rather than by anything the facade drains — `events_dropped` from the outbox a
-slow callback can leave full, `farewells_dropped` from the RTCP goodbyes
-queued for `sipral_stack_poll_farewell`, which an application that never
-calls it leaves to grow unless something bounds it. `docs/08-ffi.md` says
-what each one counts and why the queue behind it has a ceiling at all.
-`screened_refused_by_policy`, `screened_refused_by_rate`,
+`sipral_counters_t` carries ten more, at the struct's tail. `events_dropped`
+and `farewells_dropped` count the C ABI's own bounded queues:
+`events_dropped` the outbox a slow callback can leave full, `farewells_dropped`
+the RTCP goodbyes queued for `sipral_stack_poll_farewell`, which an application
+is to call. `docs/08-ffi.md` says what each one counts and the ceiling of the
+queue behind it. `screened_refused_by_policy`, `screened_refused_by_rate`,
 `screened_refused_by_crowding` and `screened_refused_by_replaces` count
 INVITEs refused before the application ever saw them, read from
-`sipral_ua::UserAgent::refusals`; a Rust caller reads that method directly
-rather than going through a counter meant for the C ABI. Four more, appended
-in ABI 0.30 — `requests_retransmitted`, `responses_retransmitted`,
+`sipral_ua::UserAgent::refusals`, which a Rust caller reads directly. The last
+four — `requests_retransmitted`, `responses_retransmitted`,
 `transactions_timed_out` and `requests_refused_at_limit` — are read from the
 endpoint underneath, `Endpoint::retransmissions` and `Endpoint::refused`,
 below.
 
 ### Counters are monotonic, gauges are not — in the type, not only here
 
-`sipral::Counter` only grows; `sipral::Gauge` moves both ways. The
-distinction is not decoration. `Counters` implements `Sub`, so a later reading
+`sipral::Counter` only grows; `sipral::Gauge` moves both ways, and the
+arithmetic follows from it. `Counters` implements `Sub`, so a later reading
 minus an earlier one turns every counter into how much it grew across the
 interval — saturating at zero rather than panicking if the two readings are
 handed in the wrong order — and leaves `active_calls` exactly where it reads
@@ -97,24 +89,17 @@ previous reading, and ships `later - earlier` as the interval's telemetry.
 
 ### Why a reason split, and not just a count
 
-A count of failed registrations says a deployment is unwell. It does not say
-whether the fix is "check the password", "check the network path to the
-registrar" or "wait, the account is genuinely rejected and retrying will not
-help" — three different pages to three different people, collapsed into one
-number nobody can act on without a packet capture. The reason vocabularies
-are not invented for this: `registrations_failed` reuses
-`sipral_ua::RegistrationFailure` and `calls_ended` reuses
-`sipral_ua::CallEndReason`, the same enums the event stream already carries,
-so a counter and a live event about the same failure are never able to
-disagree about its name.
+The reason says what to do: "check the password", "check the network path to
+the registrar" and "the account is rejected, retrying will not help" are three
+different pages to three different people, and each has its own counter.
+`registrations_failed` uses `sipral_ua::RegistrationFailure` and `calls_ended`
+uses `sipral_ua::CallEndReason`, the same enums the event stream carries, so a
+counter and a live event about the same failure always name it alike.
 
 ### Retransmissions are the endpoint's to count
 
-D3's own list includes "retransmissions", and `Counters` still does not have
-them: nothing passes through `poll_event` that says "a request was
-retransmitted", and raising one event per repeated datagram would put the
-busiest path of a lossy link through the event queue. The endpoint counts
-them where they happen instead. `sipral_core::endpoint::Endpoint::retransmissions`
+The endpoint counts retransmissions where they happen, so a lossy link never
+floods the event queue. `sipral_core::endpoint::Endpoint::retransmissions`
 returns `Retransmissions { requests, responses, timeouts }`, each only ever
 growing:
 
@@ -138,10 +123,8 @@ calls it moved on.
 
 `sipral::Capabilities::of_this_build` answers "what can this build do" with
 one struct: which codecs this build contains, which transports its signalling
-can carry, and which optional features are compiled in. It takes no `&self`
-and reads no running stack, because a build's capabilities do not change
-between two engines in the same process — only between two builds of the
-library.
+can carry, and which optional features are compiled in. It answers before any
+stack exists, since capabilities belong to the build.
 
 ```rust
 use sipral::Capabilities;
@@ -159,45 +142,27 @@ Across the C ABI, `sipral_capabilities` answers the same question as
 gives; `sipral_codec_at` says which codecs and in what order), and two
 bitmasks, `transports` and `features`, named `SIPRAL_TRANSPORT_BIT_*` and
 `SIPRAL_FEATURE_*` in `crates/sipral-ffi/src/capabilities.rs`. A bitmask
-rather than one field per capability, for the same reason `sipral_status_name`
-takes a number instead of switching on a growing enum: a binding compiled
-against an older header reads the bits it has names for and the rest as
-zero, rather than failing to compile against a struct that grew a member.
+rather than one field per capability lets a binding compiled against an older
+header read the bits it has names for and keep working with a newer library.
 
-### Never hand-maintained
+### Always what the build really has
 
-Every field is read from a fact that already exists rather than copied from
-one. `codecs` is `&Codec::ALL` — the same compile-time list
-`sipral_codec_count` and `sipral_codec_at` already report from — so a codec
-added to the build changes what this answers without a second list to update
-by hand. `opus` is that same list walked for one codec, and the C ABI's
-`SIPRAL_FEATURE_OPUS` bit is set from it rather than from a `cfg` in
-`sipral-ffi`: a Cargo feature belongs to the crate that declares it and
-features are additive, so `sipral-ffi` compiled without its own `opus` over a
-`sipral` that linked libopus is a real configuration, and a bit copied from
-the wrong crate's flag would deny a codec that build can negotiate.
-`transports` names the protocols `sipral-core`'s endpoint has
-framing and timers for, not a socket this crate has ever opened: no build of
-`sipral` opens one, so "this build supports TLS" and "this process can open a
-TLS connection" are two different questions, and this answers only the first.
-A capability list that can drift from the build it describes is worse than
-none, because it is believed.
+Every field is read from the build itself, so the report cannot drift from it.
+`codecs` is `&Codec::ALL` — the same compile-time list `sipral_codec_count` and
+`sipral_codec_at` report from — so a codec added to the build is reported
+without a second list to update. `opus` is that same list walked for one codec,
+and the C ABI's `SIPRAL_FEATURE_OPUS` bit is set from it, so it is right however
+the Cargo features of the two crates were combined. `transports` names the
+protocols the endpoint has framing and timers for; the application opens the
+connection, so a TLS bit means the stack speaks SIP over TLS once it is given
+one.
 
-### The two layers may answer differently, on purpose
+### Each surface answers for itself
 
-Every bit `sipral_capabilities` reports is the facade's own answer today, but
-it is not required to be: a feature `sipral_ua::UserAgent` has and this ABI has
-no entry point in front of reads absent here, whatever the crate underneath
-says. `SIPRAL_FEATURE_SUBSCRIPTIONS` was that case for two phases —
-`UserAgent::subscribe` was implemented, `Capabilities::of_this_build()
-.subscriptions` read `true`, and an application built against the C ABI
-genuinely could not subscribe to anything, so the bit stayed clear. It is set
-now that `sipral_account_subscribe` exists with event kind 15 behind it.
-
-This is the case D8 exists for, and the rule outlives the example: two honest
-answers about two different surfaces of the same build beat one aspirational
-answer that is believed by whichever side turns out to be wrong. The next
-feature built below before it is built here gets the same treatment.
+`Capabilities::of_this_build` answers for the Rust crate and
+`sipral_capabilities` for the C ABI. A bit is set there when the C ABI has an
+entry point for the feature, so an application built against either can trust
+what it reads.
 
 ## The engine's log
 
@@ -320,8 +285,8 @@ than `SIPRAL_STATE_TEXT_MAX` (16384) bytes with its NUL, so a buffer that size
 always fits it, and it shares the log's pseudonym key, so an address reads the
 same in both.
 
-It is safe from any thread and never waits, which is the one thing a crash
-handler cannot do without. When no other thread is inside the stack the
+It is safe from any thread and never waits, which is what a crash handler
+needs. When no other thread is inside the stack the
 snapshot is taken there and then. When one is — or when it is asked from
 inside a callback the stack is running — what comes back is the last
 snapshot a poll kept, and its first line says so and when it was taken: a
@@ -357,50 +322,30 @@ call described at a port the range does not hand out, so a firewall rule and
 the ports in use cannot drift apart. The bindings bind their media sockets
 from the range themselves when a stack is created with one.
 
-## B2, audited
+## A setting is applied or refused, never ignored
 
-B2 requires that every configuration entry point answer `applied`, `rejected`
-or `not supported in this build`, and never a fourth thing that looks like
-success and silently does nothing. `MediaConfig`, `EndpointConfig` and the FFI
-setters were read against that rule, one entry point at a time. What that
-found:
+Every configuration entry point answers `applied`, `rejected` or `not supported
+in this build`: a call that reports success took effect. `MediaConfig`,
+`EndpointConfig` and the C ABI's setters were read against that rule one entry
+point at a time (requirement B2). What an application sees of it:
 
-**Compliant already**, and worth naming because the pattern is the one to
-copy: `CodecCatalog::with_order` and `CodecCatalog::with_frame_length`
-(`crates/sipral/src/codec.rs`) reject a codec this build has no encoder for,
-by name, rather than dropping it from the offer silently. The FFI's
-`sipral_stack_create` (`crates/sipral-ffi/src/stack.rs`, `timers_for` and
-`media_for`) rejects `timer_t2_ms` / `timer_t4_ms` on a transport that
-retransmits nothing and `media_stall_ms` with the watchdog switched off,
-rather than accepting a figure nothing will ever read. `sipral_call_place`
-(`crates/sipral-ffi/src/call.rs`, `managed_media`) rejects `sdp` and
-`media_address` both set, rather than picking one and ignoring the other.
-Every `sipral_*_config_t` struct is size-versioned, so a member a caller set
-that this build has never heard of is `SIPRAL_STATUS_NOT_SUPPORTED` rather
-than silence (`crates/sipral-ffi/src/versioned.rs`).
+- `CodecCatalog::with_order` and `CodecCatalog::with_frame_length`
+  (`crates/sipral/src/codec.rs`) reject, by name, a codec this build has no
+  encoder for.
+- `sipral_stack_create` (`crates/sipral-ffi/src/stack.rs`, `timers_for` and
+  `media_for`) rejects `timer_t2_ms` and `timer_t4_ms` on a transport that
+  retransmits nothing, and `media_stall_ms` with the watchdog switched off.
+- `sipral_call_place` (`crates/sipral-ffi/src/call.rs`, `managed_media`)
+  rejects `sdp` and `media_address` both set.
+- Every `sipral_*_config_t` struct is size-versioned: a member a caller set
+  that this build has never heard of is `SIPRAL_STATUS_NOT_SUPPORTED`
+  (`crates/sipral-ffi/src/versioned.rs`).
+- `sipral_ua::screening::Rate::new` refuses a burst of zero and an interval of
+  zero; `Rate::unlimited` asks for no floor on purpose, and
+  `UserAgent::invite_limit` reads back what took effect.
 
-**No violation found, but also no validation**: `MediaConfig`
-(`crates/sipral/src/session.rs`) and `EndpointConfig`
-(`crates/sipral-core/src/endpoint/config.rs`) are plain public structs with no
-setter methods, so every field that is set is read somewhere — confirmed
-field by field while building the counters this document describes — but
-nothing rejects a value that is merely absurd on its own terms: a negative or
-`NaN` `MediaConfig::rtcp_bandwidth`, a `MediaConfig::stall_after` of zero, an
-`EndpointConfig::max_dialogs` of zero. That is a narrower question than B2 —
-B2 is about a value that is accepted and then ignored by a neighbour, not
-about a value that was never checked for being sensible on its own — so
-nothing here is a B2 violation, but a future validating constructor for either
-type would have a starting list.
-
-**One coercion rather than a rejection, since fixed**: `sipral_ua::screening::
-Rate::new` used to read `burst: 0` as `1` and `every: Duration::ZERO` as "no
-limit". Both were documented and deliberate, but B2's three-way split
-(applied / rejected / not supported) has no fourth answer for "the value you
-gave is not the value that took effect", which is what a coercion is one step
-short of. `Rate::new` now answers `Result<Rate, RateError>` and refuses both;
-`Rate::unlimited` is how a deployment asks for no floor on purpose, and
-`UserAgent::invite_limit` reads back what took effect.
-
-No entry point in `crates/sipral/` or `crates/sipral-ffi/` was found to accept
-a setting and then ignore it while reporting success — the specific failure
-B2 names.
+`MediaConfig` (`crates/sipral/src/session.rs`) and `EndpointConfig`
+(`crates/sipral-core/src/endpoint/config.rs`) are plain public structs whose
+every field is read, and the values are used as given: keep
+`MediaConfig::rtcp_bandwidth` a positive number, and `MediaConfig::stall_after`
+and `EndpointConfig::max_dialogs` above zero.

@@ -1,14 +1,17 @@
 {
   "name": "sipral-react-native",
   "version": "1.4.1",
-  "description": "Sipral - Session Initiation Protocol Rust Audio Layer. The SIP stack for React Native: accounts, registration, calls and events over the New Architecture.",
+  "description": "Sipral - Session Initiation Protocol Rust Audio Layer. A SIP phone in your React Native app, on iOS and Android: accounts, calls, hold, transfer and DTMF, the microphone and speaker run by the library, over the New Architecture.",
   "keywords": [
     "sip",
     "voip",
     "rtp",
     "telephony",
     "softphone",
-    "react-native"
+    "react-native",
+    "turbomodule",
+    "ios",
+    "android"
   ],
   "license": "AGPL-3.0-only OR LicenseRef-Sipral-Commercial",
   "author": "Sipral",

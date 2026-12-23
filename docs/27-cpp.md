@@ -5,16 +5,21 @@ Copyright (c) 2026 Sipral
 
 # Sipral from C++
 
-`bindings/cpp/include/sipral.hpp` is the C ABI as C++17 classes, one header
-and nothing to build: include it beside `sipral.h` and link `libsipral_ffi`
-as a C program does.
+A C++17 program registers, calls, holds and hangs up with Sipral by including
+one header. `bindings/cpp/include/sipral.hpp` puts classes, exceptions and
+`std::function` handlers over the C ABI, with nothing to build: include it
+beside `sipral.h` and link `libsipral_ffi` as a C program does. The library
+under it is the one every other language package uses, so an application built
+against ABI 1.k runs with every later 1.x library (`08-ffi.md`, "ABI 1.0").
 
 ```sh
-c++ -std=c++17 -I bindings/c/include -I bindings/cpp/include app.cpp -lsipral_ffi
+cargo build --release -p sipral-ffi    # once, from the repository root
+c++ -std=c++17 -I bindings/c/include -I bindings/cpp/include app.cpp \
+    -L target/release -lsipral_ffi -Wl,-rpath,"$PWD/target/release"
 ```
 
-It adds what a C program writes by hand around every call, and nothing that
-would make it a second API to learn:
+It writes for you what a C program writes by hand around every call, under the
+names the C ABI already uses:
 
 - **Lifetimes.** `sipral::Stack` destroys its stack when it goes, after
   stopping the networking component if it was started and taking its message
@@ -40,9 +45,9 @@ would make it a second API to learn:
   `std::chrono::steady_clock`; a stack's two seeds come from
   `std::random_device`.
 
-What the classes do not cover is still there: each object's `handle()` is the
-C handle, and `Event::raw()` the whole `sipral_event_t`, payload included, so
-any `sipral_*` function can be called next to them.
+The whole C ABI stays within reach: each object's `handle()` is the C handle,
+and `Event::raw()` the whole `sipral_event_t`, payload included, so any
+`sipral_*` function can be called next to the classes.
 
 ## The classes
 
@@ -60,7 +65,7 @@ Asterisk by NAPTR and SRV, registers over TLS, calls, hears the far end, holds,
 resumes and hangs up with no networking code and no handle freed by hand, and
 `scripts/lab.sh network` runs it after its C twin.
 
-## How it is held
+## Proven by the gate and the lab
 
 `bindings/cpp/smoke.cpp` is compiled by `scripts/check.sh`'s `abi` area with
 `-std=c++17 -Wall -Wextra -Wpedantic -Werror` and run against the release

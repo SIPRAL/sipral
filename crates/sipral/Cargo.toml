@@ -1,6 +1,6 @@
 [package]
 name = "sipral"
-description = "Sipral - Session Initiation Protocol Rust Audio Layer. A SIP and RTP client stack in one crate: accounts, registration, calls, SRTP and a media pipeline, with no socket, audio device or clock of its own."
+description = "Sipral - Session Initiation Protocol Rust Audio Layer. A complete SIP client in one crate, for softphones and voice agents: calls, SRTP and DTLS-SRTP, ICE, Opus and G.729, sans-I/O. AGPL-3.0 or a commercial licence."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -16,7 +16,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["sip", "voip", "softphone", "voice-agent", "webrtc"]
 categories.workspace = true
 # published by every release from 1.2.0, with the workspace crates it
 # depends on (docs/08-ffi.md, "The Rust crates")

@@ -3,9 +3,75 @@ SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 Copyright (c) 2026 Sipral
 -->
 
-# The Kotlin binding
+# Sipral for Kotlin and Android
 
-Two printed files that have to agree with each other as well as with the ABI:
+A SIP phone for Android in one library, and the same API on a JVM: accounts,
+calls, audio, encryption and NAT traversal as coroutines and flows, with
+Android's own call handling through `ConnectionService` or Core-Telecom and a
+sleeping phone woken by a push. The library opens the microphone and the
+loudspeaker itself. In application mode it hands over each call's PCM, for a
+voice agent or a recorder.
+
+Add it from Maven Central:
+
+```kotlin
+dependencies {
+    implementation("org.sipral:sipral:1.4.0")          // org.sipral:sipral-opus with Opus
+    implementation("org.sipral:sipral-telecom:1.4.0")  // the system's calls, audio routes and pushes
+}
+```
+
+1.4.0 is the version on Maven Central until early January 2027, when 1.4.1
+follows. The library runs from API level 21, the telecom helper from 26, and
+device mode, the library's own microphone and loudspeaker, from 28; an
+application asks for `INTERNET` and `RECORD_AUDIO`. For a server JVM on Linux,
+add `org.sipral:sipral-jvm` ([`../jvm/README.md`](../jvm/README.md)).
+
+A first call, from a coroutine:
+
+```kotlin
+import org.sipral.idiomatic.*
+
+val client = SipralClient.open()
+val account = client.addAccount(
+    "sip:alice@example.com",
+    registrarAddress = "203.0.113.5:5060",
+    registrar = "sip:example.com",
+    authUser = "alice",
+    authPassword = "secret",
+)
+account.registerAndWait()
+val call = client.placeCall(account, "sip:bob@example.com")
+call.waitConfirmed()        // heard at once: the library runs the audio
+```
+
+What comes with it:
+
+- **The system's own calls.** One `TelecomBridge` over two adapters,
+  Core-Telecom from Android 14 and a self-managed `ConnectionService` from
+  Android 8: answer, hold, routes, mute and a cellular call over yours.
+- **Calls that wake the phone.** `wakeForPush` rings the call before anything
+  crosses the network, carries the registration on, and matches the INVITE to
+  the screen; several accounts can share one push token.
+- **Calls that follow the phone.** `SipralNetworkMonitor` moves a live call
+  between Wi-Fi and mobile data; one under ICE too, from 1.4.1.
+- **Keys that stay in the Android Keystore.** A client certificate signs the
+  TLS handshake with a key the application never reads.
+- **More than one call.** Attended transfer, local conferences, recording to
+  WAV, Ogg Opus or a SIPREC server, presence, busy lamps and real-time text.
+- **One API for the 1.x line.** An application built on 1.0 runs with every
+  later 1.x library ([`docs/08-ffi.md`](../../docs/08-ffi.md)).
+- **A licence for closed applications.** AGPL-3.0, or a commercial licence at
+  one price per company, with no royalties
+  ([`LICENSING.md`](../../LICENSING.md)).
+
+`android/sample` is a Compose application over all of it, and
+[Sipral Phone](../../apps/phone/README.md), a free SIP phone for iPhone and
+Android, is built on it.
+
+## How the binding is built
+
+Two printed files carry the C ABI into Kotlin:
 
 - `sipral/src/main/kotlin/org/sipral/SipralAbi.kt` — one `external fun` per
   entry point in `SipralNative`, the enumerations, the constants, the
@@ -16,8 +82,7 @@ Two printed files that have to agree with each other as well as with the ABI:
   and the array handling, each struct built out of the fields its class crossed
   as, each list made into the C array it stands for, and the function the event
   callback lands in. It is printed from the same walk over the same
-  declarations, which is the only reason it is safe for the two to be separate
-  files.
+  declarations, so the two always agree.
 
 Build the shim against `sipral.h` from `bindings/c/include` and link it to the
 shared library, `libsipral_ffi.dylib` or `libsipral_ffi.so`, which is what a
@@ -57,18 +122,16 @@ that header fields handed over in a list can be found in the message they went
 out in. The gate links both against the shared library and runs them on a JVM
 under `-Xcheck:jni`.
 
-The binding itself has no Gradle project: `scripts/package/aar.sh` assembles
-`sipral.aar` by hand, straight to Android's own archive format, with
+`scripts/package/aar.sh` assembles
+`sipral.aar`, straight to Android's own archive format, with
 `libsipral_jni.so` (both shims) linked against `libsipral_ffi.so` for
 arm64-v8a, armeabi-v7a and x86_64 beside the compiled classes of everything
 under `sipral/src/main/kotlin`, and a `proguard.txt` keeping what only native
 code calls. The classes are compiled for Kotlin 2.2 (`-language-version` and
 `-api-version`), so that an application built with Kotlin 2.1 or later -- the
 Android Gradle Plugin 9's own is 2.2 -- can compile against them.
-`docs/08-ffi.md` says what the binding still does not carry: three structs a
-caller part-fills with buffers, which still cross as addresses. The event
-payload union does cross now — every event carries every arm the union
-declares, read back through `SipralEvent.payload`, one class per arm.
+Every event carries its payload, read through `SipralEvent.payload`, one class
+per kind of payload.
 
 ## The idiomatic layer
 
@@ -95,8 +158,11 @@ call.waitConfirmed()        // heard at once: the client is in device mode where
 call.hold(); call.resume()
 call.sendDtmf("123#")
 call.transfer("sip:carol@example.com")   // blind: TRANSFER_DONE, read with transferOf, says how it went
-val toCarol = call.consult("sip:carol@example.com")   // attended: a second call, same line
-call.transferTo(toCarol)                 // REFER with Replaces naming it (RFC 3891), reported the same way
+// attended, in place of the blind one: a second call on the same line, then
+// a REFER with Replaces naming it (RFC 3891), reported the same way
+//   val toCarol = call.consult("sip:carol@example.com")
+//   toCarol.waitConfirmed()
+//   call.transferTo(toCarol)
 call.hangup(SipralHangupReason.NORMAL_CLEARING)   // or hangup(), with no Reason
 client.close()
 ```
@@ -131,7 +197,7 @@ resampled to the device's rate and mixed into the loudspeaker, the microphone
 goes into every call, and the platform's own echo processing sits behind it.
 Each packet the engine encodes reaches this layer on the engine's thread, and
 goes out of the call's own socket or on its connection to a TURN server.
-`SipralAudioMode.Application` is the client as it was: `SipralMedia.sendAudio`
+With `SipralAudioMode.Application`, `SipralMedia.sendAudio`
 and `frames` carry the call's PCM, for a voice agent, a recorder, a test --
 and an Android phone below API level 28, where the default is `Application`
 and the telecom helper (below) carries each call over `AudioRecord` and
@@ -277,17 +343,14 @@ the route toward its own, rather than taking the new address as fixed.
 `src/test/kotlin/org/sipral/idiomatic/SignallingCheck.kt` proves all of the
 above between two clients on loopback, and `AudioCheck.kt` the engine on this
 machine's devices: the list, the choices and the settings always, and what
-opens the devices -- activation, the ring, a call in device mode -- only with
-`SIPRAL_AUDIO_DEVICES=1`, since on macOS the voice-processing unit needs the
-microphone granted to the JVM's process and takes the process down without
-it. On a Mac with the virtual loopback device `BlackHole 2ch` those put every
+opens the devices -- activation, the ring, a call in device mode -- with
+`SIPRAL_AUDIO_DEVICES=1`, once macOS has granted the
+microphone to the JVM's process. On a Mac with the virtual loopback device `BlackHole 2ch` those put every
 role on it, so nothing sounds through the machine's loudspeaker.
 
-Three structs the generated shim has no way to build from Kotlin —
-`sipral_media_packet_t`, `sipral_transmit_t` and `sipral_path_candidate_t`,
-"three structs a caller part-fills with buffers" the paragraph above still
-names — are what `SipralMedia`/`SipralClient` need to drive real RTP, to
-drain outgoing SIP messages and to say which ICE paths a call tried;
+RTP, outgoing SIP messages and the ICE paths a call tried
+(`sipral_media_packet_t`, `sipral_transmit_t`, `sipral_path_candidate_t`)
+cross as byte arrays:
 `sipral/src/main/jni/idiomatic_media.c` is a second, hand-written shim beside
 the generated one, exposing the ABI calls that take them
 (`sipral_media_capture`, `sipral_media_mix`, `sipral_media_poll_rtcp`,
@@ -305,12 +368,9 @@ It depends on `kotlinx-coroutines-core-jvm` (Apache-2.0,
 and reused offline afterward; `scripts/check.sh` names the exact path and
 checksum it expects if that cache is not there.
 
-A `SIPRAL_EVENT_KIND_DIGIT_RECEIVED` reads its digit off `event.payload.media`
-now, an RFC 4733 (RTP) one the same as one of the two INFO forms — `digitOf`
-reads `event.payload.media.digit` directly, and `SipralAccount.registerAndWait`
-reads the state a terminal `REGISTRATION_CHANGED` reached off
-`event.payload.registration.state`, rather than a second, synchronous call
-back into the stack for something the event already said.
+`digitOf` reads a `SIPRAL_EVENT_KIND_DIGIT_RECEIVED` the same way whether the
+digit came as RFC 4733 (RTP) or as either INFO form, and an account's state is
+in the event that reports it, `event.payload.registration.state`.
 
 `SipralAccount.announce` and `refreshBinding`, `SipralClient.forgetAnnouncement`
 and a `SipralPush` on `addAccount` are `docs/15-mobile.md`'s C2 and push
@@ -332,33 +392,26 @@ four REGISTERs a challenging loopback registrar sees.
 `addAccount(..., unsolicitedMwi = true)` (ABI 1.10) takes a `message-summary`
 NOTIFY nobody subscribed to from the registrar's address, for a PBX that
 notifies unasked and refuses the subscription: answered 200 and raised as
-`MESSAGES_WAITING` with the event's `account` set and no subscription. It
-departs from RFC 6665 §4.1.3 on purpose and is off by default, when such a
-NOTIFY is answered 481 (`ProtocolsCheck.kt` shows both).
+`MESSAGES_WAITING` with the event's `account` set and no subscription. It is
+off by default: RFC 6665 §4.1.3 has such a NOTIFY answered 481
+(`ProtocolsCheck.kt` shows both).
 `addAccount(..., subscriptionRetryMaxSeconds = 120)` (ABI 1.13) caps how long
 a failed subscription of the account waits before trying again (from 30
 seconds; zero keeps RFC 5626's 1800), for busy lamps back within minutes.
 
 `SipralClient.events` and `SipralCall.events` (and `SipralCall.digits`,
 derived from it) are a `kotlinx.coroutines.flow.SharedFlow` with `replay =
-0`: a fresh subscriber never sees a value emitted before it subscribed, no
-matter how large `extraBufferCapacity` is -- that capacity only lets
-emitting keep up with an existing *slow* collector, it never queues a value
-for one that has not subscribed yet. `events.first { it.kind == X }` run
-*after* the action that is expected to cause kind `X`, rather than before
-it, can therefore subscribe too late to ever see that event, and then match
-the *next* one of that kind instead -- from another call on the same
-client, say, not the one the action caused. `SharedFlow<SipralEvent>.awaitNext`
-(`org.sipral.idiomatic.SipralEventWait.kt`) is the fix: it subscribes
-before running its `action`, the same order `SipralAccount.registerAndWait`
-and `SipralCall.waitConfirmed`/`waitEnded` already keep.
+0`: a subscriber sees what is emitted from the moment it subscribes. So
+subscribe before the action whose event you wait for.
+`SharedFlow<SipralEvent>.awaitNext`
+(`org.sipral.idiomatic.SipralEventWait.kt`) does: it subscribes
+before running its `action`, the order `SipralAccount.registerAndWait`
+and `SipralCall.waitConfirmed`/`waitEnded` keep.
 
-That `extraBufferCapacity` is 4096 events, with `onBufferOverflow =
-DROP_OLDEST`: it does not make a slow collector see everything, only lets
-it lag up to 4096 events behind before its oldest unread ones start being
-silently discarded to make room for new ones -- no exception, no signal,
-delivery never blocks the poll thread and the buffer never grows past that.
-A collector meant to see every event keeps its own per-event work short.
+Delivery never blocks the poll thread. A collector may lag up to 4096 events
+behind (`extraBufferCapacity`, with `onBufferOverflow = DROP_OLDEST`); past
+that its oldest unread events are dropped, with no exception and no signal, so
+a collector that must see every event keeps its own per-event work short.
 
 ```kotlin
 val (call, incoming) = client.events.awaitNext(SipralEventKind.INCOMING_CALL) {
@@ -445,11 +498,10 @@ its own.
 URI whose host RFC 3263 locates, in place of `registrarAddress`. The client's
 `resolver` answers each `LOOKUP_WANTED` (read with `locateOf`):
 `SipralDns.platform` by default, which asks `InetAddress` for addresses and,
-on a JVM, JNDI's DNS provider for SRV and NAPTR. Android has no JNDI: there
-SRV and NAPTR are answered `NOTHING` and the procedure goes on to the host's
-own addresses, and an application whose server publishes SRV records passes
-a resolver built on `android.net.DnsResolver` (API 29). Neither platform
-lookup reports a time-to-live, so a minute is given. `LOCATED` says where
+on a JVM, JNDI's DNS provider for SRV and NAPTR; answers are kept a minute. On
+Android it finds the server by the host's own addresses; when the server
+publishes SRV records, pass
+a resolver built on `android.net.DnsResolver` (API 29). `LOCATED` says where
 the server was found (`account.registrarAddress` follows it) and
 `LOCATE_FAILED` why not.
 
@@ -464,8 +516,8 @@ that runs the account's TLS itself.
 answers an RTP/SAVP offer with 488; `srtpSuites` names the suites every call
 offers. `pathMtu` tells RFC 3261 §18.1.1 the path's MTU, and
 `datagramWithoutStreamBytes` sends a request over UDP anyway once no stream
-to a UDP-only server can be had -- a deliberate deviation, written to
-`diagnosticsJson()` as `transport.kept.datagram`. `pseudonymSalt` keys the
+to a UDP-only server can be had, and writes it to `diagnosticsJson()` as
+`transport.kept.datagram`. `pseudonymSalt` keys the
 log's pseudonyms so that two runs compare, and `diagnosticTrace` (or
 `setDiagnosticTrace(true)`) writes whole SIP messages at the trace level,
 credentials and keys taken out.
@@ -687,8 +739,7 @@ alert later than that is still read and reported, on the transport it came
 on, when the connection's reads meet it. The JVM path is
 proven by `TlsSignallingCheck.kt` against a registrar on loopback that
 requires a certificate, at TLS 1.3 and 1.2; the Android Keystore path is
-the same key manager over `KeyStore.getInstance("AndroidKeyStore")` and is
-not run by those checks, which have no Android device.
+the same key manager over `KeyStore.getInstance("AndroidKeyStore")`.
 
 `client.settings()` reads back what the stack runs with, every default
 filled in (`SipralSettings`): the timers, the codecs' count, the SRTP
@@ -718,8 +769,8 @@ text = true)` takes the text an offer carries. Once both ends agree,
 is what the far end typed, each a `SipralTextEvent` with how many blocks
 were lost past recovery (`textOf` reads one off any event), and
 `media.hasText` says whether it was agreed -- `NOT_NEGOTIATED` from
-`sendText` otherwise. It is not offered on a call keyed by SRTP or
-gathering ICE, where it would travel in the clear.
+`sendText` otherwise. Text travels in the clear, so it is offered on plain
+RTP calls and left out of one keyed by SRTP or gathering ICE.
 
 `feedback = true` offers RTP/AVPF with Generic NACKs and reduced-size RTCP
 (RFC 4585, RFC 5506); a far end that knows only RTP/AVP refuses the
@@ -811,7 +862,7 @@ on loopback.
 
 ## The telecom helper
 
-Split in two, so that the part worth testing needs no Android:
+Two parts, so that an application's call logic is tested on a plain JVM:
 
 - `org.sipral.telecom` (`sipral/src/main/kotlin/org/sipral/telecom/`, inside
   `sipral.aar`) is the logic. `TelecomBridge` runs C2's sequence -- a push
@@ -837,8 +888,7 @@ Split in two, so that the part worth testing needs no Android:
   is not a SIP URI, a message too large to send) is disconnected as an
   error with the refusal's text as the `DisconnectCause`'s reason, and the
   application hears it as a `TelecomPlaceFailure` through
-  `TelecomBridge.placeFailed`: a placed call that only vanished from `calls`
-  would say nothing about why. `placeCall(account, target, headers)` puts
+  `TelecomBridge.placeFailed`. `placeCall(account, target, headers)` puts
   the headers on the INVITE that goes once the framework allows the call,
   as `SipralClient.placeCall(..., headers = ...)` does, and its `ice` and
   `iceTrickle` choose the call's ICE in place of the client's, for this
@@ -851,9 +901,8 @@ Split in two, so that the part worth testing needs no Android:
   both calls leave the framework as the transfer completes. Ending the
   consultation instead, or a transfer that fails once the consultation has
   ended, takes the held call off hold. `endAll` ends every call
-  at once, for an application about to close its client: once the client is
-  closed nothing would end them, and a connection nobody ends stays up in
-  the framework for as long as the process lives. The framework is behind
+  at once: call it before closing the client, or the framework keeps their
+  connections for as long as the process lives. The framework is behind
   `TelecomPlatform` and `TelecomConnection` and the SIP side behind
   `SipCalls`, the way the Swift layer puts CallKit behind
   `CallKitProviding`; `IdiomaticSipCalls` is `SipCalls` over
@@ -888,9 +937,8 @@ Split in two, so that the part worth testing needs no Android:
   the Core-Telecom adapter with a recorder in place of `addCall` and of the
   call's scope: the transaction each bridge state asks for, none asked back
   of the framework for what it asked itself, and each refusal leaving the
-  SIP call agreeing with the framework. What the connection tells the framework
-  cannot be seen there; it was on an emulator, through `dumpsys telecom`
-  (`docs/15-mobile.md`).
+  SIP call agreeing with the framework. `dumpsys telecom` on an emulator
+  shows the framework's side (`docs/15-mobile.md`).
 
 A hold from the framework -- a cellular call answered over this one, a
 headset's or a car's button -- says held at once and holds the far end
@@ -1004,13 +1052,12 @@ the service starts while the push's exemption lasts (`docs/15-mobile.md`,
 "Lifecycle on Android"). `IdiomaticSipCalls` with no `mediaHost` binds each
 call's media on the network that is up when the call starts.
 
-`android/sample` is a Compose skeleton, not a product: register (the
+`android/sample` is a Compose application to start from: register (the
 registrar's host name looked up to the address `registrarAddress` takes),
 call (a bare number or name dialled at the account's domain, a refusal to
 place it noted with why), a simulated push standing in for a push service, answer and decline, hold, a
 DTMF keypad and the audio routes, with every call's microphone and speaker
-run by `SipralCallAudios` and every audio transition in its log -- it has no
-audio code of its own. Around it, what a store build needs: the call's
+run by `SipralCallAudios` and every audio transition in its log. Around it, what a store build needs: the call's
 foreground service, a Readiness screen (microphone, notifications, calls
 over the lock screen, battery optimisation, background restriction and
 standby bucket, each with what it means for a call), the account's
@@ -1020,41 +1067,30 @@ logs, the decision records, the state snapshot and the application's
 logcat, with no password in it.
 
 `org.sipral:sipral` and `org.sipral:sipral-opus`, the AAR without and with
-Opus, are on Maven Central, 1.4.0 the newest there; a version built from
+Opus, are on Maven Central, at 1.4.0 until early January 2027; a version built from
 this tree is taken from the local Maven
 repository `android.sh` writes. The telecom helper is
 `org.sipral:sipral-telecom` from 1.3 on, with its POM and sources jar,
 compiled as Kotlin 2.2 like the AAR; `android.sh` puts it in the same local
 Maven repository. `docs/15-mobile.md`, "Consuming the packages", has the
-Gradle lines and what ran from them.
+Gradle lines.
 
 `scripts/package/android.sh --out DIR --accept-android-sdk-licenses` builds all
 three -- `sipral.aar`, `sipral-telecom.aar` and the sample's APK -- inside the
 image `android/Dockerfile` describes (the Android SDK, the NDK, cargo-ndk,
 kotlinc and Gradle, every download pinned and checked), runs the helper's
-unit tests, and opens each artefact to check it. The flag is the person running it accepting the Android SDK
-licence, which the script never does on anybody's behalf. The Gradle
-wrapper's properties are committed and its jar is not: the jar is a binary,
-so the script generates the wrapper from the Gradle distribution in the
-image and checks it reproduces the committed pin. `scripts/check.sh` does not
-compile `android/`, since this machine has no Android SDK to compile it
-against. With `--release` it also builds the sample's store APK and bundle,
+unit tests, and opens each artefact to check it. The flag is you accepting the
+Android SDK licence. The Gradle
+wrapper's properties are committed, and the script generates its jar from the
+Gradle distribution in the
+image and checks it reproduces the committed pin. With `--release` it also builds the sample's store APK and bundle,
 unsigned, and `scripts/package/android-sign.sh` signs them on the machine
 that holds the key (`docs/15-mobile.md`, "The store build").
 
-Proven off a phone: the logic, by `TelecomCheck.kt`; the connection's
-callbacks reaching it, by the helper's unit tests; the three artefacts, built
-and opened. Proven on an Android 16 emulator: the sample's APK installing,
-loading both natives, and placing, holding, resuming and hanging up a call
-with the telecom framework following each state, a simulated push ringing
-through the framework and its incoming-call notification, and, registered
-with the lab's Asterisk, a call placed through it and an incoming INVITE
-from it rung, answered in the sample and hung up, a GSM call answered over a
-live call holding it and the call resumed with media both ways, and the
-audio server stopped mid-call and the device rebuilt --
-`docs/15-mobile.md` says what was seen and how to run it again. On a real
-Android phone since: registration, calls with digits, and a real push waking
-the sample through the lab's push gateway (`docs/15-mobile.md`, "On a real
-Android phone" and "Device day"). Still to run on a phone, for 1.4:
-switching between real audio routes, a Bluetooth headset or a car, and a
-carrier's call over ours.
+What proves it: `TelecomCheck.kt` for the logic and the helper's unit tests
+for the connection's callbacks; on an Android emulator, calls both ways with
+the telecom framework following each state, a cellular call answered over a
+live call and the call resumed with media both ways, and the audio server
+stopped mid-call with the device rebuilt; on an Android phone, registration,
+calls with digits, and a push waking the ended application
+(`docs/15-mobile.md`, "On a real Android phone" and "Device day").

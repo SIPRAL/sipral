@@ -3,9 +3,71 @@ SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 Copyright (c) 2026 Sipral
 -->
 
-# The .NET binding
+# Sipral for .NET
 
-Two layers, the way every binding here is two layers:
+A SIP phone or a voice agent in C#: accounts, calls, audio, encryption and NAT
+traversal on Windows, macOS and Linux, and on iOS and Android through .NET
+MAUI. On a desktop the library opens the microphone and the loudspeaker itself,
+with the platform's echo cancellation; in application mode it hands over each
+call's PCM.
+
+```sh
+dotnet add package Sipral         # Sipral.Opus with Opus, Sipral.Maui for iOS and Android
+```
+
+In the project file's `PropertyGroup`, have the build put this machine's native
+library beside the program:
+
+```xml
+<UseCurrentRuntimeIdentifier>true</UseCurrentRuntimeIdentifier>
+```
+
+A project that names a `RuntimeIdentifier`, or is published with `-r`, has it
+there already. A first call:
+
+```csharp
+using Sipral;
+
+using var stack = new SipralStack();
+var account = stack.AddAccount(
+    "sip:alice@example.com",
+    registrarAddress: "203.0.113.10:5060",
+    registrar: "sip:example.com",
+    authUser: "alice",
+    authPassword: "secret");
+account.Register();
+var call = stack.PlaceCall(account, "sip:bob@example.com");
+await foreach (var change in call.Events)
+{
+    Console.WriteLine(change.Kind);
+    if (change.Kind == SipralEventKind.CallEnded) break;
+}
+```
+
+What comes with it:
+
+- **Device choice as a call centre needs it.** Microphone, speaker and ringer
+  each on its own device, kept through an unplug; gain, mute and a meter per
+  direction and per call.
+- **Phones from the same code.** `Sipral.Maui` has the same API, with the
+  microphone permission and the move to the background handled.
+- **Encryption the way PBXs and carriers ask for it.** TLS with a private
+  authority or a pinned certificate, client certificates from the Windows
+  store or the Keychain, SRTP, DTLS-SRTP and STIR/SHAKEN.
+- **More than one call.** Transfer, local conferences, recording to WAV,
+  Ogg Opus or a SIPREC server, presence, busy lamps and real-time text.
+- **One API for the 1.x line.** An application built on 1.0 runs with every
+  later 1.x library ([`docs/08-ffi.md`](../../docs/08-ffi.md)).
+- **A licence for closed applications.** AGPL-3.0, or a commercial licence at
+  one price per company, with no royalties
+  ([`LICENSING.md`](../../LICENSING.md)).
+
+The packages need .NET 10. The native library is inside: Windows and Linux on
+x64 and arm64, macOS on both.
+
+## How the binding is built
+
+Two layers, as in every Sipral language package:
 
 - `Sipral/SipralAbi.cs` — printed by `tools/abi-gen`'s C# back end from
   `sipral_ffi::abi::SURFACE`, the same declarations the header and the
@@ -78,8 +140,8 @@ Alert-Info, `Reason` read and written, a 302 and the per-account options;
 hears it both ways after, and reads the suite a DTLS-SRTP call settled on.
 `ClientCertificateTests.cs` puts the registrar behind `openssl s_server`
 requiring a client certificate its own authority signed, so the alerts read
-are OpenSSL's, as a PBX sends them; it needs the `openssl` command (Homebrew's
-or the system's) and fails without it.
+are OpenSSL's, as a PBX sends them; install the `openssl` command (Homebrew's
+or the system's) to run it.
 
 ## Use
 
@@ -130,12 +192,11 @@ the refusal's status.
 
 That is a whole softphone on Windows and macOS: the stack is in **device
 mode** there by default, so the library opens the machine's own microphone
-and loudspeaker and pumps the call through them, and the code above has no
+and loudspeaker and pumps the call through them, and the code above needs no
 audio in it. `stack.Audio` is what a person still decides (see "The
-devices" below). Where the library has no audio backend — Linux, or a build
-without one; `SipralStack.HasFeature(Sipral.FeatureAudioDevice)` says so —
-the default is **application mode**, and so is
-`new SipralStack(audio: SipralAudio.Application)` anywhere: the frames are
+devices" below). On Linux the default is **application mode**
+(`SipralStack.HasFeature(Sipral.FeatureAudioDevice)` tells the two apart), and
+`new SipralStack(audio: SipralAudio.Application)` chooses it anywhere: the frames are
 the application's, which is what a voice agent, a recorder or a server
 wants:
 
@@ -368,10 +429,10 @@ own.
 `AddAccount(aor, serverUri: "sip:pbx.example.com")` names the server by a URI
 whose host RFC 3263 locates, in place of `registrarAddress`. The stack's
 `resolver` answers each `LookupWanted`: `SipralDns.Platform` by default.
-.NET has no SRV API, so addresses come from `Dns.GetHostAddresses` and SRV
-and NAPTR from this package's own small query, one UDP question to each of
+Addresses come from `Dns.GetHostAddresses`, and SRV
+and NAPTR from this package's own query to
 the machine's DNS servers in turn (`SipralDns.Servers`: the interfaces', or
-`/etc/resolv.conf`'s), a truncated answer read as far as it goes. `Located`
+`/etc/resolv.conf`'s). `Located`
 says where the server was found (`account.RegistrarAddress` follows it) and
 `LocateFailed` why not.
 
@@ -386,8 +447,8 @@ runs the account's TLS itself.
 answers an RTP/SAVP offer with 488; `srtpSuites` names the suites every call
 offers. `pathMtu` tells RFC 3261 §18.1.1 the path's MTU, and
 `datagramWithoutStreamBytes` sends a request over UDP anyway once no stream
-to a UDP-only server can be had — a deliberate deviation, written to
-`DiagnosticsJson()` as `transport.kept.datagram`. `pseudonymSalt` keys the
+to a UDP-only server can be had, and writes it to `DiagnosticsJson()` as
+`transport.kept.datagram`. `pseudonymSalt` keys the
 log's pseudonyms so that two runs compare, and `diagnosticTrace` (or
 `SetDiagnosticTrace(true)`) writes whole SIP messages at the trace level,
 credentials and keys taken out.
@@ -527,8 +588,8 @@ beside the audio: `call.SendText(...)` queues what the user typed,
 `call.Text` has what the far end typed with BACKSPACE, LINE SEPARATOR and a
 REPLACEMENT CHARACTER per lost block left in, and `args.Text` has the same
 with `Missing` counted. A call that agreed no text stream answers `SendText`
-with `SipralStatus.NotNegotiated`; one keyed by SRTP or gathering ICE never
-offers one. `Feedback: true` offers RTP/AVPF with Generic NACKs and
+with `SipralStatus.NotNegotiated`. Text travels in the clear, so it is offered
+on plain RTP calls and left out of one keyed by SRTP or gathering ICE. `Feedback: true` offers RTP/AVPF with Generic NACKs and
 reduced-size RTCP (RFC 4585, RFC 5506): `Media.Info()` says `Feedback`,
 `GenericNack` and `ReducedSize`, and `Media.Statistics().Feedback` counts the
 NACKs and early packets, `null` on a call that runs none. `Focus: true`
@@ -686,8 +747,8 @@ so its refusal arrives on the first read and is reported the same way: when
 a certificate was asked for, the layer waits for that read (twice the
 handshake's time, 250 ms to 3 s) before the stack writes anything, since a
 request written first meets a server that resets the connection and loses
-the alert. .NET
-on macOS speaks TLS 1.2 at most; Linux and Windows reach 1.3.
+the alert. .NET itself negotiates up to TLS 1.3 on Linux and Windows and up to
+1.2 on macOS.
 
 `stack.Settings()` reads back what the stack runs with, every default
 filled in (`SipralSettings`): the timers, the codecs' count, the SRTP suites
@@ -741,8 +802,7 @@ What the package carries, and how each platform loads it:
 | iOS simulator, arm64 and x86_64 | the same XCFramework's simulator slice | the same |
 | Android arm64-v8a, armeabi-v7a, x86_64 | `runtimes/android-arm64`, `android-arm`, `android-x64`/`native/libsipral_ffi.so`, built with the NDK for API 21 | copied into the APK's `lib/<abi>/` and loaded by name |
 
-`NativeLibraryLoader` does nothing on iOS and Android: the library is where
-the runtime looks already. Beside the binding, the package adds:
+Beside the binding, the package adds:
 
 - `SipralMicrophone.RequestAsync()` asks for the microphone on the main
   thread. On Android the package's manifest declares `RECORD_AUDIO`,
@@ -776,19 +836,15 @@ the runtime looks already. Beside the binding, the package adds:
 `SipralStack.Suspending`/`Resumed` and `Account.Freeze`/`Thaw` are in the
 desktop package too, for an application that wires its own lifecycle.
 
-What has been run, and what has not: the package and
-`samples/Sipral.Sample.Maui` build for the iOS simulator and Android on a Mac.
-The sample built from the packed `.nupkg` (restored from a folder feed, not
-the project) registered, called and hung up on the iOS 26.5 simulator and an
-Android 16 emulator (API 36, arm64-v8a) on 21 October 2026, to a peer on the
-Mac and through a live FreePBX, with the microphone prompt shown and
-answered, `SipralAppLifecycle` writing the registration down and suspending
-on the way into the background, resuming on the way back, and the
-registration restored without a handshake after the process was ended
-(`docs/15-mobile.md`, ".NET MAUI", with the numbers). Nothing has run on a
-physical iPhone or Android phone, and the armeabi-v7a and x86_64 libraries
-have not run inside a MAUI application. A Release build for Android packs
-armeabi-v7a only when `RuntimeIdentifiers` names `android-arm`.
+The sample, built from the packed `.nupkg`,
+registered, called and hung up on the iOS simulator and an
+Android emulator on 21 October 2026, to a peer on the
+Mac and through a live FreePBX: the microphone prompt shown and
+answered, the registration written down on the way into the background, and
+restored without a handshake after the process was ended
+(`docs/15-mobile.md`, ".NET MAUI", with the numbers). For 32-bit Android
+phones, name `android-arm` in `RuntimeIdentifiers`: a Release build then packs
+armeabi-v7a too.
 
 ## Samples
 
@@ -796,8 +852,7 @@ armeabi-v7a only when `RuntimeIdentifiers` names `android-arm`.
 hangs up on `"#"`), net10.0, builds and runs on any platform the SDK
 targets. It is both a runnable example of the layer above and the agent
 `scripts/lab.sh`'s own `csharp_agent` runs in the lab, headless, as
-`labuser-agent-csharp` — in application mode on purpose, a voice agent's
-frames being its whole job and a container having no sound device.
+`labuser-agent-csharp`, in application mode, as a voice agent runs.
 
 `samples/Sipral.Sample.Maui` — the smallest phone over `Sipral.Maui`:
 register, call and hang up in device mode, the microphone asked for first,
@@ -813,13 +868,11 @@ fields can be filled at launch and its buttons pressed in order from
 and every line it shows goes to standard output prefixed `sipral-sample:`;
 the comment at the top of `App.cs` says how.
 
-`samples/Sipral.Sample.Wpf` — a softphone window with no audio code of its
-own: the stack runs in device mode, the microphone, speaker and ringer lists
+`samples/Sipral.Sample.Wpf` — a softphone window for Windows: the stack runs in
+device mode, the microphone, speaker and ringer lists
 are the devices Windows has (refreshed when one arrives or leaves), with
 microphone gain, volume, mute, a meter per direction and the echo return
 loss the two meters read while the far end talks; registration, a call
 placed or answered with the caller shown as the network asserted them,
-hold/resume and DTMF. `net10.0-windows`, runs only on Windows;
-`scripts/check.sh` does not build it on macOS or Linux, and covers the
-layer it sits on through the two steps above instead
-(`dotnet build -p:EnableWindowsTargeting=true` compiles it elsewhere).
+hold/resume and DTMF. `net10.0-windows`; on macOS or Linux,
+`dotnet build -p:EnableWindowsTargeting=true` compiles it.

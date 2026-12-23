@@ -26,7 +26,7 @@ own tests, and the loopback tests then fail at the first native call.
     <packaging>jar</packaging>
 
     <name>Sipral for the JVM</name>
-    <description>Sipral - Session Initiation Protocol Rust Audio Layer. The Kotlin binding for a server JVM, with the Linux x64 and arm64 native libraries inside the jar.</description>
+    <description>Sipral - Session Initiation Protocol Rust Audio Layer. A SIP phone line for a server JVM, in Kotlin and Java: calls and their audio as PCM for a voice agent or a recorder, with the Linux x64 and arm64 native libraries inside the jar.</description>
     <url>https://sipral.org</url>
 
     <licenses>

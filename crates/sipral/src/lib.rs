@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! A softphone stack in one crate: signalling joined to media.
+//! A complete SIP client in one crate: signalling, media, encryption and NAT traversal, for a
+//! softphone or for a voice agent on a phone line.
 //!
-//! The crates below are kept apart on purpose: `sipral-ua` handles calls and knows no codec,
-//! `sipral-rtp` carries payloads and sees no negotiation, `sipral-media` encodes audio and sees no
-//! call. `docs/01-architecture.md` makes it a rule that **signalling and media never call each
-//! other**, so the agent build can link no audio pipeline at all.
+//! Depend on this crate alone. It registers accounts, places and answers calls, writes the offer,
+//! reads the answer and gives each call its audio, and it runs in any program: the sockets, the
+//! audio device and the clock are the application's.
 //!
-//! This crate is the one place they meet. What crosses is a description: [`MediaCapabilities`]
+//! The parts below it each do one thing: `sipral-ua` handles calls, `sipral-rtp` carries payloads,
+//! `sipral-media` encodes audio. `docs/01-architecture.md` makes it a rule that **signalling and
+//! media never call each other**, so a voice agent's build can link signalling alone.
+//!
+//! This crate is where they meet. What crosses is a description: [`MediaCapabilities`]
 //! into an offer and [`MediaPlan`] out of the answer, both from `sipral-core::sdp`, neither naming
 //! a socket, device or codec implementation.
 //!
@@ -36,21 +40,20 @@
 //!
 //! # What the application owns
 //!
-//! **No sockets and no audio device.** The application owns both: it hands over datagrams and
-//! passes PCM frames to whichever `sipral-io-*` it linked, so the stack embeds in any runtime. The
-//! one exception is [`route_to`], which opens and connects a datagram socket, without sending, to
-//! ask the OS which local address routes toward a peer; otherwise an application that forgot to
-//! choose would advertise `127.0.0.1` ([`advertised_address`]).
+//! **The sockets and the audio device.** The application hands over datagrams and passes PCM
+//! frames to whichever `sipral-io-*` it linked, so the stack embeds in any runtime. To advertise
+//! the address a peer can reach, ask [`route_to`]: it opens and connects a datagram socket,
+//! without sending, and the OS says which local address routes there ([`advertised_address`]).
 //!
-//! **No clock.** Every entry point takes `now: Instant`, so an hour of call runs as a millisecond
+//! **The clock.** Every entry point takes `now: Instant`, so an hour of call runs as a millisecond
 //! test. The wall clock for RTCP sender reports is set once, as a [`WallClock`].
 //!
 //! # The `opus` feature
 //!
-//! On by default. Opus is the only codec a build can leave out, because libopus is licensed
-//! rather than written and the Opus patent pool prices IP phones per unit, so hardware products
-//! must be able to ship without it. `LICENSING.md` gives this crate's two licences,
-//! `THIRD-PARTY-NOTICES.md` the position on libopus, and `docs/05-media.md` who needs it out.
+//! On by default. A build can leave Opus out: the Opus patent pool prices IP phones per unit, so a
+//! hardware product has the choice to ship without it. `LICENSING.md` gives this crate's two
+//! licences, `THIRD-PARTY-NOTICES.md` the position on libopus, and `docs/05-media.md` says when to
+//! build without it.
 //!
 //! Without it there is no `Codec::Opus` and no `MediaError::Codec`: [`Codec::ALL`] is G.722, both
 //! G.711 laws and G.729, [`Capabilities::opus`] is false, and libopus is not linked. A codec order

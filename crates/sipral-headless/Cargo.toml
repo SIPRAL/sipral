@@ -1,6 +1,6 @@
 [package]
 name = "sipral-headless"
-description = "PCM in and out over a socket, with no audio device. For AI voice agents."
+description = "A phone call for an AI voice agent: the call's PCM, events and barge-in over a socket, with no media server in between."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["voice-agent", "sip", "voip", "pcm", "telephony"]
 categories.workspace = true
 publish = true
 

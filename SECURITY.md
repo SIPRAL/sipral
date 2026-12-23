@@ -5,10 +5,12 @@ Copyright (c) 2026 Sipral
 
 # Security policy
 
-The threat model this policy's scope is drawn from — what a hostile peer, a
-rewriting proxy, a flood or a replay can do against this tree, what already
-refuses each, and what has not been read for this yet — is
-`docs/20-security-model.md`.
+Sipral's parsers and protocol engines are memory-safe Rust, covered by 44 fuzz
+targets, with every message of the RFC 4475 torture suite asserted. This page is how to report a problem, when you
+will hear back, and which versions a fix reaches.
+
+The threat model behind it, what a hostile peer, a rewriting proxy, a flood or
+a replay can try and what refuses each, is `docs/20-security-model.md`.
 
 ## Reporting a vulnerability
 
@@ -38,7 +40,7 @@ commitments below are measured against.
    public disclosure is due, describing the vulnerability, the versions it
    affects and the fixed version. GitHub is a CVE Numbering Authority (CNA)
    for repositories it hosts advisories for; a CVE ID is requested through
-   that program for anything that qualifies, rather than left unassigned.
+   that program for everything that qualifies.
 6. **Credit.** The reporter is named in the advisory, unless they ask to
    stay anonymous or to be named differently.
 
@@ -50,14 +52,13 @@ guarantee of outcome:
 | Report received | Acknowledgement | 7 business days |
 | Acknowledgement | Triage (reproduced, scoped, severity assigned) | 10 business days |
 | Triage | A fix, for **critical** or **high** severity | 30 days |
-| Triage | A fix, for **medium** or **low** severity | No fixed deadline; tracked to closure, not silently dropped |
+| Triage | A fix, for **medium** or **low** severity | Tracked to closure, with no fixed deadline |
 | Acknowledgement | Public disclosure, fixed or not | 90 days, unless the maintainer and reporter agree in writing to extend it |
 
 Business days are Monday to Friday, excluding public holidays in Romania; times are Romanian time (EET/EEST).
 
-A report that turns out to need more than these to fix correctly is not
-rushed past them; the reporter is told why, and given a revised estimate,
-before any deadline above passes silently.
+When a correct fix needs longer than this, the reporter is told why and given
+a revised estimate before the deadline passes.
 
 ## What is in scope
 
@@ -71,7 +72,7 @@ network is in scope, and the parser especially:
 - credentials, keys or media leaking into logs or error messages;
 - media accepted from a source that should not be able to inject it.
 
-## What is not
+## Out of scope
 
 - Denial of service that needs traffic volume rather than a crafted message.
 - Findings against a peer implementation we interoperate with. Report those to
@@ -80,9 +81,9 @@ network is in scope, and the parser especially:
 
 ## Known advisories that do not apply
 
-A dependency scanner run over this tree will report these. Each is set aside in
-`deny.toml` and `osv-scanner.toml`, with the reason beside it, and the reason
-is repeated here for whoever reads a scan without reading the configuration.
+For whoever reads a dependency scan of this tree: a scanner reports the
+advisories below, and none of them applies to what Sipral ships. Each is set
+aside in `deny.toml` and `osv-scanner.toml` with the reason beside it.
 `scripts/check.sh` runs `osv-scanner` over every lockfile and manifest in the
 tree — Rust, npm, NuGet, Maven and Python — on every invocation, so an
 advisory published after a commit still stops the next release.
@@ -98,8 +99,8 @@ advisory published after a commit still stops the next release.
   (denial of service on crafted input).** Both are development dependencies of
   the React Native binding — React Native's bundler and the test coverage
   plugin — fed only the developer's own files, and neither is part of a
-  shipped package. Neither has a fixed version yet; the exceptions expire on
-  2027-01-06, when the scan fails again and they are looked at anew.
+  shipped package. The exceptions expire on 2027-01-06, when the scan asks
+  for a new decision on both.
 
 ## Supported versions
 

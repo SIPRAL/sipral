@@ -1,6 +1,6 @@
 [package]
 name = "sipral-ua"
-description = "Registration, calls, hold, transfer and event subscriptions, built on sipral-core."
+description = "The SIP user agent of Sipral, sans-I/O: registration, calls, hold, transfer, presence, and calls announced by a push to a sleeping phone."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["sip", "user-agent", "voip", "softphone", "telephony"]
 categories.workspace = true
 publish = true
 

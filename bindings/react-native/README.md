@@ -3,34 +3,58 @@ SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 Copyright (c) 2026 Sipral
 -->
 
-# sipral-react-native
+# Sipral for React Native
 
-The Sipral SIP stack for React Native: accounts and registration, calls
-placed and answered, hold, blind transfer, DTMF, and every event as a typed
-emitter, with the phone's microphone and speaker run by the library itself.
-
-It is a TurboModule for React Native's New Architecture, written against
-React Native 0.87.1 (the newest stable release on 30 September 2026). The
-codegen spec is `src/NativeSipral.ts`. Its two native halves wrap the
-idiomatic layers the other bindings already ship, never the C ABI: the
-Kotlin layer (`bindings/kotlin`, `org.sipral.idiomatic`) on Android and the
-Swift layer (`bindings/swift`) on iOS. So this package speaks whatever ABI
-those two speak, and moves when they do.
-
-The package's version is the release's, the workspace's (`Cargo.toml`),
-and `scripts/version.sh --check` holds the two together. It goes to npm
-after the AAR and the Swift package it resolves are published
-(`docs/11-testing.md`, "Releasing").
-
-## In an application
+A SIP phone for iOS and Android from one React Native application: accounts,
+calls, hold, transfer, DTMF, voicemail and encryption in TypeScript, with every
+event typed. The library runs the phone's microphone and speaker itself, with
+the platform's echo cancellation, so no audio crosses JavaScript.
 
 ```sh
 npm install sipral-react-native
 ```
 
+A first call:
+
+```ts
+import Sipral from 'sipral-react-native';
+
+const client = await Sipral.open({});
+const account = await client.addAccount({
+  aor: 'sip:alice@example.com',
+  registrarAddress: '203.0.113.5:5060',
+  registrar: 'sip:example.com',
+  authUser: 'alice',
+  authPassword: 'secret',
+});
+await account.registerAndWait();
+const call = await client.placeCall(account, 'sip:bob@example.com');
+```
+
+What comes with it:
+
+- **The native layers underneath.** A TurboModule for the New Architecture over
+  Sipral's own Swift and Kotlin packages.
+- **Ready for the system's call screen.** Manual audio activation opens the
+  devices when CallKit's audio session or Android's audio focus says so.
+- **WebRTC lines too.** `webrtc: true` registers on a PBX's WebRTC line, with
+  DTLS-SRTP and ICE.
+- **Several PBXs at once.** Accounts on UDP, TCP and TLS side by side in one
+  client.
+- **A licence for closed applications.** AGPL-3.0, or a commercial licence at
+  one price per company, with no royalties, app stores included
+  ([`LICENSING.md`](https://github.com/SIPRAL/sipral/blob/main/LICENSING.md)).
+
+npm has 1.4.0 until early January 2027, when 1.4.1 follows with the Android
+library it resolves on Maven Central. The package is written against React
+Native 0.87.1 and needs the New Architecture, iOS 16, and Android 9 (API level
+28) for calls.
+
+## In an application
+
 **Android.** The module depends on `org.sipral:sipral` at the package's own
 version, the archive `scripts/package/aar.sh` builds. To build against one
-made locally, or one not yet on a Maven repository, add the local repository
+made locally, add the local repository
 `scripts/package/android.sh` writes to the application's `settings.gradle`:
 
 ```kotlin
@@ -103,10 +127,10 @@ account's server and, given a call placed to an echo service, rates the
 audio that comes back; the client's `networkTest` event carries every part
 and the verdict (`docs/25-network-test.md`).
 
-`bindHost` is the phone's own address on the network the server is reached
-over; the stack signals from it and every call's audio goes out from it. A
-phone has several addresses and only the application knows which one the
-account lives on, so it is required.
+`bindHost` holds the stack to one of the phone's addresses, for signalling and
+for every call's audio. Left out, the stack listens on every interface and
+advertises the route toward each server, which is what a phone that changes
+networks wants.
 
 ### The client
 
@@ -117,7 +141,7 @@ it.
 
 | Option | |
 |---|---|
-| `bindHost` | this phone's address, required |
+| `bindHost` | one of this phone's addresses; left out, every interface |
 | `bindPort` | zero or left out for any free port |
 | `userAgent`, `codecs` | the `User-Agent`, and codec names in order of preference |
 | `signalling` | `"udp"` (the default), `"tcp"` or `"tls"` |
@@ -151,8 +175,8 @@ and a registration failing `unreachableContact`).
 
 An account names its server by `registrarAddress` or by `serverUri`, a URI
 whose host RFC 3263 locates: the native halves ask the platform's resolver
-(iOS: the system's DNS service, SRV included; Android: addresses only, SRV
-and NAPTR answered "nothing" and the host's own addresses tried), and the
+(iOS: the system's DNS service, SRV included; Android: the host's own
+addresses), and the
 client and the account raise `located` with every address found, the one in
 use first, or `locateFailed` with why. `keepaliveMs` keeps the account's flow
 open. `tlsPin` with `signalling: 'tls'` trusts the one certificate with that
@@ -163,9 +187,8 @@ request over UDP anyway once no stream to a UDP-only server can be had),
 (`client.setDiagnosticTrace`) reach the library as given, and so do
 `maxDialogs` (the most calls held at once, 128 when left out: past it a call
 that arrives is answered 503 with `Retry-After: 2` and `placeCall` rejects
-with `limitReached`) and `maxServerTransactions` (256). What is not
-exposed here is an account's `checkCertificate`, for an application running
-the account's TLS itself: the native halves run it.
+with `limitReached`) and `maxServerTransactions` (256). The native halves run
+each account's TLS and check its certificate.
 
 ### Accounts
 
@@ -205,17 +228,16 @@ account and on the client: `waiting`, `newMessages`, `oldMessages`,
 server sent none) and the `subscription`. `unsolicitedMwi: true` takes the
 mailbox state a PBX that ties it to the extension sends unasked (VitalPBX),
 from the account's `registrarAddress`: answered 200 and raised as
-`messagesWaiting` with `subscription` null. It departs from RFC 6665 §4.1.3
-on purpose and is off by default, when such a NOTIFY is answered 481.
+`messagesWaiting` with `subscription` null. It is off by default, when such a
+NOTIFY is answered 481 as RFC 6665 §4.1.3 asks.
 `subscriptionRetryMaxSeconds: 120` on the account caps how long a failed
 subscription waits before trying again (from 30 seconds; zero keeps RFC
 5626's 1800), for busy lamps back within minutes.
 
 ### A message hook
 
-The other layers hand every SIP message to a function that answers before
-the stack goes on; JavaScript runs too far from the stack for that, so here
-the application sets rules the native half applies inside the stack:
+The application sets rules, and the native half applies them to every SIP
+message inside the stack, with no trip through JavaScript:
 
 ```ts
 await client.setMessageRules([
@@ -233,8 +255,8 @@ and in its compact form (`v` for `Via`); `Content-Length` and the body are
 the library's. `setMessageRules([])` takes them away.
 
 `client.watchMessages(true)` hands every message over as a `message` event,
-`{outgoing, message, remote}`, after the rules: read only, and late, the
-message having gone out or been taken in by then.
+`{outgoing, message, remote}`, after the rules, to read: by then the
+message has gone out or been taken in.
 
 ### Calls
 
@@ -257,8 +279,8 @@ these:
 | `transfer(target)` | confirmed: a blind transfer; this end stays in the call until `transferDone` |
 | `acceptTransfer()`, `rejectTransfer(code = 603)` | after `transferRequested`, the far end asking this end to call somebody else |
 
-What a call cannot do in the state it is in is refused before anything
-crosses to native code, with the `wrongState` the library would answer.
+A method called in another state rejects at once with `wrongState`, before
+anything crosses to native code.
 
 `call.audio` is the call's own audio on top of the client's:
 `setGain(direction, gain)` (1 is unity), `setMuted(direction, muted)` and
@@ -305,6 +327,11 @@ platform refused, a socket that would not bind among them.
 
 ## Layout
 
+The two native halves wrap Sipral's idiomatic layers, Kotlin
+(`bindings/kotlin`, `org.sipral.idiomatic`) on Android and Swift
+(`bindings/swift`) on iOS. The package's version is the release's, and
+`scripts/version.sh --check` holds the two together.
+
 | | |
 |---|---|
 | `src/NativeSipral.ts` | the codegen spec: what crosses, in the types codegen reads |
@@ -336,6 +363,3 @@ platform refused, a socket that would not bind among them.
   and tested on macOS over the same three stacks.
 - `ios/SipralModule.mm` compiled for iOS against React Native's headers,
   the codegen output for the spec, and the Swift half's generated header.
-
-What a Mac cannot run is a phone: the module inside a running application,
-on a device's audio, is the one step left to a device.

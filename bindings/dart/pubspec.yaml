@@ -3,8 +3,8 @@
 
 name: sipral
 description: >-
-  Sipral - Session Initiation Protocol Rust Audio Layer. The Dart and Flutter
-  binding over the C ABI, through dart:ffi.
+  Sipral, Session Initiation Protocol Rust Audio Layer. A complete SIP stack for
+  Dart and Flutter over dart:ffi: accounts, calls, DTMF, SRTP, ICE and PCM audio.
 version: 1.4.1
 homepage: https://sipral.org
 repository: https://github.com/SIPRAL/sipral/tree/main/bindings/dart

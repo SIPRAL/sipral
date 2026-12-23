@@ -5,36 +5,42 @@ Copyright (c) 2026 Sipral
 
 # Sipral for Node.js
 
-Sipral -- Session Initiation Protocol Rust Audio Layer -- for Node.js 20 or
-later, in TypeScript: a SIP stack with accounts, registration, calls, DTMF,
-transfer, presence, messages and conferences, signalling over UDP, TCP or
-TLS, and each call's audio either as 16-bit PCM frames in the application's
-hands -- what a voice agent or a bridge needs -- or run by the library
-through the machine's own microphone and loudspeaker.
-
-The package loads the Sipral C library through [koffi](https://koffi.dev/)
-(MIT), whose prebuilt module means nothing is compiled at install. Its raw
-layer, `src/sipral_abi.ts` (`sipral/abi`), is printed from the ABI's
-declarations by `tools/abi-gen` and never edited by hand; the classes below
-are written over it.
-
-## Install
+Sipral -- Session Initiation Protocol Rust Audio Layer -- puts a phone line in
+a Node.js application, in TypeScript: a voice agent or a bridge that takes each
+call's audio as 16-bit PCM, or a softphone whose microphone and loudspeaker the
+library runs itself.
 
 ```bash
 npm install sipral
 ```
 
-## The library
-
-The package carries no native library of its own. It looks for `libsipral_ffi` (`.dylib`, `.so` or `sipral_ffi.dll`)
-in this order: `SIPRAL_LIBRARY` (the file or its directory), beside the
-package, then a checkout's `target/release` and `target/debug`. Build it with:
+The package needs Node.js 20 or later and the Sipral native library, which the
+Python wheel carries ready built for macOS, Windows and Linux on x64 and arm64.
+Two commands fetch it and name it:
 
 ```bash
-cargo build --release -p sipral-ffi
+python3 -m pip install --no-deps --target native sipral   # or sipral-opus, with Opus
+export SIPRAL_LIBRARY="$PWD/native/sipral"                # PowerShell: $env:SIPRAL_LIBRARY = "$PWD\native\sipral"
 ```
 
+[The library](#the-library) says how to build it yourself.
+
+- **Calls as promises and events.** Register, place, answer, hold, transfer,
+  DTMF, conferences, recording, presence and messages, typed throughout.
+- **Audio at your service's rate.** `setAppRate` converts both ways, whatever
+  the far end negotiated.
+- **UDP, TCP or TLS.** SRTP, DTLS-SRTP, STIR/SHAKEN, client certificates; STUN,
+  TURN and ICE.
+- **One API for the 1.x line.** An application built on 1.0 runs with every
+  later 1.x library
+  ([`docs/08-ffi.md`](https://github.com/SIPRAL/sipral/blob/main/docs/08-ffi.md)).
+- **A licence for closed applications.** AGPL-3.0, or a commercial licence at
+  one price per company, with no royalties
+  ([`LICENSING.md`](https://github.com/SIPRAL/sipral/blob/main/LICENSING.md)).
+
 ## A call
+
+Save it as `call.mjs` and run `node call.mjs`:
 
 ```ts
 import { Stack, SipralEventKind } from 'sipral';
@@ -56,6 +62,7 @@ media.on('frame', (pcm) => {
 });
 media.sendAudio(new Int16Array(media.frameSamples * 50)); // one second of silence at 20 ms frames
 call.on('digit', (digit) => console.log('pressed', digit));
+call.on('ended', () => stack.close());
 ```
 
 An incoming call is an event; `answerCall`, `ringCall` (a 180, or with
@@ -74,6 +81,24 @@ for await (const event of stack.events()) {
 timeout. Every event carries its whole payload as `event.fields`, under the
 header's member names in `camelCase` (`event.fields.authzServer`,
 `event.fields.causeSip`); `docs/08-ffi.md` says what each means.
+
+## The library
+
+To build the native library yourself, from a checkout of
+[the repository](https://github.com/SIPRAL/sipral), with the Rust toolchain and
+CMake (for libopus):
+
+```bash
+cargo build --release -p sipral-ffi
+```
+
+The package looks for `libsipral_ffi` (`.dylib`, `.so` or `sipral_ffi.dll`)
+in this order: `SIPRAL_LIBRARY` (the file or its directory), beside the
+package, then a checkout's `target/release` and `target/debug`. It loads it
+through [koffi](https://koffi.dev/) (MIT), whose module is prebuilt, so
+`npm install` compiles nothing. The raw layer, `src/sipral_abi.ts`
+(`sipral/abi`), is printed from the ABI's declarations by `tools/abi-gen`, and
+the classes here are written over it.
 
 ## Signalling over TCP or TLS
 
@@ -144,12 +169,10 @@ again on the usual back-off. A server under TLS 1.3 says what it made of the
 certificate a round trip after this end's handshake has finished, and a
 REGISTER written in that time would make a server that refused reset the
 connection and lose the alert; so a TLS 1.3 connection is handed to the
-stack only once twice the handshake's time has passed quietly (250 ms at
-least, 3 s at most), and an alert in that time is named as above. Node does
-not say whether the server asked for a certificate, so every TLS 1.3
-connection waits so, with or without one. A bare `handshake_failure`
-stays `HandshakeRefused`: Node does not say whether the server had asked for
-a certificate, which a TLS 1.2 server refusing a missing one sends.
+stack once twice the handshake's time has passed quietly (250 ms at
+least, 3 s at most), with or without a certificate, and an alert in that time
+is named as above. A bare `handshake_failure` is `HandshakeRefused`; a TLS 1.2
+server refusing a missing certificate sends just that.
 
 ## Device mode
 
@@ -161,8 +184,8 @@ stack.audio.volume = 0.8;
 
 The library opens the platform's microphone and loudspeaker (macOS, Windows;
 `features() & SIPRAL_FEATURE_AUDIO_DEVICE` says where) and runs every call
-through them; the application writes no audio code. Device mode is opt-in
-here, application mode the default. The engine hands its packets over on a
+through them; the application writes no audio code. Application mode is the
+default, so ask for device mode as above. The engine hands its packets over on a
 worker thread of this package's own, so the engine never waits on the
 application's thread.
 
@@ -234,4 +257,5 @@ device. `scripts/check.sh --only node` runs them as part of the gate.
 
 ## Licence
 
-AGPL-3.0-only, or the Sipral commercial licence.
+AGPL-3.0-only, or the Sipral commercial licence for closed-source products
+([`LICENSING.md`](https://github.com/SIPRAL/sipral/blob/main/LICENSING.md)).
