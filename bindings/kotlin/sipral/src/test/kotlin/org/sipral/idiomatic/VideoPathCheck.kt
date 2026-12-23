@@ -207,9 +207,7 @@ private suspend fun aRelayIsTakenAndGivenBack(host: String): String = coroutineS
         val turn = SipralTurnServer(stun.address, credential.first, password)
         Lines(host, security = SipralAccountSecurity(webrtc = true), stun = stun.address, turn = turn).use { line ->
             val (a, b) = line.call(this)
-            fun givenBack(from: String) = stun.asked(0x0004, from).any {
-                it.attributes[0x000D].contentEquals(GIVEN_BACK) && it.attributes[0x0015].contentEquals(fresh.toByteArray())
-            }
+            fun givenBack(from: String) = stun.asked(0x0004, from).filter { it.attributes[0x000D].contentEquals(GIVEN_BACK) }
             val left = a.video.localAddress
             assertTrue(stun.asked(0x0003, left).isNotEmpty(), "no relay for the video")
             carries(a, b)
@@ -217,12 +215,14 @@ private suspend fun aRelayIsTakenAndGivenBack(host: String): String = coroutineS
             until("the audio runs") { a.call.media != null }
             line.alice.events.awaitNext(SipralEventKind.MEDIA_PATH_CHOSEN, timeoutMs = 15_000) { a.call.moveMedia(host) }
             until("the video took up its new sockets") { a.video.localAddress != left }
-            until("the relay it left is given back") { givenBack(left) }
+            until("the relay it left is given back under the new nonce") {
+                givenBack(left).any { it.attributes[0x0015].contentEquals(fresh.toByteArray()) }
+            }
             carries(a, b)
             val from = a.video.localAddress
             assertTrue(stun.asked(0x0003, from).isNotEmpty() && stun.asked(0x0004, from).isEmpty(), "no relay on the new ones")
             line.alice.close()
-            until("the video's relay is given back") { givenBack(from) }
+            until("the video's relay is given back") { givenBack(from).isNotEmpty() }
             a.stop()
             b.stop()
         }

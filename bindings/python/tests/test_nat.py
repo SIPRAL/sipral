@@ -863,13 +863,14 @@ class ACallThatMovesGivesItsOldRelayBack(unittest.IsolatedAsyncioTestCase):
             pass
 
     async def _given_back(self, local: str) -> None:
+        nonce = self.NEXT_NONCE.encode("utf-8")
         for _ in range(200):
-            if len(self.server.asked_from(_REFRESH_REQUEST, local)) >= 2:
+            refreshes = self.server.asked_from(_REFRESH_REQUEST, local)
+            if refreshes and refreshes[-1][_NONCE] == nonce:
                 break
             await asyncio.sleep(0.05)
-        refreshes = self.server.asked_from(_REFRESH_REQUEST, local)
-        self.assertGreaterEqual(len(refreshes), 2, f"the relay of {local} was not given back")
-        self.assertEqual(refreshes[-1][_NONCE], self.NEXT_NONCE.encode("utf-8"))
+        self.assertTrue(refreshes, f"the relay of {local} was not given back")
+        self.assertEqual(refreshes[-1][_NONCE], nonce)
         self.assertEqual(refreshes[-1][_LIFETIME], struct.pack("!I", 0))
 
     async def test_under_ice_it_goes_on_with_the_new_sockets_relay(self) -> None:

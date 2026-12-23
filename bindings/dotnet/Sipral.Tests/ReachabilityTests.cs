@@ -306,7 +306,8 @@ public sealed class ReachabilityTests
     public async Task ANamedServerOffThisMachineIsRegisteredWithFromTheRouteTowardIt()
     {
         var route = SipralStack.RouteHost("192.0.2.1:5060");
-        if (route == "127.0.0.1")
+        // once this machine's own addresses carry what this program sends
+        if (route == "127.0.0.1" || NatTests.RoutableAddress() is null)
         {
             return;
         }

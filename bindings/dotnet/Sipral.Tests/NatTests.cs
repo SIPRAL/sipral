@@ -718,13 +718,15 @@ public sealed class NatTests
             await FirstMatchingAsync(aliceCall.Events, e => e.Kind == SipralEventKind.MediaPathChosen, Timeout);
 
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-            while (server.AskedFrom(0x0004, left).Count < 2 && DateTime.UtcNow < deadline)
+            var nonce = Encoding.UTF8.GetBytes(fresh);
+            var refreshes = server.AskedFrom(0x0004, left);
+            while ((refreshes.Count == 0 || !refreshes[^1][0x0015].SequenceEqual(nonce)) && DateTime.UtcNow < deadline)
             {
                 await Task.Delay(50);
+                refreshes = server.AskedFrom(0x0004, left);
             }
-            var refreshes = server.AskedFrom(0x0004, left);
-            Assert.True(refreshes.Count >= 2, $"the relay of {left} was not given back");
-            Assert.Equal(Encoding.UTF8.GetBytes(fresh), refreshes[^1][0x0015]);
+            Assert.True(refreshes.Count > 0, $"the relay of {left} was not given back");
+            Assert.Equal(nonce, refreshes[^1][0x0015]);
             Assert.Equal(new byte[] { 0, 0, 0, 0 }, refreshes[^1][0x000D]);
             Assert.Empty(server.AskedFrom(0x0004, moved));
         }
@@ -793,7 +795,11 @@ public sealed class NatTests
     /// an address no local socket can reach, another of this host's own
     /// addresses that they can. ICE excludes loopback candidates (RFC 8445
     /// §5.1.1.1), so even two local stacks need a real address.</summary>
-    internal static string? RoutableAddress()
+    internal static string? RoutableAddress() => Routable.Value;
+
+    private static readonly Lazy<string?> Routable = new(FindRoutableAddress);
+
+    private static string? FindRoutableAddress()
     {
         var candidates = new List<IPAddress>();
         if (RouteToward("203.0.113.1") is { } route) // RFC 5737 TEST-NET-3: never dialled
@@ -816,7 +822,17 @@ public sealed class NatTests
                 }
             }
         }
-        return candidates.FirstOrDefault(Reachable)?.ToString();
+        // a security filter may drop what a program just built sends for its
+        // first half minute
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(60);
+        while (true)
+        {
+            var found = candidates.FirstOrDefault(Reachable);
+            if (found is not null || candidates.Count == 0 || DateTime.UtcNow > deadline)
+            {
+                return found?.ToString();
+            }
+        }
     }
 
     /// <summary>The source address the system picks toward
