@@ -1036,6 +1036,7 @@ impl VideoStream {
     }
 
     /// Whether the stream found a path again after it had lost one, once.
+    #[cfg(feature = "ice")]
     pub(crate) fn take_regained(&mut self) -> bool {
         self.regained.take().is_some()
     }
