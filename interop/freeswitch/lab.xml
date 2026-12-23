@@ -154,6 +154,16 @@ resume need nothing at all, since mod_sofia handles the re-INVITE itself.
       <action application="echo"/>
     </condition>
   </extension>
+  <!-- An echo of pictures as well as sound (scripts/lab.sh video), in the
+       clear or under SDES as the caller offers. FreeSWITCH decodes neither
+       codec here: what it sends back is the frames it was sent. -->
+  <extension name="sipral_lab_video_echo">
+    <condition field="destination_number" expression="^9018$">
+      <action application="set" data="rtp_secure_media=optional"/>
+      <action application="answer"/>
+      <action application="echo"/>
+    </condition>
+  </extension>
   <!-- A mailbox that gets a message, 9007 as on Asterisk: once the caller
        hangs up, a MESSAGE_WAITING for the caller's own account, as
        mod_voicemail fires when a message is left, which mod_sofia sends to

@@ -355,9 +355,10 @@
 #                               stereo WAV and Ogg Opus, read back by the
 #                               harness and then by soxi and opusinfo --
 #                               interop/harness/src/inband.rs's module doc
-#   scripts/lab.sh video        a film beside a call to Asterisk's echo, in
-#                               H.264 and in VP8, and each film to and from
-#                               FFmpeg's own RTP (interop/video/run.sh)
+#   scripts/lab.sh video        a film beside a call to Asterisk's echo and to
+#                               FreeSWITCH's, in H.264 and in VP8, and each
+#                               film to and from FFmpeg's own RTP
+#                               (interop/video/run.sh)
 #   scripts/lab.sh volume       a hundred calls (SIPRAL_VOLUME_CALLS) at once
 #                               rather than one -- SIPRAL_VOLUME_STAGGER_MS
 #                               apart, held on the tone for
@@ -4163,8 +4164,8 @@ if [ "$WANT" = inband ]; then
 fi
 
 if [ "$WANT" = video ]; then
-    step "a film beside a call -- straight at Asterisk, and to and from FFmpeg"
-    lab_run "the films" $((2 * LAB_START_APT_S + 6 * LAB_CALL_S)) \
+    step "a film beside a call -- straight at Asterisk and FreeSWITCH, and to and from FFmpeg"
+    lab_run "the films" $((2 * LAB_START_APT_S + 10 * LAB_CALL_S)) \
         --network "$LAB_NETWORK" \
         ${SIPRAL_HARNESS_SEED:+-e SIPRAL_HARNESS_SEED} \
         -v "$HARNESS:/harness:ro" \
@@ -4173,7 +4174,7 @@ if [ "$WANT" = video ]; then
             export DEBIAN_FRONTEND=noninteractive
             apt-get -qq update >/dev/null 2>&1
             apt-get -qq install -y --no-install-recommends ffmpeg >/dev/null 2>&1
-            bash /video/run.sh /harness asterisk' \
+            bash /video/run.sh /harness asterisk:5060 freeswitch:5090' \
         && pass "every picture came back as it was sent" \
         || fail "a film beside a call"
 fi

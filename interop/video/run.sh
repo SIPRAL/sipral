@@ -4,17 +4,17 @@
 
 # A film beside a call, for `scripts/lab.sh video`: FFmpeg makes one in H.264
 # and one in VP8, plays each into this stack's RTP and records each out of it,
-# with no call between them; then the harness plays them in calls to
-# Asterisk's echo (interop/harness/src/video.rs), and FFmpeg decodes what came
+# with no call between them; then the harness plays them in calls to each
+# server's echo (interop/harness/src/video.rs), and FFmpeg decodes what came
 # back beside what went out. The two have to be the same pictures.
 #
-#   run.sh <harness> [<server>]     without a server, the RTP alone
+#   run.sh <harness> [<server>:<port> ...]     without a server, the RTP alone
 #
 # FFmpeg and its encoders are run and nothing of theirs is linked or kept.
 
 set -u
 HARNESS="$1"
-SERVER="${2:-}"
+shift
 FILMS=$(mktemp -d)
 trap 'rm -rf "$FILMS"' EXIT
 STATUS=0
@@ -75,8 +75,11 @@ for kind in h264 vp8; do
     fi
 done
 
-if [ -n "$SERVER" ]; then
-    SIPRAL_FLOWS=video SIPRAL_VIDEO_DIR="$FILMS" "$HARNESS" "$SERVER" 5060 9000 || STATUS=1
+for server in "$@"; do
+    printf '  note  a film at %s\n' "${server%:*}"
+    rm -f "$FILMS"/back-*
+    SIPRAL_FLOWS=video SIPRAL_VIDEO_DIR="$FILMS" \
+        "$HARNESS" "${server%:*}" "${server##*:}" 9000 || STATUS=1
     for back in "$FILMS"/back-*; do
         film="$FILMS/film.${back##*.}"
         if same_pictures "$film" "$back"; then
@@ -85,5 +88,5 @@ if [ -n "$SERVER" ]; then
             said FAIL "${back##*/}: decoded, not the pictures that were sent"
         fi
     done
-fi
+done
 exit "$STATUS"

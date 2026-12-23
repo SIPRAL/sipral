@@ -10,8 +10,8 @@
 //!
 //! [`run_all`] is a call to Asterisk's echo (9008) by an account that allows
 //! video, once per film, once more under SDES and once on a WebRTC line, whose
-//! video finds its own path and shakes its own hands. Each plays the whole film at
-//! its own pace, holds and resumes the call, plays it again and hangs up;
+//! video finds its own path and shakes its own hands. FreeSWITCH's echo (9018)
+//! then gets the first three. Each plays the whole film at its own pace, holds and resumes the call, plays it again and hangs up;
 //! every picture has to come back as it was sent, whole and in order, and the
 //! audio with it. What came back is written beside the film for FFmpeg to
 //! decode.
@@ -45,12 +45,14 @@ use crate::{Endpoint, catalog, place_call, route_to, run_folded, uri};
 pub(crate) mod echo;
 
 /// `interop/asterisk/extensions.conf`'s echo.
-const ECHO_EXTENSION: &str = "9008";
+const ASTERISK_ECHO: &str = "9008";
+/// `interop/freeswitch/lab.xml`'s echo of pictures.
+const FREESWITCH_VIDEO_ECHO: &str = "9018";
 
-/// This flow's own endpoint identities, one pair per call
+/// This flow's own endpoint identities, one pair per call, Asterisk's first
 /// (`main.rs`'s `tests::endpoint_identity_constants_are_distinct`).
-pub(crate) const SEEDS: [u8; 4] = [102, 103, 104, 112];
-pub(crate) const MEDIA_SEEDS: [u8; 4] = [105, 106, 107, 114];
+pub(crate) const SEEDS: [u8; 7] = [102, 103, 104, 112, 119, 121, 122];
+pub(crate) const MEDIA_SEEDS: [u8; 7] = [105, 106, 107, 114, 115, 116, 118];
 
 const PATIENCE: Duration = Duration::from_secs(20);
 /// Between the video starting and the first picture: the echo is an
@@ -343,34 +345,69 @@ enum Line {
     WebRtc,
 }
 
-/// The four calls. How many failed.
+/// One of the calls: the film in it, the account that places it, what that one
+/// asks of the media, and the extension that echoes it.
+type Showing = (Kind, &'static str, Line, &'static str);
+
+const AT_ASTERISK: [Showing; 4] = [
+    (Kind::H264, "labuser-video", Line::Plain, ASTERISK_ECHO),
+    (Kind::Vp8, "labuser-video", Line::Plain, ASTERISK_ECHO),
+    (Kind::H264, "labuser-video-srtp", Line::Sdes, ASTERISK_ECHO),
+    (
+        Kind::H264,
+        "labuser-video-webrtc",
+        Line::WebRtc,
+        ASTERISK_ECHO,
+    ),
+];
+
+const AT_FREESWITCH: [Showing; 3] = [
+    (
+        Kind::H264,
+        "labuser-caller",
+        Line::Plain,
+        FREESWITCH_VIDEO_ECHO,
+    ),
+    (
+        Kind::Vp8,
+        "labuser-caller",
+        Line::Plain,
+        FREESWITCH_VIDEO_ECHO,
+    ),
+    (
+        Kind::H264,
+        "labuser-caller",
+        Line::Sdes,
+        FREESWITCH_VIDEO_ECHO,
+    ),
+];
+
+/// The calls to `lab.server`. How many failed.
 pub(crate) fn run_all(lab: &Lab<'_>) -> u32 {
     let Some(films) = std::env::var_os("SIPRAL_VIDEO_DIR").map(PathBuf::from) else {
         println!("  FAIL  a film beside a call — SIPRAL_VIDEO_DIR names no directory");
         return 1;
     };
     let mut failures = 0;
-    for (at, (kind, line)) in [
-        (Kind::H264, Line::Plain),
-        (Kind::Vp8, Line::Plain),
-        (Kind::H264, Line::Sdes),
-        (Kind::H264, Line::WebRtc),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (user, how) = match line {
-            Line::Plain => ("labuser-video", ""),
-            Line::Sdes => ("labuser-video-srtp", ", under SDES"),
-            Line::WebRtc => ("labuser-video-webrtc", ", on a WebRTC line"),
+    let (showings, seeds) = if lab.server == "freeswitch" {
+        (&AT_FREESWITCH[..], AT_ASTERISK.len())
+    } else {
+        (&AT_ASTERISK[..], 0)
+    };
+    for (at, showing) in showings.iter().enumerate() {
+        let (kind, _, line, _) = *showing;
+        let how = match line {
+            Line::Plain => "",
+            Line::Sdes => ", under SDES",
+            Line::WebRtc => ", on a WebRTC line",
         };
         let what = format!("a film beside a call in {}{how}", kind.name());
         let seeds = (
-            SEEDS.get(at).copied().unwrap_or_default(),
-            MEDIA_SEEDS.get(at).copied().unwrap_or_default(),
+            SEEDS.get(seeds + at).copied().unwrap_or_default(),
+            MEDIA_SEEDS.get(seeds + at).copied().unwrap_or_default(),
         );
         match Film::read(&films.join(kind.file()), kind)
-            .and_then(|film| Filming::start(lab, (user, line), seeds, &film)?.finish(&films))
+            .and_then(|film| Filming::start(lab, showing, seeds, &film)?.finish(&films))
         {
             Ok(said) => println!("  pass  {what}{said}"),
             Err(why) => {
@@ -412,7 +449,7 @@ struct Asked {
 impl<'a> Filming<'a> {
     fn start(
         lab: &Lab<'_>,
-        (user, line): (&str, Line),
+        &(_, user, line, extension): &Showing,
         (seed, media_seed): (u8, u8),
         film: &'a Film,
     ) -> Result<Self, String> {
@@ -447,7 +484,7 @@ impl<'a> Filming<'a> {
                 endpoint.engine.account_catalog(account)
             }
         };
-        let target = uri(&format!("sip:{ECHO_EXTENSION}@{}", lab.server))?;
+        let target = uri(&format!("sip:{extension}@{}", lab.server))?;
         let _ = endpoint.agent.register(account, now);
         let mut this = Self {
             endpoint,
