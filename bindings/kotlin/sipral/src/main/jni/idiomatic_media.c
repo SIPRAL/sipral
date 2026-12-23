@@ -577,7 +577,7 @@ direct_octets(JNIEnv *env, jobject buffer, jlong offset, jlong room)
 /* One sipral_video_packet_t over `outData` and `outDestination`, filled by
  * the video at `video`, or by the stack at `stack` when that is not zero.
  * `out` comes back as [len, destination_len, next_poll_in_ms, has_deadline,
- * control, has_news, poll_stack, call]. */
+ * from_port, has_news, poll_stack, call, protocol]. */
 static jint
 video_packet(JNIEnv *env, jlong stack, jlong video, jlong now_ms, jobject outData,
     jbyteArray outDestination, jlongArray out)
@@ -586,7 +586,7 @@ video_packet(JNIEnv *env, jlong stack, jlong video, jlong now_ms, jobject outDat
     sipral_handle_t call = 0;
     sipral_status_t status;
     jbyte *destination;
-    jlong said[8];
+    jlong said[9];
 
     memset(&packet, 0, sizeof packet);
     packet.size = sizeof packet;
@@ -613,11 +613,12 @@ video_packet(JNIEnv *env, jlong stack, jlong video, jlong now_ms, jobject outDat
     said[1] = (jlong)packet.destination_len;
     said[2] = (jlong)packet.next_poll_in_ms;
     said[3] = (jlong)packet.has_deadline;
-    said[4] = (jlong)packet.control;
+    said[4] = (jlong)packet.from_port;
     said[5] = (jlong)packet.has_news;
     said[6] = (jlong)packet.poll_stack;
     said[7] = (jlong)call;
-    (*env)->SetLongArrayRegion(env, out, 0, 8, said);
+    said[8] = (jlong)packet.protocol;
+    (*env)->SetLongArrayRegion(env, out, 0, 9, said);
     return (jint)status;
 }
 
