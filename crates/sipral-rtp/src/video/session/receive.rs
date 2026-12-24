@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::stats::missing;
 use super::{
@@ -96,6 +96,8 @@ struct Candidate {
 pub(super) struct Inbound {
     accepted: Vec<(u8, VideoFormat)>,
     assembler: AssemblerConfig,
+    /// How long a hole is waited for, as the stream was set up: the least.
+    patience: Duration,
     receiver: Receiver,
     /// Whether the descriptions have the far end sending.
     receiving: bool,
@@ -123,6 +125,7 @@ impl Inbound {
         Self {
             accepted: config.accepted.clone(),
             assembler,
+            patience: assembler.give_up_after,
             receiver: Receiver::new(config.format, assembler),
             receiving: true,
             source: SequenceState::tolerating(behind),
@@ -143,6 +146,16 @@ impl Inbound {
     /// The sequence numbers still missing, oldest first.
     pub(super) fn missing(&self) -> Vec<u16> {
         assembler!(&self.receiver, assembler => assembler.missing())
+    }
+
+    /// Wait `wait` for a hole, where that is more than the stream was set up
+    /// with: the time a packet reported missing takes to come again.
+    pub(super) fn wait_for_holes(&mut self, wait: Duration) {
+        let wait = wait.max(self.patience);
+        if self.assembler.give_up_after != wait {
+            self.assembler.give_up_after = wait;
+            assembler!(&mut self.receiver, assembler => assembler.set_give_up_after(wait));
+        }
     }
 
     pub(super) fn set_nack(&mut self, nack: bool) {
@@ -356,6 +369,9 @@ impl VideoSession {
             SeqUpdate::Probation | SeqUpdate::InOrder | SeqUpdate::Misordered => {}
         }
         self.rtcp.heard_rtp();
+        if self.rtcp.filled(header.sequence, now) {
+            self.inbound.wait_for_holes(self.rtcp.hole_wait());
+        }
         self.counted.packets_received = self.counted.packets_received.saturating_add(1);
         if update.is_valid() {
             let at = self.timestamp_at(arrived).wrapping_sub(self.timestamp);
@@ -382,6 +398,7 @@ impl VideoSession {
             }
         });
         self.drain(now);
+        self.report_holes(now);
         VideoReceived::Taken
     }
 
@@ -414,10 +431,7 @@ impl VideoSession {
                         .push_back(VideoEvent::Incomplete { timestamp, reason });
                 }
                 // the assembler names holes only when NACKs were agreed
-                AssemblerEvent::Nack(entries) => {
-                    self.rtcp.missed(&entries);
-                    self.schedule_feedback(now);
-                }
+                AssemblerEvent::Nack(entries) => self.rtcp.missed(&entries, now),
                 AssemblerEvent::KeyframeRequest => self.want_keyframe(now),
             }
         }

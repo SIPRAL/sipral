@@ -43,8 +43,21 @@
 //! repeating itself does not have the encoder write nothing but keyframes.
 //! With no RTCP way agreed, a picture lost becomes
 //! [`VideoEvent::KeyframeNeeded`], for the caller to ask by SIP INFO (RFC
-//! 5168). Nothing is sent again in answer to a NACK, and under SRTP a packet
-//! the far end resends is taken only within the 128 its replay window covers
+//! 5168).
+//!
+//! A packet lost is repaired before the picture is asked for whole. A hole
+//! is reported once it has stood ten milliseconds, or as long as packets
+//! were lately seen to arrive behind their neighbours, up to eighty: a
+//! packet that only changed places is not asked for twice. A packet the far
+//! end reports missing in a Generic NACK goes again as it left, ahead of
+//! what has not left yet and through the same pacer, while it is among the
+//! last five hundred and no more than a second old (RFC 4585 §6.2.1). No
+//! more than one packet in eight goes again, and none while the round trip
+//! says a queue is filling up on the way: a way that is full lost the packet
+//! for that, and would lose the repeat. The receiving side waits a quarter of
+//! a second for a hole, and where the far end was seen to send again, as long
+//! as that took and a quarter more, up to a second. Under SRTP a packet the
+//! far end resends is taken only within the 128 its replay window covers
 //! (RFC 3711 §3.3.2).
 //!
 //! A re-negotiation moves the stream without starting it over: its SSRC,
@@ -189,6 +202,7 @@ impl VideoSession {
     pub fn rekey_local(&mut self, policy: Policy, master: Master, what: Rekeyed) {
         if let Protection::Open(security) = &mut self.protection {
             security.rekey_local(policy, master, what);
+            self.out.forget_left();
         }
     }
 
@@ -350,15 +364,17 @@ impl VideoSession {
     }
 
     /// When to call again: the pacer's next packet, the next RTCP packet, the
-    /// assembler's next deadline, or a keyframe request held back, whichever
-    /// comes first. `None` for a stream with nothing to do until something
-    /// arrives: one without RTCP, waiting for its keys or a path, or gone.
+    /// assembler's next deadline, a hole that has stood long enough to be
+    /// reported, or a keyframe request held back, whichever comes first.
+    /// `None` for a stream with nothing to do until something arrives: one
+    /// without RTCP, waiting for its keys or a path, or gone.
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Instant> {
         [
             self.out.deadline(),
             self.inbound.deadline(),
             self.rtcp_deadline(),
+            self.rtcp.ripe_at(),
             self.asks.deadline(),
         ]
         .into_iter()
@@ -369,6 +385,7 @@ impl VideoSession {
     /// Give up on what has waited too long by `now`.
     pub fn handle_timeout(&mut self, now: Instant) {
         self.give_up_holes(now);
+        self.report_holes(now);
         self.release_asks(now);
     }
 }

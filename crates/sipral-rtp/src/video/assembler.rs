@@ -218,6 +218,11 @@ impl<D: Depacketizer> FrameAssembler<D> {
         self.config.nack = nack;
     }
 
+    /// Wait this long for a hole from now on, those open included.
+    pub(crate) const fn set_give_up_after(&mut self, give_up_after: Duration) {
+        self.config.give_up_after = give_up_after;
+    }
+
     fn take(&mut self, packet: VideoPacket<'_>, now: Instant) {
         let Some(next) = self.next else {
             let first = ORIGIN + u64::from(packet.sequence);

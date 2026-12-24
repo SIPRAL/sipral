@@ -13,8 +13,10 @@ use crate::source::SequenceState;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VideoStatistics {
-    /// RTP packets the pacer let out.
+    /// RTP packets the pacer let out, those sent again among them.
     pub packets_sent: u64,
+    /// Those of them sent again because the far end reported them missing.
+    pub packets_resent: u64,
     /// Their octets, headers included and SRTP's own left out.
     pub octets_sent: u64,
     /// Frames taken for sending.

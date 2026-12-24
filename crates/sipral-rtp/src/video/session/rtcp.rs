@@ -4,7 +4,7 @@
 //! The RTCP half: reports both ways, keyframes asked for and the asking of
 //! the far end, and holes reported.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -13,9 +13,9 @@ use super::{
     VideoStreamConfig, VideoTransmit,
 };
 use crate::avpf::{
-    AvpfConfig, AvpfTimer, FirSeen, FirSequence, FullIntraRequestBuilder, GenericNackBuilder,
-    NackEntry, PictureFeedback, PictureFeedbackSupport, PictureLossIndication, ReceivedRtcp,
-    ReducedSize, RegularPacket,
+    AvpfConfig, AvpfTimer, FeedbackPacket, FirSeen, FirSequence, FullIntraRequestBuilder,
+    GenericNackBuilder, NackEntry, PictureFeedback, PictureFeedbackSupport, PictureLossIndication,
+    ReceivedRtcp, ReducedSize, RegularPacket,
 };
 use crate::rtcp::{
     CNAME, ChunkBuilder, CompoundBuilder, GoodbyeBuilder, ReceiverReportBuilder, ReportBlock,
@@ -24,6 +24,7 @@ use crate::rtcp::{
 };
 use crate::rtcp_stats::{ReceptionTracker, round_trip_time};
 use crate::rtcp_timer::{Due, IntervalTimer};
+use crate::video::RateControl;
 
 /// The most entries of one Generic NACK: 256 octets, which with the reports
 /// around them stays well within one packet.
@@ -46,6 +47,29 @@ const REPORTS_APART: Duration = Duration::from_secs(1);
 
 /// The least time between two keyframes the far end has the encoder write.
 const KEYFRAME_SPACING: Duration = Duration::from_millis(300);
+
+/// The least between two sendings of one packet the far end reports missing,
+/// where a round trip is shorter or not known yet: the repeat of a report
+/// asks for nothing the first did not.
+const AGAIN_AFTER: Duration = Duration::from_millis(100);
+
+/// How long a hole stands before it is reported: a packet that only arrived
+/// behind its neighbour fills it by then, and a report of it would have the
+/// far end send the packet twice. No less than the first, and as much as the
+/// packets out of order were lately seen to be late by, up to the second.
+const OUT_OF_ORDER: Duration = Duration::from_millis(10);
+const OUT_OF_ORDER_MOST: Duration = Duration::from_millis(80);
+
+/// The most holes that stand unreported, and the most remembered as
+/// reported: past it the oldest are not worth a report, the picture being
+/// asked for whole by then.
+const MAX_STANDING: usize = 256;
+
+/// The longest a hole is waited for because the far end sends again what is
+/// reported missing, and how many reports in a row it has to leave
+/// unanswered before it is taken not to.
+const HOLE_WAIT_MOST: Duration = Duration::from_secs(1);
+const UNANSWERED: u8 = 3;
 
 /// What a report says of this end's own sending: an SR when anything left
 /// since the last report or in the interval before it (RFC 3550 §6.4), so
@@ -94,6 +118,19 @@ pub(super) struct Rtcp {
 /// Feedback waiting for the next RTCP packet.
 #[derive(Debug, Default)]
 struct Pending {
+    /// Holes noticed, oldest first, with when each has stood long enough to
+    /// be reported.
+    standing: VecDeque<(u16, Instant)>,
+    /// How long a hole stands where that is more than [`OUT_OF_ORDER`]: as
+    /// packets out of order were lately seen to need.
+    late_by: Duration,
+    /// Holes reported lately, oldest first, with when each was.
+    reported: VecDeque<(u16, Instant)>,
+    /// How long a packet reported missing lately took to come again, where
+    /// the far end sends them again, and how many reports in a row it has
+    /// left unanswered.
+    again_took: Option<Duration>,
+    unanswered: u8,
     /// Holes not reported yet. Those filled or given up by the time a packet
     /// goes are left out of it.
     nacks: BTreeSet<u16>,
@@ -191,6 +228,10 @@ impl Rtcp {
         }
         self.feedback = carried(feedback, to);
         if !self.feedback.nack {
+            // those noticed and not yet ripe as well: they would be reported
+            // once they were
+            self.pending.standing.clear();
+            self.pending.reported.clear();
             self.pending.nacks.clear();
         }
         if any(self.feedback) && self.avpf.is_none() {
@@ -251,10 +292,121 @@ impl Rtcp {
         }
     }
 
-    pub(super) fn missed(&mut self, entries: &[NackEntry]) {
+    /// Holes noticed at `now`: reported once they have stood long enough.
+    pub(super) fn missed(&mut self, entries: &[NackEntry], now: Instant) {
+        for missing in entries.iter().flat_map(NackEntry::lost) {
+            if self.pending.standing.len() >= MAX_STANDING {
+                self.pending.standing.pop_front();
+            }
+            self.pending.standing.push_back((missing, now));
+        }
+    }
+
+    /// Whether the oldest report has gone unanswered for the longest a hole
+    /// is waited for, by `now`.
+    fn has_unanswered(&self, now: Instant) -> bool {
         self.pending
-            .nacks
-            .extend(entries.iter().flat_map(NackEntry::lost));
+            .reported
+            .front()
+            .is_some_and(|&(_, reported)| now.saturating_duration_since(reported) > HOLE_WAIT_MOST)
+    }
+
+    /// How long a hole stands before it is reported.
+    fn stands(&self) -> Duration {
+        OUT_OF_ORDER.max(self.pending.late_by)
+    }
+
+    /// When the oldest hole noticed has stood long enough.
+    pub(super) fn ripe_at(&self) -> Option<Instant> {
+        let &(_, noticed) = self.pending.standing.front()?;
+        Some(noticed + self.stands())
+    }
+
+    /// Move the holes that have stood long enough by `now`, and are among
+    /// those still `open`, to the ones to report, and say whether any was.
+    /// Each of them was a loss, after which the next stand an eighth less
+    /// over the least.
+    fn ripen(&mut self, open: &[u16], now: Instant) -> bool {
+        let mut any = false;
+        while self.ripe_at().is_some_and(|ripe| ripe <= now) {
+            let Some((missing, _)) = self.pending.standing.pop_front() else {
+                break;
+            };
+            if open.contains(&missing) && self.pending.nacks.insert(missing) {
+                any = true;
+                self.pending.late_by -= self.pending.late_by / 8;
+                if self.pending.reported.len() >= MAX_STANDING {
+                    self.pending.reported.pop_front();
+                }
+                self.pending.reported.push_back((missing, now));
+            }
+        }
+        // a report nothing came of in the longest a hole is waited for
+        while let Some(&(_, reported)) = self.pending.reported.front()
+            && now.saturating_duration_since(reported) > HOLE_WAIT_MOST
+        {
+            self.pending.reported.pop_front();
+            self.pending.unanswered = self.pending.unanswered.saturating_add(1);
+            if self.pending.unanswered >= UNANSWERED {
+                self.pending.again_took = None;
+            }
+        }
+        any
+    }
+
+    /// A packet arrived at `now`, and whether it says anything of how long
+    /// holes are to be waited for. One that fills a hole not reported yet
+    /// was only out of order, and so was one that fills a reported hole
+    /// sooner than the report can have been answered: the next holes stand
+    /// a quarter longer than it was late by. One that fills a reported hole
+    /// later is the far end sending it again, and took that long.
+    pub(super) fn filled(&mut self, sequence: u16, now: Instant) -> bool {
+        let found = |holes: &VecDeque<(u16, Instant)>| {
+            holes.iter().position(|&(missing, _)| missing == sequence)
+        };
+        let stands = self.stands();
+        let pending = &mut self.pending;
+        let out_of_order = if let Some(at) = found(&pending.standing) {
+            pending
+                .standing
+                .remove(at)
+                .map(|(_, noticed)| now.saturating_duration_since(noticed))
+        } else if let Some(at) = found(&pending.reported) {
+            let Some((_, reported)) = pending.reported.remove(at) else {
+                return false;
+            };
+            let since = now.saturating_duration_since(reported);
+            match self.round_trip {
+                Some(trip) if since < trip * 3 / 4 => Some(since + stands),
+                None if since < OUT_OF_ORDER_MOST => None,
+                _ => {
+                    pending.unanswered = 0;
+                    pending.again_took = Some(match pending.again_took {
+                        Some(took) if since < took => {
+                            took.saturating_sub(took.saturating_sub(since) / 8)
+                        }
+                        _ => since,
+                    });
+                    return true;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(late) = out_of_order {
+            let wanted = (late + late / 4).min(OUT_OF_ORDER_MOST);
+            pending.late_by = pending.late_by.max(wanted);
+        }
+        false
+    }
+
+    /// How long a hole is worth waiting for: until a packet reported missing
+    /// has had the time to come again and a quarter more, where the far end
+    /// sends them again; nothing where it does not.
+    pub(super) fn hole_wait(&self) -> Duration {
+        self.pending.again_took.map_or(Duration::ZERO, |took| {
+            (self.stands() + took + took / 4).min(HOLE_WAIT_MOST)
+        })
     }
 
     /// Whatever was to be asked for is of a stream that is no more.
@@ -412,6 +564,19 @@ impl VideoSession {
         self.epoch.checked_add(at)
     }
 
+    /// Have the holes that have stood long enough by `now` reported: in an
+    /// Early packet where one may go.
+    pub(super) fn report_holes(&mut self, now: Instant) {
+        if self.rtcp.ripe_at().is_none_or(|ripe| ripe > now) && !self.rtcp.has_unanswered(now) {
+            return;
+        }
+        let open = self.inbound.missing();
+        if self.rtcp.ripen(&open, now) {
+            self.schedule_feedback(now);
+        }
+        self.inbound.wait_for_holes(self.rtcp.hole_wait());
+    }
+
     /// The next RTCP packet, when one is due at `now`: the report on this
     /// stream and on the far end's, the CNAME, and any keyframe request and
     /// Generic NACKs waiting. `ntp` is the wall clock at `now` as a 64-bit
@@ -429,6 +594,7 @@ impl VideoSession {
         if !self.rtcp.runs() || self.is_mute() {
             return None;
         }
+        self.report_holes(now);
         let at = self.clock(now);
         let nacks = self.nacks();
         let pending =
@@ -693,10 +859,34 @@ impl VideoSession {
         self.rtcp.timer.observe(datagram.len());
         self.rtcp.heard_from(from);
         self.read_reports(&received, now, arrival_ntp);
+        self.send_missing_again(&received, now);
         if self.asks_for_keyframe(&received, now) {
             self.keyframe_requested(now);
         }
         VideoRtcpReceived::Read
+    }
+
+    /// Have the packets the far end reports missing go again (RFC 4585
+    /// §6.2.1), where Generic NACKs were agreed: as they left, under the
+    /// number they left with, so that an SRTP receiver takes each as the
+    /// packet it never had. Not while the round trip says a queue is filling
+    /// up on the way: it lost them because it is full, and a repeat would be
+    /// lost with the rest, or take the place of a packet that has not left.
+    fn send_missing_again(&mut self, received: &ReceivedRtcp<'_>, now: Instant) {
+        if !self.rtcp.feedback.nack || self.rate.as_ref().is_some_and(RateControl::is_queueing) {
+            return;
+        }
+        let spacing = self
+            .rtcp
+            .round_trip
+            .map_or(AGAIN_AFTER, |trip| trip.max(AGAIN_AFTER));
+        for feedback in received.feedback() {
+            if let FeedbackPacket::GenericNack(nack) = feedback
+                && nack.media_ssrc() == self.ssrc
+            {
+                self.out.send_again(nack.lost(), spacing, now);
+            }
+        }
     }
 
     fn read_reports(&mut self, received: &ReceivedRtcp<'_>, now: Instant, arrival_ntp: u64) {
@@ -729,10 +919,22 @@ impl VideoSession {
                 self.rtcp.round_trip = round_trip.or(self.rtcp.round_trip);
                 // more received than expected, from duplicates, counts as none lost
                 self.counted.far_lost = Some(u32::try_from(block.cumulative_lost).unwrap_or(0));
-                let highest = block.extended_highest_sequence;
-                moved |= self.rate.as_mut().is_some_and(|rate| {
-                    rate.on_report(highest, block.cumulative_lost, round_trip, now)
-                });
+                // the far end counts a packet that went twice as one expected,
+                // and as none lost if either arrived: with those that went again
+                // added to both, the rate is judged on the share lost of all
+                // that left
+                let trip = self.rtcp.round_trip.unwrap_or(AGAIN_AFTER);
+                let again = self.out.again_reported(trip, now);
+                let highest = block
+                    .extended_highest_sequence
+                    .wrapping_add(u32::try_from(again % (1 << 32)).unwrap_or(0));
+                let lost = block
+                    .cumulative_lost
+                    .saturating_add(i32::try_from(again).unwrap_or(i32::MAX));
+                moved |= self
+                    .rate
+                    .as_mut()
+                    .is_some_and(|rate| rate.on_report(highest, lost, round_trip, now));
             }
         }
         if moved {

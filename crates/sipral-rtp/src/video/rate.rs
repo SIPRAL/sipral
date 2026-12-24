@@ -59,6 +59,8 @@ pub struct RateControl {
     trouble: Option<u32>,
     since: Option<Baseline>,
     shortest: Shortest,
+    /// How much over the shortest the last round trip was.
+    queue: Duration,
 }
 
 /// What the last judgement was made at.
@@ -120,6 +122,7 @@ impl RateControl {
             trouble: None,
             since: None,
             shortest: Shortest::default(),
+            queue: Duration::ZERO,
         }
     }
 
@@ -149,6 +152,14 @@ impl RateControl {
         self.since = None;
         self.trouble = None;
         self.shortest = Shortest::default();
+        self.queue = Duration::ZERO;
+    }
+
+    /// Whether the last round trip said a queue is filling up on the way:
+    /// what is sent into it then waits behind the rest, or is lost with it.
+    #[must_use]
+    pub fn is_queueing(&self) -> bool {
+        self.queue > QUEUE_BEGINS
     }
 
     /// The far end reported on this stream: the extended highest sequence
@@ -171,6 +182,7 @@ impl RateControl {
         let queue = round_trip.map_or(Duration::ZERO, |trip| {
             trip.saturating_sub(self.shortest.note(trip, now))
         });
+        self.queue = queue;
         let queued = queue > QUEUE;
         let Some(since) = self.since else {
             self.since = Some(reported);
