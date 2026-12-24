@@ -615,6 +615,9 @@ struct Gatherer {
     local_preference: u16,
     client: BindingClient,
     progress: Progress,
+    /// Requests the gathering transaction has sent: two or more, and the
+    /// server let the first one's wait run out.
+    asked: u8,
     /// Whether it produced a candidate, which is what makes the mapping worth
     /// keeping alive.
     produced: bool,

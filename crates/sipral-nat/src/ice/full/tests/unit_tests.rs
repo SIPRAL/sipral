@@ -1727,6 +1727,149 @@ fn gathering_gives_up_on_a_silent_server_when_the_timeout_says_so() {
     assert_eq!(agent.local_candidates(stream).len(), 1);
 }
 
+/// A second STUN server, beside [`STUN_SERVER`].
+const OTHER_STUN_SERVER: &str = "203.0.113.210:3478";
+
+/// Gathers from `servers` on one host candidate, answering every request
+/// sent to a server `answers` names (as the mapped address it says) after
+/// the wait it names, and says when gathering ended and with what.
+fn gathering_with(
+    servers: &[&str],
+    answers: &[(&str, &str, Duration)],
+) -> (Duration, Vec<Candidate>) {
+    let now = Instant::now();
+    let config = IceConfig {
+        stun_servers: servers.iter().map(|server| address(server)).collect(),
+        ..IceConfig::default()
+    };
+    let (mut agent, stream) = agent(config, "A", Role::Controlling, 10, address(LOCAL));
+    let mut ids = Ids(0);
+    let mut at = now;
+    ids.feed(&mut agent);
+    agent.gather(now).expect("gathering starts");
+    let mut waiting: Vec<(Instant, SocketAddr, Vec<u8>)> = Vec::new();
+    let mut done_at = None;
+    while at < now + Duration::from_secs(10) && done_at.is_none() {
+        ids.feed(&mut agent);
+        agent.handle_timeout(at);
+        for (server, id) in requests(&drain(&mut agent)) {
+            if let Some((_, mapped, after)) = answers
+                .iter()
+                .find(|(answering, _, _)| address(answering) == server)
+            {
+                let mut builder = MessageBuilder::new(Class::Success, Method::BINDING, id);
+                builder
+                    .add_xor_address(AttributeType::XOR_MAPPED_ADDRESS, address(mapped))
+                    .expect("mapped");
+                waiting.push((at + *after, server, builder.finish()));
+            }
+        }
+        waiting.retain(|(due, server, answer)| {
+            if *due > at {
+                return true;
+            }
+            agent.handle_datagram(address(LOCAL), *server, answer, at);
+            false
+        });
+        if events(&mut agent).contains(&IceEvent::GatheringComplete) {
+            done_at = Some(at);
+        }
+        let next = waiting.iter().map(|(due, _, _)| *due).min();
+        at = [agent.deadline(), next]
+            .into_iter()
+            .flatten()
+            .filter(|deadline| *deadline > at)
+            .min()
+            .unwrap_or(at + Duration::from_millis(10));
+    }
+    (
+        done_at.expect("gathering ends") - now,
+        agent.local_candidates(stream),
+    )
+}
+
+#[test]
+fn a_server_that_says_nothing_is_not_waited_for_once_another_has_answered() {
+    let at_once = Duration::ZERO;
+    let pacing = IceConfig::default().ta;
+    let first_wait = Duration::from_millis(500);
+
+    // the silent one asked second: its request goes one Ta after the first
+    // server's, and is sent again half a second after that
+    let (took, candidates) = gathering_with(
+        &[STUN_SERVER, OTHER_STUN_SERVER],
+        &[(STUN_SERVER, "192.0.2.1:40000", at_once)],
+    );
+    assert_eq!(took, pacing + first_wait);
+    assert_eq!(candidates.len(), 2, "{candidates:?}");
+    assert_eq!(candidates[1].kind, CandidateType::ServerReflexive);
+    assert_eq!(candidates[1].address, address("192.0.2.1:40000"));
+
+    // and asked first: over when its own first wait is, the other having
+    // answered meanwhile
+    let (took, candidates) = gathering_with(
+        &[OTHER_STUN_SERVER, STUN_SERVER],
+        &[(STUN_SERVER, "192.0.2.1:40000", at_once)],
+    );
+    assert_eq!(took, first_wait);
+    assert_eq!(candidates.len(), 2, "{candidates:?}");
+
+    // the answer coming after the silent one's second request ends it there
+    let (took, candidates) = gathering_with(
+        &[OTHER_STUN_SERVER, STUN_SERVER],
+        &[(STUN_SERVER, "192.0.2.1:40000", Duration::from_millis(700))],
+    );
+    assert_eq!(took, pacing + Duration::from_millis(700));
+    assert_eq!(candidates.len(), 2, "{candidates:?}");
+}
+
+#[test]
+fn a_server_that_sees_the_host_address_itself_does_not_stand_for_one_further_out() {
+    // the first server is on the host's own network and says so at once; the
+    // one beyond the NAT answers after its first wait has run out
+    let pacing = IceConfig::default().ta;
+    let late = Duration::from_millis(700);
+    let (took, candidates) = gathering_with(
+        &[STUN_SERVER, OTHER_STUN_SERVER],
+        &[
+            (STUN_SERVER, LOCAL, Duration::ZERO),
+            (OTHER_STUN_SERVER, "192.0.2.1:40000", late),
+        ],
+    );
+    assert_eq!(took, pacing + late);
+    assert_eq!(candidates.len(), 2, "{candidates:?}");
+    assert_eq!(candidates[1].kind, CandidateType::ServerReflexive);
+    assert_eq!(candidates[1].address, address("192.0.2.1:40000"));
+}
+
+#[test]
+fn a_server_that_is_only_slow_is_still_heard() {
+    // behind a NAT whose mapping depends on the destination each server sees
+    // another port, and both are candidates
+    let slow = Duration::from_millis(400);
+    let (took, candidates) = gathering_with(
+        &[STUN_SERVER, OTHER_STUN_SERVER],
+        &[
+            (STUN_SERVER, "192.0.2.1:40000", Duration::ZERO),
+            (OTHER_STUN_SERVER, "192.0.2.1:40002", slow),
+        ],
+    );
+    assert_eq!(took, IceConfig::default().ta + slow);
+    assert_eq!(candidates.len(), 3, "{candidates:?}");
+    assert!(
+        candidates
+            .iter()
+            .any(|candidate| candidate.address == address("192.0.2.1:40002"))
+    );
+}
+
+#[test]
+fn servers_that_all_say_nothing_are_waited_for_until_the_timeout() {
+    let (took, candidates) = gathering_with(&[STUN_SERVER, OTHER_STUN_SERVER], &[]);
+    assert_eq!(took, IceConfig::default().gathering_timeout);
+    assert_eq!(candidates.len(), 1, "{candidates:?}");
+}
+
 #[test]
 fn checks_go_out_no_faster_than_ta() {
     let (mut agent, stream, mut ids, now) = gathered(Role::Controlling, config(false, false));

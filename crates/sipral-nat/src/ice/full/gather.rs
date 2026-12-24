@@ -42,7 +42,9 @@ impl IceAgent {
     /// transaction per host candidate and server.
     ///
     /// [`IceEvent::GatheringComplete`] follows when every transaction has
-    /// answered or [`super::IceConfig::gathering_timeout`] has passed.
+    /// answered or [`super::IceConfig::gathering_timeout`] has passed. A STUN
+    /// server that let its first request go unanswered is not waited for
+    /// once another has answered for the same host candidate.
     ///
     /// # Errors
     ///
@@ -108,6 +110,7 @@ impl IceAgent {
                         ..BindingConfig::default()
                     }),
                     progress: Progress::Pending,
+                    asked: 0,
                     produced: false,
                     refresh_at: None,
                 });
@@ -235,6 +238,9 @@ impl IceAgent {
                         data,
                         transport: Transport::Udp,
                     });
+                }
+                if first && let Some(entry) = self.gatherers.get_mut(index) {
+                    entry.asked = entry.asked.saturating_add(1);
                 }
             }
             BindingProgress::Mapped(mapped) => {
@@ -791,6 +797,7 @@ impl IceAgent {
                 local_preference: preference,
                 client: BindingClient::new(BindingConfig::default()),
                 progress: Progress::Pending,
+                asked: 0,
                 produced: false,
                 refresh_at: None,
             });
@@ -864,11 +871,40 @@ impl IceAgent {
     fn check_gathering_complete(&mut self, now: Instant) {
         let open = |progress: Progress| matches!(progress, Progress::Pending | Progress::Running);
         if self.phase == Phase::Gathering
-            && !self.gatherers.iter().any(|entry| open(entry.progress))
+            && !self
+                .gatherers
+                .iter()
+                .any(|entry| open(entry.progress) && !self.overtaken(entry))
             && !self.relays.iter().any(|entry| open(entry.progress))
         {
             self.finish_gathering(now);
         }
+    }
+
+    /// Whether a STUN server still being asked is one gathering no longer
+    /// waits for: its request has gone a second time, so the first one's
+    /// whole wait passed in silence, and another server has already shown
+    /// this base from an address of its own. One that saw the base's address
+    /// itself has not: it may stand on the host's network, this side of the
+    /// NAT a server further out would see.
+    ///
+    /// A second server-reflexive address for a base is the first one over
+    /// again behind any NAT whose mapping does not depend on the destination,
+    /// and no use to a peer behind one whose mapping does; what the wait for
+    /// it costs is the description held back, up to
+    /// [`super::IceConfig::gathering_timeout`] for a server that is not
+    /// there. A server that is only slow answers within its first wait and
+    /// is heard as before.
+    fn overtaken(&self, late: &Gatherer) -> bool {
+        late.asked >= 2
+            && self.bases.get(late.base).is_some_and(|base| {
+                self.locals.iter().any(|local| {
+                    local.candidate.kind == CandidateType::ServerReflexive
+                        && local.stream == base.stream
+                        && local.candidate.component == base.component
+                        && local.base == base.address
+                })
+            })
     }
 
     fn finish_gathering(&mut self, now: Instant) {

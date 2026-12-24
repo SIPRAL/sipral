@@ -11,6 +11,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ## [Unreleased]
 
+### Changed
+
+- **A backup STUN server that is not there no longer holds a description back for five seconds.** `IceAgent::gather` waited for every STUN server it was given, or for `gathering_timeout`: with two servers named and one of them dead, an offer and then its answer each left five seconds late. A server that lets its first request go unanswered is now not waited for once another has given the same host candidate a server-reflexive address, so gathering is over half a second in, with the same candidates. A server that is only slow answers within that half second and is heard as before, and when no server answers the timeout stands (`docs/06-nat.md`, "Gathering").
+
 ## [1.4.2] - 2026-12-23
 
 ### Added

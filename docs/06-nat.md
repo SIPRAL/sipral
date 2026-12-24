@@ -1024,7 +1024,15 @@ What it does, in the order a session meets it:
   address the Allocate reports. The transactions are paced by Ta. Gathering
   ends when all of them have answered or after `gathering_timeout`, five
   seconds by default: a dead STUN server would otherwise hold the offer for the
-  39.5 seconds of a whole STUN transaction.
+  39.5 seconds of a whole STUN transaction. With more than one STUN server
+  named, one that lets its first request go unanswered is not waited for once
+  another has given the same host candidate a server-reflexive address: its
+  request has by then been sent a second time, half a second after the first,
+  and what it would add is the address already known. A backup server that is
+  not there costs that half second, not the timeout; one that is only slow
+  answers within it and is heard. A server that saw the host address itself
+  does not count as that other one: it may be on the host's own network, with
+  the NAT still ahead.
 - **Trickle, when asked for.** By default candidates are gathered to
   completion before the description is written, and the cost is the bounded
   wait above. Under trickle ICE (`IceConfig::trickle`) the description can go

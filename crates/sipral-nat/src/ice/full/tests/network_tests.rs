@@ -1437,23 +1437,45 @@ fn forward_trickled(net: &mut Network, from: usize, to: usize, sent: &mut usize)
         .expect("the stream's generation");
 }
 
+/// The server of [`trickled_through_two_nats`] that never answers.
+#[derive(Clone, Copy)]
+enum Dead {
+    /// A second STUN server.
+    Stun,
+    /// A TURN server.
+    Relay,
+}
+
 /// Two agents behind NATs that map endpoint-independently and filter by
-/// address, each asking a STUN server that answers and one that never does,
-/// with their descriptions exchanged as soon as gathering starts: host
+/// address, each asking a STUN server that answers and a server that never
+/// does, with their descriptions exchanged as soon as gathering starts: host
 /// candidates only, `trickle` declared. Returns how long after gathering
 /// started each end selected, and when each end's gathering finished.
-fn trickled_through_two_nats(trickle: bool, seed: u64) -> (Duration, Duration, Duration) {
+fn trickled_through_two_nats(
+    trickle: bool,
+    dead: Dead,
+    seed: u64,
+) -> (Duration, Duration, Duration) {
     let mut net = Network::new(seed);
     let (nat_a, nat_b) = nat_pair(
         &mut net,
         Mapping::EndpointIndependent,
         Filtering::AddressDependent,
     );
+    let live = address(super::sim_tests::STUN_SERVER);
     let slow = IceConfig {
-        stun_servers: vec![
-            address(super::sim_tests::STUN_SERVER),
-            address(DEAD_STUN_SERVER),
-        ],
+        stun_servers: match dead {
+            Dead::Stun => vec![live, address(DEAD_STUN_SERVER)],
+            Dead::Relay => vec![live],
+        },
+        turn_servers: match dead {
+            Dead::Stun => Vec::new(),
+            Dead::Relay => vec![crate::ice::TurnServer {
+                address: address(DEAD_STUN_SERVER),
+                credentials: None,
+                transport: crate::turn::Transport::Udp,
+            }],
+        },
         trickle,
         ..IceConfig::default()
     };
@@ -1531,20 +1553,37 @@ fn trickled_through_two_nats(trickle: bool, seed: u64) -> (Duration, Duration, D
 
 #[test]
 fn trickled_candidates_find_the_path_while_a_dead_server_still_holds_gathering() {
-    let (trickled, a_gathered, b_gathered) = trickled_through_two_nats(true, 21);
+    let (trickled, a_gathered, b_gathered) = trickled_through_two_nats(true, Dead::Relay, 21);
     let timeout = IceConfig::default().gathering_timeout;
     assert!(
         a_gathered >= timeout && b_gathered >= timeout,
-        "the dead server held gathering for the whole timeout: {a_gathered:?}, {b_gathered:?}"
+        "the dead relay held gathering for the whole timeout: {a_gathered:?}, {b_gathered:?}"
     );
     assert!(
         trickled < timeout,
         "both ends selected after {trickled:?}, before gathering finished"
     );
 
-    let (regular, _, _) = trickled_through_two_nats(false, 21);
+    let (regular, _, _) = trickled_through_two_nats(false, Dead::Relay, 21);
     assert!(
         regular > timeout,
         "without trickle nothing could start before gathering finished: {regular:?}"
+    );
+}
+
+#[test]
+fn a_dead_stun_server_beside_one_that_answers_holds_up_neither_end() {
+    let (selected, a_gathered, b_gathered) = trickled_through_two_nats(false, Dead::Stun, 21);
+    // one Ta before the dead server is asked, and the half second its first
+    // request waits before it is sent again
+    let first_wait = IceConfig::default().ta + Duration::from_millis(500);
+    assert_eq!(
+        (a_gathered, b_gathered),
+        (first_wait, first_wait),
+        "gathering is over when the dead server's first wait is"
+    );
+    assert!(
+        selected < IceConfig::default().gathering_timeout,
+        "both ends selected after {selected:?}, with no trickling"
     );
 }
