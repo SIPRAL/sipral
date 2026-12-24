@@ -80,6 +80,24 @@ class ControlPortTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await server.close()
 
+    async def test_a_body_past_the_bound_is_refused_and_its_sender_reads_the_answer(self) -> None:
+        from sipral_agents.control import ControlServer
+
+        server = ControlServer(Quiet(), "127.0.0.1", 0, token="secret")
+        await server.start()
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+            body = b"a" * 300_000
+            writer.write(f"POST /calls/1/hangup HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n".encode())
+            writer.write(body)
+            await writer.drain()
+            async with asyncio.timeout(PATIENCE):
+                answer = await reader.read()
+            writer.close()
+            self.assertTrue(answer.startswith(b"HTTP/1.1 413 "), answer[:60])
+        finally:
+            await server.close()
+
 
 class SlowWebhook(unittest.IsolatedAsyncioTestCase):
     async def test_a_record_on_its_way_holds_no_place_of_the_call_it_came_from(self) -> None:
