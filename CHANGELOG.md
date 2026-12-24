@@ -11,11 +11,17 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ## [Unreleased]
 
+### Added
+
+- **The headless agent plays a file and keeps what it hears.** `headless-agent --say prompt.wav` plays a WAV file to every call where it would have echoed, and `--hear heard.wav` writes what a call hears, every frame as it is played.
+
 ### Changed
 
 - **A backup STUN server that is not there no longer holds a description back for five seconds.** `IceAgent::gather` waited for every STUN server it was given, or for `gathering_timeout`: with two servers named and one of them dead, an offer and then its answer each left five seconds late. A server that lets its first request go unanswered is now not waited for once another has given the same host candidate a server-reflexive address, so gathering is over half a second in, with the same candidates. A server that is only slow answers within that half second and is heard as before, and when no server answers the timeout stands (`docs/06-nat.md`, "Gathering").
 
 ### Fixed
+
+- **The examples' own tests run with the rest.** `cargo test --workspace` built `headless-agent` and `tls` without the tests they hold, and one of them had stopped compiling; both are now test targets.
 
 - **A request the voice-agent bridge's control port refuses for its size gets its answer.** The port answered 431 or 413 and closed while the client was still sending, and a connection closed on bytes nobody read is reset: the client read an error where the answer should have been. The port now ends its answer, takes what the client still sends for up to a second and a megabyte, and then closes.
 

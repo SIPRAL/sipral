@@ -232,6 +232,9 @@ fn bind_pair(
 
 #[cfg(test)]
 mod tests {
+    // test shortcuts; the no-panic rules are for shipped code
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
     use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
     use super::bind_pair;

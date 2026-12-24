@@ -449,15 +449,15 @@ mod tests {
     /// as `Endpoint` drives it.
     #[test]
     fn handshake_and_stream_survive_the_round_trip() {
+        const REQUEST: &[u8] = b"OPTIONS sip:test@localhost SIP/2.0\r\nContent-Length: 0\r\n\r\n";
+        const RESPONSE: &[u8] = b"SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+
         let signed = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
         let cert_der = CertificateDer::from(signed.cert.der().to_vec());
         let key_der = PrivatePkcs8KeyDer::from(signed.signing_key.serialize_der());
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let remote = listener.local_addr().unwrap();
-
-        const REQUEST: &[u8] = b"OPTIONS sip:test@localhost SIP/2.0\r\nContent-Length: 0\r\n\r\n";
-        const RESPONSE: &[u8] = b"SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n";
 
         let server_cert = cert_der.clone();
         let server = thread::spawn(move || -> Vec<u8> {

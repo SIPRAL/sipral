@@ -20,16 +20,26 @@
 //! ```text
 //! cargo run --example headless-agent -- --register agent@pbx.example \
 //!     --registrar 192.0.2.10:5060 --pass secret [--call sip:9000@pbx.example] [--ice] \
-//!     [--codecs PCMU,PCMA] [--max-calls 1000] [--invite-burst 200]
+//!     [--dtls] [--codecs PCMU,PCMA] [--max-calls 1000] [--invite-burst 200] \
+//!     [--say prompt.wav] [--hear heard.wav]
 //! ```
 //!
 //! Registered, `--host` defaults to the local address the registrar is reached from, and the agent
 //! follows it: if the route moves to another address (a container or laptop changing networks) it
 //! rebinds its SIP socket there, reports it (`UserAgent::network_changed`), repoints the account
 //! and re-offers every call. `--call` places one call after registration, `--ice` uses
-//! `sipral::IcePolicy::Offered`, `--codecs` sets the codecs in order (default: the whole
+//! `sipral::IcePolicy::Offered`, `--dtls` offers and takes keys by a DTLS-SRTP handshake
+//! (`sipral::SrtpPolicy::DtlsOffered`), `--codecs` sets the codecs in order (default: the whole
 //! catalogue), and `--invite-burst` lets that many INVITEs from one address arrive at once instead
 //! of the scanner guard's ten (`sipral::Rate`), for an agent that only its PBX calls.
+//!
+//! **A file instead of the echo.** `--say FILE` plays a WAV file to every call, once, and silence
+//! after it, where the agent would have echoed; the file is one channel of sixteen-bit PCM at the
+//! rate of the call's codec, and a call on a codec of another rate is sent silence and told so on
+//! stderr. `--hear FILE` writes what a call hears to a WAV file at that rate, every frame as it is
+//! played and whatever filled it, so the file is what an earpiece would have been given and grows
+//! at its pace. One call at a time: a call that starts while another is being written starts the
+//! file over. `scripts/lab.sh voice` scores these files.
 //!
 //! **Concurrent calls.** 128 by default (`EndpointConfig::max_dialogs`); beyond that an incoming
 //! call gets `503 Service Unavailable` with `Retry-After: 2` before ringing, so a proxy can try
@@ -80,8 +90,10 @@ mod media_socket;
 mod udp_endpoint;
 #[path = "common/wall_clock.rs"]
 mod wall_clock;
+#[path = "common/wav.rs"]
+mod wav;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::BufRead;
 use std::net::{IpAddr, SocketAddr};
@@ -178,6 +190,8 @@ struct Args {
     call: Option<String>,
     /// `--ice`.
     ice: bool,
+    /// `--dtls`.
+    dtls: bool,
     /// `--codecs`, comma-separated; this build's whole catalogue when absent.
     codecs: Option<Vec<String>>,
     /// `--invite-burst`: INVITEs one source may send at once before the rest get 480; the stack
@@ -185,6 +199,10 @@ struct Args {
     invite_rate: Option<Rate>,
     /// `--max-calls`: the most concurrent calls; the stack's 128 when absent.
     max_calls: Option<u32>,
+    /// `--say`: a WAV file played to every call in place of the echo.
+    say: Option<String>,
+    /// `--hear`: the WAV file what a call hears is written to.
+    hear: Option<String>,
 }
 
 impl Args {
@@ -214,6 +232,24 @@ impl Args {
     }
 }
 
+/// `--register`, `--registrar` and `--pass` as the one registration they describe together.
+fn registration(
+    register: Option<(String, String)>,
+    registrar: Option<SocketAddr>,
+    pass: Option<String>,
+) -> Result<Option<Registration>, String> {
+    match (register, registrar) {
+        (Some((user, domain)), Some(registrar)) => Ok(Some(Registration {
+            user,
+            domain,
+            registrar,
+            pass: pass.unwrap_or_default(),
+        })),
+        (None, None) if pass.is_none() => Ok(None),
+        _ => Err("--register, --registrar and --pass go together".to_owned()),
+    }
+}
+
 fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut host = None;
     let mut port = 5070_u16;
@@ -222,9 +258,12 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut pass = None;
     let mut call = None;
     let mut ice = false;
+    let mut dtls = false;
     let mut codecs = None;
     let mut invite_rate = None;
     let mut max_calls = None;
+    let mut say = None;
+    let mut hear = None;
     let mut raw = raw.into_iter();
     while let Some(flag) = raw.next() {
         let mut value = || raw.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -285,21 +324,16 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 }
                 max_calls = Some(calls);
             }
+            "--say" => say = Some(value()?),
+            "--hear" => hear = Some(value()?),
             "--ice" if cfg!(feature = "ice") => ice = true,
             "--ice" => return Err("--ice needs a build with the `ice` feature".to_owned()),
+            "--dtls" if cfg!(feature = "dtls") => dtls = true,
+            "--dtls" => return Err("--dtls needs a build with the `dtls` feature".to_owned()),
             other => return Err(format!("unrecognised argument: {other}")),
         }
     }
-    let registration = match (register, registrar) {
-        (Some((user, domain)), Some(registrar)) => Some(Registration {
-            user,
-            domain,
-            registrar,
-            pass: pass.unwrap_or_default(),
-        }),
-        (None, None) if pass.is_none() => None,
-        _ => return Err("--register, --registrar and --pass go together".to_owned()),
-    };
+    let registration = registration(register, registrar, pass)?;
     if call.is_some() && registration.is_none() {
         return Err("--call places its call through the registrar, so it needs one".to_owned());
     }
@@ -309,9 +343,12 @@ fn parse_args(raw: impl IntoIterator<Item = String>) -> Result<Args, String> {
         registration,
         call,
         ice,
+        dtls,
         codecs,
         invite_rate,
         max_calls,
+        say,
+        hear,
     })
 }
 
@@ -366,8 +403,9 @@ fn commands(input: impl BufRead + Send + 'static) -> mpsc::Receiver<Command> {
 }
 
 /// The catalogue for every call: the build default or `--codecs` (already validated by
-/// [`parse_args`]), plus ICE if `--ice` (allowed only in builds with ICE).
-fn catalog(codecs: Option<&[String]>, ice: bool) -> CodecCatalog {
+/// [`parse_args`]), plus ICE if `--ice` and DTLS-SRTP if `--dtls` (each allowed only in a build
+/// that has it).
+fn catalog(codecs: Option<&[String]>, ice: bool, dtls: bool) -> CodecCatalog {
     let refs: Vec<&str> = codecs
         .unwrap_or_default()
         .iter()
@@ -379,11 +417,18 @@ fn catalog(codecs: Option<&[String]>, ice: bool) -> CodecCatalog {
         CodecCatalog::with_order(&refs).unwrap_or_default()
     };
     #[cfg(feature = "ice")]
-    if ice {
-        return catalog.with_ice(sipral::IcePolicy::Offered);
-    }
-    #[cfg(not(feature = "ice"))]
-    let _ = ice;
+    let catalog = if ice {
+        catalog.with_ice(sipral::IcePolicy::Offered)
+    } else {
+        catalog
+    };
+    #[cfg(feature = "dtls")]
+    let catalog = if dtls {
+        catalog.with_srtp(sipral::SrtpPolicy::DtlsOffered)
+    } else {
+        catalog
+    };
+    let _ = (ice, dtls);
     catalog
 }
 
@@ -504,6 +549,122 @@ impl Ending {
     }
 }
 
+/// `--say`: the file every call is played, and how far into it each call is.
+struct Saying {
+    sample_rate_hz: u32,
+    samples: Vec<i16>,
+    at: HashMap<CallHandle, usize>,
+    /// Calls already told that their codec's rate is not the file's.
+    refused: HashSet<CallHandle>,
+}
+
+impl Saying {
+    fn open(path: &str) -> Result<Self, String> {
+        let (sample_rate_hz, samples) =
+            wav::read(path).map_err(|error| format!("--say: {error}"))?;
+        Ok(Self {
+            sample_rate_hz,
+            samples,
+            at: HashMap::new(),
+            refused: HashSet::new(),
+        })
+    }
+
+    /// Fill `room` with the file's next frame for `call`: silence once the file is over, and for a
+    /// call whose codec runs at another rate than the file.
+    fn next(&mut self, call: CallHandle, sample_rate_hz: u32, room: &mut [i16]) {
+        room.fill(0);
+        if sample_rate_hz != self.sample_rate_hz {
+            if self.refused.insert(call) {
+                eprintln!(
+                    "{call:?} is at {sample_rate_hz} Hz and the file to say at {} Hz: silence \
+                     is sent",
+                    self.sample_rate_hz
+                );
+            }
+            return;
+        }
+        let at = self.at.entry(call).or_insert(0);
+        let rest = self.samples.get(*at..).unwrap_or_default();
+        let filled = room.len().min(rest.len());
+        if let (Some(to), Some(from)) = (room.get_mut(..filled), rest.get(..filled)) {
+            to.copy_from_slice(from);
+        }
+        *at = at.saturating_add(filled);
+    }
+
+    fn ended(&mut self, call: CallHandle) {
+        self.at.remove(&call);
+        self.refused.remove(&call);
+    }
+}
+
+/// `--hear`: the file what a call hears is written to, and the call it is being written for.
+struct Hearing {
+    path: String,
+    open: Option<(CallHandle, wav::Stream)>,
+    /// The file could not be written, which was said once.
+    failed: bool,
+}
+
+impl Hearing {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            open: None,
+            failed: false,
+        }
+    }
+
+    /// One frame `call` was played. A call other than the one being written, or the same call on
+    /// a codec of another rate, starts the file over.
+    fn heard(&mut self, call: CallHandle, sample_rate_hz: u32, frame: &[i16]) {
+        if self.failed {
+            return;
+        }
+        let going = self.open.as_ref().is_some_and(|(written, stream)| {
+            *written == call && stream.sample_rate_hz() == sample_rate_hz
+        });
+        if !going {
+            self.finish();
+            match wav::Stream::create(&self.path, sample_rate_hz) {
+                Ok(stream) => self.open = Some((call, stream)),
+                Err(error) => self.fail(&error),
+            }
+        }
+        if let Some((_, stream)) = self.open.as_mut()
+            && let Err(error) = stream.push(frame)
+        {
+            self.fail(&error);
+        }
+    }
+
+    fn fail(&mut self, error: &std::io::Error) {
+        eprintln!("cannot write {}: {error}", self.path);
+        self.open = None;
+        self.failed = true;
+    }
+
+    fn ended(&mut self, call: CallHandle) {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|(written, _)| *written == call)
+        {
+            self.finish();
+        }
+    }
+
+    /// Set the lengths in the header of the file being written, if one is.
+    fn finish(&mut self) {
+        if let Some((_, stream)) = self.open.take()
+            && let Err(error) = stream.finish()
+        {
+            eprintln!("cannot finish {}: {error}", self.path);
+        }
+    }
+}
+
 /// What the agent is holding besides its endpoint.
 struct Agent {
     endpoint: Endpoint,
@@ -512,6 +673,10 @@ struct Agent {
     route: Option<Route>,
     call: Option<String>,
     echoes: Echoes,
+    /// `--say`, in place of the echo.
+    saying: Option<Saying>,
+    /// `--hear`.
+    hearing: Option<Hearing>,
     /// When the calls' audio moves.
     grid: Grid,
     /// Set by `quit`: when the process exits regardless of pending answers.
@@ -705,6 +870,8 @@ fn tick(agent: &mut Agent, now: Instant) -> bool {
     agent.endpoint.timers(now);
     settle(agent, now);
     let echoes = &mut agent.echoes;
+    let saying = &mut agent.saying;
+    let hearing = &mut agent.hearing;
     // frames move on the grid; reports and other engine output are polled at the real time. Polling
     // at the grid instant left reports due between instants overdue, so the loop spun until the
     // next instant and a hundred calls cost twice the CPU
@@ -715,20 +882,30 @@ fn tick(agent: &mut Agent, now: Instant) -> bool {
         let heard_before = echoes.remove(&call).unwrap_or_default();
         let mut heard_now = Vec::with_capacity(heard_before.len());
         let mut said = false;
+        let sample_rate_hz = session.sample_rate();
         media.turn(
             session,
             beat,
             |room| {
-                let filled = room.len().min(heard_before.len());
-                if let Some(dst) = room.get_mut(..filled) {
-                    dst.copy_from_slice(heard_before.get(..filled).unwrap_or(&[]));
-                }
-                if let Some(rest) = room.get_mut(filled..) {
-                    rest.fill(0);
+                if let Some(saying) = saying.as_mut() {
+                    saying.next(call, sample_rate_hz, room);
+                } else {
+                    let filled = room.len().min(heard_before.len());
+                    if let Some(dst) = room.get_mut(..filled) {
+                        dst.copy_from_slice(heard_before.get(..filled).unwrap_or(&[]));
+                    }
+                    if let Some(rest) = room.get_mut(filled..) {
+                        rest.fill(0);
+                    }
                 }
                 said = true;
             },
-            |room| heard_now.extend_from_slice(room),
+            |room| {
+                heard_now.extend_from_slice(room);
+                if let Some(hearing) = hearing.as_mut() {
+                    hearing.heard(call, sample_rate_hz, room);
+                }
+            },
         );
         // a turn that moved no frame keeps what it heard for the turn that does; the loop turns
         // several times per frame, and dropping it sent silence
@@ -825,6 +1002,12 @@ fn handle(agent: &mut Agent, event: &Event, now: Instant) {
         } => println!("ended {call:?} {}", Ending::of(stats).line()),
         Event::Signalling(UaEvent::CallEnded { call, .. }) => {
             agent.echoes.remove(call);
+            if let Some(saying) = agent.saying.as_mut() {
+                saying.ended(*call);
+            }
+            if let Some(hearing) = agent.hearing.as_mut() {
+                hearing.ended(*call);
+            }
             // otherwise every answered call's RTP socket stays in `endpoint.media` forever, which
             // matters for this long-running agent (see `Endpoint::close_media`)
             agent.endpoint.close_media(*call);
@@ -840,8 +1023,9 @@ fn main() -> ExitCode {
             eprintln!("{message}");
             eprintln!(
                 "usage: headless-agent [--host IP] [--port N] [--register USER@DOMAIN \
-                 --registrar IP:PORT --pass SECRET] [--call SIP-URI] [--ice] \
-                 [--codecs NAME,NAME] [--max-calls N (128)] [--invite-burst N]\n\
+                 --registrar IP:PORT --pass SECRET] [--call SIP-URI] [--ice] [--dtls] \
+                 [--codecs NAME,NAME] [--max-calls N (128)] [--invite-burst N] \
+                 [--say FILE.wav] [--hear FILE.wav]\n\
                  standard input: netchange, quit"
             );
             return ExitCode::FAILURE;
@@ -858,6 +1042,7 @@ fn main() -> ExitCode {
 
 fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let now = Instant::now();
+    let saying = args.say.as_deref().map(Saying::open).transpose()?;
     let host = args.host.unwrap_or_else(|| {
         args.registration
             .as_ref()
@@ -870,7 +1055,7 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         agent.limit_invites(rate);
     }
     let engine = MediaEngine::new(
-        catalog(args.codecs.as_deref(), args.ice),
+        catalog(args.codecs.as_deref(), args.ice, args.dtls),
         MediaConfig::default(),
         wall_clock::at(now),
         entropy::seed()?,
@@ -930,6 +1115,8 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         route,
         call: args.call,
         echoes: Echoes::new(),
+        saying,
+        hearing: args.hear.map(Hearing::new),
         grid: Grid { epoch: now },
         leaving: None,
         unregistering: false,
@@ -978,8 +1165,8 @@ mod tests {
     fn echoes_what_it_hears() {
         let mut last_failure = String::new();
         for _ in 0..3 {
-            match one_call(true) {
-                Ok(()) => return,
+            match one_call(true, None, None) {
+                Ok(_) => return,
                 Err(reason) => last_failure = reason,
             }
         }
@@ -993,17 +1180,149 @@ mod tests {
     fn a_caller_that_does_not_multiplex_rtcp_finds_it_on_the_next_port() {
         let mut last_failure = String::new();
         for _ in 0..3 {
-            match one_call(false) {
-                Ok(()) => return,
+            match one_call(false, None, None) {
+                Ok(_) => return,
                 Err(reason) => last_failure = reason,
             }
         }
         panic!("{last_failure}");
     }
 
-    /// `rtcp_mux`: whether both ends ask for RTCP on the RTP port.
-    fn one_call(rtcp_mux: bool) -> Result<(), String> {
+    /// With `--say` the caller hears the file and not itself, and with `--hear` what the caller
+    /// said is in the file the agent wrote, at the call's rate, while the call is still up.
+    #[test]
+    fn says_a_file_and_writes_what_it_hears() {
+        const SAID: i16 = 3_000;
+        let folder = std::env::temp_dir();
+        let name = |what: &str| {
+            folder
+                .join(format!(
+                    "sipral-headless-agent-{}-{what}.wav",
+                    std::process::id()
+                ))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let (say, hear) = (name("say"), name("hear"));
+        // four seconds, longer than the call below listens for
+        wav::write(&say, 8_000, &vec![SAID; 32_000]).unwrap();
+
+        let mut last_failure = String::new();
+        let mut passed = false;
+        for _ in 0..3 {
+            let attempt = one_call(
+                true,
+                Some(Saying::open(&say).unwrap()),
+                Some(Hearing::new(hear.clone())),
+            )
+            .and_then(|heard| {
+                // G.711 keeps a level within a few per cent: the file's, not the caller's own
+                let loudest = heard.iter().map(|sample| sample.unsigned_abs()).max();
+                if loudest.is_none_or(|peak| peak > 4_000) {
+                    return Err(format!(
+                        "the caller heard a peak of {loudest:?}, not the file"
+                    ));
+                }
+                let (rate, written) = wav::read(&hear).map_err(|error| error.to_string())?;
+                // the call is up for half a second or so once the caller's tone has come round
+                let loud = written.iter().filter(|sample| sample.abs() > 6_000).count();
+                if rate != 8_000 || loud < 8_000 / 4 {
+                    return Err(format!(
+                        "the file holds {loud} samples of the caller's tone of {} at {rate} Hz",
+                        written.len()
+                    ));
+                }
+                Ok(())
+            });
+            match attempt {
+                Ok(()) => {
+                    passed = true;
+                    break;
+                }
+                Err(reason) => last_failure = reason,
+            }
+        }
+        let _ = std::fs::remove_file(&say);
+        let _ = std::fs::remove_file(&hear);
+        assert!(passed, "{last_failure}");
+    }
+
+    #[test]
+    fn a_file_is_said_once_and_only_to_a_call_at_its_rate() {
+        // handles are the stack's to mint: two calls placed at a port nobody answers on
         let now = Instant::now();
+        let mut agent = agent_on_loopback(
+            &parse_args(words("--host 127.0.0.1 --port 0")).unwrap(),
+            0x61,
+        );
+        let mut place = || {
+            let nobody = Uri::parse_str("sip:nobody@127.0.0.1:9").unwrap();
+            udp_endpoint::place(
+                &mut agent.endpoint,
+                agent.account,
+                OutgoingCall::new(nobody),
+                now,
+            )
+            .unwrap()
+        };
+        let (first, second) = (place(), place());
+        let mut saying = Saying {
+            sample_rate_hz: 8_000,
+            samples: vec![7, 8, 9, 10, 11],
+            at: HashMap::new(),
+            refused: HashSet::new(),
+        };
+        let mut room = [1_i16; 3];
+        saying.next(first, 8_000, &mut room);
+        assert_eq!(room, [7, 8, 9]);
+        // each call hears the file from its start
+        saying.next(second, 8_000, &mut room);
+        assert_eq!(room, [7, 8, 9]);
+        saying.next(first, 8_000, &mut room);
+        assert_eq!(room, [10, 11, 0]);
+        saying.next(first, 8_000, &mut room);
+        assert_eq!(room, [0, 0, 0]);
+        // a call that ends leaves nothing behind for a handle used again
+        saying.ended(second);
+        saying.next(second, 8_000, &mut room);
+        assert_eq!(room, [7, 8, 9]);
+        saying.next(second, 48_000, &mut room);
+        assert_eq!(room, [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_file_being_written_reads_whole_before_and_after_it_is_finished() {
+        let path = std::env::temp_dir()
+            .join(format!(
+                "sipral-headless-agent-{}-stream.wav",
+                std::process::id()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        let mut stream = wav::Stream::create(&path, 16_000).unwrap();
+        stream.push(&[1, -2, 3]).unwrap();
+        stream.push(&[i16::MAX, i16::MIN]).unwrap();
+        let unfinished = wav::read(&path).unwrap();
+        stream.finish().unwrap();
+        let finished = wav::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(unfinished, (16_000, vec![1, -2, 3, i16::MAX, i16::MIN]));
+        assert_eq!(finished, unfinished);
+        assert!(wav::read(&path).is_err());
+    }
+
+    /// Louder than the silence a call starts with.
+    fn loud(frame: &[i16]) -> bool {
+        frame.iter().any(|sample| sample.abs() > 1_000)
+    }
+
+    /// The agent, and a second endpoint with a call placed to it.
+    fn two_ends(
+        rtcp_mux: bool,
+        saying: Option<Saying>,
+        hearing: Option<Hearing>,
+        now: Instant,
+    ) -> (Agent, Endpoint, CallHandle) {
         let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
         // G.711, not the default catalogue: it encodes sample by sample, so a steady tone survives
@@ -1032,13 +1351,15 @@ mod tests {
         ));
         // read as `run` does, on its own thread
         agent_endpoint.read_in_background().unwrap();
-        let mut agent = Agent {
+        let agent = Agent {
             endpoint: agent_endpoint,
             account: agent_account,
             registration: None,
             route: None,
             call: None,
             echoes: Echoes::new(),
+            saying,
+            hearing,
             grid: Grid { epoch: now },
             leaving: None,
             unregistering: false,
@@ -1069,6 +1390,24 @@ mod tests {
         let outgoing =
             OutgoingCall::new(target).to_address(caller_endpoint.transport, agent_address);
         let call = udp_endpoint::place(&mut caller_endpoint, account, outgoing, now).unwrap();
+        (agent, caller_endpoint, call)
+    }
+
+    /// `rtcp_mux`: whether both ends ask for RTCP on the RTP port. `saying` and `hearing` are the
+    /// agent's `--say` and `--hear`. Returns what the caller heard.
+    fn one_call(
+        rtcp_mux: bool,
+        saying: Option<Saying>,
+        hearing: Option<Hearing>,
+    ) -> Result<Vec<i16>, String> {
+        const TONE: i16 = 8_000;
+        const WARM_UP_FRAMES: u32 = 5;
+        // 20 ms of G.711, and how many frames are checked once the tone is heard
+        const FRAME: usize = 160;
+        const LISTENED: usize = 25;
+
+        let (mut agent, mut caller_endpoint, call) =
+            two_ends(rtcp_mux, saying, hearing, Instant::now());
 
         // What the caller says once the call is up, and what it hears back. A few silent frames go
         // first, because RFC 3550 appendix A.1 source validation drops the first packets of a new
@@ -1076,16 +1415,10 @@ mod tests {
         let mut frames_sent = 0_u32;
         let mut heard: Vec<i16> = Vec::new();
         let mut up = false;
-        const TONE: i16 = 8_000;
-        const WARM_UP_FRAMES: u32 = 5;
-        // 20 ms of G.711, and how many frames are checked once the tone is heard
-        const FRAME: usize = 160;
-        const LISTENED: usize = 25;
-        let loud = |frame: &[i16]| frame.iter().any(|sample| sample.abs() > 1_000);
         let after_first_loud = |heard: &[i16]| {
             heard
                 .chunks(FRAME)
-                .position(|frame| loud(frame))
+                .position(loud)
                 .map_or(0, |first| heard.len() / FRAME - first)
         };
 
@@ -1136,7 +1469,7 @@ mod tests {
         if !up {
             return Err("the call never reached CallConfirmed".to_owned());
         }
-        if !heard.iter().any(|sample| sample.abs() > 1_000) {
+        if !loud(&heard) {
             return Err(format!(
                 "nothing came back louder than silence in {} samples — the agent did not echo it",
                 heard.len()
@@ -1167,7 +1500,7 @@ mod tests {
                 media.rtcp_port()
             ));
         }
-        Ok(())
+        Ok(heard)
     }
 
     fn words(line: &str) -> Vec<String> {
@@ -1178,7 +1511,7 @@ mod tests {
     fn a_registration_takes_its_three_flags_together() {
         let args = parse_args(words(
             "--register agent@pbx --registrar 192.0.2.10:5060 --pass secret \
-             --call sip:9000@pbx --ice --port 5071 --codecs PCMU,PCMA --invite-burst 200",
+             --call sip:9000@pbx --port 5071 --codecs PCMU,PCMA --invite-burst 200",
         ))
         .unwrap();
         assert_eq!(
@@ -1193,15 +1526,37 @@ mod tests {
                     pass: "secret".to_owned(),
                 }),
                 call: Some("sip:9000@pbx".to_owned()),
-                ice: true,
+                ice: false,
+                dtls: false,
                 codecs: Some(vec!["PCMU".to_owned(), "PCMA".to_owned()]),
                 invite_rate: Some(Rate::new(200, Duration::from_secs(2)).unwrap()),
                 max_calls: None,
+                say: None,
+                hear: None,
             }
         );
         assert!(parse_args(words("--register agent@pbx --pass secret")).is_err());
         assert!(parse_args(words("--registrar 192.0.2.10:5060")).is_err());
         assert!(parse_args(words("--pass secret")).is_err());
+    }
+
+    /// `--ice` and `--dtls` are taken by a build that has what they ask for, and refused by one
+    /// that has not.
+    #[test]
+    fn ice_and_dtls_are_taken_only_by_a_build_that_has_them() {
+        let taken = |flag: &str| {
+            parse_args(words(flag))
+                .map(|args| (args.ice, args.dtls))
+                .ok()
+        };
+        assert_eq!(
+            taken("--ice"),
+            cfg!(feature = "ice").then_some((true, false))
+        );
+        assert_eq!(
+            taken("--dtls"),
+            cfg!(feature = "dtls").then_some((false, true))
+        );
     }
 
     #[test]
@@ -1219,6 +1574,12 @@ mod tests {
         assert_eq!(plain.codecs, None);
         assert_eq!(plain.invite_rate, None);
         assert_eq!(plain.max_calls, None);
+        assert_eq!((plain.say, plain.hear), (None, None));
+        let files = parse_args(words("--say prompt.wav --hear heard.wav")).unwrap();
+        assert_eq!(files.say.as_deref(), Some("prompt.wav"));
+        assert_eq!(files.hear.as_deref(), Some("heard.wav"));
+        assert!(parse_args(words("--say")).is_err());
+        assert!(parse_args(words("--hear")).is_err());
     }
 
     #[test]
@@ -1348,6 +1709,8 @@ mod tests {
             route,
             call: None,
             echoes: Echoes::new(),
+            saying: None,
+            hearing: None,
             grid: Grid { epoch: now },
             leaving: None,
             unregistering: false,
@@ -1745,15 +2108,14 @@ mod tests {
 
     #[test]
     fn a_call_ends_on_one_line_of_what_it_measured() {
-        let quality = Quality {
-            received: 990,
-            lost: 10,
-            discarded_late: 2,
-            reordered: 3,
-            jitter: Duration::from_micros(4_250),
-            delay: Duration::from_millis(60),
-            ..Quality::default()
-        };
+        // field by field: the type may grow, so only its own crate can write it out whole
+        let mut quality = Quality::default();
+        quality.received = 990;
+        quality.lost = 10;
+        quality.discarded_late = 2;
+        quality.reordered = 3;
+        quality.jitter = Duration::from_micros(4_250);
+        quality.delay = Duration::from_millis(60);
         let rated = Ending {
             codec: "opus".to_owned(),
             sent: 1_000,

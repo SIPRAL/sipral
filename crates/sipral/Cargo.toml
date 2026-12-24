@@ -202,6 +202,15 @@ sipral-io-coreaudio = { path = "../sipral-io-coreaudio" }
 [[example]]
 name = "tls"
 required-features = ["example-tls"]
+test = true
+
+# An example's own tests are compiled and run only when its target asks for
+# it, and these two have them: without this `cargo test --workspace` built
+# both examples and ran none of what they check about themselves, and a test
+# that stopped compiling stayed unseen.
+[[example]]
+name = "headless-agent"
+test = true
 
 # `tests/headless_bridge.rs` names `sipral-headless` directly, so it only
 # builds where that dependency does — the same shape as `tls` above, and for
