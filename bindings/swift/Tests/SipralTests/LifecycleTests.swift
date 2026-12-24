@@ -168,6 +168,112 @@ final class LifecycleTests: XCTestCase {
         XCTAssertNotNil(try restored.timeToReadyMs())
     }
 
+    /// A process a push started registers and is ended with no move to the
+    /// background: what the registrar granted it is written down as it is
+    /// granted, so the process after it continues past the sequence number
+    /// the registrar holds. Read back from what the first process wrote on
+    /// its own way into the background, it would send that number a second
+    /// time, which a registrar refuses (RFC 3261 section 10.3).
+    func testAProcessEndedWithNoMoveToTheBackgroundLeavesTheSequenceItsRegistrarHolds() async throws {
+        let registrar = try DatagramRegistrar()
+        defer { registrar.stop() }
+        let store = MemorySnapshotStore()
+        let added = { (stack: SipralStack) in
+            try stack.addAccount(
+                aor: "sip:alice@example.com", registrarAddress: registrar.address, registrar: "sip:example.com"
+            )
+        }
+
+        let first = try SipralStack(audio: .application)
+        let lifecycle = SipralAppLifecycle(store: store)
+        try lifecycle.launched(first)
+        let account = try added(first)
+        lifecycle.keep(account, key: "alice")
+        try account.register()
+        let registered = try await until(10) { try account.registrationState == .registered }
+        XCTAssertTrue(registered, "the account never registered")
+        XCTAssertNotNil(lifecycle.enteredBackground())
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
+        let inTheBackground = try XCTUnwrap(store.read("sipral.registration.alice")).dropFirst(8)
+        first.close()
+
+        // woken by a push, and ended where it stood
+        let second = try SipralStack(audio: .application)
+        let woken = SipralAppLifecycle(store: store)
+        try woken.launched(second)
+        let pushed = try added(second)
+        XCTAssertTrue(woken.restore(pushed, key: "alice"))
+        try pushed.refreshBinding()
+        let granted = try await until(10) {
+            try store.read("sipral.registration.alice").map { $0.dropFirst(8) != inTheBackground } ?? false
+        }
+        XCTAssertTrue(granted, "what the registrar granted the woken process was not written down")
+        second.close()
+
+        let third = try SipralStack(audio: .application)
+        defer { third.close() }
+        let last = SipralAppLifecycle(store: store)
+        try last.launched(third)
+        let again = try added(third)
+        XCTAssertTrue(last.restore(again, key: "alice"))
+        try again.refreshBinding()
+        let confirmed = try await until(10) { try again.registrationState == .registered }
+        XCTAssertTrue(confirmed, "the third process never registered")
+
+        // a retransmission is the same datagram again; a new request is not
+        var seen = Set<String>()
+        let requests = registrar.registers.filter { seen.insert($0).inserted }
+        XCTAssertEqual(
+            Set(requests.map { FakeRegistrarHeader.header("Call-ID", $0) }).count, 1,
+            "a second registration, not the same binding"
+        )
+        let sequence = requests.compactMap {
+            FakeRegistrarHeader.header("CSeq", $0)?.split(separator: " ").first.flatMap { Int($0) }
+        }
+        XCTAssertEqual(sequence.count, 3, "one REGISTER from each process: \(sequence)")
+        XCTAssertEqual(
+            sequence, Set(sequence).sorted(),
+            "a sequence number the registrar already holds was sent again: \(sequence)"
+        )
+    }
+
+    /// A registration the application gives up, or the registrar refuses,
+    /// is not left for the next process to read back.
+    func testARegistrationGivenUpOrRefusedIsNotLeftWrittenDown() async throws {
+        let registrar = try DatagramRegistrar()
+        defer { registrar.stop() }
+        let store = MemorySnapshotStore()
+        let stack = try SipralStack(audio: .application)
+        defer { stack.close() }
+        let lifecycle = SipralAppLifecycle(store: store)
+        try lifecycle.launched(stack)
+        let account = try stack.addAccount(
+            aor: "sip:alice@example.com", registrarAddress: registrar.address, registrar: "sip:example.com"
+        )
+        lifecycle.keep(account, key: "alice")
+
+        try account.register()
+        let written = try await until(10) { store.keys == ["sipral.registration.alice"] }
+        XCTAssertTrue(written, "a granted registration was not written down")
+
+        try account.unregister()
+        let givenUp = try await until(10) { store.keys.isEmpty }
+        XCTAssertTrue(givenUp, "a registration given up was left written down")
+
+        try account.register()
+        let writtenAgain = try await until(10) { store.keys == ["sipral.registration.alice"] }
+        XCTAssertTrue(writtenAgain, "registered again, and not written down")
+
+        // back in the foreground the binding is proved again, and refused
+        registrar.refusing = "403 Forbidden"
+        XCTAssertNotNil(lifecycle.enteredBackground())
+        lifecycle.enteredForeground()
+        let refused = try await until(10) { try account.registrationState == .failed }
+        XCTAssertTrue(refused, "the registrar's refusal never failed the registration")
+        let removed = try await until(10) { store.keys.isEmpty }
+        XCTAssertTrue(removed, "a registration the registrar refused was left written down")
+    }
+
     /// A snapshot written for another address of record is refused, and
     /// removed so it is not tried again; nothing written is no restore.
     func testAnotherAccountsSnapshotIsRefusedAndForgotten() async throws {

@@ -811,15 +811,19 @@ Beside the binding, the package adds:
 - `builder.UseSipral(out var lifecycle)` in `MauiProgram` adds one
   `SipralAppLifecycle` to the services and wires it to the platform: on iOS
   entering the background and the foreground, on Android the activity
-  stopping and restarting. Its `Stack` is set once a stack exists. On the
-  way out it writes down each account given to `Keep(account, key)` with
-  `Account.Freeze()` into `SecureStorage` (the Keychain, the Android
-  Keystore), then calls `SipralStack.Suspending()`, in that order: once
+  stopping and restarting. Its `Stack` is set once a stack exists. It writes
+  down each account given to `Keep(account, key)` with `Account.Freeze()`
+  into `SecureStorage` (the Keychain, the Android Keystore) each time the
+  account's registrar grants its registration, and removes what was written
+  when the registration fails or is given up, so a process ended with no
+  move to the background leaves the sequence number its registrar last saw;
+  an account is kept before it registers. On the way out it writes each
+  down once more, then calls `SipralStack.Suspending()`, in that order: once
   suspending, no registration counts as bound and there is nothing to
   write. The snapshot is frozen there and then, and secure storage written
   by a writer of the lifecycle's own, never on the main thread;
   `AwaitWritten(timeout)` waits for it. On the way back it calls `SipralStack.Resumed()`. `Frozen` (with the
-  key of each account written down), `Suspended` (with the stack's report)
+  key of each account written down on the way out), `Suspended` (with the stack's report)
   and `Resumed` are raised in that order, for an application's own log. After the system
   ended the process, `await lifecycle.RestoreAsync(account, key)` on a new
   account thaws what was written (`Account.Thaw`, with the time it sat

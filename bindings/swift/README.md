@@ -257,8 +257,10 @@ The lifecycle calls are on the same objects: `SipralStack.suspending()`,
 and `Account.freeze()`, `thaw(_:asleepMs:)` and `timeToReadyMs()`
 (`docs/16-lifecycle.md`). `SipralAppLifecycle` puts them in the order a
 phone needs, over a `SipralSnapshotStore` (`KeychainSnapshotStore` on Apple
-platforms): into the background with no call up, every kept account's
-registration written down, then the stack told it is suspending; back,
+platforms): a kept account's registration written down each time its
+registrar grants it, and removed when it fails or is given up; into the
+background with no call up, every kept account's registration written down
+once more, then the stack told it is suspending; back,
 resumed; and in a process a push started, the snapshot read back into the
 new account, which comes up `.restored` and is confirmed by the push's own
 refresh (`docs/15-mobile.md`, "C3 in the Swift package"). The store is

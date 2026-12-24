@@ -484,7 +484,16 @@ NOTIFY to it fails; when the application comes back it subscribes again. An
 attempt the notifier accepted and never notified yet is closed there too,
 from its 200 (`04-ua.md`, "Subscriptions").
 
-On the way into the background each kept account is written down
+A kept account is written down each time its registrar grants it, and what
+was written is removed when the registrar refuses it or the application
+gives it up, in Swift, Kotlin and .NET MAUI alike. A process a push started
+is ended with no move to the background, and what it leaves has to be the
+sequence number its registrar last saw: the process after it would otherwise
+continue from one an earlier process wrote, send a number the registrar
+already holds, and be refused (RFC 3261 §10.3). So an account is kept, or
+restored, before it registers.
+
+On the way into the background each kept account is written down once more,
 **before** the stack is told it is suspending, as `SipralAppLifecycle` does
 for .NET MAUI and for the same reason: once told, a binding no longer counts
 as bound and there is nothing to write. With a call up nothing is done: iOS
@@ -520,7 +529,10 @@ it on macOS against a registrar on loopback: written down on the way into
 the background, the first stack closed without unregistering, a new stack
 whose account comes up `.restored` 90 seconds of wall clock later, and the
 refresh confirming it with the first process's `Call-ID`, with a
-time-to-ready. `KeychainSnapshotStore` itself ran in the iPhone sample on
+time-to-ready; then three processes in a row, the second ended with no move
+to the background, and a registrar that sees three sequence numbers, each
+past the last; and a registration given up, then one refused, each leaving
+nothing written. `KeychainSnapshotStore` itself ran in the iPhone sample on
 the simulator, across a process that was ended (below).
 
 ### RFC 8599 push parameters

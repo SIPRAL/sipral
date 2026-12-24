@@ -73,10 +73,19 @@ public final class KeychainSnapshotStore: SipralSnapshotStore, @unchecked Sendab
 /// Ties a stack to the application's lifecycle on a device that suspends
 /// and ends processes (`docs/15-mobile.md`, "C3", and `docs/16-lifecycle.md`).
 ///
+/// A kept account's registration is written down (`Account.freeze()`) into
+/// the store each time its registrar grants it, and removed when the
+/// registrar refuses it or the application gives it up: a process a push
+/// started is ended with no move to the background, and what it leaves must
+/// be the sequence number its registrar last saw, or the next process would
+/// send one the registrar already holds and be refused (RFC 3261 section
+/// 10.3). So an account is kept (`keep(_:key:)`, `restore(_:key:)`) before
+/// it registers.
+///
 /// Into the background with no call up, every kept account's registration
-/// is written down (`Account.freeze()`) into the store, **then** the stack
-/// is told it is suspending: once told, a binding no longer counts as
-/// bound and there would be nothing to write. Subscriptions handed to
+/// is written down again, **then** the stack is told it is suspending:
+/// once told, a binding no longer counts as bound and there would be
+/// nothing to write. Subscriptions handed to
 /// `endInBackground(_:)` are ended first (`Expires: 0`), while the process
 /// can still send, so the notifier does not keep them, and keep notifying a
 /// phone that sleeps, until they lapse. With a call up, iOS keeps the
@@ -108,6 +117,8 @@ public final class SipralAppLifecycle: @unchecked Sendable {
     private var kept: [String: Handed<Account>] = [:]
     private var watched: [SipralHandle: Handed<SipralSubscription>] = [:]
     private var _stack: SipralStack?
+    /// The reader of the applied stack's events (`follow(_:)`).
+    private var following: Task<Void, Never>?
     private var observers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
     /// Records not yet in the store, by store key; `nil` removes it.
     private var pending: [String: [UInt8]?] = [:]
@@ -137,7 +148,10 @@ public final class SipralAppLifecycle: @unchecked Sendable {
     /// The stack the lifecycle is applied to.
     public var stack: SipralStack? {
         get { stateQueue.sync { _stack } }
-        set { stateQueue.sync { _stack = newValue } }
+        set {
+            stateQueue.sync { _stack = newValue }
+            follow(newValue)
+        }
     }
 
     /// The process started, a push's launch included: `stack` is applied
@@ -150,11 +164,14 @@ public final class SipralAppLifecycle: @unchecked Sendable {
             kept = kept.filter { $0.value.on(stack) }
             watched = watched.filter { $0.value.on(stack) }
         }
+        follow(stack)
         try stack.coldStart()
     }
 
-    /// Writes `account`'s registration down under `key` on every move to
-    /// the background. The key names the account across processes.
+    /// Writes `account`'s registration down under `key` each time its
+    /// registrar grants it and on every move to the background, and removes
+    /// it when it fails or is given up. The key names the account across
+    /// processes.
     public func keep(_ account: Account, key: String) {
         stateQueue.sync { kept[key] = Handed(account, on: account.stack) }
     }
@@ -277,8 +294,54 @@ public final class SipralAppLifecycle: @unchecked Sendable {
     #endif
 
     deinit {
+        following?.cancel()
         for observer in observers {
             observer.center.removeObserver(observer.token)
+        }
+    }
+
+    /// Reads `stack`'s events from now on, in place of the stack read
+    /// before; `nil` reads none.
+    private func follow(_ stack: SipralStack?) {
+        let reader = stack.map { stack in
+            let events = stack.events()
+            return Task { [weak self, weak stack] in
+                for await event in events {
+                    guard let self, let stack else { return }
+                    self.registrationChanged(event, on: stack)
+                }
+            }
+        }
+        let previous = stateQueue.sync { () -> Task<Void, Never>? in
+            defer { following = reader }
+            return following
+        }
+        previous?.cancel()
+    }
+
+    /// A kept account's registration changed: written down when its
+    /// registrar granted it, removed when it failed or was given up.
+    ///
+    /// An event is read some time after it was raised, and the account may
+    /// have moved on since, into the background above all, where it was
+    /// written down and then stopped counting as bound. So it is the account
+    /// as it stands now that decides, and one found with no binding to write
+    /// keeps what is written.
+    private func registrationChanged(_ event: SipralEvent, on stack: SipralStack) {
+        guard event.kind == .registrationChanged else { return }
+        let found = stateQueue.sync { () -> (key: String, account: Account)? in
+            guard _stack === stack else { return nil }
+            return kept.first { $0.value.on(stack) && $0.value.value.handle == event.account }
+                .map { ($0.key, $0.value.value) }
+        }
+        guard let found else { return }
+        switch try? found.account.registrationState {
+        case .registered:
+            write(key: found.key, account: found.account, now: clock(), removingUnbound: false)
+        case .failed, .unregistered:
+            hand(nil, for: Self.storeKey(found.key))
+        default:
+            break
         }
     }
 
@@ -299,12 +362,17 @@ public final class SipralAppLifecycle: @unchecked Sendable {
         }
     }
 
-    private func write(key: String, account: Account, now: UInt64) {
+    /// `account` frozen and handed to the writer. One with no binding to
+    /// write has what was written removed, unless `removingUnbound` is
+    /// `false`.
+    private func write(key: String, account: Account, now: UInt64, removingUnbound: Bool = true) {
         let snapshot: [UInt8]
         do {
             snapshot = try account.freeze()
         } catch let refused as SipralError where refused.status == .wrongState {
-            hand(nil, for: Self.storeKey(key))
+            if removingUnbound {
+                hand(nil, for: Self.storeKey(key))
+            }
             return
         } catch {
             storageFailed?(error)

@@ -25,6 +25,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
+- **A phone woken by a push no longer comes back with a sequence number its registrar already holds.** `SipralAppLifecycle`, in Swift and in .NET MAUI, wrote a registration down only on the way into the background. A process a push starts is ended with no such move, so the one after it continued from what an earlier process had written, sent a `CSeq` the registrar had already seen under the same `Call-ID`, and was refused (`400 Invalid CSeq`, RFC 3261 §10.3), which the stack takes as final. A kept account is now written down each time its registrar grants it, and what was written is removed when the registration fails or is given up, as `SipralLifecycle` in Kotlin already did; an account is kept, or restored, before it registers.
+
 - **The examples' own tests run with the rest.** `cargo test --workspace` built `headless-agent` and `tls` without the tests they hold, and one of them had stopped compiling; both are now test targets.
 
 - **A request the voice-agent bridge's control port refuses for its size gets its answer.** The port answered 431 or 413 and closed while the client was still sending, and a connection closed on bytes nobody read is reset: the client read an error where the answer should have been. The port now ends its answer, takes what the client still sends for up to a second and a megabyte, and then closes.
