@@ -939,6 +939,15 @@ step_wire_reader() {
             fail "python3 -m unittest discover, interop/compare:"
             sed 's/^/        /' "$wire_out"
         fi
+        # the voice lab's link and its driver (interop/voice/): that a seed
+        # names one list of lost packets, and what a run keeps
+        if PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s interop/voice \
+            >"$wire_out" 2>&1; then
+            pass "python3 -m unittest discover, interop/voice"
+        else
+            fail "python3 -m unittest discover, interop/voice:"
+            sed 's/^/        /' "$wire_out"
+        fi
         rm -f "$wire_out"
     else
         fail "python3 not found, and interop/compare/wire.py needs it"

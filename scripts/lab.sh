@@ -395,7 +395,20 @@
 #                               CLIENTS, _PHASES, _CALLS, _PROFILES, _HOLD_S
 #                               and _WINDOW_S narrow it. Its endurance
 #                               counterpart is `scripts/soak.sh compare`
-#   scripts/lab.sh bridge       only the bridge to a voice agent
+#   scripts/lab.sh voice ...    what a call sounds like over a bad link,
+#                               client by client: the same clients as
+#                               `compare`, each recorded while Asterisk
+#                               plays speech into it over a link whose
+#                               every lost and late packet is written down
+#                               beforehand, the recording scored by ViSQOL
+#                               and the delay from the network to the ear
+#                               read beside it. Its own driver
+#                               (interop/voice/lab.py, which says how and
+#                               takes the words that follow: speech,
+#                               images, run, score, table, down), its own
+#                               containers and no Compose service; hours
+#                               for a full run, and a measurement rather
+#                               than a check
 #                               (crates/sipral/examples/agent-bridge.rs),
 #                               registered at Asterisk as labuser-bridge: one
 #                               call with the Python layer's agent.py as the
@@ -548,6 +561,16 @@ if [ -z "${SIPRAL_LAB_LOCK_HELD:-}" ] && [ "$LAB_LOCK_WANTED" -eq 1 ]; then
         flock 9 || { printf 'could not take the lab lock at %s\n' "$LOCK"; exit 2; }
     fi
     export SIPRAL_LAB_LOCK_HELD=1
+fi
+
+# The voice lab is its own driver, with containers and networks of its own
+# names: nothing below is its to wait for, and the lock above is still held
+# while it runs, so its calls are not measured under another run's load.
+if [ "${1:-}" = voice ]; then
+    shift
+    command -v python3 >/dev/null 2>&1 \
+        || { printf 'python3 not found, and interop/voice/lab.py needs it\n'; exit 2; }
+    exec python3 "$ROOT/interop/voice/lab.py" "$@"
 fi
 
 # The Compose project name, and the lab's own Docker network that follows it

@@ -13,6 +13,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Added
 
+- **A lab that scores what a call sounds like over a bad network.** `scripts/lab.sh voice` records what a client plays while Asterisk speaks to it over a link whose every lost and late packet is drawn beforehand from a description and a seed, so every client meets the same packets lost. ViSQOL scores the recording and the delay from the network to the earpiece is measured beside it, for Sipral's headless agent, `pjsua`, baresip, `linphonec` and Chrome. Beside the lab's own profiles a link can hold everything once for a moment (`hiccup`: how long a receiver keeps the delay it took for it), hold it every few seconds (`scan`), or carry the call from one network to another every quarter of a minute (`changing`) (`interop/voice/`, `docs/11-testing.md`).
+
 - **The headless agent plays a file and keeps what it hears.** `headless-agent --say prompt.wav` plays a WAV file to every call where it would have echoed, and `--hear heard.wav` writes what a call hears, every frame as it is played.
 
 ### Changed
