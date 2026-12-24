@@ -49,8 +49,12 @@
 #            does nothing about a new address by itself -- its console's `I`
 #            command is what an application calls when the platform reports
 #            one -- so it is moved twice, once left alone and once told;
-#            baresip too, told with its console's `/netchange`. linphonec
-#            has no such command, so it is moved once
+#            baresip too, told with its console's `/netchange`. Sipral's
+#            agent finds a new address by itself, looking twice a second,
+#            and is moved twice as well: left alone, and told with the
+#            `netchange` its standard input takes, as an application tells
+#            the stack when the platform reports a change. linphonec has no
+#            such command, so it is moved once
 #
 # pjsua is run with the null audio device, auto-answer 200 and --auto-loop
 # (what it receives is what it sends back), baresip with its `echo` module
@@ -244,8 +248,12 @@ cmp_client_up() {
             -e CMP_LOGLEVEL="${CMP_LP_LOGLEVEL:-0}" \
             "$CMP_LINPHONE_IMAGE" sh /compare/linphone.sh >/dev/null || return 1
     else
+        # its commands arrive through a pipe, as the other consoles' do; the
+        # agent is still the container's first process, whose memory and
+        # CPU are the ones read
         docker run -d --name "$CMP_CLIENT" --network "container:$CMP_POD" \
-            -v "$(dirname "$CMP_AGENT"):/sipral:ro" debian:trixie-slim \
+            -v "$(dirname "$CMP_AGENT"):/sipral:ro" debian:trixie-slim sh -c \
+            'mkfifo /tmp/in; sleep 2147483647 >/tmp/in & exec "$@" </tmp/in' agent \
             "/sipral/$(basename "$CMP_AGENT")" \
             --register "$CMP_USER@asterisk" --registrar "$CMP_ASTERISK_IP:5060" \
             --pass "$CMP_PASS" --invite-burst 200 \
@@ -520,6 +528,7 @@ cmp_move() {
         case "$kind" in
         pjsua) cmp_type 'I\n' "$kind" ;;
         baresip) cmp_type '/netchange\n' "$kind" ;;
+        sipral) cmp_type 'netchange\n' "$kind" ;;
         esac
     fi
     sleep 20
@@ -620,7 +629,7 @@ compare_run() {
             || { fail "$kind: the calls over a bad link"; status=1; }; }
         if ! cmp_want move; then
             :
-        elif [ "$kind" = pjsua ] || [ "$kind" = baresip ]; then
+        elif [ "$kind" != linphone ]; then
             cmp_move "$kind" "" 10 && cmp_move "$kind" told 11 \
                 && pass "$kind: moved, left alone and told" \
                 || { fail "$kind: the move"; status=1; }

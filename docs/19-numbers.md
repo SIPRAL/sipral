@@ -32,6 +32,7 @@ the command that measures it again.
 ./scripts/soak.sh latency 300       # a voice agent's first frame and first reply
 ./scripts/soak.sh endurance 168     # a week of calls
 ./scripts/soak.sh compare 3         # four clients side by side, three hours
+SOAK_MOVE_S="20 90" ./scripts/soak.sh compare 2   # the same, each moved to another address at random moments
 ./scripts/lab.sh drift              # an hour on six calls, clocks apart
 ./scripts/lab.sh drift-netem        # the same calls over an impaired link
 ./scripts/lab.sh latency            # microphone to earpiece

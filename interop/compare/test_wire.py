@@ -179,6 +179,44 @@ class Captures(unittest.TestCase):
             "audio_out_ms": "300.0", "audio_back_ms": "900.0",
         })
 
+    def test_the_moves_of_a_long_run_are_timed_one_by_one(self):
+        other = "172.18.255.245"
+        path = self.pcap([
+            (9.0, udp(PBX, 10000, CLIENT, 4000, rtp_packet())),
+            # moved under a call: the peer's audio at the new address 0.4 s on
+            (10.1, udp(MOVED, 4000, PBX, 10000, rtp_packet())),
+            (10.4, udp(PBX, 10000, MOVED, 4000, rtp_packet())),
+            (10.5, udp(PBX, 10000, MOVED, 4000, rtp_packet())),
+            # moved again, and heard 1.5 s on; what comes for the address before is not it
+            (50.2, udp(PBX, 10000, MOVED, 4000, rtp_packet())),
+            (50.3, udp(PBX, 5060, other, 5060, response(200, "REGISTER", "r"))),
+            (51.5, udp(PBX, 10000, other, 4000, rtp_packet())),
+            # moved between two calls: not timed, whatever comes
+            (91.0, udp(PBX, 10000, MOVED, 4000, rtp_packet())),
+            # moved under a call and never heard again in time
+            (151.0, udp(PBX, 10000, other, 4000, rtp_packet())),
+        ])
+        listed = tempfile.NamedTemporaryFile("w", delete=False, suffix=".moves")
+        listed.write(f"10.0 {MOVED} call\n50.0 {other} call\n90.0 {MOVED} -\n130.0 {other} call\n")
+        listed.close()
+        self.addCleanup(os.unlink, listed.name)
+        self.assertEqual(run(wire.moves, path, listed.name, PBX), {
+            "moves": "4", "moves_in_call": "3", "audio_back": "2", "audio_never_back": "1",
+            "audio_back_ms_median": "950.0", "audio_back_ms_p90": "1500.0", "audio_back_ms_max": "1500.0",
+        })
+
+    def test_registrations_are_counted_at_every_address_a_run_gave_the_client(self):
+        path = self.pcap([
+            (1.0, udp(CLIENT, 5060, PBX, 5060, request("REGISTER", "REGISTER", "r"))),
+            (1.1, udp(PBX, 5060, CLIENT, 5060, response(200, "REGISTER", "r"))),
+            (9.0, udp(MOVED, 5060, PBX, 5060, request("REGISTER", "REGISTER", "s"))),
+            (9.1, udp(PBX, 5060, MOVED, 5060, response(200, "REGISTER", "s"))),
+            (9.5, udp(PBX, 5060, MOVED, 5060, request("INVITE", "INVITE", "c"))),
+        ])
+        self.assertEqual(run(wire.registrations, path, f"{CLIENT},{MOVED}"),
+                         {"registers_sent": "2", "registers_accepted": "2", "invites_in": "1"})
+        self.assertEqual(run(wire.registrations, path, CLIENT)["registers_sent"], "1")
+
     def test_what_a_capture_lacks_is_a_dash(self):
         path = self.pcap([(1.0, udp(CLIENT, 5060, PBX, 5060, request("REGISTER", "REGISTER", "r")))])
         self.assertEqual(run(wire.register, path, CLIENT)["register_ms"], "-")

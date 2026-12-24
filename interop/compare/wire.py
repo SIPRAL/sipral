@@ -11,10 +11,11 @@ itself. Standard library only; it runs in the comparison's own capture
 container.
 
     wire.py register CAPTURE CLIENT_IP
-    wire.py registrations CAPTURE CLIENT_IP
+    wire.py registrations CAPTURE CLIENT_IP[,CLIENT_IP...]
     wire.py invite-out CAPTURE CLIENT_IP
     wire.py invite-in CAPTURE CLIENT_IP
     wire.py move CAPTURE NEW_IP PEER_IP MOVED_AT
+    wire.py moves CAPTURE LIST PEER_IP
     wire.py rate LOSS_PCT JITTER_MS RTT_MS
     wire.py channelstats FILE ENDPOINT
     wire.py pjsua-dq LOG
@@ -173,13 +174,15 @@ def registrations(path, client):
     """Over a whole capture: the REGISTERs the client sent, the 200s that
     accepted one, and the INVITEs that reached it -- what a long run asked of
     it besides the audio."""
+    # every address the client had, for a run that moved it between several
+    client = set(client.split(","))
     sent = accepted = invites = 0
     for _, src, dst, _, (start, headers, _) in messages(path):
-        if src == client and start.startswith("REGISTER "):
+        if src in client and start.startswith("REGISTER "):
             sent += 1
-        elif dst == client and start.startswith("SIP/2.0 200") and cseq_method(headers) == "REGISTER":
+        elif dst in client and start.startswith("SIP/2.0 200") and cseq_method(headers) == "REGISTER":
             accepted += 1
-        elif dst == client and start.startswith("INVITE "):
+        elif dst in client and start.startswith("INVITE "):
             invites += 1
     print(f"registers_sent={sent} registers_accepted={accepted} invites_in={invites}")
 
@@ -252,6 +255,50 @@ def move(path, new_ip, peer, moved_at):
 
     print(f"first_sip_ms={fmt(since(sip_at))} first_sip={first_request} "
           f"audio_out_ms={fmt(since(rtp_out))} audio_back_ms={fmt(since(rtp_in))}")
+
+
+# How long after a move the peer's audio is waited for at the new address,
+# the twenty seconds `move` is given by compare.sh.
+MOVE_LIMIT_S = 20.0
+
+
+def moves(path, list_path, peer):
+    """Over a run that moved the client many times. LIST has a line a move,
+    `UNIX_TIME NEW_IP call` for one made under a call that had time left to
+    be heard again and `UNIX_TIME NEW_IP -` for any other. For each of the
+    first kind: when the peer's audio first reached the new address, if it
+    did within MOVE_LIMIT_S and before the next move."""
+    listed = []
+    with open(list_path, encoding="utf-8") as handle:
+        for line in handle:
+            words = line.split()
+            if len(words) == 3:
+                listed.append((float(words[0]), words[1], words[2] == "call"))
+    listed.sort()
+    back = [None] * len(listed)
+    at = -1
+    for when, src, _, dst, _, payload in datagrams(path):
+        while at + 1 < len(listed) and listed[at + 1][0] <= when:
+            at += 1
+        if at < 0 or back[at] is not None or src != peer or not rtp(payload):
+            continue
+        moved_at, new_ip, _ = listed[at]
+        if dst == new_ip and when - moved_at <= MOVE_LIMIT_S:
+            back[at] = when - moved_at
+    timed = [took for took, (_, _, in_call) in zip(back, listed) if in_call]
+    heard = sorted(took for took in timed if took is not None)
+
+    # by hand: the capture container's python3-minimal has no `statistics`
+    middle = len(heard) // 2
+    median = None
+    if heard:
+        median = heard[middle] if len(heard) % 2 else (heard[middle - 1] + heard[middle]) / 2
+    # nine in ten were heard again within this
+    ninth = heard[min(len(heard) - 1, int(0.9 * len(heard)))] if heard else None
+    print(f"moves={len(listed)} moves_in_call={len(timed)} audio_back={len(heard)} "
+          f"audio_never_back={len(timed) - len(heard)} "
+          f"audio_back_ms_median={fmt(median)} audio_back_ms_p90={fmt(ninth)} "
+          f"audio_back_ms_max={fmt(heard[-1] if heard else None)}")
 
 
 def rating(loss_pct, jitter_ms, rtt_ms):
@@ -411,6 +458,7 @@ def main(argv):
         "invite-out": (invite_out, 2),
         "invite-in": (invite_in, 2),
         "move": (move, 4),
+        "moves": (moves, 3),
         "rate": (rate, 3),
         "channelstats": (channelstats, 2),
         "pjsua-dq": (pjsua_dq, 1),

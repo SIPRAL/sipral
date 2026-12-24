@@ -38,9 +38,25 @@
 #
 # The process is read from the host's /proc, by the PID Docker reports for
 # the container, so the reading costs the client nothing.
+#
+# SOAK_MOVE_S="LOW HIGH" moves every client as well: after between LOW and
+# HIGH seconds, drawn again each time (SOAK_MOVE_SEED, 1 unless told), each
+# pod is taken off the network and put back at another address, as
+# compare.sh's `move` does once -- hours of calls on a telephone carried
+# from one network to the next. Every client is moved at the same moments.
+# With SOAK_MOVE_TOLD set each is told the way it documents (pjsua's `I`,
+# baresip's `/netchange`, the agent's `netchange`); linphonec has no such
+# word and is left to notice. Each move is a line in <client>.moves, and the
+# run's line for the client says how many were made under a call that had
+# time left, and when Asterisk's audio reached the new address after each
+# (wire.py `moves`, off a capture of the RTP headers kept for that).
 
 END_KINDS="${SIPRAL_COMPARE_CLIENTS:-sipral pjsua baresip linphone}"
 END_POLL_S=3
+# [compare-endurance]'s three minutes, and how far below the top of the
+# subnet the first of the addresses the clients are moved between is
+END_CALL_S=180
+END_MOVE_BELOW=20
 
 end_user() { printf 'labuser-endure-%s' "$1"; }
 
@@ -81,6 +97,49 @@ end_driver() {
     done
 }
 
+# Every client moved, at moments drawn from SOAK_MOVE_S, until $1 (Unix
+# time). A client goes between two addresses of its own. A move is marked
+# `call` when the client's call had been up five seconds and had the twenty
+# wire.py waits for the audio, and five more, still to go.
+end_mover() {
+    local until="$1" low high pause turn=0 index kind pod to at channels up mark
+    read -r low high <<<"$SOAK_MOVE_S"
+    RANDOM="${SOAK_MOVE_SEED:-1}"
+    while kill -0 $$ 2>/dev/null; do
+        pause=$((low + RANDOM % (high - low + 1)))
+        [ $(($(date +%s) + pause)) -lt "$until" ] || break
+        sleep "$pause"
+        turn=$((turn + 1))
+        channels=$(cmp_ast "core show channels concise") || channels=""
+        index=0
+        for kind in $END_KINDS; do
+            index=$((index + 1))
+            pod="$CMP_PREFIX-$kind-pod"
+            to=$(cmp_address $((END_MOVE_BELOW + 2 * index + turn % 2))) || continue
+            up=$(printf '%s\n' "$channels" | awk -F'!' -v user="PJSIP/$(end_user "$kind")-" \
+                'index($1, user) == 1 && $5 == "Up" { print $12; exit }')
+            mark=-
+            [ -n "$up" ] && [ "$up" -ge 5 ] && [ "$up" -le $((END_CALL_S - 25)) ] && mark=call
+            docker network disconnect "$LAB_NETWORK" "$pod" >/dev/null 2>&1
+            if ! docker network connect --ip "$to" "$LAB_NETWORK" "$pod" >/dev/null 2>&1; then
+                printf '  could not put %s back at %s\n' "$kind" "$to"
+                continue
+            fi
+            at=$(date +%s.%N)
+            printf '%s %s %s\n' "$at" "$to" "$mark" >>"$END_OUT/$kind.moves"
+            printf '%s\n' "$to" >>"$END_OUT/$kind.addresses"
+            if [ -n "${SOAK_MOVE_TOLD:-}" ]; then
+                CMP_CLIENT="$CMP_PREFIX-$kind"
+                case "$kind" in
+                pjsua) cmp_type 'I\n' "$kind" ;;
+                baresip) cmp_type '/netchange\n' "$kind" ;;
+                sipral) cmp_type 'netchange\n' "$kind" ;;
+                esac
+            fi
+        done
+    done
+}
+
 # One row for client $1, whose process is host PID $2.
 end_sample() {
     local kind="$1" pid="$2" now status rollup stat rss threads private anon cpu fds hz
@@ -107,7 +166,7 @@ end_sample() {
 
 # $1 hours, $2 the agent binary, $3 the directory everything goes to.
 endurance_run() {
-    local hours="$1" kind until next globals ip pids="" status=0
+    local hours="$1" kind until next globals ip moved pids="" status=0
     CMP_AGENT="$2"
     END_OUT="$3"
     CMP_OUT="$END_OUT"
@@ -127,11 +186,17 @@ endurance_run() {
         cmp_pod_up || { fail "the pod for $kind"; return 1; }
         docker exec -d "$CMP_POD" sh -c \
             "echo \$\$ >/tmp/tcpdump.pid; exec tcpdump -i any -s 0 -U -w /out/$kind-sip.pcap udp port 5060 >/dev/null 2>&1"
+        # the RTP headers too when the clients are moved: where Asterisk's
+        # audio went after each move is read from them
+        [ -n "${SOAK_MOVE_S:-}" ] && docker exec -d "$CMP_POD" sh -c \
+            "echo \$\$ >/tmp/tcpdump-rtp.pid; exec tcpdump -i any -s 64 -U -w /out/$kind-rtp.pcap 'udp and not port 5060' >/dev/null 2>&1"
         cmp_client_up "$kind" || { fail "$kind did not register"; return 1; }
         pass "$kind: registered as $CMP_USER"
         printf 'utc,elapsed_s,rss_kb,private_kb,anon_kb,cpu_s,fds,threads,offered,answered,done\n' \
             >"$END_OUT/$kind.csv"
         : >"$END_OUT/$kind.offered"
+        : >"$END_OUT/$kind.moves"
+        cmp_pod_ip >"$END_OUT/$kind.addresses"
     done
     END_START=$(date +%s)
     # hours may be a fraction, for a short trial of the whole run
@@ -143,6 +208,12 @@ endurance_run() {
         pids="$pids $!"
         END_DRIVERS="$pids"
     done
+    if [ -n "${SOAK_MOVE_S:-}" ]; then
+        printf '  note  every client moved every %s s%s\n' "${SOAK_MOVE_S/ / to }" "${SOAK_MOVE_TOLD:+, and told}"
+        end_mover "$until" &
+        pids="$pids $!"
+        END_DRIVERS="$pids"
+    fi
     next=$END_START
     while [ "$(date +%s)" -lt "$until" ]; do
         if [ "$(date +%s)" -ge "$next" ]; then
@@ -168,11 +239,13 @@ endurance_run() {
     for kind in $END_KINDS; do
         CMP_POD="$CMP_PREFIX-$kind-pod"
         CMP_CLIENT="$CMP_PREFIX-$kind"
-        ip=$(cmp_pod_ip)
-        docker exec "$CMP_POD" sh -c 'kill -INT "$(cat /tmp/tcpdump.pid)"' >/dev/null 2>&1
+        ip=$(sort -u "$END_OUT/$kind.addresses" | paste -sd, -)
+        docker exec "$CMP_POD" sh -c 'kill -INT "$(cat /tmp/tcpdump.pid)" $(cat /tmp/tcpdump-rtp.pid 2>/dev/null)' >/dev/null 2>&1
         sleep 1
         docker logs "$CMP_CLIENT" >"$END_OUT/$kind.log" 2>&1
-        cmp_result "$kind" "endurance" "$(python3 "$ROOT/interop/compare/endurance.py" "$END_OUT/$kind.csv") $(cmp_wire registrations "/out/$kind-sip.pcap" "$ip") stuck=$(cat "$END_OUT/$kind.stuck" 2>/dev/null | wc -l | tr -d ' ')"
+        moved=""
+        [ -n "${SOAK_MOVE_S:-}" ] && moved=" $(cmp_wire moves "/out/$kind-rtp.pcap" "/out/$kind.moves" "$CMP_ASTERISK_IP")"
+        cmp_result "$kind" "endurance" "$(python3 "$ROOT/interop/compare/endurance.py" "$END_OUT/$kind.csv") $(cmp_wire registrations "/out/$kind-sip.pcap" "$ip") stuck=$(cat "$END_OUT/$kind.stuck" 2>/dev/null | wc -l | tr -d ' ')$moved"
         cmp_pod_down
     done
     docker rmi "$CMP_POD_IMAGE" "$CMP_PJSUA_IMAGE" "$CMP_BARESIP_IMAGE" "$CMP_LINPHONE_IMAGE" >/dev/null 2>&1

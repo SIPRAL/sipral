@@ -373,7 +373,10 @@
 #                               peak memory; the real server's own peak
 #                               channel count is read over its console the
 #                               way the other steps already read it, and
-#                               printed beside it
+#                               printed beside it. PROFILE names one of
+#                               interop/impairment/*.sh to put the hundred
+#                               on a bad link, both ways, as `drift-netem`
+#                               puts its six
 #   scripts/lab.sh compare      the same scenarios for Sipral's headless
 #                               agent and for pjsua (Alpine's package),
 #                               baresip (Fedora's) and linphonec (Debian's),
@@ -4211,8 +4214,17 @@ fi
 # which this lab's own kamailio.cfg forwards to FreeSWITCH and nowhere else).
 volume_flow() {
     local server="$1"
+    # a profile shapes this end's link both ways, as drift_under_netem does
+    WHY=""; NETEM=""; REQUIRE=""
+    if [ -n "${PROFILE:-}" ]; then
+        # shellcheck disable=SC1090
+        . "$ROOT/interop/impairment/$PROFILE.sh"
+        printf '  %-10s %s\n' "$PROFILE" "$WHY"
+    fi
     lab_run "the volume flow's calls to $server" $((LAB_START_APT_S + ${SIPRAL_VOLUME_CALLS:-100} * ${SIPRAL_VOLUME_STAGGER_MS:-50} / 1000 + ${SIPRAL_VOLUME_HOLD_MS:-5000} / 1000 + 2 * LAB_CALL_S)) \
         --network "$LAB_NETWORK" \
+        ${NETEM:+--cap-add NET_ADMIN} \
+        -e "NETEM=$NETEM" -e "REQUIRE=$REQUIRE" \
         -e SIPRAL_FLOWS=volume \
         -e SIPRAL_VOLUME_CALLS="${SIPRAL_VOLUME_CALLS:-100}" \
         -e SIPRAL_VOLUME_STAGGER_MS="${SIPRAL_VOLUME_STAGGER_MS:-50}" \
@@ -4222,7 +4234,27 @@ volume_flow() {
         debian:trixie-slim sh -c '
             export DEBIAN_FRONTEND=noninteractive
             apt-get -qq update >/dev/null 2>&1
-            apt-get -qq install -y time >/dev/null 2>&1
+            apt-get -qq install -y time ${NETEM:+iproute2} >/dev/null 2>&1
+            if [ -n "$NETEM" ]; then
+                link=$(ip route | awk "/^default/{print \$5}")
+                # shellcheck disable=SC2086
+                tc qdisc add dev "$link" root netem $NETEM
+                ip link add ifb0 type ifb
+                ip link set ifb0 up
+                tc qdisc add dev "$link" handle ffff: ingress
+                tc filter add dev "$link" parent ffff: protocol ip u32 \
+                    match u32 0 0 action mirred egress redirect dev ifb0
+                # shellcheck disable=SC2086
+                tc qdisc add dev ifb0 root netem $NETEM
+                applied_out=$(tc qdisc show dev "$link")
+                applied_in=$(tc qdisc show dev ifb0)
+                echo "  out: $applied_out"
+                echo "  in:  $applied_in"
+                case "$applied_out$applied_in" in
+                *"$REQUIRE"*"$REQUIRE"*) ;;
+                *) echo "IMPAIRMENT-NOT-APPLIED"; exit 3 ;;
+                esac
+            fi
             /usr/bin/time -v /harness '"$server"' 5060 9000'
 }
 
