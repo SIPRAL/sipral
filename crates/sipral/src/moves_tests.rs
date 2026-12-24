@@ -360,6 +360,28 @@ impl Net {
         self.signal();
     }
 
+    /// Both ends offered at once (RFC 3261 §14.1): carry what they say for as long as either may
+    /// wait before it offers again.
+    fn wait_out_the_crossing(&mut self) {
+        for _ in 0..50 {
+            self.signal();
+            self.carry(Duration::from_millis(200));
+            for end in &mut self.ends {
+                end.stack.agent.handle_timeout(self.now);
+            }
+        }
+    }
+
+    /// Whether `end` was told that a change of its own was not made and will not be tried again.
+    fn gave_up(&self, end: usize) -> bool {
+        self.ends[end].stack.heard.iter().any(|event| {
+            matches!(
+                event,
+                Event::Signalling(UaEvent::SessionChangeFailed { retry_in: None, .. })
+            )
+        })
+    }
+
     fn hold(&mut self, end: usize) {
         let now = self.now;
         let (_, agent, call) = self.ends[end].parts();
@@ -875,20 +897,8 @@ fn a_move_that_meets_the_far_ends_own_change_is_made_in_the_end() {
     net.change(CALLER, second(), None, None)
         .expect("the offer goes");
     net.hold(CALLEE);
-    for _ in 0..50 {
-        net.signal();
-        net.carry(Duration::from_millis(200));
-        for end in &mut net.ends {
-            end.stack.agent.handle_timeout(net.now);
-        }
-    }
-    let gave_up = |event: &Event| {
-        matches!(
-            event,
-            Event::Signalling(UaEvent::SessionChangeFailed { retry_in: None, .. })
-        )
-    };
-    if net.ends[CALLER].stack.heard.iter().any(gave_up) {
+    net.wait_out_the_crossing();
+    if net.gave_up(CALLER) {
         net.moved(CALLER, second());
     }
     net.carry(Duration::from_secs(3));
@@ -896,6 +906,28 @@ fn a_move_that_meets_the_far_ends_own_change_is_made_in_the_end() {
     net.resume(CALLEE);
     net.signal();
     net.assert_heard();
+}
+
+/// The far end's change is a restart of its own, as an end makes that has lost the path this end
+/// just left. Its offer is the one agreed, and this end's answer to it names the new socket: the
+/// call is on its new path before this end's own offer has gone again, and moving it once more, as
+/// an application does that is told the move was not made, leaves it there.
+#[test]
+fn a_move_that_meets_the_far_ends_restart_is_made_by_the_answer_to_it() {
+    let mut net = on_its_path(&catalog());
+    net.change(CALLER, second(), None, None)
+        .expect("the offer goes");
+    net.restart(CALLEE);
+    net.wait_out_the_crossing();
+    assert_eq!(net.path(CALLER), Some((second(), callee_media())));
+    assert_eq!(net.path(CALLEE), Some((callee_media(), second())));
+    net.assert_heard_now();
+    if net.gave_up(CALLER) {
+        net.moved(CALLER, second());
+    }
+    net.assert_heard();
+    assert_eq!(net.path(CALLER), Some((second(), callee_media())));
+    assert_eq!(net.failures(), []);
 }
 
 /// The far end offers a change of its own after refusing this end's move. It is answered by the
