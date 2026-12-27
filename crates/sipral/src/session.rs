@@ -728,6 +728,12 @@ impl MediaSession {
         self.activity == Activity::Silence
     }
 
+    /// The sequence number due at the earpiece next.
+    #[cfg(test)]
+    pub(crate) fn next_sequence_for_test(&self) -> Option<u16> {
+        self.rtp.next_sequence()
+    }
+
     /// Queue an event as the session itself would.
     #[cfg(test)]
     pub(crate) fn push_event_for_test(&mut self, event: MediaEvent) {

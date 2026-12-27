@@ -141,6 +141,8 @@ mod flows_tests;
 #[cfg(feature = "headless")]
 mod headless;
 mod ice;
+#[cfg(test)]
+mod imagined_link_tests;
 mod inband;
 mod join;
 mod keying;
