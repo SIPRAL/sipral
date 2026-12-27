@@ -203,18 +203,11 @@ impl<'a> ReceivedRtcp<'a> {
     /// # Errors
     /// [`ReceiveError`], naming what did not hold.
     pub fn parse(datagram: &'a [u8], policy: &ReducedSize) -> Result<Self, ReceiveError> {
-        let (first, _) = split(datagram)?;
-        let form = match first.get(1) {
-            Some(&SR | &RR) => RtcpForm::Compound,
-            _ => RtcpForm::ReducedSize,
-        };
-        if !policy.accepts(form) {
-            return Err(ReceiveError::NotNegotiated);
-        }
-        if form == RtcpForm::Compound {
+        let received = Self::parse_unnamed(datagram, *policy)?;
+        if received.form == RtcpForm::Compound {
             CompoundPacket::parse(datagram).map_err(ReceiveError::Compound)?;
         }
-        Self::with_feedback(datagram, form)
+        Ok(received)
     }
 
     /// [`ReceivedRtcp::parse`], taking a report that names no CNAME as well:
@@ -227,17 +220,17 @@ impl<'a> ReceivedRtcp<'a> {
         datagram: &'a [u8],
         policy: ReducedSize,
     ) -> Result<Self, ReceiveError> {
-        match Self::parse(datagram, &policy) {
-            Err(ReceiveError::Compound(crate::RtcpError::MissingCname)) => {
-                Self::with_feedback(datagram, RtcpForm::Compound)
-            }
-            read => read,
+        let (first, _) = split(datagram)?;
+        let form = match first.get(1) {
+            Some(&SR | &RR) => RtcpForm::Compound,
+            _ => RtcpForm::ReducedSize,
+        };
+        if !policy.accepts(form) {
+            return Err(ReceiveError::NotNegotiated);
         }
-    }
-
-    /// The datagram, once every packet in it is whole and every feedback
-    /// message parses.
-    fn with_feedback(datagram: &'a [u8], form: RtcpForm) -> Result<Self, ReceiveError> {
+        if form == RtcpForm::Compound {
+            CompoundPacket::read(datagram).map_err(ReceiveError::Compound)?;
+        }
         let mut rest = datagram;
         while !rest.is_empty() {
             let (packet, next) = split(rest)?;

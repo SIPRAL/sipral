@@ -50,7 +50,7 @@ use crate::parked::needs_a_stream;
 use crate::reason::{Reason, ReasonProtocol, with_reason};
 use crate::redirect::Redirect;
 use crate::registration::{anonymous, dialog_contact};
-use crate::renegotiate::ALLOW;
+use crate::renegotiate::{ALLOW, unreadable_description};
 use crate::timers::FLOOR;
 
 /// The refusal a call gets when it is hung up before it was answered.
@@ -1582,43 +1582,57 @@ impl UserAgent {
     }
 
     /// §8.2.2.3 then §8.2.3: an unsupported `Require` is refused 420 first,
-    /// then an unreadable body or an `Accept` without SDP. `true` when the
-    /// INVITE was refused.
-    fn refuse_unreadable(
+    /// then an unreadable body or an `Accept` without SDP, then an offer that
+    /// does not parse (§13.3.1.3): answered as an INVITE without one, it would
+    /// get one its far end never asked for. The offer of an INVITE that stands,
+    /// if it has one, or `None` when it was refused.
+    #[allow(clippy::option_option)] // no offer is not a refusal
+    fn admit(
         &mut self,
         transaction: TransactionId<InviteServer>,
         request: &RawMessage<'_>,
         account_wants_gruu: bool,
         now: Instant,
-    ) -> bool {
+    ) -> Option<Option<sdp::SessionDescription>> {
         let missing = crate::reliable::unsupported(request, self.optional(account_wants_gruu));
         if !missing.is_empty() {
             self.refuse_extension(transaction, &missing, now);
-            return true;
+            return None;
         }
         // a recording session's multipart body is understood (§8.2.3)
-        if self.recording_server && crate::siprec::session_part(request).is_some() {
-            return false;
-        }
-        let Some(refusal) = crate::admission::content_refusal(request) else {
-            return false;
+        let recorded = self.recording_server && crate::siprec::session_part(request).is_some();
+        let refusal = if !recorded && let Some(refusal) = crate::admission::content_refusal(request)
+        {
+            refusal
+        } else {
+            match self.offer_in(request) {
+                Ok(offer) => return Some(offer),
+                Err(_) => unreadable_description(),
+            }
         };
         self.endpoint
             .respond_invite(transaction, &refusal, now)
             .ok();
-        true
+        None
     }
 
     /// The session description an INVITE offers: its body, the SDP part of
     /// a multipart one (a carrier gateway's, beside ISUP), or the SDP part
-    /// of a recording session's to an agent that takes them.
-    fn offer_in(&self, request: &RawMessage<'_>) -> Option<sdp::SessionDescription> {
+    /// of a recording session's to an agent that takes them. `None` for an
+    /// INVITE without one.
+    fn offer_in(
+        &self,
+        request: &RawMessage<'_>,
+    ) -> Result<Option<sdp::SessionDescription>, sdp::SdpError> {
         let described = self
             .recording_server
             .then(|| crate::siprec::session_part(request))
             .flatten()
             .unwrap_or(request.session_body());
-        sdp::parse_with_limits(described, self.sdp_limits).ok()
+        if described.is_empty() {
+            return Ok(None);
+        }
+        sdp::parse_with_limits(described, self.sdp_limits).map(Some)
     }
 
     /// The `Contact` a call that arrived for `account` answers with.
@@ -1648,9 +1662,7 @@ impl UserAgent {
                 let account_wants_gruu = account
                     .and_then(|id| self.accounts.get(&id))
                     .is_some_and(Account::wants_gruu);
-                if self.refuse_unreadable(transaction, &request.as_raw(), account_wants_gruu, now) {
-                    return None;
-                }
+                let offer = self.admit(transaction, &request.as_raw(), account_wants_gruu, now)?;
                 // RFC 3891 §3: each way a Replaces fails has its own status
                 let replaced = match self.replaced_by(request) {
                     Ok(replaced) => replaced,
@@ -1690,7 +1702,7 @@ impl UserAgent {
                 self.trickle_invited(call, &request.as_raw());
                 self.by_server.insert(transaction, call);
                 self.note_far_end(call, &request.as_raw());
-                if let Some(offer) = self.offer_in(&request.as_raw())
+                if let Some(offer) = offer
                     && let Some(held) = self.calls.get_mut(&call)
                 {
                     held.session.set_remote(offer);
