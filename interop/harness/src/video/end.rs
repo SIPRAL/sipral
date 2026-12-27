@@ -142,7 +142,9 @@ impl Leg {
             return Ok(());
         }
         let push = camera.rolling == Rolling::Pushing;
-        let index = if push { 0 } else { camera.next };
+        // not the picture a showing starts with: one the server never gives on
+        // would be taken for it when the next showing's arrives
+        let index = if push { 1 } else { camera.next };
         let taken = endpoint
             .engine
             .video(self.call)
