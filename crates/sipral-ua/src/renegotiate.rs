@@ -253,6 +253,14 @@ impl UserAgent {
         Ok(version)
     }
 
+    /// The highest `o=` version this end has written on `call`, in an offer the
+    /// far end refused included: an answer that says something else goes under
+    /// a higher one (RFC 3264 §8).
+    #[must_use]
+    pub fn session_version(&self, call: CallHandle) -> Option<u64> {
+        self.calls.get(&call).map(|state| state.session.version)
+    }
+
     /// Answer a [`UaEvent::Reoffer`] the far end sent.
     ///
     /// `sdp` is required: every [`UaEvent::Reoffer`] carries an offer
@@ -633,6 +641,31 @@ impl UserAgent {
                 });
             }
         }
+    }
+
+    /// This end's answer to the far end's offer already made the change an
+    /// application asked for ([`UserAgent::reoffer`],
+    /// [`UserAgent::change_formats`]) and that a 491 sent back to wait
+    /// (RFC 3261 §14.1): it is not offered again, and no
+    /// [`UaEvent::SessionChangeFailed`] follows. The
+    /// [`UaEvent::SessionChanged`] of the answer is its outcome. What waited
+    /// behind it, a hold for one, goes now.
+    ///
+    /// `false` when no such change waits.
+    pub fn crossed_change_made(&mut self, call: CallHandle, now: Instant) -> bool {
+        let Some(held) = self.calls.get_mut(&call) else {
+            return false;
+        };
+        let waiting = held.retry_at.is_some()
+            && held.offering.as_ref().is_some_and(|offer| {
+                offer.transaction.is_none() && offer.author == Author::Application
+            });
+        if waiting {
+            held.offering = None;
+            held.retry_at = None;
+            self.drain(now);
+        }
+        waiting
     }
 
     /// Glare retries and session timers.

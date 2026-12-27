@@ -283,7 +283,8 @@ class SipralClient private constructor(
          * by their RFC 4568 and RFC 7714 names.
          *
          * [stunFallbacks] are tried in order when [stunServer] does not answer in
-         * 5.5 s or answers without an address. A failed server is passed over for
+         * 5.5 s or answers without an address; the first of them is asked beside it
+         * after 0.5 s of silence. A failed server is passed over for
          * 30 s, doubling per failure up to ten minutes;
          * `SIPRAL_EVENT_KIND_STUN_SERVER` ([stunServerOf]) reports moves.
          *
@@ -2089,7 +2090,7 @@ class SipralClient private constructor(
      * `sipral_stack_nat_map` for a media socket about to carry a call, then
      * wait until the stack can describe the call; placing or answering before
      * that is `SIPRAL_STATUS_WRONG_STATE`. STUN answers within 5.5 s whatever
-     * the server does; an unanswered TURN Allocate is abandoned after 39.5 s.
+     * the server does; each request of a TURN allocation is given up after 5.5 s.
      * Does nothing without a STUN server.
      */
     private fun mapMediaSocket(mediaSocket: DatagramSocket, local: String): String? {
@@ -2102,7 +2103,7 @@ class SipralClient private constructor(
         natWaiters[local] = waiter
         try {
             retryBusy { Sipral.stackNatMap(handle, local, nowMs()) }
-            waiter.done.await(if (turnServer == null) 7L else 42L, TimeUnit.SECONDS)
+            waiter.done.await(if (turnServer == null) 7L else 13L, TimeUnit.SECONDS)
         } finally {
             natWaiters.remove(local)
         }

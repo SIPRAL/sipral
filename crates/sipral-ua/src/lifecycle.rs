@@ -29,12 +29,21 @@
 //! [32·T1, 64·T1]: §17.1.2.2's non-INVITE timeout, so a rung never overlaps
 //! the previous one's request. Doubling already happens below, on the RFC 5626
 //! §4.5 schedule; the random draw keeps a fleet that wakes together apart.
+//!
+//! **A connection that died asleep still takes what is written to it.** The
+//! router or operator forgot it without a FIN, so nothing fails until a timer
+//! does. A REGISTER sent over a connection by [`UserAgent::resumed`] is
+//! therefore also a question to the connection: with no answer in
+//! [`PROOF_OF_LIFE`] it is taken down as RFC 5626 §4.4.1 takes down a flow
+//! that failed, and the account goes to a new one. Only an answer to a request
+//! counts. A request that arrives, or a keep-alive pong, may have waited in the
+//! socket all through the sleep.
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use sipral_core::endpoint::TransportId;
+use sipral_core::endpoint::{Input, TransportErrorKind, TransportId};
 use sipral_core::msg::{HostRef, Uri};
 
 use crate::account::AccountId;
@@ -435,6 +444,13 @@ impl Machine {
     fn last(&self) -> Option<Rung> {
         self.ladder.get(self.step.checked_sub(1)?).copied()
     }
+
+    /// Whether `rung` is still ahead.
+    fn still_to_come(&self, rung: Rung) -> bool {
+        self.ladder
+            .get(self.step..)
+            .is_some_and(|rest| rest.contains(&rung))
+    }
 }
 
 // -- what the application says -----------------------------------------------
@@ -461,6 +477,7 @@ impl UserAgent {
         let report = self.distrust();
         // a recovery's queue would go on letting requests out one per turn
         self.pacer = Pacer::default();
+        self.proofs.clear();
         self.events.push_back(UaEvent::Lifecycle {
             state: LifecycleState::Suspending,
             rung: Some(Rung::Distrust),
@@ -576,10 +593,12 @@ impl UserAgent {
             .get_mut(&account)
             .ok_or(UaError::NoSuchAccount)?;
         let moved = config.remote != remote;
+        let before = config.transport;
         config.transport = transport;
         config.remote = remote;
         config.contact = contact.clone();
         self.keep_own_flow(account, transport, moved);
+        self.no_longer_asks(account, before);
         self.release_held_register(account, now);
         if matches!(
             self.life.last(),
@@ -588,6 +607,19 @@ impl UserAgent {
             self.life.told = true;
             self.life.due = None;
             self.climb(now);
+        }
+        // with several accounts the first one's answer climbed the ladder,
+        // and this one's REGISTER had no transport to go on then
+        let resting = self.life.state == LifecycleState::Running
+            || self.life.last() == Some(Rung::Reregister);
+        if resting
+            && self
+                .registrations
+                .get(&account)
+                .is_some_and(|reg| reg.state == RegistrationState::Unverified)
+        {
+            self.pacer.push(Paced::Register(account));
+            self.release_paced(now);
         }
         Ok(())
     }
@@ -726,7 +758,12 @@ impl UserAgent {
     /// When this layer next climbs a rung, or lets the next paced request
     /// of a recovery go.
     pub(crate) fn lifecycle_deadline(&self) -> Option<Instant> {
-        self.life.due.into_iter().chain(self.pacer.deadline()).min()
+        self.life
+            .due
+            .into_iter()
+            .chain(self.pacer.deadline())
+            .chain(self.proofs.iter().filter_map(Proof::deadline))
+            .min()
     }
 
     /// The wait after a rung is over, and the spacing between a recovery's
@@ -734,6 +771,14 @@ impl UserAgent {
     pub(crate) fn fire_lifecycle_timers(&mut self, now: Instant) {
         if self.pacer.deadline().is_some_and(|at| at <= now) {
             self.release_paced(now);
+        }
+        while let Some(at) = self
+            .proofs
+            .iter()
+            .position(|proof| proof.deadline().is_some_and(|at| at <= now))
+        {
+            let silent = self.proofs.swap_remove(at);
+            self.connection_silent(silent.transport, now);
         }
         if self.life.due.is_some_and(|at| at <= now) {
             self.life.due = None;
@@ -757,8 +802,156 @@ impl UserAgent {
         });
     }
 
+    /// The registrar of `account` answered, so the connection it answered on
+    /// carries both ways, for every account on it.
+    pub(crate) fn connection_answered(&mut self, account: AccountId) {
+        let Some(transport) = self.accounts.get(&account).map(|config| config.transport) else {
+            return;
+        };
+        for proof in &mut self.proofs {
+            if proof.transport == transport {
+                proof.answered = true;
+            }
+        }
+    }
+
+    /// `transport` is gone: nothing more is waited for on it, and a connection
+    /// bound later under the same name is another one.
+    pub(crate) fn connection_gone(&mut self, transport: TransportId) {
+        self.proofs.retain(|proof| proof.transport != transport);
+    }
+
+    /// `transport` was just bound: it did not sleep with the process, so the
+    /// first REGISTER on it is no question. A registrar slower than
+    /// [`PROOF_OF_LIFE`] would otherwise lose every connection it is given.
+    pub(crate) fn connection_new(&mut self, transport: TransportId, now: Instant) {
+        self.connection_gone(transport);
+        if self.pacer.proving {
+            self.proofs.push(Proof {
+                transport,
+                since: now,
+                answered: true,
+                asked: Vec::new(),
+            });
+        }
+    }
+
+    /// `account`'s REGISTER went out on a resume: its connection has
+    /// [`PROOF_OF_LIFE`] from the first one sent on it.
+    fn ask_for_proof(&mut self, account: AccountId, now: Instant) {
+        // one held for a lookup or a connection has asked nobody yet
+        let sent = self
+            .registrations
+            .get(&account)
+            .is_some_and(|reg| reg.transaction.is_some());
+        let Some(transport) = self.accounts.get(&account).map(|config| config.transport) else {
+            return;
+        };
+        let connection = self
+            .endpoint
+            .bound_transport(transport)
+            .is_some_and(|(protocol, _)| protocol.is_reliable());
+        if !sent || !connection {
+            return;
+        }
+        let mut proofs = self.proofs.iter_mut();
+        if let Some(proof) = proofs.find(|proof| proof.transport == transport) {
+            proof.asked.push(account);
+        } else {
+            self.proofs.push(Proof {
+                transport,
+                since: now,
+                answered: false,
+                asked: vec![account],
+            });
+        }
+    }
+
+    /// `account` was pointed elsewhere from `before`, and an answer there would no longer count for
+    /// it: a connection nobody else asked is not blamed for a silence nobody would have heard broken.
+    fn no_longer_asks(&mut self, account: AccountId, before: TransportId) {
+        if self.accounts.get(&account).map(|config| config.transport) == Some(before) {
+            return;
+        }
+        self.proofs.retain_mut(|proof| {
+            if proof.transport == before {
+                proof.asked.retain(|asked| *asked != account);
+            }
+            proof.answered || !proof.asked.is_empty()
+        });
+    }
+
+    /// Nothing answered on `transport` since the resume: it is taken down,
+    /// and the accounts on it go to another. One that has connections of its
+    /// own asks for a new one with its next REGISTER; for the rest the
+    /// ladder goes on to [`Rung::WantTransport`] at once.
+    fn connection_silent(&mut self, transport: TransportId, now: Instant) {
+        let mut own = Vec::new();
+        let mut bound_by_application = Vec::new();
+        for (id, config) in &self.accounts {
+            if config.transport != transport {
+                continue;
+            }
+            let Some(reg) = self.registrations.get_mut(id) else {
+                continue;
+            };
+            let waiting = matches!(
+                reg.state,
+                RegistrationState::Unverified
+                    | RegistrationState::Registering
+                    | RegistrationState::Refreshing
+            );
+            if reg.unregistering || !waiting {
+                continue;
+            }
+            reg.state = RegistrationState::Unverified;
+            reg.transaction = None;
+            reg.due = None;
+            // the failure of the REGISTER in flight is not one to back off for
+            self.owners.retain(|_, owner| owner != id);
+            if config.own_stream.is_some() {
+                own.push(*id);
+            } else {
+                bound_by_application.push(*id);
+            }
+        }
+        self.websockets.forget(transport);
+        let _ = self.take(
+            Input::TransportFailed {
+                transport,
+                error: TransportErrorKind::TimedOut,
+            },
+            now,
+        );
+        self.events.push_back(UaEvent::FlowFailed { transport });
+        own.sort_unstable();
+        for account in own {
+            self.pacer.push(Paced::Register(account));
+        }
+        self.release_paced(now);
+        if bound_by_application.is_empty() {
+            return;
+        }
+        if self.life.last() == Some(Rung::Reregister)
+            && self.life.still_to_come(Rung::WantTransport)
+        {
+            self.life.due = None;
+            self.climb(now);
+        } else if self.life.state == LifecycleState::Running {
+            // another connection's answer ended the ladder: a try of its own,
+            // unless `rebind` comes first
+            for account in bound_by_application {
+                let entropy = self.endpoint.token();
+                if let Some(reg) = self.registrations.get_mut(&account) {
+                    reg.due = Some(now + rung_wait(self.timer_n, &entropy));
+                }
+            }
+        }
+    }
+
     /// Start a ladder.
     fn recover(&mut self, recovery: Recovery, now: Instant) {
+        self.proofs.clear();
         let before = self.life.state;
         let state = recovery.state();
         self.life = Machine {
@@ -829,6 +1022,10 @@ impl UserAgent {
             // wait only if something went out or waits its turn; demoted
             // subscriptions ride the same rung, paced behind the REGISTERs
             Rung::Reregister => {
+                // the first of a ladder that can still ask for a transport
+                // finds out whether the one there is alive
+                self.pacer.proving = self.life.state == LifecycleState::Recovering
+                    && self.life.still_to_come(Rung::WantTransport);
                 if self.queue_recovery(now) {
                     After::Wait
                 } else {
@@ -890,6 +1087,9 @@ impl UserAgent {
                 doubted.push(*id);
             }
         }
+        // an answer to what went out before may have waited in a socket through the sleep, and
+        // proves nothing of the connection now
+        self.owners.retain(|_, owner| !doubted.contains(owner));
         // reported at once, so no line keeps showing as ready
         doubted.sort_unstable();
         for account in doubted {
@@ -1002,10 +1202,18 @@ impl UserAgent {
         match item {
             // a failed send stays unverified for the next rung
             Paced::Register(account) => {
-                self.registrations
+                let sent = self
+                    .registrations
                     .get(&account)
                     .is_some_and(|reg| reg.state == RegistrationState::Unverified)
-                    && self.register(account, now).is_ok()
+                    && self.register(account, now).is_ok();
+                if sent && self.pacer.proving {
+                    self.ask_for_proof(account, now);
+                }
+                if !sent {
+                    self.schedule_if_no_rung_will(account, now);
+                }
+                sent
             }
             Paced::Resubscribe(subscription) => {
                 self.subscriptions
@@ -1013,6 +1221,24 @@ impl UserAgent {
                     .is_some_and(crate::subscription::Subscription::demoted)
                     && self.resubscribe(subscription, now)
             }
+        }
+    }
+
+    /// `account`'s REGISTER could not leave, and another account's answer has
+    /// ended the ladder whose next rung would have asked for a transport: it
+    /// gets a try of its own, unless `rebind` comes first.
+    fn schedule_if_no_rung_will(&mut self, account: AccountId, now: Instant) {
+        if self.life.state != LifecycleState::Running {
+            return;
+        }
+        let entropy = self.endpoint.token();
+        if let Some(reg) = self.registrations.get_mut(&account).filter(|reg| {
+            reg.state == RegistrationState::Unverified
+                && reg.transaction.is_none()
+                && reg.due.is_none()
+                && !reg.owed
+        }) {
+            reg.due = Some(now + rung_wait(self.timer_n, &entropy));
         }
     }
 
@@ -1092,6 +1318,32 @@ pub(crate) struct Pacer {
     queue: VecDeque<Paced>,
     /// When the next one may go; `None` when nothing went lately.
     next: Option<Instant>,
+    /// Each REGISTER let go also asks its connection for proof of life.
+    proving: bool,
+}
+
+/// How long a connection has to answer the first REGISTER a resume sends on
+/// it. Several times the round trip of a bad mobile network with one
+/// retransmission of the segment; the transaction's own 64·T1 is meant for a
+/// slow server, and a person is looking at the screen.
+pub const PROOF_OF_LIFE: Duration = Duration::from_secs(3);
+
+/// A connection a resume sent a REGISTER on.
+#[derive(Clone, Debug)]
+pub(crate) struct Proof {
+    transport: TransportId,
+    /// When the first REGISTER went out on it.
+    since: Instant,
+    /// Kept once answered, so a later REGISTER does not ask again.
+    answered: bool,
+    /// The accounts whose REGISTERs went out on it and that are still there.
+    asked: Vec<AccountId>,
+}
+
+impl Proof {
+    fn deadline(&self) -> Option<Instant> {
+        (!self.answered).then(|| self.since + PROOF_OF_LIFE)
+    }
 }
 
 impl Pacer {

@@ -1221,8 +1221,10 @@ enum class SipralEventKind(val value: Int) {
     CALL_ADDRESS_WANTED(45),
     /**
      * The STUN server in use changed, or all failed
-     * (`payload.stun_server`). A server fails after 5.5 s and is skipped
-     * for 30 s, doubling up to ten minutes. Sockets move on by themselves.
+     * (`payload.stun_server`). A server fails after 5.5 s of silence, while
+     * a socket with no address yet asks the next one too after 0.5 s; it is
+     * skipped for 30 s, doubling up to ten minutes. Sockets move on by
+     * themselves.
      * `account`, `call`: none.
      */
     STUN_SERVER(46),
@@ -1757,7 +1759,7 @@ enum class SipralNatRelay(val value: Int) {
      */
     ALLOCATED(1),
     /**
-     * No relay: refused (see `code`), no answer in 39.5 seconds, or allocation lost. Calls on
+     * No relay: refused (see `code`), no answer in 5.5 seconds, or allocation lost. Calls on
      * the socket go without one.
      */
     FAILED(2),

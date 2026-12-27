@@ -223,8 +223,9 @@ public sealed partial class SipralStack : IDisposable
     /// decisions kept per call (<c>0</c> for 64) and calls kept (<c>0</c>
     /// for 32).
     /// <paramref name="stunFallbacks"/> (<c>host:port</c>) are tried in order
-    /// when <paramref name="stunServer"/> gives no address within 5.5 s. A
-    /// failed server is skipped for 30 s, doubling up to ten minutes;
+    /// when <paramref name="stunServer"/> gives no address within 5.5 s;
+    /// the first of them is asked beside it after 0.5 s of silence. A failed
+    /// server is skipped for 30 s, doubling up to ten minutes;
     /// <see cref="SipralEventKind.StunServer"/> reports each move.
     /// <paramref name="rtpPortMin"/> and <paramref name="rtpPortMax"/> are a
     /// firewall's open range: media sockets opened without a port bind an
@@ -1728,7 +1729,7 @@ public sealed partial class SipralStack : IDisposable
     // sipral_stack_nat_map, then the wait required before a call may be
     // described on the socket. No-op without STUN. Blocks the calling thread
     // (never the poll thread) until NatMapping, and NatRelay with TURN. The
-    // stack answers within 5.5 s whatever the server does, so the 7 s
+    // stack answers within 5.5 s whatever either server does, so the 7 s
     // timeout only fires if the poll thread has stopped.
     internal void MapMediaSocket(Socket sock, string address, TimeSpan? timeout = null)
     {

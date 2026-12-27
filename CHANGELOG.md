@@ -23,7 +23,29 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A backup STUN server that is not there no longer holds a description back for five seconds.** `IceAgent::gather` waited for every STUN server it was given, or for `gathering_timeout`: with two servers named and one of them dead, an offer and then its answer each left five seconds late. A server that lets its first request go unanswered is now not waited for once another has given the same host candidate a server-reflexive address, so gathering is over half a second in, with the same candidates. A server that is only slow answers within that half second and is heard as before, and when no server answers the timeout stands (`docs/06-nat.md`, "Gathering").
 
+- **A dead first STUN server costs a call half a second, not five and a half.** A media socket waiting for its public address, and the signalling socket before its first answer, now ask the next server in `stun_fallbacks` as well once the first has left its first request unanswered for 0.5 s, and take whichever answers first. The first server goes on being asked, so one lost packet does not change the server the other sockets use. A server that is only slow keeps its place, and a refresh, which has an address to go on with, still asks one server at a time (`docs/06-nat.md`, "More than one server").
+
+- **A dead TURN server holds a call for 5.5 seconds, not 39.5.** The two requests that allocate a relay each have as long as a STUN request has; the call then goes without a relay. In the Python, .NET and Node.js layers, which waited 7 seconds and then gave up on the call, such a call is now placed. What follows on a relay in use keeps RFC 8489's whole schedule.
+
+- **A connection that died while the process slept is found in three seconds.** On `sipral_stack_resumed`, an account on TCP, TLS or WebSocket registers on the connection it had; when no answer comes back within 3 s, the connection is taken for failed (`SIPRAL_EVENT_KIND_TRANSPORT_FAILED`, RFC 5626 §4.4.1) and the account asks for another. The wait was a whole transaction, 32 s, with incoming calls lost meanwhile (`docs/16-lifecycle.md`).
+
+- **A far end with ICE that keeps RTCP on its own port gets the call without ICE.** An Asterisk endpoint with `ice_support=yes` and no `rtcp_mux` had its call answered or placed and then no audio: the media failed with `IceNeedsRtcpMux`. The call now runs on `c=`/`m=` and symmetric RTP, as with a peer that has no ICE, its video too. Where ICE is required the call's media still fails with that error.
+
 ### Fixed
+
+- **The Swift package builds on Linux again.** `UDPSocket` passed glibc's `IPPROTO_IPV6` where `setsockopt` takes an `Int32`, so the package compiled on Apple's platforms alone.
+
+- **A phone looked at for a second keeps its registration.** `SipralLifecycle` in Kotlin and `SipralAppLifecycle` in Swift and .NET MAUI write each registration down on the way into the background, and removed the record of one they found unconfirmed. An application opened and left again before the registrar had answered was one, so the next push started a process that registered from the beginning, beside the binding its registrar still held. The record now goes only when the registration failed or was given up (`docs/16-lifecycle.md`).
+
+- **A restored registration whose sequence number the registrar has passed registers again by itself.** A registrar answers it 500, or 400 as Asterisk does, and the account stayed `Failed` until the application registered it anew. The first REGISTER of a restored registration refused so is now sent once more under a new `Call-ID` (`docs/15-mobile.md`).
+
+- **The second account on a connection that was replaced registers too.** With several accounts on one connection, the answer to the first `rebind` ended the recovery's wait, and an account bound after it stayed `Unverified` until its next refresh.
+
+- **An answer no longer takes the `o=` version of an offer the far end refused.** When both ends change a call at once, the far end's offer is answered under a version above every one this end has written, which is what tells it the two descriptions apart (RFC 3264 §8; `UserAgent::session_version`).
+
+- **A call that did move to a new address no longer reports that it could not.** When this end's re-INVITE with a new media address crossed one from the far end, the answer to the far end's carried the new address and the call moved, and `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED` was raised all the same for the change that no longer had to be sent.
+
+- **`SipralLifecycle` in Kotlin keeps a registration accepted as the application left the screen.** The event of the acceptance, read once the stack was already suspended, removed the record just written, and the next process registered from the beginning.
 
 - **A lost packet right after the first frame of speech no longer opens with a click.** On G.711, G.722 and L16 a lost packet is filled by repeating the last pitch period. A packet lost in a pause had the search for that period find nothing and remember the longest lag in range as a pitch; when speech then began, one frame arrived and the next was lost, that frame was repeated whole and the fill opened on the frame's first sample, however far that was from its last: a step of up to twice the signal's amplitude. A search that found nothing no longer counts as a pitch, and a history repeated for want of a period that fits keeps its first sample back, so the fill opens one step of the source on from where the audio stopped. The same repeat on a first frame shorter than 5 ms is continuous too.
 

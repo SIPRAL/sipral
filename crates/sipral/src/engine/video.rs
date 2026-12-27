@@ -114,6 +114,12 @@ pub(super) struct CallsVideo {
 }
 
 impl CallsVideo {
+    /// Where the call's descriptions have its video, when this end gave it any.
+    pub(super) fn is_described_at(&self) -> Option<SocketAddr> {
+        let video = &self.given.as_ref()?.video;
+        Some(video.public.unwrap_or(video.address))
+    }
+
     /// For another branch of a forked call: the INVITE's offer, not answered yet, for a stream with
     /// numbers of its own, and an agent of its own under the credentials offered.
     pub(super) fn for_branch(&self, agent: &mut UserAgent) -> Self {

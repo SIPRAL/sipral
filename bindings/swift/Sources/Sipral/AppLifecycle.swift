@@ -337,7 +337,7 @@ public final class SipralAppLifecycle: @unchecked Sendable {
         guard let found else { return }
         switch try? found.account.registrationState {
         case .registered:
-            write(key: found.key, account: found.account, now: clock(), removingUnbound: false)
+            write(key: found.key, account: found.account, now: clock())
         case .failed, .unregistered:
             hand(nil, for: Self.storeKey(found.key))
         default:
@@ -362,16 +362,20 @@ public final class SipralAppLifecycle: @unchecked Sendable {
         }
     }
 
-    /// `account` frozen and handed to the writer. One with no binding to
-    /// write has what was written removed, unless `removingUnbound` is
-    /// `false`.
-    private func write(key: String, account: Account, now: UInt64, removingUnbound: Bool = true) {
+    /// `account` frozen and handed to the writer. With no binding to freeze,
+    /// what is written goes only when the registration is over: in the
+    /// background, and from a resume to the registrar's answer, the stack
+    /// counts none as bound and the record is still the one to keep.
+    private func write(key: String, account: Account, now: UInt64) {
         let snapshot: [UInt8]
         do {
             snapshot = try account.freeze()
         } catch let refused as SipralError where refused.status == .wrongState {
-            if removingUnbound {
+            switch try? account.registrationState {
+            case .failed, .unregistered:
                 hand(nil, for: Self.storeKey(key))
+            default:
+                break
             }
             return
         } catch {

@@ -339,8 +339,8 @@ def _moved(port: int, distance: int) -> int:
 
 
 class ASilentFirstServerHandsOver(unittest.IsolatedAsyncioTestCase):
-    """``stun_fallbacks``: after 5.5 s of silence the next server is asked,
-    and `SIPRAL_EVENT_KIND_STUN_SERVER` says so."""
+    """``stun_fallbacks``: the next server answers for a silent first one,
+    and after 5.5 s `SIPRAL_EVENT_KIND_STUN_SERVER` says it took over."""
 
     PUBLIC_HOST = "203.0.113.7"  # RFC 5737 TEST-NET-3: never a real route
     PUBLIC_PORT = 40010

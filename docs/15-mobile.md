@@ -387,6 +387,16 @@ whole saving, and it is on the wire, not in the state. And a schedule: the
 refresh is booked for where it would have fallen, or for now when the binding
 has already lapsed.
 
+A registrar can still refuse that REGISTER for its sequence number alone: 500
+where RFC 3261 §10.3 has it, 400 from Asterisk. It happens when an earlier
+process registered after the record was written, and the binding on paper is
+then behind the one the registrar holds. The first REGISTER of a restored
+registration answered 400 or 500 is therefore sent once more as a new
+registration, with a `Call-ID` of its own, and the account registers in one
+round trip more instead of staying `Failed`. A second refusal is reported as
+any other is, and a registration that was not restored is never asked for
+twice.
+
 **May not:** anything about reachability. Not that the registrar still holds
 the binding, not that the address in the `Contact` is still this device's, not
 that the registrar's name still resolves. The account comes back as

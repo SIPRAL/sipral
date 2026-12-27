@@ -858,6 +858,11 @@ pub struct Arrived {
 }
 
 impl WebSockets {
+    /// The connection under `transport` is gone.
+    pub(crate) fn forget(&mut self, transport: TransportId) {
+        self.links.remove(&transport);
+    }
+
     pub(crate) fn name_of(&self, transport: TransportId) -> Option<&str> {
         self.links.get(&transport).map(|link| link.name.as_str())
     }

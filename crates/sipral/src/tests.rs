@@ -45,7 +45,7 @@ const UDP: TransportId = TransportId(1);
 const PREFERRED: Codec = Codec::ALL[0];
 
 /// A tick of the fake clock, and the length of one frame.
-const TICK: Duration = Duration::from_millis(20);
+pub(crate) const TICK: Duration = Duration::from_millis(20);
 
 /// Where the two stacks are.
 pub(crate) fn caller_sip() -> SocketAddr {
@@ -4822,14 +4822,18 @@ fn a_call_that_ends_closes_the_recording_it_was_making() {
 /// Two descriptions, one plan, two sessions: the same wiring the engine does,
 /// without a user agent, so that a failure here is about the media and nothing
 /// else.
-fn plan_pair(offer: &str, answer: &str) -> (SessionDescription, SessionDescription) {
+pub(crate) fn plan_pair(offer: &str, answer: &str) -> (SessionDescription, SessionDescription) {
     (
         parse(offer.as_bytes()).expect("the offer parses"),
         parse(answer.as_bytes()).expect("the answer parses"),
     )
 }
 
-fn session(local: &SessionDescription, remote: &SessionDescription, now: Instant) -> MediaSession {
+pub(crate) fn session(
+    local: &SessionDescription,
+    remote: &SessionDescription,
+    now: Instant,
+) -> MediaSession {
     let plan = local
         .media_plan(remote, 0)
         .expect("a plan")

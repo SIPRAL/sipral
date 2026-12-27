@@ -728,8 +728,10 @@ public enum SipralEventKind: UInt32, Sendable {
     /// `sipral_stack_nat_map` and pass it with its public address.
     case callAddressWanted = 45
     /// The STUN server in use changed, or all failed
-    /// (`payload.stun_server`). A server fails after 5.5 s and is skipped
-    /// for 30 s, doubling up to ten minutes. Sockets move on by themselves.
+    /// (`payload.stun_server`). A server fails after 5.5 s of silence, while
+    /// a socket with no address yet asks the next one too after 0.5 s; it is
+    /// skipped for 30 s, doubling up to ten minutes. Sockets move on by
+    /// themselves.
     /// `account`, `call`: none.
     case stunServer = 46
     /// Caller verification (RFC 8224, RFC 8588); `payload.verification`.
@@ -1007,7 +1009,7 @@ public enum SipralNatMapping: UInt32, Sendable {
 public enum SipralNatRelay: UInt32, Sendable {
     /// The relay exists at `relayed`; later calls on the socket offer it as an ICE candidate.
     case allocated = 1
-    /// No relay: refused (see `code`), no answer in 39.5 seconds, or allocation lost. Calls on
+    /// No relay: refused (see `code`), no answer in 5.5 seconds, or allocation lost. Calls on
     /// the socket go without one.
     case failed = 2
 }

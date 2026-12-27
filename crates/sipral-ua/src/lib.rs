@@ -100,6 +100,8 @@ mod renegotiate;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
+mod resume_tests;
+#[cfg(test)]
 mod rfc4475_tests;
 #[cfg(feature = "reference-loop")]
 mod runtime;
@@ -151,8 +153,8 @@ pub use identity::{
     CallerIdentity, Diversion, HistoryEntry, Party, Privacy, RemoteParty, Retarget, Verstat,
 };
 pub use lifecycle::{
-    Idle, LifecycleState, Link, Network, RECOVERY_SPACING, Recovery, RecoveryFailure, Rung,
-    Suspending,
+    Idle, LifecycleState, Link, Network, PROOF_OF_LIFE, RECOVERY_SPACING, Recovery,
+    RecoveryFailure, Rung, Suspending,
 };
 pub use message::{MAX_UNSAFE_BODY_BYTES, MessageHandle};
 pub use mwi::{MessageClass, MessageSummary, MessageSummaryError};

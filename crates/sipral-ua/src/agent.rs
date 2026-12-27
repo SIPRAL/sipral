@@ -69,7 +69,7 @@ pub struct UserAgent {
     pub(crate) registrations: HashMap<AccountId, Registration>,
     /// Which account a transaction belongs to. Moves when a challenge answer
     /// opens a new transaction.
-    owners: HashMap<AnyTransactionId, AccountId>,
+    pub(crate) owners: HashMap<AnyTransactionId, AccountId>,
     pub(crate) calls: HashMap<CallHandle, Call>,
     pub(crate) by_invite: HashMap<TransactionId<InviteClient>, CallHandle>,
     pub(crate) by_server: HashMap<TransactionId<InviteServer>, CallHandle>,
@@ -170,6 +170,8 @@ pub struct UserAgent {
     pub(crate) life: Machine,
     /// A recovery's REGISTERs and SUBSCRIBEs, let go one at a time.
     pub(crate) pacer: crate::lifecycle::Pacer,
+    /// The connections a resume sent a REGISTER on, until each has answered.
+    pub(crate) proofs: Vec<crate::lifecycle::Proof>,
     /// Push-announced calls whose INVITE has not arrived yet.
     pub(crate) announcements: Vec<Announcement>,
     /// Incoming calls as they arrived, so a push that lost the race to its
@@ -268,6 +270,7 @@ impl UserAgent {
             sdp_limits,
             life: Machine::default(),
             pacer: crate::lifecycle::Pacer::default(),
+            proofs: Vec::new(),
             announcements: Vec::new(),
             arrivals: HashMap::new(),
             announce_window: WINDOW,
@@ -340,9 +343,11 @@ impl UserAgent {
         };
         let outcome = self.endpoint.receive(input, now);
         if let Some(transport) = lost {
+            self.connection_gone(transport);
             self.flow_lost(transport);
         }
         if let Some(transport) = bound {
+            self.connection_new(transport, now);
             // a WebSocket this agent runs names itself before anything is
             // written on it (RFC 7118 Appendix B.1)
             if let Some(name) = self.websockets.name_of(transport) {
@@ -1136,6 +1141,7 @@ impl UserAgent {
         response: &OwnedMessage,
         now: Instant,
     ) {
+        self.connection_answered(account);
         self.on_register_answer(account, status, response, now);
         if status.is_final() && !matches!(status.get(), 401 | 407) {
             self.release_held_subscriptions(account, now);
@@ -1172,8 +1178,12 @@ impl UserAgent {
             // the retired contacts were removed with it
             if let Some(reg) = self.registrations.get_mut(&account) {
                 reg.retired.clear();
+                reg.restored = false;
             }
             self.on_registered(account, response, now);
+            return;
+        }
+        if matches!(status.get(), 400 | 500) && self.register_afresh(account, now) {
             return;
         }
         match status.get() {
@@ -1207,6 +1217,34 @@ impl UserAgent {
                 Some(response.clone()),
             ),
         }
+    }
+
+    /// A refusal of a restored registration may be of what was restored: a
+    /// `CSeq` no higher than the registrar's for that `Call-ID` (§10.3 step
+    /// 7, which names no status; 400 and 500 are what registrars send). The
+    /// same REGISTER goes at once under a new `Call-ID`, once: a refusal of
+    /// that one is a refusal of the account. `false` when nothing restored
+    /// was refused.
+    fn register_afresh(&mut self, account: AccountId, now: Instant) -> bool {
+        if !self
+            .registrations
+            .get(&account)
+            .is_some_and(|reg| reg.restored)
+        {
+            return false;
+        }
+        let call_id = CallId::new(&self.endpoint.token());
+        let Some(reg) = self.registrations.get_mut(&account) else {
+            return false;
+        };
+        reg.restored = false;
+        reg.call_id = call_id;
+        reg.cseq = 0;
+        let unregistering = reg.unregistering;
+        if let Err(error) = self.send_register(account, unregistering, now) {
+            self.register_unsent(account, &error, now);
+        }
+        true
     }
 
     fn on_registered(&mut self, account: AccountId, response: &OwnedMessage, now: Instant) {

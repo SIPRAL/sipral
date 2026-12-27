@@ -148,7 +148,7 @@ timer and the media stall watchdog of `docs/13` B5 say so.
 | Rung | What it does | Then |
 |---|---|---|
 | `Distrust` | every live or restored binding becomes `Unverified`, forgetting any transaction from before the sleep too; every live subscription stops being evidence and its own timers go with it; nothing stays scheduled | at once |
-| `Reregister` | a REGISTER for each unverified binding and a SUBSCRIBE for each subscription `Distrust` demoted, both out of dialog with a fresh `Call-ID`, on the transport the account already has | 64·T1 if one went out, at once if none could be sent |
+| `Reregister` | a REGISTER for each unverified binding and a SUBSCRIBE for each subscription `Distrust` demoted, both out of dialog with a fresh `Call-ID`, on the transport the account already has | 64·T1 if one went out, at once if none could be sent, 3 s if it went on a connection that stays silent |
 | `WantTransport` | an event: the transport cannot be written to and nothing here opens a socket | 64·T1, or at once when `rebind` is called |
 | `Reregister` | again, on whatever the application bound | 64·T1 |
 | `GiveUp` | `UaEvent::RecoveryGaveUp` with a reason code and the count of bindings left unproved | — |
@@ -169,6 +169,26 @@ and the socket survived them, so the application rebuilds nothing. When
 it has not survived, `UserAgent::register` fails before anything reaches a
 socket, no transaction exists, and the ladder climbs to `WantTransport` in the
 same microsecond rather than waiting out a transaction that was never created.
+
+Between the two is the connection that died without a word: the NAT or the
+server let it go while the machine slept, no FIN or RST ever arrived, and
+what is written to it is accepted and lost. Over TCP, TLS and WebSocket the
+first REGISTER on the old connection therefore doubles as a question: if no
+answer to a request has come within `PROOF_OF_LIFE`, 3 seconds, the connection
+is taken for failed, as a ping unanswered on an idle connection is (RFC 5626
+§4.4.1).
+`UaEvent::FlowFailed` says so (`SIPRAL_EVENT_KIND_TRANSPORT_FAILED` in C),
+every account on it is `Unverified`, and the next step is the one a closed
+connection would have had: an account that has a connection of its own asks for
+another at once (`TransportWanted`), and for one on a connection the
+application bound the ladder climbs to `WantTransport`. A request that arrives
+from the far end proves nothing, and neither does a keep-alive pong, since
+either may have waited in the socket since before the sleep. A connection
+bound after the wake is not asked: it did not sleep, and a registrar that
+takes longer than three seconds to answer would lose each one it was given.
+`rebind` for one of several accounts that shared the
+connection sends that account's REGISTER whatever rung the ladder is on. A
+datagram transport has no connection to lose and is not asked.
 
 What is believed on the way out of it:
 

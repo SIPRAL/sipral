@@ -16,7 +16,9 @@ use sipral_core::sdp::{Attribute, MediaDescription, RtcpPlan, SessionDescription
 use sipral_nat::ice::SdpFrag;
 use sipral_ua::CallHandle;
 
-use super::super::{EarlyCheck, Handed, describe_stream_ice, live_stream, restarts_ice};
+use super::super::{
+    EarlyCheck, Handed, describe_stream_ice, live_stream, restarts_ice, splits_rtcp,
+};
 use super::{Beside, CallsVideo, Given, LineIce, Managed, MediaEngine, free_tag, managed_video};
 use crate::codec::CodecCatalog;
 use crate::error::MediaError;
@@ -185,7 +187,8 @@ impl MediaEngine {
         let Some(peer) = sipral_nat::ice::parse_remote(offer, offered) else {
             return without(held, false);
         };
-        if running == Some(false) {
+        // as for the audio, RTCP on a port of its own would be a second component
+        if running == Some(false) || splits_rtcp(offer, offered) {
             return without(held, false);
         }
         let muxed = offered.has_rtcp_mux();
@@ -226,8 +229,8 @@ impl MediaEngine {
     /// # Errors
     ///
     /// [`MediaError::IceRequired`] for no agent where the call requires one,
-    /// [`MediaError::IceNeedsRtcpMux`] for a far end that uses ICE and split RTP from RTCP, and
-    /// [`MediaError::Ice`] for credentials the agent refuses.
+    /// [`MediaError::IceNeedsRtcpMux`] where it requires one and the far end uses ICE and split RTP
+    /// from RTCP, and [`MediaError::Ice`] for credentials the agent refuses.
     pub(super) fn video_agent(
         &mut self,
         call: CallHandle,
@@ -272,7 +275,11 @@ impl MediaEngine {
             };
         };
         if split {
-            return Err(MediaError::IceNeedsRtcpMux);
+            return if managed.catalog.ice().requires() {
+                Err(MediaError::IceNeedsRtcpMux)
+            } else {
+                Ok(None)
+            };
         }
         let mut agent = match waited.take() {
             Some(agent) => agent,
@@ -488,7 +495,7 @@ impl MediaEngine {
     /// # Errors
     ///
     /// [`MediaError::IceRequired`] for the last where the call requires ICE, and
-    /// [`MediaError::IceNeedsRtcpMux`] for a move the far end answered with RTCP on another port.
+    /// [`MediaError::IceNeedsRtcpMux`] for a move it answered with RTCP on another port there.
     pub(super) fn follow_video_ice(
         &mut self,
         call: CallHandle,
@@ -519,7 +526,10 @@ impl MediaEngine {
             let muxed = line.has_rtcp_mux();
             unusable = local.peer(theirs, line, muxed).is_none();
             if !unusable && !muxed {
-                return Err(MediaError::IceNeedsRtcpMux);
+                if managed.catalog.ice().requires() {
+                    return Err(MediaError::IceNeedsRtcpMux);
+                }
+                unusable = true;
             }
         }
         if unusable || remote.is_none() || described(managed.local.as_ref()).is_none() {

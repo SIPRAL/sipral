@@ -304,6 +304,27 @@ fn a_close_the_server_never_answers_is_given_up_on() {
     assert!(!agent.runs_websocket(WS));
 }
 
+/// The connection died while the process slept. Given up three seconds after
+/// the wake, it is gone whole: its own ping does not fail it a second time.
+#[test]
+fn a_websocket_silent_after_a_resume_fails_once() {
+    let t0 = Instant::now();
+    let mut agent = connected(t0);
+    let register = opened(&mut agent, t0);
+    let ok = reply(&register, 200, "OK", "Expires: 600\r\n");
+    feed(&mut agent, &server_frame(1, &ok), t0);
+    agent.resumed(t0);
+    assert!(!written(&mut agent).is_empty(), "the REGISTER");
+    events(&mut agent);
+    agent.handle_timeout(t0 + crate::lifecycle::PROOF_OF_LIFE);
+    assert!(flow_failed(&events(&mut agent)));
+    assert!(!agent.runs_websocket(WS));
+    for seconds in 4..120 {
+        agent.handle_timeout(t0 + Duration::from_secs(seconds));
+    }
+    assert!(!flow_failed(&events(&mut agent)));
+}
+
 #[test]
 fn an_account_on_a_websocket_of_its_own_asks_for_the_connection_again() {
     let t0 = Instant::now();

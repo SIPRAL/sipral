@@ -156,6 +156,8 @@ mod nat;
 pub mod network_test;
 mod payloads;
 // the published INVITE sizes, measured on the shipped catalogue with Opus and ICE
+#[cfg(test)]
+mod network_tests;
 #[cfg(all(test, feature = "opus", feature = "ice"))]
 mod numbers_tests;
 #[cfg(test)]

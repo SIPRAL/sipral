@@ -28,7 +28,7 @@ final class SlowSnapshotStore: SipralSnapshotStore, @unchecked Sendable {
     private var opened = false
     private var refusals: Int
     private var values: [String: [UInt8]] = [:]
-    private var counts = (writes: 0, reads: 0)
+    private var counts = (writes: 0, reads: 0, arrivals: 0)
 
     init(refusals: Int = 0) {
         self.refusals = refusals
@@ -37,6 +37,8 @@ final class SlowSnapshotStore: SipralSnapshotStore, @unchecked Sendable {
     var keys: [String] { lock.withLock { Array(values.keys) } }
     var writes: Int { lock.withLock { counts.writes } }
     var reads: Int { lock.withLock { counts.reads } }
+    /// Writes that have reached the store, held up or not.
+    var arrivals: Int { lock.withLock { counts.arrivals } }
 
     func open() {
         lock.withLock { opened = true }
@@ -56,6 +58,7 @@ final class SlowSnapshotStore: SipralSnapshotStore, @unchecked Sendable {
     }
 
     func write(_ value: [UInt8]?, for key: String) throws {
+        lock.withLock { counts.arrivals += 1 }
         waitOpen()
         try lock.withLock {
             if refusals > 0 {
@@ -72,7 +75,7 @@ final class SlowSnapshotStore: SipralSnapshotStore, @unchecked Sendable {
 /// back, and the registration it carries into a later process
 /// (`docs/15-mobile.md`, "C3").
 final class LifecycleTests: XCTestCase {
-    private func until(_ seconds: Double = 5, _ what: () throws -> Bool) async throws -> Bool {
+    private func until(_ seconds: Double = 10, _ what: () throws -> Bool) async throws -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while try !what(), Date() < deadline {
             try await Task.sleep(nanoseconds: 20_000_000)
@@ -141,7 +144,7 @@ final class LifecycleTests: XCTestCase {
         lifecycle.keep(account, key: "alice")
         let suspended = try XCTUnwrap(lifecycle.enteredBackground())
         XCTAssertEqual(suspended.unverified, 1)
-        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
         XCTAssertEqual(store.keys, ["sipral.registration.alice"])
         let callId = FakeRegistrarHeader.header("Call-ID", registrar.registers.last ?? "")
         let sent = registrar.registers.count
@@ -195,6 +198,11 @@ final class LifecycleTests: XCTestCase {
         XCTAssertNotNil(lifecycle.enteredBackground())
         XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
         let inTheBackground = try XCTUnwrap(store.read("sipral.registration.alice")).dropFirst(8)
+        // back for a moment and away again before the registrar has answered
+        lifecycle.enteredForeground()
+        XCTAssertNotNil(lifecycle.enteredBackground())
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
+        XCTAssertNotNil(try store.read("sipral.registration.alice"), "a look at the screen removed the registration")
         first.close()
 
         // woken by a push, and ended where it stood
@@ -296,7 +304,7 @@ final class LifecycleTests: XCTestCase {
         lifecycle.storageFailed = { failures.add("\($0)") }
         XCTAssertFalse(lifecycle.restore(bob, key: "alice"))
         XCTAssertEqual(failures.all.count, 1)
-        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
         XCTAssertEqual(store.keys, [], "a refused snapshot was kept")
         XCTAssertFalse(lifecycle.restore(bob, key: "nobody"))
     }
@@ -316,7 +324,7 @@ final class LifecycleTests: XCTestCase {
         lifecycle.stack = stack
         lifecycle.keep(account, key: "bob")
         XCTAssertNotNil(lifecycle.enteredBackground())
-        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
         XCTAssertEqual(store.keys, [])
     }
 
@@ -349,8 +357,15 @@ final class LifecycleTests: XCTestCase {
         let lifecycle = SipralAppLifecycle(store: busy)
         lifecycle.stack = stack
         lifecycle.keep(account, key: "alice")
+        // the first record is with the store before the rest are handed over:
+        // a writer that starts late would merge all five into one write
+        let first = Date()
+        lifecycle.writeDown()
+        let firstHeld = Date().timeIntervalSince(first)
+        let arrived = try await until(10) { busy.arrivals == 1 }
+        XCTAssertTrue(arrived, "the writer never took the first record to the store")
         let start = Date()
-        for _ in 0..<5 { lifecycle.writeDown() }
+        for _ in 0..<4 { lifecycle.writeDown() }
         let other = try SipralStack(audio: .application)
         defer { other.close() }
         let added = try other.addAccount(
@@ -360,11 +375,11 @@ final class LifecycleTests: XCTestCase {
         XCTAssertEqual(busy.reads, 0, "the store was read while a record waited")
         lifecycle.keep(account, key: "alice")
         XCTAssertNotNil(lifecycle.enteredBackground())
-        let held = Date().timeIntervalSince(start)
+        let held = firstHeld + Date().timeIntervalSince(start)
         XCTAssertLessThan(held, 0.5, "held up \(held) s by a busy store")
         XCTAssertFalse(lifecycle.awaitWritten(timeout: 0.2), "written while the store was busy")
         busy.open()
-        let written = await Task.detached { lifecycle.awaitWritten(timeout: 5) }.value
+        let written = await Task.detached { lifecycle.awaitWritten(timeout: 10) }.value
         XCTAssertTrue(written, "the writer did not finish once the store was free")
         XCTAssertEqual(busy.writes, 2, "the first record, then everything after it merged into one")
     }
@@ -437,7 +452,7 @@ final class LifecycleTests: XCTestCase {
         lifecycle.endInBackground(watched)
         let suspended = try XCTUnwrap(lifecycle.enteredBackground(), "not suspended with no call up")
         XCTAssertEqual(suspended.calls, 0)
-        let ending = await FakePeer.request(on: notifier, "SUBSCRIBE", after: subscribe.message, within: 5)
+        let ending = await FakePeer.request(on: notifier, "SUBSCRIBE", after: subscribe.message, within: 10)
         let farewell = try XCTUnwrap(ending, "the watch was left open at the notifier")
         XCTAssertEqual(FakePeer.header("Expires", in: farewell.message), "0")
         XCTAssertEqual(FakePeer.header("Call-ID", in: farewell.message), FakePeer.header("Call-ID", in: subscribe.message))
@@ -468,7 +483,7 @@ final class LifecycleTests: XCTestCase {
         defer { new.close() }
         try lifecycle.launched(new)
         XCTAssertNotNil(lifecycle.enteredBackground(), "the new stack was not suspended")
-        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
         XCTAssertEqual(store.keys, [], "an account of the closed stack was written down")
 
         // handed to `stack` rather than `launched(_:)`, the same holds

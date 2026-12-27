@@ -457,8 +457,10 @@ fn a_video_line_that_contradicts_its_candidates_runs_without_ice_and_says_so() {
     assert!(video_line(&answer).is_rejected());
 }
 
+/// The agent here has one component, so the line runs without ICE, as the audio's does, and is
+/// refused only where ICE is required.
 #[test]
-fn a_video_line_with_ice_and_two_ports_is_refused() {
+fn a_video_line_with_ice_and_two_ports_runs_without_ice() {
     let split = |body: &str| {
         on_the_video(body, |line| match line {
             "a=rtcp-mux\r\n" => None,
@@ -474,9 +476,23 @@ fn a_video_line_with_ice_and_two_ports_is_refused() {
         })
     };
     let (_, answer) = answer_to(&offered(), split);
+    let line = video_line(&answer);
+    assert!(!line.is_rejected());
+    assert_eq!(value(line, "ice-ufrag"), None);
+    assert!(!line.has_flag("ice-mismatch"));
+    assert!(value(&answer.media[0], "ice-ufrag").is_some());
+    let (mut call, ends) = answered_with(&offered(), split);
+    let started = video_events(&call.pair.caller);
+    assert!(matches!(started[..], [MediaEvent::VideoStarted { .. }]));
+    let sent = picture(3000, true);
+    send(&call.pair.caller, ends.0, &sent, call.pair.now);
+    let crossed = call.carry(Duration::from_millis(100));
+    assert!(crossed.iter().any(|datagram| !is_check(datagram)));
+
+    let (_, answer) = answer_to(&required(), split);
     assert!(!answer.media[0].is_rejected());
     assert!(video_line(&answer).is_rejected());
-    let (call, _) = answered_with(&offered(), split);
+    let (call, _) = answered_with(&required(), split);
     let failed = MediaEvent::VideoFailed(MediaError::IceNeedsRtcpMux);
     assert_eq!(video_events(&call.pair.caller), [failed]);
 }

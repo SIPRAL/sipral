@@ -292,7 +292,8 @@ public final class SipralStack: @unchecked Sendable {
     /// `networkChanged(to:)` compares with.
     ///
     /// `stunFallbacks` are tried in order when `stunServer` gives no address
-    /// within 5.5 s. A failed server is skipped for 30 s, doubling per
+    /// within 5.5 s; the first of them is asked beside it after 0.5 s of
+    /// silence. A failed server is skipped for 30 s, doubling per
     /// failure up to ten minutes; `SipralEventKind.stunServer` reports moves
     /// and total failure.
     ///
@@ -1975,9 +1976,10 @@ public final class SipralStack: @unchecked Sendable {
 
     // MARK: - media sockets behind a NAT
 
-    /// STUN gives up after 5.5 s, an unanswered TURN Allocate after 39.5 s.
+    /// STUN gives up after 5.5 s, and so does each of the two requests an
+    /// allocation takes (the second answers the server's challenge).
     private var natPatience: DispatchTimeInterval {
-        turnServer == nil ? .seconds(7) : .seconds(42)
+        turnServer == nil ? .seconds(7) : .seconds(13)
     }
 
     /// Map a media socket and wait for the servers' answers: placing or

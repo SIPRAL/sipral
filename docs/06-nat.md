@@ -154,13 +154,15 @@ question to the server, because it is the answer the stack already has for the
 `c=` line a peer without ICE reads. The relayed one is asked for before the
 call in the same way, from the same socket.
 
-**A peer without ICE keeps its call.** Three
+**A peer without ICE keeps its call.** Four
 conditions each drop the agent and leave the stream on `c=`/`m=` and symmetric
 RTP: a description with no ICE attributes at all, credentials without a single
-candidate line, and a description whose own default destinations are missing from
+candidate line, a description whose own default destinations are missing from
 its candidate lines — RFC 8839 §4.2.5's ICE mismatch, which is what an ALG
 rewriting `c=` and the `m=` port without touching `a=candidate` looks like
-from this end. So ICE can be on against an Asterisk with `ice_support=no`, its
+from this end — and one that keeps RTCP on a port of its own, as an Asterisk
+endpoint with `ice_support=yes` and no `rtcp_mux` does, whose second component
+the facade has no candidate for. So ICE can be on against an Asterisk with `ice_support=no`, its
 default, and the call has its audio (RFC 8445 §2.6). An offer in mismatch is answered with
 `a=ice-mismatch` and no ICE lines (RFC 8839 §5.3), so that its sender falls
 back too, and a stream that started without an agent is described without ICE
@@ -169,16 +171,17 @@ that describes itself again without ICE, as a B2BUA does when it puts somebody
 else on, has the agent dropped, its relay given back and the audio sent where
 the new description says. `IcePolicy::Required` is the setting for
 a deployment that would rather have neither: it ends the media with
-`MediaError::IceRequired` instead of falling back, and refuses such a change
-with 488. A browser that hides its addresses behind names is not a fourth
+`MediaError::IceRequired` instead of falling back (`MediaError::IceNeedsRtcpMux`
+for the separate RTCP port), and refuses such a change
+with 488. A browser that hides its addresses behind names is not a fifth
 condition: nothing can be paired from its candidates, but it checks, and its
 checks bring the address.
 
 Two things follow from having the agent, and both are visible from outside.
 Offering ICE asks for `a=rtcp-mux` whatever the catalogue said, because a
 stream with a second component needs a second address and the facade knows
-one; a peer that takes the attribute back out is `MediaError::IceNeedsRtcpMux`
-rather than a stream with an unaddressable half. And the latches follow the
+one; a peer that takes the attribute back out gets the call without ICE, RTCP
+on the port it named, rather than a stream with an unaddressable half. And the latches follow the
 pair the agent selects, symmetric RTP's and the DTLS-SRTP handshake's alike:
 the agent has already checked that path with a signed transaction, so a
 mid-call re-selection moves the audio, and the handshake, with it. Before the first selection RTP's latch
@@ -303,7 +306,7 @@ How it works:
   for the first answer is a REGISTER or a call held that long for a server that
   is not there.
 - **When the server does not answer.** With more than one server named,
-  the next one is asked; see "More than one server" below. With none left,
+  the next one is asked as well after half a second; see "More than one server" below. With none left,
   the socket is described by its own address, exactly as with STUN off, and
   the event says so.
 - **Refresh.** The signalling socket is asked again every 25 seconds for as
@@ -439,6 +442,18 @@ addresses separated by commas, appended at the tail in 0.30), or
 `Mappings::fallbacks` from Rust, and `stun_fallbacks` / `stunFallbacks` in
 the four idiomatic layers.
 
+- **Asking the next one too.** A socket with no address yet has something
+  waiting for one, usually a call. When the first request goes unanswered for
+  the 500 ms before its retransmission, the next server that is not backing
+  off is asked beside it, and the first answer of the two is the socket's. A
+  first server that is not there costs the call half a second instead of five
+  and a half. The first question goes on all the same, to learn whether its
+  server is there: one lost packet says nothing of it, so the server the other
+  sockets use does not change, and with it the address a NAT that maps by
+  destination would show for the signalling socket.
+  For the same reason the signalling socket takes the first server's address
+  when it does come, moments later, rather than at its next refresh.
+  A refresh has an address to go on with, so it asks one server at a time.
 - **When to move.** A transaction that ends without an address — no answer in
   the five and a half seconds above, or a refusal, since a server that answers
   without an address is no more use than a silent one — moves every socket
@@ -481,6 +496,17 @@ both ends move to coturn, say so, and the call crosses both NATs.
 RFC 8656. Allocate, refresh, permissions, channel binding for the data path
 because the 4-byte channel header beats the 36-byte Send indication on every
 packet.
+
+A media socket's relay is asked for before its call, which waits for the
+answer, so an Allocate has the five and a half seconds a Binding request has
+and not the whole 39.5: a server that is not there is
+`SIPRAL_NAT_RELAY_FAILED` by then, and the call goes without a relay. An
+allocation takes two requests, the second answering the server's challenge,
+and each has that long. The request itself is still followed for the rest of
+its 39.5 seconds: a server that was only slow has allocated a relay nobody will
+use, and it is given back when the answer comes. What follows on an allocation
+that exists keeps the RFC's whole schedule, since giving up a Refresh ends a
+relay that is carrying audio.
 
 TCP and TLS to the TURN server carry a call out of a corporate network that
 lets nothing out but 443, and a call uses them the way it uses UDP: see *Over
@@ -927,8 +953,9 @@ demand, use the full role. What it does, in the order a call meets it:
   apply to it, so a loopback or link-local address is refused by name rather
   than advertised. One component, as in the full role: a peer that offers
   ICE without `a=rtcp-mux` leaves RTCP a component with no candidate, and the
-  call's media fails with `MediaError::IceNeedsRtcpMux` rather than running
-  half checked — which is why the lab's Asterisk endpoint sets `rtcp_mux`.
+  call runs without ICE, as with a peer that has none, rather than half
+  checked. Where the call requires ICE its media fails with
+  `MediaError::IceNeedsRtcpMux`.
 - **Answering a peer without ICE.** An offer that carries no ICE is answered
   with none — "the answerer MUST NOT include any ICE-related SDP attributes in
   the answer" (§4.3.2), which holds for every policy — and the call runs

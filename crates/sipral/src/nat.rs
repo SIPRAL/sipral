@@ -27,8 +27,12 @@
 //! # More than one server
 //!
 //! Public STUN servers disappear without notice. [`Mappings::fallbacks`] lists servers in order. A
-//! transaction that ends without an address (no answer in 5.5 s, or a refusal) moves every socket
-//! using that server to the next one at once. The failed server is skipped for 30 s, doubling per
+//! socket with no address yet asks the next one too when the first request went unanswered for
+//! 0.5 s, as its retransmission goes, and takes whichever answers first: a server that is not there
+//! costs the call that half second. The first question goes on meanwhile, since one lost packet says
+//! nothing of the server. A transaction that ends without an address (no answer in 5.5 s, or a
+//! refusal) moves every socket using that server to the next one at once. The failed server is
+//! skipped for 30 s, doubling per
 //! failure up to 10 minutes, and an answer clears that. While it backs off only a signalling
 //! refresh retries it, so a recovered better server is found again without spending a media
 //! socket's first answer, which a call waits for. [`MappingEvent::ServerChanged`] reports a switch;
@@ -196,6 +200,37 @@ struct Socket {
     refresh_at: Option<Instant>,
     /// The server the running transaction, or the last one, asked.
     server: Option<SocketAddr>,
+    /// The question to the next server, beside a first one that has not been answered; the first
+    /// one itself once the next server has answered.
+    beside: Option<Beside>,
+}
+
+/// A second transaction of one socket, to another server.
+struct Beside {
+    server: SocketAddr,
+    client: BindingClient,
+    /// The other server answered first: the socket has its address, and this one is asked to the
+    /// end only to learn whether it is there.
+    overtaken: bool,
+}
+
+impl Socket {
+    /// The second question is the socket's only one from now on.
+    fn take_beside(&mut self) {
+        if let Some(beside) = self.beside.take() {
+            self.server = Some(beside.server);
+            self.client = beside.client;
+        }
+    }
+
+    /// The second question was answered: it is the socket's, and the first goes on beside it.
+    fn swap_beside(&mut self) {
+        if let (Some(beside), Some(server)) = (self.beside.as_mut(), self.server.as_mut()) {
+            core::mem::swap(&mut beside.server, server);
+            core::mem::swap(&mut beside.client, &mut self.client);
+            beside.overtaken = true;
+        }
+    }
 }
 
 /// One server in the list, and how its last failure left it.
@@ -365,6 +400,7 @@ impl Mappings {
                 self.ask(*local, now, true);
             } else if let Some(socket) = self.sockets.get_mut(local) {
                 socket.asking = false;
+                socket.beside = None;
                 socket.refresh_at = None;
                 if !socket.settled && socket.public.is_none() {
                     socket.settled = true;
@@ -413,6 +449,7 @@ impl Mappings {
             settled: false,
             refresh_at: None,
             server: None,
+            beside: None,
         });
         socket.keep = keep;
         // a renamed media socket drops its old answer: the application renamed it because nothing
@@ -428,6 +465,7 @@ impl Mappings {
             if let Some(socket) = self.sockets.get_mut(&local) {
                 socket.settled = true;
                 socket.asking = false;
+                socket.beside = None;
                 socket.refresh_at = None;
             }
             queue_event(
@@ -502,6 +540,15 @@ impl Mappings {
         let Some(socket) = self.sockets.get_mut(&local) else {
             return false;
         };
+        if let Some(beside) = socket
+            .beside
+            .as_mut()
+            .filter(|beside| beside.server == from)
+        {
+            let progress = beside.client.on_datagram(data);
+            self.on_beside(local, progress, now);
+            return true;
+        }
         if socket.server != Some(from) {
             return true;
         }
@@ -528,11 +575,15 @@ impl Mappings {
         self.sockets
             .values()
             .filter_map(|socket| {
-                if socket.asking {
+                let own = if socket.asking {
                     socket.client.deadline()
                 } else {
                     socket.refresh_at
-                }
+                };
+                let beside = socket.beside.as_ref();
+                own.into_iter()
+                    .chain(beside.and_then(|beside| beside.client.deadline()))
+                    .min()
             })
             .min()
     }
@@ -551,13 +602,18 @@ impl Mappings {
             })
             .map(|(local, _)| *local)
             .collect();
+        self.beside_due(now);
         for local in due {
             let Some(socket) = self.sockets.get_mut(&local) else {
                 continue;
             };
             if socket.asking {
                 let progress = socket.client.on_timeout(now);
+                let retransmitted = matches!(progress, Progress::Transmit);
                 self.on_progress(local, progress, now);
+                if retransmitted {
+                    self.ask_beside(local, now);
+                }
             } else {
                 let probe = socket.keep == Keep::Refreshed;
                 self.ask(local, now, probe);
@@ -604,13 +660,124 @@ impl Mappings {
         self.start(local, server, now);
     }
 
-    /// A fresh transaction on `local`, to `server`.
-    fn start(&mut self, local: SocketAddr, server: SocketAddr, now: Instant) {
+    fn transaction_id(&mut self) -> TransactionId {
         let block = self.keys.block();
         let mut id = [0_u8; 12];
         for (slot, byte) in id.iter_mut().zip(block.iter()) {
             *slot = *byte;
         }
+        TransactionId::new(id)
+    }
+
+    /// `local`'s request went unanswered and it has no address, so something may be waiting for
+    /// one: the next server is asked as well, once.
+    fn ask_beside(&mut self, local: SocketAddr, now: Instant) {
+        let slot = family(local);
+        let Some(asked) = self
+            .sockets
+            .get(&local)
+            .filter(|socket| socket.asking && socket.public.is_none() && socket.beside.is_none())
+            .and_then(|socket| socket.server)
+        else {
+            return;
+        };
+        let Some(server) = self
+            .servers
+            .iter()
+            .find(|server| {
+                family(server.address) == slot
+                    && server.address != asked
+                    && !server.backing_off(now)
+            })
+            .map(|server| server.address)
+        else {
+            return;
+        };
+        let id = self.transaction_id();
+        let mut client = BindingClient::new(config());
+        let progress = client.start(id, now);
+        if let Some(socket) = self.sockets.get_mut(&local) {
+            socket.beside = Some(Beside {
+                server,
+                client,
+                overtaken: false,
+            });
+            self.on_beside(local, progress, now);
+        }
+    }
+
+    /// Move the second questions on.
+    fn beside_due(&mut self, now: Instant) {
+        let due: Vec<SocketAddr> = self
+            .sockets
+            .iter()
+            .filter(|(_, socket)| {
+                let beside = socket.beside.as_ref();
+                beside
+                    .and_then(|beside| beside.client.deadline())
+                    .is_some_and(|at| at <= now)
+            })
+            .map(|(local, _)| *local)
+            .collect();
+        for local in due {
+            let Some(beside) = self
+                .sockets
+                .get_mut(&local)
+                .and_then(|socket| socket.beside.as_mut())
+            else {
+                continue;
+            };
+            let progress = beside.client.on_timeout(now);
+            self.on_beside(local, progress, now);
+        }
+    }
+
+    /// What came of the second question. An answer is `local`'s, and the first question goes on
+    /// beside it: one lost packet says nothing of the server, and only its silence to the end moves
+    /// the other sockets. A failure leaves the first question as it stands.
+    fn on_beside(&mut self, local: SocketAddr, progress: Progress, now: Instant) {
+        let Some(socket) = self.sockets.get_mut(&local) else {
+            return;
+        };
+        let Some(beside) = socket.beside.as_ref() else {
+            return;
+        };
+        let (server, overtaken) = (beside.server, beside.overtaken);
+        match progress {
+            Progress::Idle => {}
+            Progress::Transmit => self.outbox.push_back(StunDatagram {
+                local,
+                destination: server,
+                payload: beside.client.datagram().to_vec(),
+            }),
+            // the first in the list answered after all. A socket that asks it again would learn
+            // then what a NAT that maps by destination shows it, and say it had moved
+            Progress::Mapped(_) if overtaken && socket.keep == Keep::Refreshed => {
+                socket.take_beside();
+                self.on_progress(local, progress, now);
+            }
+            Progress::Mapped(_) if overtaken => socket.beside = None,
+            Progress::Mapped(_) => {
+                socket.swap_beside();
+                self.on_progress(local, progress, now);
+            }
+            Progress::Challenged | Progress::Failed(_) => {
+                socket.beside = None;
+                let slot = family(local);
+                let used = *self.in_use.of(slot) == Some(server);
+                let next = socket.server.filter(|_| overtaken && used);
+                self.back_off(server, now);
+                if let Some(next) = next {
+                    self.use_server(slot, next);
+                    self.move_askers(server, next, now);
+                }
+            }
+        }
+    }
+
+    /// A fresh transaction on `local`, to `server`.
+    fn start(&mut self, local: SocketAddr, server: SocketAddr, now: Instant) {
+        let id = self.transaction_id();
         let Some(socket) = self.sockets.get_mut(&local) else {
             return;
         };
@@ -618,7 +785,8 @@ impl Mappings {
         socket.asking = true;
         socket.refresh_at = None;
         socket.server = Some(server);
-        let progress = socket.client.start(TransactionId::new(id), now);
+        socket.beside = None;
+        let progress = socket.client.start(id, now);
         self.on_progress(local, progress, now);
     }
 
@@ -636,15 +804,12 @@ impl Mappings {
         *self.in_use.of_mut(slot) = Some(server);
     }
 
-    /// `asked` failed a transaction of `local`: it backs off, and if another server of the family
-    /// is available every socket using `asked` moves there. `true` if so, and then nothing is
-    /// reported.
-    fn fail_over(&mut self, local: SocketAddr, asked: SocketAddr, now: Instant) -> bool {
-        let slot = family(local);
+    /// `failed` is passed over from now on, for longer than the last time.
+    fn back_off(&mut self, failed: SocketAddr, now: Instant) {
         if let Some(server) = self
             .servers
             .iter_mut()
-            .find(|server| server.address == asked)
+            .find(|server| server.address == failed)
             && !server.backing_off(now)
         {
             // a server already backing off failed a transaction started earlier, or one asked for
@@ -652,6 +817,14 @@ impl Mappings {
             server.back_off = (server.back_off * 2).clamp(FIRST_BACK_OFF, LONGEST_BACK_OFF);
             server.until = now.checked_add(server.back_off);
         }
+    }
+
+    /// `asked` failed a transaction of `local`: it backs off, and if another server of the family
+    /// is available every socket using `asked` moves there. `true` if so, and then nothing is
+    /// reported.
+    fn fail_over(&mut self, local: SocketAddr, asked: SocketAddr, now: Instant) -> bool {
+        let slot = family(local);
+        self.back_off(asked, now);
         let next = self
             .servers
             .iter()
@@ -668,19 +841,36 @@ impl Mappings {
             return false;
         };
         self.use_server(slot, next);
+        if let Some(socket) = self.sockets.get_mut(&local) {
+            socket.asking = true;
+        }
+        self.move_askers(asked, next, now);
+        true
+    }
+
+    /// Every socket still asking `asked` asks `next` instead; one that has asked it already keeps
+    /// that question.
+    fn move_askers(&mut self, asked: SocketAddr, next: SocketAddr, now: Instant) {
         let moving: Vec<SocketAddr> = self
             .sockets
             .iter()
-            .filter(|(other, socket)| {
-                **other == local || (socket.asking && socket.server == Some(asked))
-            })
+            .filter(|(_, socket)| socket.asking && socket.server == Some(asked))
             .map(|(other, _)| *other)
             .collect();
         for other in moving {
-            self.outbox.retain(|datagram| datagram.local != other);
-            self.start(other, next, now);
+            let asked_already = self.sockets.get_mut(&other).filter(|socket| {
+                let beside = socket.beside.as_ref();
+                beside.is_some_and(|beside| beside.server == next)
+            });
+            if let Some(socket) = asked_already {
+                socket.take_beside();
+                self.outbox
+                    .retain(|datagram| datagram.local != other || datagram.destination == next);
+            } else {
+                self.outbox.retain(|datagram| datagram.local != other);
+                self.start(other, next, now);
+            }
         }
-        true
     }
 
     fn on_progress(&mut self, local: SocketAddr, progress: Progress, now: Instant) {
@@ -691,6 +881,11 @@ impl Mappings {
         let Some(asked) = socket.server else {
             return;
         };
+        // the first server answered after all; one that was overtaken is still waited for
+        if matches!(progress, Progress::Mapped(_)) {
+            socket.beside = socket.beside.take().filter(|beside| beside.overtaken);
+        }
+        let overtook = socket.beside.is_some();
         let failure = match progress {
             Progress::Idle => return,
             Progress::Transmit => {
@@ -712,6 +907,14 @@ impl Mappings {
             if self.fail_over(local, asked, now) {
                 return;
             }
+            // the second question is still open: another socket's failure passed its server over
+            if let Some(socket) = self.sockets.get_mut(&local)
+                && socket.beside.is_some()
+            {
+                socket.take_beside();
+                socket.asking = true;
+                return;
+            }
         } else {
             if let Some(server) = self
                 .servers
@@ -722,7 +925,14 @@ impl Mappings {
                 server.until = None;
             }
             *self.exhausted.of_mut(slot) = false;
-            self.use_server(slot, asked);
+            // an overtaken server keeps its place until it fails, unless the list dropped it
+            let listed = self
+                .in_use
+                .of(slot)
+                .is_some_and(|used| self.servers.iter().any(|server| server.address == used));
+            if !overtook || !listed {
+                self.use_server(slot, asked);
+            }
         }
         let Some(socket) = self.sockets.get_mut(&local) else {
             return;
@@ -1331,36 +1541,18 @@ pub(crate) mod tests {
             "the first in the list is asked first: {first:?}"
         );
 
-        // both transactions fail together; the first detected moves the other too, so it does not
-        // wait 5.5 s on a known-dead server
-        let mut now = start;
-        while mappings.state(at(SIP)) == Some(MappingState::Asking)
-            && drain(&mut mappings)
-                .iter()
-                .all(|d| d.destination == at(SERVER))
-        {
-            now = mappings.poll_timeout().expect("a deadline");
-            mappings.handle_timeout(now);
-            if events(&mut mappings)
-                .iter()
-                .any(|event| matches!(event, MappingEvent::ServerChanged { .. }))
-            {
-                break;
-            }
-        }
-        assert_eq!(now - start, Duration::from_millis(5_500));
-        assert_eq!(mappings.server(), at(SECOND));
-        let moved = drain(&mut mappings);
-        let mut locals: Vec<SocketAddr> = moved.iter().map(|datagram| datagram.local).collect();
+        // each asks the second as well when its first request goes again
+        let now = mappings.poll_timeout().expect("a deadline");
+        assert_eq!(now - start, Duration::from_millis(500));
+        mappings.handle_timeout(now);
+        assert!(events(&mut mappings).is_empty(), "nobody has failed yet");
+        let mut both = drain(&mut mappings);
+        both.retain(|datagram| datagram.destination == at(SECOND));
+        let mut locals: Vec<SocketAddr> = both.iter().map(|datagram| datagram.local).collect();
         locals.sort();
-        assert_eq!(locals, vec![at(SIP), at(MEDIA)], "{moved:?}");
-        assert!(
-            moved
-                .iter()
-                .all(|datagram| datagram.destination == at(SECOND))
-        );
+        assert_eq!(locals, vec![at(SIP), at(MEDIA)], "{both:?}");
 
-        for datagram in &moved {
+        for datagram in &both {
             assert!(mappings.receive(
                 datagram.local,
                 at(SECOND),
@@ -1370,11 +1562,229 @@ pub(crate) mod tests {
         }
         let said = events(&mut mappings);
         assert!(
-            said.iter()
-                .all(|event| matches!(event, MappingEvent::Learned { .. })),
-            "the failure was nobody's to report once somebody answered: {said:?}"
+            matches!(
+                said[..],
+                [MappingEvent::Learned { .. }, MappingEvent::Learned { .. }]
+            ),
+            "each has its address and nobody has failed: {said:?}"
         );
-        assert_eq!(said.len(), 2);
+        assert_eq!(mappings.server(), at(SERVER));
+
+        // the first is asked to the end, and only its silence changes the server
+        let mut now = now;
+        while mappings.server() == at(SERVER) {
+            assert!(
+                drain(&mut mappings)
+                    .iter()
+                    .all(|datagram| datagram.destination == at(SERVER)),
+                "nothing more is asked of the second"
+            );
+            now = mappings.poll_timeout().expect("a deadline");
+            mappings.handle_timeout(now);
+        }
+        assert_eq!(now - start, Duration::from_millis(5_500));
+        assert_eq!(
+            events(&mut mappings),
+            vec![MappingEvent::ServerChanged {
+                previous: at(SERVER),
+                server: at(SECOND),
+            }]
+        );
+    }
+
+    /// One lost packet of a media socket's says nothing of the first server: the signalling
+    /// socket's refresh stays with it, or a NAT that maps by destination would show an address that
+    /// moved, and everything registered from it would go again.
+    #[test]
+    fn a_lost_packet_of_a_media_socket_leaves_the_signalling_address_alone() {
+        let start = Instant::now();
+        let (from_first, from_second) = (at("203.0.113.7:41000"), at("203.0.113.7:52000"));
+        let mut mappings = two();
+        mappings.map(at(SIP), Keep::Refreshed, start);
+        let first = drain(&mut mappings).remove(0);
+        let reply = answer(&first.payload, from_first);
+        assert!(mappings.receive(at(SIP), at(SERVER), &reply, start));
+        let _ = events(&mut mappings);
+
+        let mut now = start + Duration::from_secs(1);
+        mappings.map(at(MEDIA), Keep::Once, now);
+        let _lost = drain(&mut mappings);
+        while now < start + Duration::from_secs(120) {
+            now = mappings.poll_timeout().expect("a deadline");
+            mappings.handle_timeout(now);
+            let mut asked = drain(&mut mappings);
+            asked.sort_by_key(|sent| sent.destination != at(SECOND));
+            for sent in asked {
+                let seen = if sent.destination == at(SERVER) {
+                    from_first
+                } else {
+                    from_second
+                };
+                let reply = answer(&sent.payload, seen);
+                assert!(mappings.receive(sent.local, sent.destination, &reply, now));
+            }
+        }
+        assert_eq!(mappings.server(), at(SERVER));
+        let said = events(&mut mappings);
+        assert!(
+            !said.iter().any(|event| matches!(
+                event,
+                MappingEvent::Moved { local, .. } if *local == at(SIP)
+            )),
+            "{said:?}"
+        );
+    }
+
+    /// The signalling socket's own first packet is lost, behind a NAT that maps by destination: the
+    /// first server's address is taken when it comes, a moment after the second's, and nothing moves
+    /// once accounts are registered from it.
+    #[test]
+    fn a_lost_first_packet_does_not_move_the_signalling_address_later() {
+        let start = Instant::now();
+        let (from_first, from_second) = (at("203.0.113.7:41000"), at("203.0.113.7:52000"));
+        let mut mappings = two();
+        mappings.map(at(SIP), Keep::Refreshed, start);
+        let _lost = drain(&mut mappings);
+        let mut now = start;
+        while now < start + Duration::from_secs(120) {
+            now = mappings.poll_timeout().expect("a deadline");
+            mappings.handle_timeout(now);
+            let mut asked = drain(&mut mappings);
+            asked.sort_by_key(|sent| sent.destination != at(SECOND));
+            for sent in asked {
+                let first = sent.destination == at(SERVER);
+                let reply = answer(&sent.payload, if first { from_first } else { from_second });
+                assert!(mappings.receive(sent.local, sent.destination, &reply, now));
+            }
+            let moved = events(&mut mappings)
+                .iter()
+                .any(|event| matches!(event, MappingEvent::Moved { .. }));
+            assert!(
+                !moved || now <= start + Duration::from_secs(1),
+                "moved late"
+            );
+        }
+        assert_eq!(mappings.public(at(SIP)), Some(from_first));
+        assert_eq!(mappings.server(), at(SERVER));
+    }
+
+    /// The list changes in mid-question and its first server is dead too: the one that answers is
+    /// in use at once, not one the list no longer has.
+    #[test]
+    fn a_server_no_longer_listed_is_not_kept_in_use() {
+        let start = Instant::now();
+        let mut mappings = Mappings::new(at(SERVER), [7; 32]);
+        mappings.map(at(SIP), Keep::Refreshed, start);
+        let _ = drain(&mut mappings);
+        let now = start + Duration::from_millis(100);
+        mappings.set_servers(at(SECOND), [at(THIRD)], now);
+        let until = now + Duration::from_secs(20);
+        run_with(&mut mappings, &[THIRD], "203.0.113.7:41000", until);
+        assert_eq!(mappings.server(), at(THIRD));
+        assert!(events(&mut mappings).iter().any(|event| matches!(
+            event,
+            MappingEvent::ServerChanged { server, .. } if *server == at(THIRD)
+        )));
+    }
+
+    /// The second server refused another socket and is passed over, but this socket's question to it
+    /// is still open: the answer is waited for before the socket is said to have none.
+    #[test]
+    fn a_question_still_open_is_waited_for_when_every_server_is_passed_over() {
+        let start = Instant::now();
+        let ms = |ms| start + Duration::from_millis(ms);
+        let mut mappings = two();
+        mappings.map(at(MEDIA), Keep::Once, start);
+        let mut slow = None;
+        let mut now = start;
+        let mut refused = false;
+        while now < ms(5_500) {
+            for sent in drain(&mut mappings) {
+                if sent.destination == at(SECOND) && sent.local == at(MEDIA) {
+                    slow.get_or_insert(sent.payload);
+                } else if sent.destination == at(SECOND) {
+                    let refusal = refusal(&sent.payload, 500);
+                    mappings.receive(at(SIP), at(SECOND), &refusal, now);
+                    refused = true;
+                }
+            }
+            if now < ms(4_900) && mappings.poll_timeout().is_none_or(|due| due > ms(4_900)) {
+                now = ms(4_900);
+                mappings.map(at(SIP), Keep::Refreshed, now);
+            } else {
+                now = mappings.poll_timeout().expect("a deadline");
+                mappings.handle_timeout(now);
+            }
+        }
+        assert!(refused, "the second server refused the other socket");
+        let unanswered = |said: &[MappingEvent]| {
+            said.iter().any(|event| {
+                matches!(event, MappingEvent::Unanswered { local, .. } if *local == at(MEDIA))
+            })
+        };
+        assert!(!unanswered(&events(&mut mappings)));
+        let public = at("203.0.113.7:41000");
+        let late = answer(&slow.expect("the second question"), public);
+        assert!(mappings.receive(at(MEDIA), at(SECOND), &late, ms(5_550)));
+        assert_eq!(mappings.public(at(MEDIA)), Some(public));
+        assert_eq!(mappings.server(), at(SECOND));
+    }
+
+    /// The first server is only slow: its answer is taken if it comes first, and the second one's
+    /// changes nothing.
+    #[test]
+    fn a_first_server_that_answers_before_the_second_keeps_its_place() {
+        let start = Instant::now();
+        let mut mappings = two();
+        mappings.map(at(MEDIA), Keep::Once, start);
+        let first = drain(&mut mappings).remove(0);
+        let now = start + Duration::from_millis(500);
+        mappings.handle_timeout(now);
+        let second = drain(&mut mappings).pop().expect("the second question");
+        assert_eq!(second.destination, at(SECOND));
+        let public = at("203.0.113.7:41000");
+        assert!(mappings.receive(at(MEDIA), at(SERVER), &answer(&first.payload, public), now));
+        let other = at("203.0.113.7:52000");
+        assert!(mappings.receive(at(MEDIA), at(SECOND), &answer(&second.payload, other), now));
+        assert_eq!(
+            events(&mut mappings),
+            vec![MappingEvent::Learned {
+                local: at(MEDIA),
+                public,
+            }]
+        );
+        assert_eq!(mappings.server(), at(SERVER));
+    }
+
+    /// No server of the new list is the socket's family: neither question goes on.
+    #[test]
+    fn a_new_list_that_cannot_serve_a_socket_ends_both_its_questions() {
+        let start = Instant::now();
+        let mut mappings = two();
+        mappings.map(at(MEDIA), Keep::Once, start);
+        let now = start + Duration::from_millis(500);
+        mappings.handle_timeout(now);
+        assert_eq!(drain(&mut mappings).len(), 3, "one again and one beside it");
+        mappings.set_servers(at("[2001:db8::1]:3478"), [], now);
+        assert_eq!(mappings.poll_timeout(), None);
+        assert!(drain(&mut mappings).is_empty());
+    }
+
+    /// A refresh has an address to go on with, so nothing waits and one server is asked.
+    #[test]
+    fn a_refresh_asks_one_server_at_a_time() {
+        let start = Instant::now();
+        let mut mappings = two();
+        mappings.map(at(SIP), Keep::Refreshed, start);
+        let first = drain(&mut mappings).remove(0);
+        let public = at("203.0.113.7:41000");
+        assert!(mappings.receive(at(SIP), at(SERVER), &answer(&first.payload, public), start));
+        let refresh = mappings.poll_timeout().expect("the refresh");
+        mappings.handle_timeout(refresh);
+        mappings.handle_timeout(refresh + Duration::from_millis(500));
+        let asked = drain(&mut mappings);
+        assert_eq!(asked.len(), 2);
+        assert!(asked.iter().all(|sent| sent.destination == at(SERVER)));
     }
 
     #[test]
@@ -1389,17 +1799,17 @@ pub(crate) mod tests {
             start + Duration::from_secs(10),
         );
         assert_eq!(asked.iter().filter(|to| *to == SERVER).count(), 4);
-        assert_eq!(asked.last().map(String::as_str), Some(SECOND));
+        assert_eq!(asked.iter().filter(|to| *to == SECOND).count(), 1);
         assert_eq!(
             events(&mut mappings),
             vec![
-                MappingEvent::ServerChanged {
-                    previous: at(SERVER),
-                    server: at(SECOND),
-                },
                 MappingEvent::Learned {
                     local: at(SIP),
                     public: at("203.0.113.7:41000"),
+                },
+                MappingEvent::ServerChanged {
+                    previous: at(SERVER),
+                    server: at(SECOND),
                 },
             ]
         );
@@ -1410,15 +1820,15 @@ pub(crate) mod tests {
         let start = Instant::now();
         let mut mappings = two();
         mappings.map(at(SIP), Keep::Refreshed, start);
-        let failed_at = start + Duration::from_millis(5_500);
+        let answered_at = start + Duration::from_millis(500);
 
-        // skipped for 30 s: the 30.5 s refresh goes to the second server, the 55.5 s one retries
-        // the first, which fails again and is skipped for 60 s from 61 s
+        // skipped for 30 s from 5.5 s: the 25.5 s refresh goes to the second server, the 50.5 s one retries
+        // the first, which fails again and is skipped for 60 s from 56 s
         let asked = run_with(
             &mut mappings,
             &[SECOND],
             "203.0.113.7:41000",
-            failed_at + Duration::from_secs(120),
+            answered_at + Duration::from_secs(115),
         );
         let runs: Vec<(String, usize)> = asked.iter().fold(Vec::new(), |mut runs, to| {
             match runs.last_mut() {
@@ -1428,12 +1838,17 @@ pub(crate) mod tests {
             runs
         });
         let expected: Vec<(String, usize)> = vec![
+            // the first question and the retransmission the second server is asked beside
+            (SERVER.into(), 2),
+            // the first answer
+            (SECOND.into(), 1),
+            // the first question to its end
+            (SERVER.into(), 2),
+            // the 25.5 s refresh
+            (SECOND.into(), 1),
+            // 50.5 s: back-off over
             (SERVER.into(), 4),
-            // first answer, then the 30.5 s refresh
-            (SECOND.into(), 2),
-            // 55.5 s: back-off over
-            (SERVER.into(), 4),
-            // 61 s, then refreshes at 86 s and 111 s; the first server is skipped until 121 s
+            // 56 s, then refreshes at 81 s and 106 s; the first server is skipped until 116 s
             (SECOND.into(), 3),
         ];
         assert_eq!(runs, expected, "{asked:?}");

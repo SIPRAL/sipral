@@ -750,7 +750,9 @@ them in.
 **`stun_fallbacks` on `sipral_stack_config_t`** (appended at the tail in
 0.30) names the servers to turn to, in order, when `stun_server` does not
 answer: `host:port` addresses separated by commas, refused without a
-`stun_server` in front of them. Every socket moves on by itself, and
+`stun_server` in front of them. A media socket asks the next server too once
+the first has left its first request unanswered for half a second, every
+socket moves on by itself, and
 `SIPRAL_EVENT_KIND_STUN_SERVER` (46) says when the server in use changed or
 every one failed (`payload.stun_server`: the state, the server, the one
 before it). **`sipral_stack_stun_servers(stack, list, len, now_ms)`** replaces

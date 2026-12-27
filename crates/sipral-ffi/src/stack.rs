@@ -1984,7 +1984,7 @@ fn signalling(
             None => (
                 crate::transport::SipralTransportError::TimedOut,
                 String::from(
-                    "no answer to a keep-alive ping within ten seconds (RFC 5626 section 4.4.1)",
+                    "the far end stopped answering on this connection (RFC 5626 section 4.4.1)",
                 ),
             ),
         };

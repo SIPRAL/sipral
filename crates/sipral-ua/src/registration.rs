@@ -132,6 +132,10 @@ pub(crate) struct Registration {
     /// so it is never retired. A removal of it, rewritten the same way, would
     /// name the binding the registrar does hold.
     pub(crate) unheld: Option<Box<[u8]>>,
+    /// The `Call-ID` and `CSeq` came from a snapshot and no 2xx has confirmed
+    /// them. A process stopped after its REGISTER and before its next snapshot
+    /// leaves a `CSeq` behind the registrar's, refused by §10.3 step 7.
+    pub(crate) restored: bool,
 }
 
 /// Cap on retired `Contact`s, so a NAT that moves on every refresh does not
@@ -161,6 +165,7 @@ impl Registration {
             withdrawing: false,
             relisted: false,
             unheld: None,
+            restored: false,
         }
     }
 
@@ -976,6 +981,7 @@ impl UserAgent {
         };
         reg.call_id = thawed.call_id;
         reg.cseq = thawed.cseq;
+        reg.restored = true;
         // the interval asked for is the account's as added now, not the one
         // written down: a changed setting would otherwise wait for an
         // unregistration to take effect

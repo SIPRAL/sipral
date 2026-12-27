@@ -6742,6 +6742,33 @@ t=0 0\r\nm=audio 9000 RTP/AVP 0\r\n";
 const OUR_PCMA_ANSWER: &[u8] = b"v=0\r\no=- 1 3 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\n\
 t=0 0\r\nm=audio 8000 RTP/AVP 8\r\n";
 
+/// The far end's change comes in an UPDATE, whose answer nothing acknowledges:
+/// no ACK follows to let go of what waited.
+#[test]
+fn a_hold_behind_a_change_that_an_answer_to_an_update_made_goes_at_once() {
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let id = agent.add_account(account());
+    let (call, ack) = call_up(&mut agent, id, t0);
+    agent
+        .change_formats(call, RESUMED_ON_PCMA, t0)
+        .expect("the change goes");
+    let reinvite = sent(&mut agent);
+    let refusal = answered(&reinvite, 491, "Request Pending", "desk", None);
+    deliver(&mut agent, &refusal, t0);
+    transmits(&mut agent);
+    agent.hold(call, t0).expect("it waits");
+    let update = reversed(&ack, "UPDATE", "theirs", 2, Some(THEIR_NEW_CODEC));
+    deliver(&mut agent, &update, t0);
+    let _ = events(&mut agent);
+    agent
+        .accept_reoffer(call, OUR_PCMA_ANSWER, t0)
+        .expect("the answer goes");
+    assert!(agent.crossed_change_made(call, t0));
+    assert_eq!(invites_in(&transmits(&mut agent)).len(), 1, "the hold");
+    assert!(!agent.crossed_change_made(call, t0), "nothing waits now");
+}
+
 #[test]
 fn a_retry_due_while_the_far_ends_offer_waits_on_the_application_waits_too() {
     // the retry after a 491 is a new INVITE, and 14.1 forbids one while the

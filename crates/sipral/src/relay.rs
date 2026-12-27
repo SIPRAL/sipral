@@ -38,7 +38,7 @@
 //! and its derived key are overwritten on drop, with the best effort `sipral-nat`'s `Password`
 //! documents (a volatile write would need `unsafe`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,12 @@ const KEEPALIVE: Duration = Duration::from_secs(25);
 /// that asks [`Relays::holds`] and [`Relays::take`] instead of reading them would otherwise keep
 /// one for every allocation, a call's worth each, for the life of the process.
 const EVENTS_KEPT: usize = 256;
+
+/// How long a server has to answer each of an allocation's requests, as long as
+/// [`Mappings`](crate::Mappings) gives a STUN server. RFC 8489 §6.2.1's 39.5 s would hold the call
+/// that waits for the relay that long, for a server that is not there. A later answer still has its
+/// allocation given back.
+const ALLOCATE_WITHIN: Duration = Duration::from_millis(5_500);
 
 /// Queue `event`, dropping the oldest past [`EVENTS_KEPT`].
 fn queue_event(events: &mut VecDeque<RelayEvent>, event: RelayEvent) {
@@ -113,6 +119,35 @@ struct Pending {
     client: TurnClient,
     /// When the next Binding indication goes out, once allocated.
     keepalive_at: Option<Instant>,
+    /// When the server's answer is waited for no longer, until it allocates.
+    give_up_at: Option<Instant>,
+}
+
+impl Pending {
+    /// `client` with its Allocate just sent, or wanted again.
+    fn asking(client: TurnClient, now: Instant) -> Self {
+        Self {
+            client,
+            keepalive_at: None,
+            give_up_at: now.checked_add(ALLOCATE_WITHIN),
+        }
+    }
+
+    /// The server answered, and has as long again for what is asked next.
+    fn answered(&mut self, now: Instant) {
+        self.give_up_at = self
+            .give_up_at
+            .filter(|_| !self.client.is_allocated())
+            .and_then(|_| now.checked_add(ALLOCATE_WITHIN));
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.deadlines().into_iter().flatten().any(|at| at <= now)
+    }
+
+    fn deadlines(&self) -> [Option<Instant>; 3] {
+        [self.client.deadline(), self.keepalive_at, self.give_up_at]
+    }
 }
 
 /// A socket's allocation on its way out: an Allocate still in flight when the socket was released,
@@ -122,6 +157,9 @@ struct Leaving {
     /// while a call held it.
     server: SocketAddr,
     client: TurnClient,
+    /// Whether a request of its Allocate may have been lost, or was not sent when it fell due: one
+    /// wanted again is then sent again.
+    unasked: bool,
 }
 
 /// The relays allocated on one TURN server, one per media socket, until each is handed to its call.
@@ -140,8 +178,9 @@ pub struct Relays {
     /// client stays until it is done ([`Relays::release`], [`Relays::see_off`]).
     leaving: BTreeMap<SocketAddr, Leaving>,
     /// Sockets asked for again while their old allocation was still being given back: the server
-    /// knows an allocation by its 5-tuple (RFC 8656 §2.2), so the new Allocate waits.
-    wanted: BTreeSet<SocketAddr>,
+    /// knows an allocation by its 5-tuple (RFC 8656 §2.2), so the new Allocate waits, until the
+    /// instant beside it.
+    wanted: BTreeMap<SocketAddr, Option<Instant>>,
     outbox: VecDeque<RelayDatagram>,
     events: VecDeque<RelayEvent>,
 }
@@ -162,7 +201,7 @@ impl Relays {
             keys: KeySource::new(seed),
             sockets: BTreeMap::new(),
             leaving: BTreeMap::new(),
-            wanted: BTreeSet::new(),
+            wanted: BTreeMap::new(),
             outbox: VecDeque::new(),
             events: VecDeque::new(),
         }
@@ -223,20 +262,21 @@ impl Relays {
             // a second Allocate from the same 5-tuple before the deletion is answered would be
             // refused as a mismatch (RFC 8656 §7.2)
             Some(leaving) if leaving.client.is_deleting() => {
-                self.wanted.insert(local);
+                self.wanted
+                    .entry(local)
+                    .or_insert_with(|| now.checked_add(ALLOCATE_WITHIN));
                 return;
             }
             // released while the Allocate was in flight and wanted again: reuse that request, for
             // the same reason
             Some(_) => {
-                if let Some(Leaving { client, .. }) = self.leaving.remove(&local) {
-                    self.sockets.insert(
-                        local,
-                        Pending {
-                            client,
-                            keepalive_at: None,
-                        },
-                    );
+                if let Some(mut leaving) = self.leaving.remove(&local) {
+                    if leaving.unasked {
+                        leaving.client.allocate_again(now);
+                    }
+                    self.sockets
+                        .insert(local, Pending::asking(leaving.client, now));
+                    self.drain(local, now);
                 }
                 return;
             }
@@ -260,13 +300,7 @@ impl Relays {
         top_up(&mut self.keys, &mut client);
         match client.allocate(now) {
             Ok(()) => {
-                self.sockets.insert(
-                    local,
-                    Pending {
-                        client,
-                        keepalive_at: None,
-                    },
-                );
+                self.sockets.insert(local, Pending::asking(client, now));
                 self.drain(local, now);
             }
             // a fresh client only refuses a request too big for a message, e.g. a huge user name
@@ -315,6 +349,7 @@ impl Relays {
         if input == Input::Foreign {
             return false;
         }
+        pending.answered(now);
         self.drain(local, now);
         true
     }
@@ -348,6 +383,9 @@ impl Relays {
                 };
                 top_up(&mut self.keys, &mut pending.client);
                 let taken = pending.client.poll_stream(&mut frame, now);
+                if matches!(&taken, Ok(Some(input)) if *input != Input::Foreign) {
+                    pending.answered(now);
+                }
                 self.drain(local, now);
                 match taken {
                     Ok(Some(_)) => {}
@@ -393,7 +431,7 @@ impl Relays {
             return;
         }
         self.leaving.remove(&local);
-        if self.wanted.remove(&local) {
+        if self.wanted.remove(&local).is_some() {
             queue_event(
                 &mut self.events,
                 RelayEvent::Failed {
@@ -423,15 +461,13 @@ impl Relays {
     /// When something is next due: a retransmission, a timeout, a refresh or a keepalive.
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Instant> {
-        let waiting = self
-            .sockets
-            .values()
-            .flat_map(|pending| [pending.client.deadline(), pending.keepalive_at]);
+        let waiting = self.sockets.values().flat_map(Pending::deadlines);
         let leaving = self
             .leaving
             .values()
             .map(|leaving| leaving.client.deadline());
-        waiting.chain(leaving).flatten().min()
+        let wanted = self.wanted.values().copied();
+        waiting.chain(leaving).chain(wanted).flatten().min()
     }
 
     /// Take the passing of time.
@@ -439,16 +475,18 @@ impl Relays {
         let due: Vec<SocketAddr> = self
             .sockets
             .iter()
-            .filter(|(_, pending)| {
-                pending.client.deadline().is_some_and(|at| at <= now)
-                    || pending.keepalive_at.is_some_and(|at| at <= now)
-            })
+            .filter(|(_, pending)| pending.due(now))
             .map(|(local, _)| *local)
             .collect();
         for local in due {
             let Some(pending) = self.sockets.get_mut(&local) else {
                 continue;
             };
+            if pending.give_up_at.is_some_and(|at| at <= now) {
+                self.release(local, now);
+                self.given_up(local);
+                continue;
+            }
             top_up(&mut self.keys, &mut pending.client);
             if pending.client.deadline().is_some_and(|at| at <= now) {
                 pending.client.handle_timeout(now);
@@ -465,6 +503,16 @@ impl Relays {
                 }
             }
             self.drain(local, now);
+        }
+        let due: Vec<SocketAddr> = self
+            .wanted
+            .iter()
+            .filter(|(_, until)| until.is_some_and(|at| at <= now))
+            .map(|(local, _)| *local)
+            .collect();
+        for local in due {
+            self.wanted.remove(&local);
+            self.given_up(local);
         }
         let due: Vec<SocketAddr> = self
             .leaving
@@ -485,13 +533,33 @@ impl Relays {
             }
             // a released socket's Allocate is not retransmitted; its answer is awaited only as
             // long as the transaction would have waited
-            while leaving.client.poll_transmit().is_some() {}
+            while leaving.client.poll_transmit().is_some() {
+                leaving.unasked = true;
+            }
             let closed = std::iter::from_fn(|| leaving.client.poll_event())
                 .any(|event| matches!(event, Event::Closed(_)));
             if closed || leaving.client.deadline().is_none() {
                 self.left(local, now);
             }
         }
+    }
+
+    /// The server did not answer `local` in time. What is left of its request stays to give a late
+    /// allocation back, except on a connection: that closes now, the allocation with it (RFC 8656
+    /// §3.2), and the next one must carry a request of its own.
+    fn given_up(&mut self, local: SocketAddr) {
+        if self.transport.is_stream() {
+            self.leaving.remove(&local);
+        } else if let Some(leaving) = self.leaving.get_mut(&local) {
+            leaving.unasked = true;
+        }
+        queue_event(
+            &mut self.events,
+            RelayEvent::Failed {
+                local,
+                failure: TurnError::TimedOut,
+            },
+        );
     }
 
     /// Handle what the server said to a socket on its way out, and say whether it was the
@@ -520,14 +588,21 @@ impl Relays {
 
     /// The server answered a socket on its way out. An Allocate's answer ends that client either
     /// way, since a refusal (401 included) allocated nothing, and an allocation it reports goes
-    /// straight back. A deletion stays until it is answered, sending again what a 438 asks for.
+    /// straight back; the answer to an earlier copy of a request already challenged leaves the one
+    /// in flight waiting. A deletion stays until it is answered, sending again what a 438 asks for.
     fn settle_leaving(&mut self, local: SocketAddr, now: Instant) {
         let Some(leaving) = self.leaving.get_mut(&local) else {
             return;
         };
         if !leaving.client.is_deleting() {
             // what a refused Allocate would send next is not sent
-            while leaving.client.poll_transmit().is_some() {}
+            let mut refused = false;
+            while leaving.client.poll_transmit().is_some() {
+                refused = true;
+            }
+            if !refused && !leaving.client.is_allocated() && leaving.client.deadline().is_some() {
+                return;
+            }
         }
         if leaving.client.is_allocated() && !leaving.client.is_deleting() {
             top_up(&mut self.keys, &mut leaving.client);
@@ -561,18 +636,18 @@ impl Relays {
     /// again meanwhile.
     fn left(&mut self, local: SocketAddr, now: Instant) {
         self.leaving.remove(&local);
-        if self.wanted.remove(&local) {
+        if self.wanted.remove(&local).is_some() {
             self.allocate(local, now);
         }
     }
 
     /// Whether `local` asked for a relay and has no answer yet.
     ///
-    /// A call described now would go without it; the answer is at most 39.5 s away (RFC 8489
-    /// §6.2.1), usually two round trips.
+    /// A call described now would go without it; the answer is usually two round trips away, and a
+    /// server that does not answer is given up after 5.5 s.
     #[must_use]
     pub fn pending(&self, local: SocketAddr) -> bool {
-        self.wanted.contains(&local)
+        self.wanted.contains_key(&local)
             || self
                 .sockets
                 .get(&local)
@@ -580,7 +655,7 @@ impl Relays {
     }
 
     /// Whether a relay is in progress or held for `local` here: requested, allocated and waiting,
-    /// released before its answer, or given back and waiting for the server to say so. `false`
+    /// released or given up before its answer, or given back and waiting for the server to say so. `false`
     /// after [`Relays::take`] until the call gives it back, and for sockets that never had one.
     ///
     /// While this holds, keep the socket open and hand in what arrives on it: closed earlier, a
@@ -590,7 +665,7 @@ impl Relays {
     pub fn holds(&self, local: SocketAddr) -> bool {
         self.sockets.contains_key(&local)
             || self.leaving.contains_key(&local)
-            || self.wanted.contains(&local)
+            || self.wanted.contains_key(&local)
     }
 
     /// The relay for `local`, for the call about to be placed, rung or answered there; `None`
@@ -639,6 +714,7 @@ impl Relays {
             Pending {
                 client,
                 keepalive_at: now.checked_add(KEEPALIVE),
+                give_up_at: None,
             },
         );
         self.drain(local, now);
@@ -661,6 +737,7 @@ impl Relays {
                     Leaving {
                         server: self.server,
                         client: pending.client,
+                        unasked: false,
                     },
                 );
             }
@@ -706,7 +783,14 @@ impl Relays {
         }
         if client.is_deleting() && !self.leaving.contains_key(&local) {
             while client.poll_event().is_some() {}
-            self.leaving.insert(local, Leaving { server, client });
+            self.leaving.insert(
+                local,
+                Leaving {
+                    server,
+                    client,
+                    unasked: false,
+                },
+            );
         }
     }
 
@@ -907,7 +991,7 @@ pub(crate) mod tests {
     use sipral_nat::stun::{AttributeType, Class, Message, MessageBuilder, Method};
     use sipral_nat::turn::{FrameError, Transport, TurnError, method};
 
-    use super::{RelayDatagram, RelayEvent, Relays};
+    use super::{ALLOCATE_WITHIN, RelayDatagram, RelayEvent, Relays};
 
     pub(crate) const SERVER: &str = "198.51.100.9:3478";
     const MEDIA: &str = "192.168.1.10:40000";
@@ -1477,7 +1561,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_server_that_never_answers_is_a_failure_and_no_relay() {
-        let mut now = Instant::now();
+        let start = Instant::now();
+        let mut now = start;
         let mut relays = Relays::new(at(SERVER), "alice", "correct horse", [6; 32]);
         relays.allocate(at(MEDIA), now);
         let mut failed = None;
@@ -1494,7 +1579,116 @@ pub(crate) mod tests {
             relays.handle_timeout(now);
         }
         assert_eq!(failed, Some(TurnError::TimedOut));
+        assert_eq!(now - start, ALLOCATE_WITHIN, "a call waits for this");
         assert!(relays.take(at(MEDIA)).is_none());
+    }
+
+    /// The server allocated all the same, and nobody would use it: it goes back when the answer
+    /// comes, however late, instead of holding a port and a quota for ten minutes.
+    #[test]
+    fn an_answer_that_comes_after_the_wait_gives_its_allocation_back() {
+        let start = Instant::now();
+        let mut relays = Relays::new(at(SERVER), "alice", "correct horse", [6; 32]);
+        relays.allocate(at(MEDIA), start);
+        let request = drain(&mut relays).remove(0);
+        relays.handle_timeout(start + ALLOCATE_WITHIN);
+        assert_eq!(
+            events(&mut relays),
+            vec![RelayEvent::Failed {
+                local: at(MEDIA),
+                failure: TurnError::TimedOut,
+            }]
+        );
+        assert!(!relays.pending(at(MEDIA)), "a call goes without it");
+        assert!(relays.holds(at(MEDIA)), "the socket is still answered on");
+        let _ = drain(&mut relays);
+        let late = start + ALLOCATE_WITHIN + Duration::from_millis(100);
+        let reply = answer(&request.payload).expect("an answer");
+        assert!(relays.receive(at(MEDIA), at(SERVER), &reply, late));
+        let back = drain(&mut relays);
+        assert_eq!(back.len(), 1);
+        assert_eq!(refresh_lifetime(&back[0].payload), Some(0));
+        assert!(relays.take(at(MEDIA)).is_none());
+    }
+
+    /// The server is back when the relay is wanted again: it is asked then, not when the abandoned
+    /// request's own schedule would have come round.
+    #[test]
+    fn a_relay_wanted_again_after_the_wait_is_asked_for_at_once() {
+        let start = Instant::now();
+        let mut relays = Relays::new(at(SERVER), "alice", "correct horse", [6; 32]);
+        relays.allocate(at(MEDIA), start);
+        let first = drain(&mut relays).remove(0);
+        let again = start + Duration::from_secs(16);
+        while let Some(due) = relays.poll_timeout().filter(|due| *due < again) {
+            relays.handle_timeout(due);
+        }
+        let _ = (drain(&mut relays), events(&mut relays));
+        relays.allocate(at(MEDIA), again);
+        let asked = drain(&mut relays).remove(0);
+        assert_eq!(
+            asked.payload, first.payload,
+            "another Allocate from the socket would be a mismatch"
+        );
+        let reply = answer(&asked.payload).expect("an answer");
+        assert!(relays.receive(at(MEDIA), at(SERVER), &reply, again));
+        assert!(relays.take(at(MEDIA)).is_some());
+    }
+
+    /// A retransmitted Allocate is challenged twice, and the second challenge comes after the wait:
+    /// the signed request is still out, and what it allocates will have to go back.
+    #[test]
+    fn a_challenge_to_an_earlier_copy_does_not_forget_the_request_in_flight() {
+        let start = Instant::now();
+        let mut relays = Relays::new(at(SERVER), "alice", "correct horse", [6; 32]);
+        relays.allocate(at(MEDIA), start);
+        let first = drain(&mut relays).remove(0);
+        let mut now = start + Duration::from_millis(600);
+        relays.receive(at(MEDIA), at(SERVER), &challenge(&first.payload), now);
+        assert_eq!(drain(&mut relays).len(), 1, "signed");
+        now += ALLOCATE_WITHIN;
+        relays.handle_timeout(now);
+        let _ = drain(&mut relays);
+        relays.receive(at(MEDIA), at(SERVER), &challenge(&first.payload), now);
+        assert!(relays.holds(at(MEDIA)), "its answer is still to come");
+    }
+
+    /// The server has gone since: the call waits as long as for any other relay, not for the
+    /// deletion to give up first.
+    #[test]
+    fn a_relay_wanted_behind_a_deletion_nobody_answers_fails_in_the_same_time() {
+        let now = Instant::now();
+        let mut relays = allocated(now);
+        let _ = events(&mut relays);
+        relays.release(at(MEDIA), now);
+        relays.allocate(at(MEDIA), now);
+        while let Some(due) = relays.poll_timeout().filter(|_| relays.pending(at(MEDIA))) {
+            assert!(due <= now + ALLOCATE_WITHIN, "still waiting");
+            relays.handle_timeout(due);
+        }
+        assert_eq!(
+            events(&mut relays),
+            vec![RelayEvent::Failed {
+                local: at(MEDIA),
+                failure: TurnError::TimedOut,
+            }]
+        );
+        assert!(relays.holds(at(MEDIA)), "the deletion still goes on");
+    }
+
+    /// An allocation takes two requests, and the server has its time for each.
+    #[test]
+    fn a_challenge_gives_the_server_its_time_again() {
+        let start = Instant::now();
+        let mut relays = Relays::new(at(SERVER), "alice", "correct horse", [6; 32]);
+        relays.allocate(at(MEDIA), start);
+        let request = drain(&mut relays).remove(0);
+        let slow = start + Duration::from_secs(5);
+        assert!(relays.receive(at(MEDIA), at(SERVER), &challenge(&request.payload), slow));
+        relays.handle_timeout(start + ALLOCATE_WITHIN);
+        assert!(relays.pending(at(MEDIA)));
+        relays.handle_timeout(slow + ALLOCATE_WITHIN);
+        assert!(!relays.pending(at(MEDIA)));
     }
 
     #[test]

@@ -349,8 +349,10 @@ event_kinds! {
         /// `sipral_stack_nat_map` and pass it with its public address.
         45 = CallAddressWanted, c"call address wanted";
         /// The STUN server in use changed, or all failed
-        /// (`payload.stun_server`). A server fails after 5.5 s and is skipped
-        /// for 30 s, doubling up to ten minutes. Sockets move on by themselves.
+        /// (`payload.stun_server`). A server fails after 5.5 s of silence, while
+        /// a socket with no address yet asks the next one too after 0.5 s; it is
+        /// skipped for 30 s, doubling up to ten minutes. Sockets move on by
+        /// themselves.
         /// `account`, `call`: none.
         46 = StunServer, c"stun server";
         /// Caller verification (RFC 8224, RFC 8588); `payload.verification`.
