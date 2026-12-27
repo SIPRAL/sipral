@@ -54,6 +54,7 @@ mod meeting;
 mod moving;
 mod partner;
 mod relayed;
+mod rough;
 mod sync;
 mod voice;
 
@@ -534,6 +535,7 @@ pub(crate) fn probe(flag: &str, args: &[String]) -> Option<ExitCode> {
         "--video-move" => moving::run,
         "--video-partner" => partner::run,
         "--video-relay" => relayed::run,
+        "--video-rough" => rough::run,
         "--video-voice" => voice::run,
         "--video-first" => first::run,
         "--video-many" => many::run,

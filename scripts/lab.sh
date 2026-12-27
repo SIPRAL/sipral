@@ -374,10 +374,14 @@
 #                               ones on another and comes back to one that
 #                               waited eleven minutes, and a call each way
 #                               with baresip, with linphone and with Chrome
-#                               (interop/video/partners.sh).
+#                               (interop/video/partners.sh); and a minute's
+#                               call over each of seven of the voice lab's bad
+#                               links, three seeds each, with an encoder that
+#                               does what the stream asks and FFmpeg's SSIM of
+#                               what is on the screen (interop/video/links.sh).
 #                               SIPRAL_VIDEO_ONLY names those to run, of "sync
 #                               bridge changes move first many long relay
-#                               baresip linphone chrome"
+#                               baresip linphone chrome links"
 #   scripts/lab.sh volume       a hundred calls (SIPRAL_VOLUME_CALLS) at once
 #                               rather than one -- SIPRAL_VOLUME_STAGGER_MS
 #                               apart, held on the tone for
@@ -4291,7 +4295,7 @@ video_relay_flow() {
 }
 
 if [ "$WANT" = video ]; then
-    VIDEO_KNOWN="sync bridge changes move first many long relay baresip linphone chrome"
+    VIDEO_KNOWN="sync bridge changes move first many long relay baresip linphone chrome links"
     for name in ${SIPRAL_VIDEO_ONLY:-}; do
         case " $VIDEO_KNOWN " in
             *" $name "*) ;;
@@ -4324,6 +4328,21 @@ if [ "$WANT" = video ]; then
             && pass "$partner: its picture arrived, ours was on its screen, and each sent a keyframe when asked" \
             || fail "a call with video with $partner"
     done
+    if [ -n "$(video_parts links)" ]; then
+        step "a picture over the voice lab's bad links, encoded as the stream asks"
+        if ! command -v python3 >/dev/null 2>&1; then
+            fail "python3 not found, and interop/voice/lab.py's links need it"
+        elif ! docker build -q -t sipral-lab-browser interop/browser >/dev/null 2>&1; then
+            fail "docker build interop/browser"
+        else
+            # seven links of three seeds, a minute's call each and as much for
+            # its film to be compared
+            timeout $((LAB_START_APT_S + 21 * 180)) \
+                bash interop/video/links.sh "$HARNESS" \
+                && pass "the picture stayed on the screen, and like the film" \
+                || fail "a picture over a bad link"
+        fi
+    fi
 fi
 
 # A hundred calls (or SIPRAL_VOLUME_CALLS) at once rather than one,

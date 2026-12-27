@@ -81,6 +81,8 @@ pub(super) struct Leg {
     /// Re-INVITEs agreed, by either end.
     pub(super) changes: u32,
     pub(super) asked: Asked,
+    /// What the stream last told the encoder to aim for.
+    pub(super) bit_rate: Option<u32>,
     pub(super) ended: bool,
     /// When anything last came to the video's sockets.
     pub(super) heard: Instant,
@@ -321,6 +323,7 @@ impl End {
             video: None,
             changes: 0,
             asked: Asked::default(),
+            bit_rate: None,
             ended: false,
             heard: now,
         });
@@ -449,6 +452,7 @@ impl End {
                             leg.asked.total += 1;
                             leg.camera.next = 0;
                         }
+                        VideoEvent::BitRate(told) => leg.bit_rate = Some(told),
                         _ => {}
                     }
                 }

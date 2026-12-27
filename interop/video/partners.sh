@@ -23,7 +23,6 @@ HARNESS="$1"
 NETWORK="$2"
 shift 2
 HERE=$(cd "$(dirname "$0")" && pwd)
-ROOT=$(cd "$HERE/../.." && pwd)
 PREFIX="${COMPOSE_PROJECT_NAME:-sipral-interop}-video-$$"
 ALIKE="${SIPRAL_VIDEO_ALIKE:-0.85}"
 WORK=$(mktemp -d "${SIPRAL_VIDEO_WORK:-${TMPDIR:-/tmp}}/sipral-video.XXXXXX")
