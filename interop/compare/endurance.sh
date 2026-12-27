@@ -49,7 +49,9 @@
 # word and is left to notice. Each move is a line in <client>.moves, and the
 # run's line for the client says how many were made under a call that had
 # time left, and when Asterisk's audio reached the new address after each
-# (wire.py `moves`, off a capture of the RTP headers kept for that).
+# (wire.py `moves`, off a capture of the RTP headers kept for that), counted
+# from when a told client was handed the word. <client>.moves.timed has each
+# move with its own figure.
 
 END_KINDS="${SIPRAL_COMPARE_CLIENTS:-sipral pjsua baresip linphone}"
 END_POLL_S=3
@@ -102,7 +104,7 @@ end_driver() {
 # `call` when the client's call had been up five seconds and had the twenty
 # wire.py waits for the audio, and five more, still to go.
 end_mover() {
-    local until="$1" low high pause turn=0 index kind pod to at channels up mark
+    local until="$1" low high pause turn=0 index kind pod to at channels up mark told
     read -r low high <<<"$SOAK_MOVE_S"
     RANDOM="${SOAK_MOVE_SEED:-1}"
     while kill -0 $$ 2>/dev/null; do
@@ -126,16 +128,17 @@ end_mover() {
                 continue
             fi
             at=$(date +%s.%N)
-            printf '%s %s %s\n' "$at" "$to" "$mark" >>"$END_OUT/$kind.moves"
             printf '%s\n' "$to" >>"$END_OUT/$kind.addresses"
+            told=""
             if [ -n "${SOAK_MOVE_TOLD:-}" ]; then
                 CMP_CLIENT="$CMP_PREFIX-$kind"
                 case "$kind" in
-                pjsua) cmp_type 'I\n' "$kind" ;;
-                baresip) cmp_type '/netchange\n' "$kind" ;;
-                sipral) cmp_type 'netchange\n' "$kind" ;;
+                pjsua) told=$(cmp_type_at 'I\n' "$kind") ;;
+                baresip) told=$(cmp_type_at '/netchange\n' "$kind") ;;
+                sipral) told=$(cmp_type_at 'netchange\n' "$kind") ;;
                 esac
             fi
+            printf '%s %s %s%s\n' "$at" "$to" "$mark" "${told:+ $told}" >>"$END_OUT/$kind.moves"
         done
     done
 }

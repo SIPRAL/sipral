@@ -316,6 +316,17 @@ cmp_type() {
     fi
 }
 
+# cmp_type, and the moment the client was handed what was typed: Unix time, to
+# the nanosecond where the client's image has a `date` that gives it. Nothing
+# is printed where it does not, and a caller goes by its own clock.
+cmp_type_at() {
+    if [ "${2:-}" = baresip ]; then
+        docker exec "$CMP_CLIENT" bash -c "printf '$1' >/dev/udp/127.0.0.1/5555; date +%s.%N"
+    else
+        docker exec "$CMP_CLIENT" sh -c "printf '$1' >/tmp/in; date +%s.%N"
+    fi | grep -E '^[0-9]+\.[0-9]{9}$'
+}
+
 cmp_dial() {
     case "$1" in
     pjsua) cmp_type 'm\nsip:9008@asterisk\n' "$1" ;;

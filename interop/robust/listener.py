@@ -3,9 +3,11 @@
 
 """The far end `scripts/lab.sh robust` points the C harness at.
 
-It says nothing, ever: it takes UDP datagrams and TCP connections on one
-port, and prints one line for each thing that reached it, so the step can
-tell afterwards what arrived and in what shape. A server that accepts a
+It takes UDP datagrams and TCP connections on one port, and prints one line
+for each thing that reached it, so the step can tell afterwards what arrived
+and in what shape. It answers one thing, a REGISTER over TCP, whose account
+the step then puts to sleep and wakes; everything else, a keep-alive ping
+too, meets silence. A server that accepts a
 connection and never answers is the black hole a Timer B has to end a call
 on; a peer that only listens is enough for "did the INVITE get here whole".
 
@@ -57,6 +59,24 @@ def frame(pending: bytearray) -> list[bytes]:
         del pending[:whole]
 
 
+def registered(request: bytes) -> bytes | None:
+    """The 200 to a REGISTER, its binding granted for an hour; None for
+    anything else."""
+    if not request.startswith(b"REGISTER "):
+        return None
+    kept, contact = [], b""
+    for line in request.split(b"\r\n\r\n", 1)[0].split(b"\r\n")[1:]:
+        name = line.split(b":", 1)[0].strip().lower()
+        if name in (b"via", b"v", b"from", b"f", b"call-id", b"i", b"cseq"):
+            kept.append(line)
+        elif name in (b"to", b"t"):
+            kept.append(line + b";tag=listener")
+        elif name in (b"contact", b"m"):
+            contact = line
+    kept += [contact, b"Expires: 3600", b"Content-Length: 0"]
+    return b"\r\n".join([b"SIP/2.0 200 OK", *kept, b"", b""])
+
+
 def main() -> None:
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 5060
     selector = selectors.DefaultSelector()
@@ -88,6 +108,9 @@ def main() -> None:
                     held.extend(data)
                     for message in frame(held):
                         print(f"tcp {len(message)} {first_line(message)} complete", flush=True)
+                        answer = registered(message)
+                        if answer is not None:
+                            connection.sendall(answer)
                     continue
                 if held.strip(b"\r\n"):
                     print(f"tcp {len(held)} {first_line(bytes(held))} partial", flush=True)

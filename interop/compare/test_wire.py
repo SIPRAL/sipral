@@ -200,10 +200,29 @@ class Captures(unittest.TestCase):
         listed.write(f"10.0 {MOVED} call\n50.0 {other} call\n90.0 {MOVED} -\n130.0 {other} call\n")
         listed.close()
         self.addCleanup(os.unlink, listed.name)
+        self.addCleanup(os.unlink, listed.name + ".timed")
         self.assertEqual(run(wire.moves, path, listed.name, PBX), {
             "moves": "4", "moves_in_call": "3", "audio_back": "2", "audio_never_back": "1",
             "audio_back_ms_median": "950.0", "audio_back_ms_p90": "1500.0", "audio_back_ms_max": "1500.0",
         })
+
+    def test_a_client_told_late_is_timed_from_when_it_was_told(self):
+        path = self.pcap([
+            (11.05, udp(PBX, 10000, MOVED, 4000, rtp_packet())),
+            # heard before the word arrived: the client saw it by itself
+            (50.2, udp(PBX, 10000, CLIENT, 4000, rtp_packet())),
+        ])
+        listed = tempfile.NamedTemporaryFile("w", delete=False, suffix=".moves")
+        listed.write(f"10.0 {MOVED} call 11.0\n50.0 {CLIENT} call 50.5\n")
+        listed.close()
+        self.addCleanup(os.unlink, listed.name)
+        self.addCleanup(os.unlink, listed.name + ".timed")
+        self.assertEqual(run(wire.moves, path, listed.name, PBX)["audio_back_ms_max"], "50.0")
+        with open(listed.name + ".timed", encoding="utf-8") as handle:
+            self.assertEqual(handle.read().splitlines(), [
+                f"10.000 {MOVED} call told_after_ms=1000.0 audio_back_ms=50.0",
+                f"50.000 {CLIENT} call told_after_ms=500.0 audio_back_ms=0.0",
+            ])
 
     def test_registrations_are_counted_at_every_address_a_run_gave_the_client(self):
         path = self.pcap([

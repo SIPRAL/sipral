@@ -77,6 +77,20 @@
 //! a call that ran dry on a twentieth of its frames or more said to be
 //! suffering by the stack at some report. The tone may be cut; how often is
 //! printed.
+//!
+//! # Over a link made bad
+//!
+//! `scripts/lab.sh drift-netem` puts the same six calls on a link that loses
+//! and scatters packets, and says how far that link scatters them
+//! (`SIPRAL_DRIFT_LINK_JITTER_MS`, [`Link`]). Three things change there. The
+//! calls dial Asterisk's own tone ([`TONE_EXTENSION`]) rather than its echo:
+//! an echo loses what the link took on the way out as well as on the way
+//! back, and what it plays is this end's own square wave, whose edges the
+//! audio gate, fitted to the tone, takes for clicks. The far end's clock is
+//! read off its sequence numbers, received and lost, since a frame concealed
+//! for a lost packet is not the earpiece running fast ([`counted`]). And the
+//! limits are the link's: a buffer as deep as ten times the scatter, and
+//! [`CUTS_PER_HUNDRED_LOST`] cuts in the tone for each hundred packets lost.
 
 use std::env;
 use std::fmt::Write as _;
@@ -93,6 +107,16 @@ use crate::{Endpoint, catalog, place_call, quality, run_folded, uri};
 
 /// `interop/asterisk/extensions.conf`'s echo: `Answer(); Echo();`.
 const ECHO_EXTENSION: &str = "9008";
+
+/// `interop/asterisk/extensions.conf`'s cadenced tone, for as long as the
+/// caller holds it: what a call over a bad link listens to.
+const TONE_EXTENSION: &str = "9020";
+
+/// The cuts in the tone a bad link may cost for each hundred packets it
+/// lost. A lost packet is concealed while anything behind it has arrived;
+/// the ones lost with nothing behind them are heard, and there are a few in
+/// every hundred. More than this is the buffer running dry on its own.
+const CUTS_PER_HUNDRED_LOST: u64 = 5;
 
 /// How long the calls take to come up before that is a failure.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -162,6 +186,69 @@ fn millis_from(name: &str, fallback: u64) -> Duration {
             .and_then(|text| text.parse().ok())
             .unwrap_or(fallback),
     )
+}
+
+/// The link the calls run over, as far as it changes what a call is held to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    /// The lab's own network, which loses nothing and scatters nothing.
+    Clean,
+    /// One `scripts/lab.sh drift-netem` made bad, and how far it scatters
+    /// what crosses it.
+    Bad { jitter: Duration },
+}
+
+impl Link {
+    fn from_environment() -> Self {
+        env::var("SIPRAL_DRIFT_LINK_JITTER_MS")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .map_or(Self::Clean, |ms| Self::Bad {
+                jitter: Duration::from_millis(ms),
+            })
+    }
+
+    const fn extension(self) -> &'static str {
+        match self {
+            Self::Clean => ECHO_EXTENSION,
+            Self::Bad { .. } => TONE_EXTENSION,
+        }
+    }
+
+    /// The deepest a buffer may be at any report of a skew a device runs at.
+    fn max_delay(self) -> Duration {
+        match self {
+            Self::Clean => MAX_DELAY,
+            Self::Bad { jitter } => MAX_DELAY.max(jitter * 10),
+        }
+    }
+
+    /// The cuts in the tone a call that lost `lost` packets may have had.
+    const fn cuts(self, lost: u64) -> u64 {
+        match self {
+            Self::Clean => 0,
+            Self::Bad { .. } => lost * CUTS_PER_HUNDRED_LOST / 100,
+        }
+    }
+
+    /// The frames either way that a balance taken over this link may be out
+    /// by for where the last packets were when it was taken: the two frames
+    /// a buffer may be off its target, and three times the scatter.
+    #[allow(clippy::cast_precision_loss)]
+    fn slack(self) -> f64 {
+        match self {
+            Self::Clean => 0.0,
+            Self::Bad { jitter } => 2.0 + 3.0 * jitter.as_secs_f64() / FRAME.as_secs_f64(),
+        }
+    }
+
+    /// The skew a call measured over this link ran at.
+    fn skew(self, first: &(Quality, Heard), now: &(Quality, Heard)) -> f64 {
+        match self {
+            Self::Clean => measured(first, now),
+            Self::Bad { .. } => counted(first, now),
+        }
+    }
 }
 
 /// One call, the skew its earpiece runs at, and what it looked like at the
@@ -235,6 +322,7 @@ pub(crate) fn run(
         .and_then(|text| text.parse().ok())
         .unwrap_or(250);
     let stressed = ppm.unsigned_abs() > ABSORBED_PPM;
+    let link = Link::from_environment();
 
     let bind_addr = SocketAddr::new(crate::route_to(remote), 0);
     let now = Instant::now();
@@ -247,9 +335,9 @@ pub(crate) fn run(
     )
     .map_err(|error| format!("cannot bind: {error}"))?;
     let account = endpoint.account(user, pass, server, remote)?;
-    let target = uri(&format!("sip:{ECHO_EXTENSION}@{server}"))?;
+    let target = uri(&format!("sip:{}@{server}", link.extension()))?;
     let mut legs = legs(ppm);
-    announce(legs.len(), length, every, ppm, stressed);
+    announce(legs.len(), length, every, ppm, stressed, link);
 
     let _ = endpoint.agent.register(account, now);
     let mut registered = false;
@@ -295,7 +383,7 @@ pub(crate) fn run(
                 if now >= next_report {
                     next_report += every;
                     for leg in &mut legs {
-                        report(&mut endpoint, leg, since, every, now, stressed);
+                        report(&mut endpoint, leg, since, every, now, stressed, link);
                     }
                 }
                 if now >= since + length || legs.iter().any(|leg| leg.ended) {
@@ -306,7 +394,7 @@ pub(crate) fn run(
                     let stale = now.saturating_duration_since(reported) > Duration::from_secs(1);
                     for leg in &mut legs {
                         if stale {
-                            report(&mut endpoint, leg, since, every, now, stressed);
+                            report(&mut endpoint, leg, since, every, now, stressed, link);
                         }
                         if let Some(call) = leg.call {
                             let _ = endpoint.agent.hangup(call, now);
@@ -342,6 +430,7 @@ pub(crate) fn run(
         ppm,
         running_since.map(|since| hung_up.unwrap_or(since) - since),
         stressed,
+        link,
         &gate_reports,
     )
 }
@@ -356,10 +445,11 @@ fn legs(ppm: i32) -> Vec<Leg> {
 }
 
 /// What the run is about to do, and how it will be judged.
-fn announce(calls: usize, length: Duration, every: Duration, ppm: i32, stressed: bool) {
+fn announce(calls: usize, length: Duration, every: Duration, ppm: i32, stressed: bool, link: Link) {
     println!(
-        "  drift: {calls} calls to {ECHO_EXTENSION} for {} min, earpieces at -{ppm}, 0 and \
+        "  drift: {calls} calls to {} for {} min, earpieces at -{ppm}, 0 and \
          +{ppm} ppm taking one frame and two at a callback, a report every {} s{}",
+        link.extension(),
         length.as_secs() / 60,
         every.as_secs(),
         if stressed {
@@ -501,6 +591,21 @@ fn measured(first: &(Quality, Heard), now: &(Quality, Heard)) -> f64 {
     balance as f64 * 1e6 / arrived as f64
 }
 
+/// The skew over a link that loses packets, in parts per million. What the
+/// far end's clock counted is its own sequence numbers, those that arrived
+/// and those that came due with nothing in them; what the earpiece's counted
+/// is the frames it played, whatever was in them. [`balance`] cannot tell a
+/// frame concealed for a lost packet from one invented because the earpiece
+/// ran ahead, and reads thirteen frames in a hundred lost as an earpiece
+/// thirteen per cent fast.
+#[allow(clippy::cast_precision_loss)]
+fn counted(first: &(Quality, Heard), now: &(Quality, Heard)) -> f64 {
+    let played = f64::from(now.1.played.saturating_sub(first.1.played));
+    let sent = |at: &(Quality, Heard)| at.0.received.saturating_add(at.0.lost);
+    let sent = sent(now).saturating_sub(sent(first)).max(1) as f64;
+    (played - sent) * 1e6 / sent
+}
+
 /// The frames of silence the earpiece played from `first` to `now` that
 /// the stack did not count, or the other way about, past what a run of
 /// silence still going on when either was taken accounts for: the stack
@@ -525,7 +630,7 @@ fn uncounted(first: &(Quality, Heard), now: &(Quality, Heard)) -> Option<String>
 
 /// One line for one call: the interval's own figures and the call's so far,
 /// and what in them fails it.
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn report(
     endpoint: &mut Endpoint,
     leg: &mut Leg,
@@ -533,6 +638,7 @@ fn report(
     every: Duration,
     now: Instant,
     stressed: bool,
+    link: Link,
 ) {
     let (Some(first), Some(last)) = (leg.first, leg.last) else {
         return;
@@ -558,7 +664,7 @@ fn report(
     let score = statistics.score();
     let suffering = statistics.is_suffering();
     leg.suffered |= suffering;
-    let mut line = format!(
+    let mut said = format!(
         "  drift {:>14} {minutes:3}:{seconds:02}  delay {:3} ms of {:3} ms, jitter {} ms; \
          shrunk {}, stretched {}, ran dry {} ({} in the tone, {} under-runs and {} lost \
          counted), concealed {}, \
@@ -590,27 +696,27 @@ fn report(
         heard.played.saturating_sub(first.1.played),
         audible,
         expected,
-        measured(&first, &taken),
+        link.skew(&first, &taken),
         if suffering { ", suffering" } else { "" },
     );
     if let Some(block) = statistics.voip_metrics
         && block.mos_lq != UNAVAILABLE
     {
         let _ = write!(
-            line,
+            said,
             "; R {}, MOS-LQ {}.{}",
             block.r_factor,
             block.mos_lq / 10,
             block.mos_lq % 10
         );
     }
-    println!("{line}");
+    println!("{said}");
 
     let at = format!("at {minutes}:{seconds:02}");
     let held = quality.delay.as_millis();
-    if quality.delay > RING || (!stressed && quality.delay > MAX_DELAY) {
+    if quality.delay > RING || (!stressed && quality.delay > link.max_delay()) {
         leg.failures.push(format!("{at} the buffer held {held} ms"));
-    } else if quality.delay > MAX_DELAY && score >= 50.0 {
+    } else if quality.delay > link.max_delay() && score >= 50.0 {
         leg.failures.push(format!(
             "{at} the buffer held {held} ms and the stack still scored the call {score:.0}"
         ));
@@ -647,10 +753,10 @@ fn verdict(
     ppm: i32,
     ran: Option<Duration>,
     stressed: bool,
+    link: Link,
     gate_reports: &[Option<quality::Report>],
 ) -> Result<String, String> {
     let ran = ran.unwrap_or_default();
-    let allowed = f64::from(ppm.unsigned_abs()) * TOLERANCE;
     let mut failed = Vec::new();
     let mut said = format!("   ({} min", ran.as_secs() / 60);
     for (leg, gate) in legs.iter().zip(gate_reports) {
@@ -662,7 +768,10 @@ fn verdict(
             }
         }
         let result = if let (Some(first), Some(last)) = (leg.first, leg.last) {
-            let skew = measured(&first, &last);
+            let skew = link.skew(&first, &last);
+            let played = last.1.played.saturating_sub(first.1.played).max(1);
+            let allowed =
+                f64::from(ppm.unsigned_abs()) * TOLERANCE + link.slack() * 1e6 / f64::from(played);
             if (skew - leg.skew).abs() > allowed {
                 failures.push(format!(
                     "measured {skew:+.1} ppm against the {:+.1} it was given",
@@ -670,13 +779,13 @@ fn verdict(
                 ));
             }
             let cut = last.1.cut.saturating_sub(first.1.cut);
-            if cut > 0 && !stressed {
+            let lost = last.0.lost.saturating_sub(first.0.lost);
+            if u64::from(cut) > link.cuts(lost) && !stressed {
                 failures.push(format!(
-                    "the tone was cut off {cut} times by a buffer that ran dry"
+                    "the tone was cut off {cut} times by a buffer that ran dry, {lost} packets lost"
                 ));
             }
             let dry = last.1.silent.saturating_sub(first.1.silent);
-            let played = last.1.played.saturating_sub(first.1.played).max(1);
             if f64::from(dry) >= f64::from(played) * SUFFERING && !leg.suffered {
                 failures.push(format!(
                     "ran dry on {dry} of {played} frames and the stack never said the call was \
@@ -722,7 +831,9 @@ mod tests {
 
     use sipral::Quality;
 
-    use super::{FRAME, Leg, balance, measured, quality, uncounted, verdict};
+    use super::{
+        FRAME, Leg, Link, MAX_DELAY, balance, counted, measured, quality, uncounted, verdict,
+    };
     use crate::audio::Heard;
 
     fn at(stretched: u64, shrunk: u64, delay: Duration, played: u32) -> (Quality, Heard) {
@@ -801,6 +912,54 @@ mod tests {
         assert!((measured(&start, &slow) + 50_000.0).abs() < 0.01);
     }
 
+    /// Seven packets in a hundred lost and concealed are not an earpiece
+    /// seven per cent fast: over a link that loses them the far end's clock is
+    /// its sequence numbers, and only what was played past those is skew.
+    #[test]
+    fn packets_lost_and_concealed_are_not_a_fast_earpiece() {
+        let start = at(0, 0, FRAME * 3, 0);
+        let (mut quality, mut heard) = at(0, 0, FRAME * 3, 10_020);
+        quality.received = 9_300;
+        quality.lost = 700;
+        heard.concealed = 720;
+        let now = (quality, heard);
+        assert!((counted(&start, &now) - 2_000.0).abs() < 0.01);
+        assert!(measured(&start, &now) > 70_000.0);
+    }
+
+    /// A bad link is allowed the cuts its own losses explain and no more, and
+    /// a buffer as deep as its scatter asks; a clean one neither.
+    #[test]
+    fn a_bad_link_is_held_to_what_it_did() {
+        let bad = Link::Bad {
+            jitter: Duration::from_millis(30),
+        };
+        assert_eq!(bad.max_delay(), Duration::from_millis(300));
+        assert_eq!(Link::Clean.max_delay(), MAX_DELAY);
+        let leg = |cut: u32| {
+            let mut leg = control(cut, cut);
+            if let Some((quality, _)) = leg.last.as_mut() {
+                quality.received = 8_600;
+                quality.lost = 400;
+            }
+            leg
+        };
+        let judged = |cut, link| {
+            verdict(
+                &[leg(cut)],
+                2_000,
+                Some(FRAME * 9_000),
+                false,
+                link,
+                &[None],
+            )
+        };
+        assert!(judged(20, bad).is_ok());
+        let why = judged(21, bad).expect_err("one cut past five in a hundred lost");
+        assert!(why.contains("cut off 21 times"), "{why}");
+        assert!(judged(1, Link::Clean).is_err());
+    }
+
     /// A control call whose skew balanced and whose audio never stopped,
     /// from a run given `ppm` either side of it.
     fn control(silent: u32, cut: u32) -> Leg {
@@ -818,14 +977,31 @@ mod tests {
     /// nobody hears them: they are within the tolerance, and they pass.
     #[test]
     fn silence_where_the_tone_paused_passes() {
-        assert!(verdict(&[control(3, 0)], 2_000, Some(FRAME * 9_000), false, &[None]).is_ok());
+        assert!(
+            verdict(
+                &[control(3, 0)],
+                2_000,
+                Some(FRAME * 9_000),
+                false,
+                Link::Clean,
+                &[None]
+            )
+            .is_ok()
+        );
     }
 
     /// The same frames of silence in the middle of the tone are gaps in the
     /// audio, however well the count of them balances.
     #[test]
     fn silence_that_cut_the_tone_off_fails() {
-        let verdict = verdict(&[control(3, 3)], 2_000, Some(FRAME * 9_000), false, &[None]);
+        let verdict = verdict(
+            &[control(3, 3)],
+            2_000,
+            Some(FRAME * 9_000),
+            false,
+            Link::Clean,
+            &[None],
+        );
         let why = verdict.expect_err("the tone was cut three times");
         assert!(why.contains("cut off 3 times"), "{why}");
     }
@@ -838,10 +1014,27 @@ mod tests {
     fn a_stressed_call_may_be_cut_but_not_unreported() {
         let mut said = control(900, 400);
         said.suffered = true;
-        assert!(verdict(&[said], 500_000, Some(FRAME * 9_000), true, &[None]).is_ok());
+        assert!(
+            verdict(
+                &[said],
+                500_000,
+                Some(FRAME * 9_000),
+                true,
+                Link::Clean,
+                &[None]
+            )
+            .is_ok()
+        );
         let unsaid = control(900, 400);
-        let why = verdict(&[unsaid], 500_000, Some(FRAME * 9_000), true, &[None])
-            .expect_err("never said it was suffering");
+        let why = verdict(
+            &[unsaid],
+            500_000,
+            Some(FRAME * 9_000),
+            true,
+            Link::Clean,
+            &[None],
+        )
+        .expect_err("never said it was suffering");
         assert!(why.contains("never said"), "{why}");
         assert!(!why.contains("cut off"), "{why}");
     }
@@ -892,7 +1085,14 @@ mod tests {
     fn a_stalled_call_fails() {
         let mut leg = control(0, 0);
         leg.stalls = 1;
-        let verdict = verdict(&[leg], 2_000, Some(FRAME * 9_000), false, &[None]);
+        let verdict = verdict(
+            &[leg],
+            2_000,
+            Some(FRAME * 9_000),
+            false,
+            Link::Clean,
+            &[None],
+        );
         let why = verdict.expect_err("the stream stalled");
         assert!(why.contains("stalled"), "{why}");
     }
@@ -916,6 +1116,7 @@ mod tests {
             2_000,
             Some(FRAME * 9_000),
             false,
+            Link::Clean,
             &[Some(report)],
         );
         let why = verdict.expect_err("the gate found a click");
@@ -927,8 +1128,15 @@ mod tests {
     /// before the gate existed.
     #[test]
     fn a_leg_with_no_gate_report_is_judged_without_it() {
-        let said = verdict(&[control(0, 0)], 2_000, Some(FRAME * 9_000), false, &[None])
-            .expect("no gate, nothing else wrong");
+        let said = verdict(
+            &[control(0, 0)],
+            2_000,
+            Some(FRAME * 9_000),
+            false,
+            Link::Clean,
+            &[None],
+        )
+        .expect("no gate, nothing else wrong");
         assert!(!said.contains("audio gate"), "{said}");
     }
 }

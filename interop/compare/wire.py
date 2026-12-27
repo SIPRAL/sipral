@@ -265,15 +265,21 @@ MOVE_LIMIT_S = 20.0
 def moves(path, list_path, peer):
     """Over a run that moved the client many times. LIST has a line a move,
     `UNIX_TIME NEW_IP call` for one made under a call that had time left to
-    be heard again and `UNIX_TIME NEW_IP -` for any other. For each of the
-    first kind: when the peer's audio first reached the new address, if it
-    did within MOVE_LIMIT_S and before the next move."""
+    be heard again and `UNIX_TIME NEW_IP -` for any other, and after either
+    the UNIX_TIME the client was told, when it was. For each of the first
+    kind: when the peer's audio first reached the new address, if it did
+    within MOVE_LIMIT_S and before the next move, counted from when the
+    client was told. A loaded host can be a second handing the word over,
+    and that second is not the client's. LIST.timed gets the list again with
+    each move's own figure at the end of its line."""
     listed = []
     with open(list_path, encoding="utf-8") as handle:
         for line in handle:
             words = line.split()
-            if len(words) == 3:
-                listed.append((float(words[0]), words[1], words[2] == "call"))
+            if len(words) in (3, 4):
+                moved_at = float(words[0])
+                told_at = float(words[3]) if len(words) == 4 else moved_at
+                listed.append((moved_at, words[1], words[2] == "call", max(moved_at, told_at)))
     listed.sort()
     back = [None] * len(listed)
     at = -1
@@ -282,10 +288,15 @@ def moves(path, list_path, peer):
             at += 1
         if at < 0 or back[at] is not None or src != peer or not rtp(payload):
             continue
-        moved_at, new_ip, _ = listed[at]
-        if dst == new_ip and when - moved_at <= MOVE_LIMIT_S:
-            back[at] = when - moved_at
-    timed = [took for took, (_, _, in_call) in zip(back, listed) if in_call]
+        _, new_ip, _, told_at = listed[at]
+        if dst == new_ip and when - told_at <= MOVE_LIMIT_S:
+            # heard before it was told: the client saw the change by itself
+            back[at] = max(0.0, when - told_at)
+    timed = [took for took, (_, _, in_call, _) in zip(back, listed) if in_call]
+    with open(list_path + ".timed", "w", encoding="utf-8") as handle:
+        for took, (moved_at, new_ip, in_call, told_at) in zip(back, listed):
+            handle.write(f"{moved_at:.3f} {new_ip} {'call' if in_call else '-'} "
+                         f"told_after_ms={fmt(told_at - moved_at)} audio_back_ms={fmt(took)}\n")
     heard = sorted(took for took in timed if took is not None)
 
     # by hand: the capture container's python3-minimal has no `statistics`
