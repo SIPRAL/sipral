@@ -22,6 +22,9 @@ const BRIDGE: &str = "9019";
 /// How long after a call is up its picture is left to find its way: a server
 /// starts its echo or its bridge only once it has answered.
 const SETTLING: Duration = Duration::from_millis(500);
+/// How long the last of the first pictures is waited for before they are shown
+/// again: many times what the slowest server holds one.
+const UNSHOWN: Duration = Duration::from_secs(3);
 /// Audible frames that say the sound is there: half a second of them.
 const AUDIBLE: u32 = 25;
 
@@ -354,30 +357,63 @@ impl Meeting {
     /// Show the film until a picture has arrived at each of `sides`, and
     /// count from there: a server drops what comes before its echo or its
     /// bridge has started, which [`super::first`] measures.
+    ///
+    /// A picture lost there leaves the end it was for waiting for a keyframe,
+    /// and a camera that has stopped has none to give: it is shown again, as
+    /// one that never stopped would have gone on, and the run says so.
     pub(super) fn warm_up(&mut self, sides: &[Side], leg: usize) -> Result<(), String> {
-        for side in sides {
-            self.ledger(*side, leg)?.start_over();
-        }
-        self.roll(sides, leg, None);
-        self.until("the first picture", PATIENCE, |this, _| {
-            let mut all = true;
+        let start = Instant::now();
+        loop {
             for side in sides {
-                all &= this.ledger(*side, leg)?.arrived > 0;
+                self.ledger(*side, leg)?.start_over();
             }
-            Ok(all)
-        })?;
-        for side in sides {
-            if let Some(leg) = self.sender_to(*side).legs.get_mut(leg) {
-                leg.stop();
+            self.roll(sides, leg, None);
+            self.until("the first picture", PATIENCE, |this, _| {
+                let mut all = true;
+                for side in sides {
+                    all &= this.ledger(*side, leg)?.arrived > 0;
+                }
+                Ok(all)
+            })?;
+            for side in sides {
+                if let Some(leg) = self.sender_to(*side).legs.get_mut(leg) {
+                    leg.stop();
+                }
             }
+            let stopped = Instant::now();
+            let mut whole = false;
+            self.until("", PATIENCE, |this, now| {
+                whole = this.is_shown(sides, leg)?;
+                Ok(whole || now.saturating_duration_since(stopped) > UNSHOWN)
+            })?;
+            if whole {
+                break;
+            }
+            let lost = self.unshown(sides, leg)?;
+            if start.elapsed() > PATIENCE {
+                return Err(self.told(&format!("the first pictures did not all arrive: {lost}")));
+            }
+            println!("        the first pictures are shown again: {lost}");
         }
-        self.until("the end of the first pictures", PATIENCE, |this, _| {
-            this.is_shown(sides, leg)
-        })?;
         for side in sides {
             self.ledger(*side, leg)?.start_over();
         }
         Ok(())
+    }
+
+    /// What has not arrived at each of `sides`, and the keyframes asked for.
+    fn unshown(&mut self, sides: &[Side], leg: usize) -> Result<String, String> {
+        let mut said = Vec::new();
+        for side in sides {
+            let sender = self.sender_to(*side).legs.get(leg);
+            let sender = sender.ok_or("the call is gone")?;
+            said.push(format!(
+                "at the {side:?} end {}, {} keyframes asked for in the call",
+                sender.ledger.told(),
+                sender.asked.total
+            ));
+        }
+        Ok(said.join("; "))
     }
 
     /// Whether every picture towards `sides` has gone and arrived.
