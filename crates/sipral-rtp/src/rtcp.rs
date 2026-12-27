@@ -645,6 +645,19 @@ impl<'a> CompoundPacket<'a> {
     /// # Errors
     /// [`RtcpError`], naming what did not add up.
     pub fn parse(datagram: &'a [u8]) -> Result<Self, RtcpError> {
+        let (read, saw_cname) = Self::read(datagram)?;
+        if !saw_cname {
+            return Err(RtcpError::MissingCname);
+        }
+        Ok(read)
+    }
+
+    /// The packet with everything checked but the SDES CNAME, and whether it
+    /// had one: §A.2's checks on what arrives, which do not ask for it.
+    ///
+    /// # Errors
+    /// [`RtcpError`], naming what did not add up.
+    pub(crate) fn read(datagram: &'a [u8]) -> Result<(Self, bool), RtcpError> {
         let (first, _) = split_packet(datagram)?;
         let Some(&first_type) = first.get(1) else {
             return Err(RtcpError::TooShort { got: first.len() });
@@ -679,10 +692,7 @@ impl<'a> CompoundPacket<'a> {
                 consumed,
             });
         }
-        if !saw_cname {
-            return Err(RtcpError::MissingCname);
-        }
-        Ok(Self { datagram })
+        Ok((Self { datagram }, saw_cname))
     }
 
     /// The individual packets, in the order they were stacked.
@@ -707,7 +717,7 @@ impl<'a> Iterator for Packets<'a> {
         if self.rest.is_empty() {
             return None;
         }
-        // `CompoundPacket::parse` already walked and parsed every packet
+        // `CompoundPacket::read` already walked and parsed every packet
         // here successfully, so this cannot fail; the `?` is cheaper than
         // re-proving that to the type system.
         let (packet, next) = split_packet(self.rest).ok()?;

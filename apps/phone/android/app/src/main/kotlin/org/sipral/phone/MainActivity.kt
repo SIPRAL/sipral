@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
+import org.sipral.telecom.TelecomDirection
+import org.sipral.telecom.TelecomPhase
 
 /**
  * The one screen: the account form while there is no account, the
@@ -37,7 +39,11 @@ class MainActivity : ComponentActivity() {
                     // over the lock screen only while there is a call: the tabs, the contacts and
                     // the settings stay behind the PIN
                     val calling = call != null
-                    LaunchedEffect(calling) { overLockScreen(calling) }
+                    // awake only for a call that rings here: asked for a whole call, some phones
+                    // turn the screen back on each time the user turns it off
+                    val ringing = call?.direction == TelecomDirection.INCOMING &&
+                        call.phase == TelecomPhase.RINGING
+                    LaunchedEffect(calling, ringing) { overLockScreen(calling, ringing) }
                     when {
                         phone.account == null -> Welcome(phone)
                         call != null -> InCall(phone, call)
@@ -65,17 +71,21 @@ class MainActivity : ComponentActivity() {
         answerFrom(intent)
     }
 
-    /** Show this screen over the lock screen, and wake the display for it, or stop. */
-    private fun overLockScreen(on: Boolean) {
+    /** Show this screen over the lock screen while [shown], and turn the display on for it while [waking]. */
+    private fun overLockScreen(shown: Boolean, waking: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(on)
-            setTurnScreenOn(on)
+            setShowWhenLocked(shown)
+            setTurnScreenOn(waking)
         } else {
             @Suppress("DEPRECATION")
-            val flags = WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-            if (on) window.addFlags(flags) else window.clearFlags(flags)
+            windowFlag(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED, shown)
+            @Suppress("DEPRECATION")
+            windowFlag(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON, waking)
         }
+    }
+
+    private fun windowFlag(flag: Int, on: Boolean) {
+        if (on) window.addFlags(flag) else window.clearFlags(flag)
     }
 
     /** The incoming-call notification's Answer, which opened this screen. */

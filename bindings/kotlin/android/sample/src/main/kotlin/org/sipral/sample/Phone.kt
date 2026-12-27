@@ -763,8 +763,8 @@ class Phone(private val app: Application) {
      * and later, see [ReadinessFacts.fullScreenIntent]) the system shows the
      * same notification as a heads-up one instead.
      *
-     * A call ringing alone is posted under the foreground service's id, so
-     * that it is one notification whether or not Android let the service
+     * A call ringing alone is shown by the foreground service, and posted
+     * here, under the service's id, only when Android did not let the service
      * start; one ringing beside a call already placed or answered, which the
      * service shows, has its own.
      */
@@ -772,11 +772,17 @@ class Phone(private val app: Application) {
         val now = from.calls.value
         val caller = now.firstOrNull { it.id == id }?.let { it.displayName ?: it.caller } ?: "Incoming call"
         val beside = now.any { it.id != id && it.phase in CONNECTED }
-        app.getSystemService(NotificationManager::class.java).notify(
-            if (beside) INCOMING_NOTIFICATION else SipralCallForeground.NOTIFICATION_ID,
-            incoming(app, id, caller),
-        )
-        note("incoming call shown: $caller")
+        note("incoming call: $caller")
+        scope.launch {
+            // posted twice within a second it would be silenced, and its ring with it
+            if (!beside && SipralCallForeground.awaitShown(id)) return@launch
+            if (from.calls.value.none { it.id == id && it.phase == TelecomPhase.RINGING }) return@launch
+            app.getSystemService(NotificationManager::class.java).notify(
+                if (beside) INCOMING_NOTIFICATION else SipralCallForeground.NOTIFICATION_ID,
+                incoming(app, id, caller),
+            )
+            note("incoming call shown beside the call service")
+        }
     }
 
     private fun incoming(context: Context, id: String, caller: String): Notification {

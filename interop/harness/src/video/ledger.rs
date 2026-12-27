@@ -41,6 +41,11 @@ impl Reel {
         self.film.kind
     }
 
+    /// Write pictures of another film of the same codec.
+    pub(super) fn write(&self, path: &std::path::Path, of: &[Vec<u8>]) -> Result<(), String> {
+        self.film.write(path, of)
+    }
+
     pub(super) const fn len(&self) -> usize {
         self.film.pictures.len()
     }
@@ -273,6 +278,22 @@ pub(super) mod tests {
         ledger.went(push);
         assert_eq!(ledger.judge(now + PATIENCE * 2, PATIENCE), Ok(()));
         assert_eq!((ledger.sent, ledger.arrived), (1, 1));
+    }
+
+    #[test]
+    fn a_push_that_never_came_costs_the_next_showing_nothing() {
+        let (reel, now) = (synthetic(60), Instant::now());
+        let mut ledger = Ledger::default();
+        ledger.went(Sent {
+            push: true,
+            ..sent(1, now)
+        });
+        for index in 0..2 {
+            ledger.went(sent(index, now));
+            assert!(ledger.came(&reel, reel.picture(index)).is_some());
+        }
+        assert_eq!(ledger.judge(now + PATIENCE * 2, PATIENCE), Ok(()));
+        assert_eq!((ledger.sent, ledger.arrived), (2, 2));
     }
 
     #[test]

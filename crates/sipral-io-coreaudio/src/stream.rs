@@ -1560,7 +1560,9 @@ mod tests {
     use crate::device::{DeviceChoice, DeviceId};
 
     /// Held by every test that opens or closes a real voice unit: `SPARE` is
-    /// process-wide, and parallel tests otherwise took each other's unit.
+    /// process-wide, and parallel tests otherwise took each other's unit. Two
+    /// opened at once can also wait for each other for good inside the
+    /// system's own component.
     static VOICE_UNITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn voice_units() -> std::sync::MutexGuard<'static, ()> {
@@ -2080,6 +2082,7 @@ mod tests {
             flags: 0,
             flags_mask: 0,
         };
+        let _units = voice_units();
         let component = unsafe { sys::find_component(ptr::null_mut(), &raw const wanted) };
         if component.is_null() {
             return;

@@ -248,6 +248,7 @@ credential derives.
 ```sh
 ./scripts/fuzz.sh 600 parse        # one target, ten minutes
 ./scripts/fuzz.sh 600              # every target, ten minutes each
+./scripts/fuzz.sh 3600 video       # the six that read a call's video, an hour each
 ```
 
 It works on a clone that has never fuzzed. What it runs for one target is

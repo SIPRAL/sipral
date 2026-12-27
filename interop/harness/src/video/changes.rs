@@ -9,6 +9,12 @@
 //! answers for the far end. No picture is on its way while one is made, so
 //! that every picture sent has to arrive.
 //!
+//! FreeSWITCH, with the lab's profile, answers a re-INVITE that adds video for
+//! itself and sends the other leg nothing, whether that leg was offered video
+//! when it was called or not (its SIP trace, 1.10.12). The changes are then
+//! checked against its echo, and of a bridged call that the end that asked
+//! has its video, the other is told nothing, and both are still heard.
+//!
 //! # What fails it
 //!
 //! A change that is refused or never takes effect at either end, a picture
@@ -16,7 +22,7 @@
 //! silence at either end.
 
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sipral::Direction;
 
@@ -27,6 +33,9 @@ use super::meeting::{KINDS, Meeting, Place, Side, Through};
 
 /// Two seconds of film after each change.
 const PICTURES: u32 = 50;
+
+/// How long the far end of a bridge is watched for an offer.
+const UNTOLD: Duration = Duration::from_secs(5);
 
 /// What the near end does to the call's video.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,7 +107,8 @@ impl Change {
 
 pub(super) fn run(args: &[String]) -> Result<u32, String> {
     let (place, rest) = Place::read(args)?;
-    let through = if rest.first().is_some_and(|word| word == "echo") {
+    let echo = rest.first().is_some_and(|word| word == "echo");
+    let through = if echo || place.is_freeswitch() {
         Through::Echo
     } else {
         Through::Bridge
@@ -112,8 +122,48 @@ pub(super) fn run(args: &[String]) -> Result<u32, String> {
         let outcome =
             Reel::load(kind).and_then(|reel| change(&place, through, &Rc::new(reel), PICTURES));
         failures += super::verdict(&what, outcome);
+        if place.is_freeswitch() {
+            let what = format!(
+                "video added to one leg of a bridge in {}, {place}",
+                kind.name()
+            );
+            let outcome = Reel::load(kind).and_then(|reel| add_to_one(&place, &Rc::new(reel)));
+            failures += super::verdict(&what, outcome);
+        }
     }
     Ok(failures)
+}
+
+/// Add video at the near end of a bridge whose server answers for itself: the
+/// near end has video, the far end is told nothing, and both are heard.
+fn add_to_one(place: &Place, reel: &Rc<Reel>) -> Result<String, String> {
+    let mut meeting = Meeting::open(place, Through::Bridge, Line::Plain, reel)?;
+    if let Some(far) = &mut meeting.far {
+        far.with_video = false;
+    }
+    let leg = meeting.call(false)?;
+    meeting.listen(leg)?;
+    Change::Add.make(&mut meeting.near, leg, Instant::now())?;
+    let what = "video at the near end";
+    meeting.until(what, PATIENCE, |this, _| {
+        let leg = this.near.legs.get(leg);
+        Ok(leg.is_some_and(|leg| leg.video == Some(Direction::SendRecv)))
+    })?;
+    let answered = Instant::now();
+    meeting.until("", PATIENCE, |this, now| {
+        let far = this.far.as_ref().and_then(|far| far.legs.get(leg));
+        let far = far.ok_or("the far end has no call")?;
+        if far.changes > 0 || far.video.is_some() {
+            return Err("the far end was offered the change: the probe expects none".to_owned());
+        }
+        Ok(now.saturating_duration_since(answered) > UNTOLD)
+    })?;
+    meeting.listen(leg)?;
+    meeting.close(place)?;
+    Ok(format!(
+        "the server took it, offered the far end nothing in {} s, and both are heard",
+        UNTOLD.as_secs()
+    ))
 }
 
 fn change(

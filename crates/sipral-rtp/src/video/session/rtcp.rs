@@ -850,8 +850,9 @@ impl VideoSession {
             Protection::Clear => datagram,
         };
         // this end sends compound packets only, but a request for a keyframe that
-        // comes by itself is not worth a frozen picture (RFC 5506 §3.4.2)
-        let received = match ReceivedRtcp::parse(plain, &ReducedSize::new(true)) {
+        // comes by itself is not worth a frozen picture (RFC 5506 §3.4.2), and
+        // neither is one behind a report without a CNAME
+        let received = match ReceivedRtcp::parse_unnamed(plain, ReducedSize::new(true)) {
             Ok(received) => received,
             Err(error) => return VideoRtcpReceived::Dropped(VideoRtcpDiscard::Malformed(error)),
         };
@@ -959,14 +960,14 @@ impl VideoSession {
             if !picture.asks(self.ssrc) {
                 continue;
             }
+            // heard whatever the descriptions said: Asterisk names no feedback
+            // and makes a FIR all the same of a request the far end of its
+            // bridge sent it by SIP INFO, and there is nobody else to tell
             asked |= match picture {
-                PictureFeedback::Pli(_) => self.rtcp.feedback.pli,
-                PictureFeedback::Fir(fir) => {
-                    self.rtcp.feedback.fir
-                        && fir.entry_for(self.ssrc).is_some_and(|entry| {
-                            self.rtcp.fir_seen.is_new(fir.sender_ssrc(), entry) || answer_lost
-                        })
-                }
+                PictureFeedback::Pli(_) => true,
+                PictureFeedback::Fir(fir) => fir.entry_for(self.ssrc).is_some_and(|entry| {
+                    self.rtcp.fir_seen.is_new(fir.sender_ssrc(), entry) || answer_lost
+                }),
             };
         }
         asked

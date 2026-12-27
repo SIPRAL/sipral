@@ -1052,9 +1052,12 @@ order:
 A second call that rings beside one already placed or answered leaves the
 service on that one, `microphone` kept; its incoming-call notification is
 the application's own. `SipralCallForeground.NOTIFICATION_ID` is the
-service's notification id: the sample posts a call ringing alone under it,
-so that it is one notification whether or not Android let the service
-start. `SipralCallForegroundTest` (`:telecom:testDebugUnitTest`) runs the
+service's notification id. The service's notification is the one that rings;
+the application posts its own under that id only when
+`SipralCallForeground.awaitShown(id)` answers false, which is when Android
+did not let the service start. Posting it as well silences the call: Android
+mutes a ringing notification posted again within a second, together with the
+ring already playing. `SipralCallForegroundTest` (`:telecom:testDebugUnitTest`) runs the
 order above on a JVM: a pushed call held as `phoneCall` from its
 announcement until its INVITE never comes, answered with the microphone
 added, cancelled, declined, a second call ringing beside an answered one, a
@@ -1524,7 +1527,7 @@ rather than linked.
 
 | What | How |
 |---|---|
-| The microphone | An AAudio input stream with `AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION`, the platform's own echo canceller, noise suppressor and gain control where the phone has them; on the device chosen for the microphone role, or following the call's route when none is |
+| The microphone | An AAudio input stream with `AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION`, the platform's own echo canceller, noise suppressor and gain control where the phone has them, and an audio session (`AAUDIO_SESSION_ID_ALLOCATE`), without which AAudio attaches no effect and a phone may put the microphone on a path where a call hears silence; on the device chosen for the microphone role, or following the call's route when none is |
 | The loudspeaker | An AAudio output stream with `AAUDIO_USAGE_VOICE_COMMUNICATION`: the platform puts it on the call's route and it plays at the call volume. Both ask for `AAUDIO_PERFORMANCE_MODE_LOW_LATENCY`, shared, one channel of sixteen-bit samples, and take whatever rate and format AAudio answers with (two channels and floats are converted in the callback) |
 | The ring | A stream of its own, `AAUDIO_USAGE_NOTIFICATION_RINGTONE`, which the platform plays where a ring goes, on the ringer's device when one is chosen |
 | The device list | `AudioManager.getDevices`, merged so that a headset's two halves are one device: the earpiece, the loudspeaker, the built-in microphones, a wired headset or headphones, a Bluetooth headset (the call profile, not A2DP), USB, hearing aids and Bluetooth LE. Each is named by kind and address (`android:bluetooth-sco:AA:BB:…`), so a headset that reconnects keeps its engine id. The default output is the communication device; the default input is that device's microphone, or the built-in one |
@@ -1733,8 +1736,10 @@ Xcode instead, the team goes in `bindings/swift/samples/SipralPhone/Local.xcconf
 would write it into the project.
 
 **Store readiness.** `NSMicrophoneUsageDescription`; `UIBackgroundModes`
-`voip` (PushKit's VoIP pushes) and `audio` (a call keeps its audio while
-the screen is off or another application is in front); `aps-environment` in
+`voip` (PushKit's VoIP pushes, and CallKit itself: without it every call
+is refused with `CXErrorCodeRequestTransactionError.unentitled`, code 1,
+on a device, push or no push) and `audio` (a call keeps its audio while the
+screen is off or another application is in front); `aps-environment` in
 the entitlements, which the export turns into `production`. The privacy
 manifest declares no tracking, no collected data, and the required-reason
 APIs the device binary actually references, read with `nm -u`:

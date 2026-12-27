@@ -21,7 +21,7 @@ class Choosing(unittest.TestCase):
     def test_every_client_has_a_program_the_lab_starts(self):
         for client in lab.CLIENTS:
             self.assertIn(lab.program(client),
-                          ("sipral", "pjsua", "baresip", "linphone", "chrome"))
+                          ("sipral", "pjsua", "baresip", "linphone", "chrome", "harness"))
 
     def test_a_browser_registers_as_the_web_line_of_its_codec(self):
         self.assertEqual(lab.line("chrome", "opus"), "voice-web-opus")
@@ -42,7 +42,8 @@ class Choosing(unittest.TestCase):
     def test_every_line_a_client_registers_as_is_one_asterisk_has(self):
         lines = (lab.HERE / "asterisk" / "pjsip.conf").read_text(encoding="utf-8")
         for client in lab.CLIENTS:
-            for codec in ("g711", "opus"):
+            # the interop harness is built without Opus
+            for codec in ("g711", "g722" if lab.program(client) == "harness" else "opus"):
                 self.assertIn(f"[{lab.line(client, codec)}](secret)", lines)
 
     def test_every_link_is_one_the_shaper_reads(self):

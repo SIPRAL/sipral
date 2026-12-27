@@ -43,6 +43,21 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
+- **The screen stays off when it is turned off during a call on Android.** Sipral Phone and the Android sample asked for the display to be woken for as long as a call was up, not only while it rang, and some phones turned the screen back on within half a second of the user turning it off. It is now asked for only while an incoming call rings.
+
+- **Sipral Phone places and takes calls on an iPhone.** The application asks CallKit for every call and did not declare the `voip` background mode, without which iOS refuses each of them on a device; the simulator, where CallKit is not used, did not show it. Found on the first run on a phone.
+
+- **Sipral Phone on iPhone continues the registration its last run left.** Stopped with its binding standing, it registered beside the old one at the next start, and a server that takes one device for each account refused it, for minutes. The registration is now kept in the keychain and continued with the same `Call-ID`, as the Android application already did.
+
+- **The microphone is heard on Android phones that open it on a memory-mapped path.** In device mode the microphone opened with the voice-communication preset and no audio session, and without a session AAudio can attach no effect, the platform's echo canceller included. On an Android 16 phone the system then took the memory-mapped path and gave the call silence from its first second to its last. The microphone now opens with a session of its own (`AAUDIO_SESSION_ID_ALLOCATE`) whenever the platform's canceller is wanted, and the voice arrives.
+
+- **An incoming call rings on Android for as long as it rings.** The call service and the application each posted the same ringing notification, a tenth of a second apart, and Android mutes a ringing notification posted again within a second together with the ring already playing. The service's is now the only one: `SipralCallForeground.awaitShown(id)` tells an application whether the service shows the call, and the sample and Sipral Phone post their own only when Android did not let the service start.
+
+- **Sipral Phone on Android says why a call could not be answered.** An unencrypted call on an account that takes encrypted calls only was refused with the reason "the call ended before it could be answered", because the call leaves the screen before its final status arrives. The reason now follows the status.
+- **An offer with a long list of codecs is read.** One section of a description was read up to 64 attributes. A browser's own list for one stream can be twice that, and the call was then answered as if it had come without an offer. The bounds are now 256 attributes in a section and 512 in all (`sdp::Limits`); the body's own bound of 16 KiB stays.
+
+- **A browser's RTCP reports between its regular ones are read.** They carry no `CNAME`, and the whole packet was dropped, its loss figures and its requests for lost packets with it. RFC 3550 A.2 does not ask for one in what arrives.
+
 - **The connection a large request needs is asked for at once.** A request over the 1300 bytes RFC 3261 §18.1.1 lets a datagram carry is refused where it is made, and `UaEvent::TransportWanted` says what to open; the event waited for the next datagram or timer, so a quiet application that sleeps on `poll_timeout` heard it late or not at all. `poll_event` gives it right after the refusal.
 
 - **The Swift package builds on Linux again.** `UDPSocket` passed glibc's `IPPROTO_IPV6` where `setsockopt` takes an `Int32`, so the package compiled on Apple's platforms alone.

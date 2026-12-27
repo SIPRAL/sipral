@@ -369,9 +369,19 @@
 #                               sockets, the first picture after the answer,
 #                               twenty and fifty calls at once, and at Asterisk
 #                               one call for SIPRAL_VIDEO_MINUTES (10).
+#                               (interop/video/run.sh). Then a call that
+#                               leaves its relays on one TURN server for new
+#                               ones on another and comes back to one that
+#                               waited eleven minutes, and a call each way
+#                               with baresip, with linphone and with Chrome
+#                               (interop/video/partners.sh); and a minute's
+#                               call over each of seven of the voice lab's bad
+#                               links, three seeds each, with an encoder that
+#                               does what the stream asks and FFmpeg's SSIM of
+#                               what is on the screen (interop/video/links.sh).
 #                               SIPRAL_VIDEO_ONLY names those to run, of "sync
-#                               bridge changes move first many long"
-#                               (interop/video/run.sh)
+#                               bridge changes move first many long relay
+#                               baresip linphone chrome links"
 #   scripts/lab.sh volume       a hundred calls (SIPRAL_VOLUME_CALLS) at once
 #                               rather than one -- SIPRAL_VOLUME_STAGGER_MS
 #                               apart, held on the tone for
@@ -4221,24 +4231,119 @@ if [ "$WANT" = inband ]; then
         || fail "what a call carries in its audio"
 fi
 
-if [ "$WANT" = video ]; then
-    step "a film beside a call -- straight at Asterisk and FreeSWITCH, and to and from FFmpeg"
-    # twenty minutes for the probes at each server, and the long call's own
-    lab_run "the films" $((2 * LAB_START_APT_S + 10 * LAB_CALL_S + 2400 \
-        + 60 * ${SIPRAL_VIDEO_MINUTES:-10})) \
+# Those of the video step's parts named in $1 that SIPRAL_VIDEO_ONLY leaves in,
+# which is all of them when it is not set.
+video_parts() {
+    local name
+    for name in $1; do
+        case " ${SIPRAL_VIDEO_ONLY:-$1} " in
+            *" $name "*) printf '%s ' "$name" ;;
+        esac
+    done
+}
+
+# interop/video/run.sh in a container of its own on the lab's network, with a
+# decoder beside it: $1 the seconds it may take past the package's own, $2 the
+# parts for SIPRAL_VIDEO_ONLY ("" for the films and every probe), the rest the
+# servers.
+video_run() {
+    local limit="$1" only="$2"
+    shift 2
+    lab_run "the films" $((2 * LAB_START_APT_S + limit)) \
         --network "$LAB_NETWORK" \
         ${SIPRAL_HARNESS_SEED:+-e SIPRAL_HARNESS_SEED} \
         ${SIPRAL_VIDEO_MINUTES:+-e SIPRAL_VIDEO_MINUTES} \
-        ${SIPRAL_VIDEO_ONLY:+-e SIPRAL_VIDEO_ONLY} \
+        ${SIPRAL_TURN_USER:+-e SIPRAL_TURN_USER -e SIPRAL_TURN_PASSWORD} \
+        ${only:+-e "SIPRAL_VIDEO_ONLY=$only"} \
         -v "$HARNESS:/harness:ro" \
         -v "$ROOT/interop/video:/video:ro" \
         debian:trixie-slim bash -c '
             export DEBIAN_FRONTEND=noninteractive
             apt-get -qq update >/dev/null 2>&1
             apt-get -qq install -y --no-install-recommends ffmpeg >/dev/null 2>&1
-            bash /video/run.sh /harness asterisk:5060 freeswitch:5090' \
-        && pass "every picture arrived as it was sent, and every probe held" \
-        || fail "a film beside a call"
+            bash /video/run.sh /harness "$@"' video "$@"
+}
+
+# A call with video on relays of one TURN server, moved to relays of another
+# and back to one that waited (interop/harness/src/video/relayed.rs), between
+# two coturns that know nothing of each other. The harness says what it saw;
+# each server's own log has to say the same: every relay it allocated deleted
+# by a Refresh, and none left to lapse.
+video_relay_flow() {
+    local status=0 service said made deleted
+    local files=(-f compose.yaml -f turn/compose.pair.yaml --profile nat)
+    SIPRAL_TURN_USER=sipral-lab
+    SIPRAL_TURN_PASSWORD=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    export SIPRAL_TURN_USER SIPRAL_TURN_PASSWORD
+    if ( cd interop && docker compose "${files[@]}" up -d --force-recreate coturn coturn2 ) >/dev/null 2>&1; then
+        # eleven minutes of the wait and what goes on either side of it
+        video_run $((900 + LAB_CALL_S)) relay coturn:3478 || status=1
+        for service in coturn coturn2; do
+            said=$( ( cd interop && docker compose "${files[@]}" logs --no-color "$service" ) 2>/dev/null )
+            made=$(printf '%s\n' "$said" | grep -c 'allocation new,')
+            deleted=$(printf '%s\n' "$said" | grep -c 'allocation refreshed,.*lifetime=0[ ,]')
+            printf '  %s: %s allocation(s), %s given back\n' "$service" "$made" "$deleted"
+            [ "$made" -ge 2 ] && [ "$deleted" -eq "$made" ] || status=1
+        done
+    else
+        printf '  the two TURN servers did not start\n'
+        status=1
+    fi
+    ( cd interop && docker compose "${files[@]}" rm -sf coturn coturn2 ) >/dev/null 2>&1
+    unset SIPRAL_TURN_USER SIPRAL_TURN_PASSWORD
+    return "$status"
+}
+
+if [ "$WANT" = video ]; then
+    VIDEO_KNOWN="sync bridge changes move first many long relay baresip linphone chrome links"
+    for name in ${SIPRAL_VIDEO_ONLY:-}; do
+        case " $VIDEO_KNOWN " in
+            *" $name "*) ;;
+            *) fail "SIPRAL_VIDEO_ONLY names $name, not one of: $VIDEO_KNOWN" ;;
+        esac
+    done
+    parts=$(video_parts "sync bridge changes move first many long")
+    if [ -n "$parts" ]; then
+        step "a film beside a call -- straight at Asterisk and FreeSWITCH, and to and from FFmpeg"
+        # twenty minutes for the probes at each server, and the long call's own
+        video_run $((10 * LAB_CALL_S + 2400 + 60 * ${SIPRAL_VIDEO_MINUTES:-10})) \
+            "${SIPRAL_VIDEO_ONLY:+$parts}" asterisk:5060 freeswitch:5090 \
+            && pass "every picture arrived as it was sent, and every probe held" \
+            || fail "a film beside a call"
+    fi
+    if [ -n "$(video_parts relay)" ]; then
+        step "a call with video moved between two TURN servers and back"
+        video_relay_flow \
+            && pass "every relay left was given back at once, and the one that waited carried the call" \
+            || fail "a call with video moved between two TURN servers"
+    fi
+    for partner in $(video_parts "baresip linphone chrome"); do
+        step "a call with video each way with $partner"
+        if [ "$partner" = chrome ] && ! docker build -q -t sipral-lab-browser interop/browser >/dev/null 2>&1; then
+            fail "docker build interop/browser"
+            continue
+        fi
+        timeout $((LAB_START_APT_S + 1200)) \
+            bash interop/video/partners.sh "$HARNESS" "$LAB_NETWORK" "$partner" \
+            && pass "$partner: its picture arrived, ours was on its screen, and each sent a keyframe when asked" \
+            || fail "a call with video with $partner"
+    done
+    if [ -n "$(video_parts links)" ]; then
+        step "a picture over the voice lab's bad links, encoded as the stream asks"
+        if ! command -v python3 >/dev/null 2>&1; then
+            fail "python3 not found, and interop/voice/lab.py's links need it"
+        elif ! docker build -q -t sipral-lab-browser interop/browser >/dev/null 2>&1; then
+            fail "docker build interop/browser"
+        else
+            # seven links of three seeds in each codec, a minute's call each and
+            # as much for its film to be compared
+            codecs=$(set -- ${SIPRAL_VIDEO_CODECS:-vp8}; echo $#)
+            timeout $((LAB_START_APT_S + codecs * 21 * 180)) \
+                bash interop/video/links.sh "$HARNESS" \
+                && pass "the picture stayed on the screen, and like the film" \
+                || fail "a picture over a bad link"
+        fi
+    fi
 fi
 
 # A hundred calls (or SIPRAL_VOLUME_CALLS) at once rather than one,

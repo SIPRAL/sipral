@@ -91,6 +91,13 @@ class MainActivity : ComponentActivity() {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     FirstLaunchPermissions()
+                    // The manifest lets a call that rings wake the display. Left on for the
+                    // rest of the call, some phones turn the screen back on each time the
+                    // user turns it off.
+                    val past = phone.calls.any { it.phase != TelecomPhase.ENDED && !ringsHere(it) }
+                    LaunchedEffect(past) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) setTurnScreenOn(!past)
+                    }
                     Screens(phone)
                 }
             }
@@ -109,6 +116,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
+/** A call that rings on this phone and waits for an answer. */
+private fun ringsHere(call: TelecomCall) =
+    call.direction == TelecomDirection.INCOMING && call.phase == TelecomPhase.RINGING
 
 @Composable
 private fun FirstLaunchPermissions() {
@@ -374,7 +385,7 @@ private fun CallCard(phone: Phone, call: TelecomCall) {
             )
             phone.mediaCounts[call.id]?.let { Text("RTP $it", style = MaterialTheme.typography.bodySmall) }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (call.direction == TelecomDirection.INCOMING && call.phase == TelecomPhase.RINGING) {
+                if (ringsHere(call)) {
                     Button(onClick = { phone.answer(call.id) }) { Text("Answer") }
                     OutlinedButton(onClick = { phone.decline(call.id) }) { Text("Decline") }
                 } else {

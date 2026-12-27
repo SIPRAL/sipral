@@ -15,7 +15,10 @@ import android.os.Build
 import android.os.IBinder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.sipral.telecom.TelecomBridge
 import org.sipral.telecom.TelecomCall
 import org.sipral.telecom.TelecomPhase
@@ -99,12 +102,16 @@ class SipralCallService : Service() {
             } catch (again: RuntimeException) {
                 SipralCallForeground.report("call service refused: $again")
                 stopSelf()
+                return START_NOT_STICKY
             }
         } catch (refused: RuntimeException) {
             SipralCallForeground.report("call service refused: $refused")
             stopSelf()
+            return START_NOT_STICKY
         }
-        if (!shown.stays) {
+        if (shown.stays) {
+            SipralCallForeground.entered(call.id)
+        } else {
             // Every call ended while this start was on its way. A service started
             // with startForegroundService has to enter the foreground even then,
             // or Android ends the process; having done so, it leaves.
@@ -166,7 +173,9 @@ object SipralCallForeground {
     /** The id of [SipralCallService]'s notification. An application that
      * posts its incoming-call notification under this id has one
      * notification for a ringing call whether or not Android let the service
-     * start: the service's own replaces it, and is replaced in turn. */
+     * start. It posts it only when [awaitShown] says the service does not
+     * show the call: a notification that rings, posted again within a second,
+     * is silenced by Android, and the ring already playing with it. */
     const val NOTIFICATION_ID: Int = 0x5195
 
     @Volatile
@@ -241,6 +250,25 @@ object SipralCallForeground {
         current ?: last?.let { Shown(it.copy(phase = TelecomPhase.ENDED), microphone = false, stays = false) }
     }
 
+    /** The call the service is in the foreground for, once it is. */
+    private val showing = MutableStateFlow<String?>(null)
+
+    /** The service entered the foreground with [id]'s notification. */
+    internal fun entered(id: String) {
+        showing.value = id
+    }
+
+    /** Whether the service shows the call [id], waiting up to
+     * [SHOWN_WITHIN_MS] for a start on its way. False when Android did not
+     * let the service start: the application then posts the incoming call
+     * itself, under [NOTIFICATION_ID], if it still rings. */
+    suspend fun awaitShown(id: String): Boolean =
+        withTimeoutOrNull(SHOWN_WITHIN_MS) { showing.first { it == id } } != null
+
+    /** Longer than a service takes to start on a busy phone, and well within
+     * the five seconds Core-Telecom gives a call to show its notification. */
+    private const val SHOWN_WITHIN_MS = 1_000L
+
     /** Follow [bridge]'s calls in [scope] for as long as it runs; [report]
      * hears what the service did, and what the system refused it. The
      * service is stopped when the job ends, whatever calls are left: a newer
@@ -290,7 +318,10 @@ object SipralCallForeground {
                 startRefused()
                 report("call service not started: $refused")
             }
-            Step.STOP -> app.stopService(Intent(app, SipralCallService::class.java))
+            Step.STOP -> {
+                showing.value = null
+                app.stopService(Intent(app, SipralCallService::class.java))
+            }
             Step.NOTHING -> Unit
         }
     }

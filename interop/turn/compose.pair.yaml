@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
+# Copyright (c) 2026 Sipral
+#
+# Two TURN servers that know nothing of each other, for the relay probe of
+# scripts/lab.sh's `video` step: a call that leaves its relays on one for new
+# ones on the other (interop/harness/src/video/relayed.rs). Applied with `-f`
+# on top of ../compose.yaml and taken off again when the step is over.
+#
+# The credential is the step's own, as in ./compose.override.yaml, and
+# `--verbose` is what makes each server log an allocation made and deleted.
+# Both keep an allocation nobody refreshes for the ten minutes they grant by
+# default.
+services:
+  coturn: &turn
+    image: coturn/coturn:4.18.0-debian
+    profiles: [nat]
+    command:
+      - -n
+      - --listening-port=3478
+      - --no-tls
+      - --lt-cred-mech
+      - --realm=lab.sipral.test
+      - --user=${SIPRAL_TURN_USER:?the relay probe names the user}:${SIPRAL_TURN_PASSWORD:?the relay probe draws the password}
+      - --min-port=49152
+      - --max-port=49251
+      - --verbose
+      - --log-file=stdout
+      - --simple-log
+    networks: [lab]
+  coturn2: *turn

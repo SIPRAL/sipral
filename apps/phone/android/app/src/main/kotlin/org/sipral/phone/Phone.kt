@@ -202,6 +202,10 @@ class Phone(private val app: Application) {
     /** The final status and reason of each ended call, by SIP handle. */
     private val endings = HashMap<Long, Pair<Int, Int>>()
 
+    /** The SIP handle of a call whose answer failed and whose final status
+     * has not come yet: the call leaves the screen before it does. */
+    private var answerFailed = 0L
+
     /** The names the keypad, Recents or Contacts gave a number they dialled. */
     private val dialledNames = HashMap<String, String>()
 
@@ -556,7 +560,12 @@ class Phone(private val app: Application) {
             }
             SipralEventKind.CALL_ENDED -> {
                 val c = event.payload.call
-                endings[event.call] = c.statusCode.toInt() to c.endReason.toInt()
+                if (event.call == answerFailed) {
+                    answerFailed = 0L
+                    callError = answerFailedText(c.statusCode.toInt(), account?.encryption == Encryption.REQUIRED)
+                } else {
+                    endings[event.call] = c.statusCode.toInt() to c.endReason.toInt()
+                }
                 keepDiagnostics()
             }
             SipralEventKind.TRANSFER_DONE -> transferDone(event)
@@ -941,7 +950,9 @@ class Phone(private val app: Application) {
             val seen = tracked.remove(id) ?: continue
             val ending = endings.remove(seen.handle)
             if (seen.answering && seen.answeredAt == null) {
-                // Answer was tapped and the call ended instead: said on the keypad
+                // Answer was tapped and the call ended instead: said on the keypad, and again
+                // with the reason when the status that gives it comes
+                if (ending == null) answerFailed = seen.handle
                 callError = answerFailedText(ending?.first ?: 0, account?.encryption == Encryption.REQUIRED)
             }
             history.add(seen.record(at, ending))
@@ -1107,14 +1118,20 @@ class Phone(private val app: Application) {
      * The incoming-call UI a call owes the user: a notification whose
      * full-screen intent opens the call screen over the lock screen, ringing
      * the chosen ringtone until it is answered or ends, with Answer and
-     * Decline. Posted under the foreground service's id, so that it is one
-     * notification whether or not Android let the service start.
+     * Decline. The foreground service shows it; it is posted here, under the
+     * service's id, only when Android did not let the service start.
      */
     private fun notifyIncoming(id: String, from: TelecomBridge) {
         val caller = from.calls.value.firstOrNull { it.id == id }?.let { it.displayName ?: shownNumber(it.caller) } ?: "Incoming call"
-        app.getSystemService(NotificationManager::class.java)
-            .notify(SipralCallForeground.NOTIFICATION_ID, incoming(app, id, caller))
-        note("incoming call shown: $caller")
+        note("incoming call: $caller")
+        scope.launch {
+            // posted twice within a second it would be silenced, and the ringtone with it
+            if (SipralCallForeground.awaitShown(id)) return@launch
+            if (from.calls.value.none { it.id == id && it.phase == TelecomPhase.RINGING }) return@launch
+            app.getSystemService(NotificationManager::class.java)
+                .notify(SipralCallForeground.NOTIFICATION_ID, incoming(app, id, caller))
+            note("incoming call shown without the call service")
+        }
     }
 
     private fun incoming(context: Context, id: String, caller: String): Notification {

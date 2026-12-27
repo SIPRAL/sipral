@@ -129,6 +129,35 @@ class Drawing(unittest.TestCase):
         self.assertEqual(plain[415:], with_hold[415:])
 
 
+class Pictures(unittest.TestCase):
+    def test_a_picture_beside_the_sound_changes_nothing_of_the_sound(self):
+        spec = shaper.parse(LOSSY + " burst 2500ms 60ms 200ms")
+        alone = shaper.Link(spec, 7, 3000)
+        beside = shaper.Link(spec, 7, 3000, [96])
+        for place in range(1000):
+            at = place * 20_000_000
+            sound = rtp(place)
+            for each in range(3):
+                beside.fate("in", rtp(9000 + 3 * place + each, 0x99, 96), at)
+            self.assertEqual(alone.fate("in", sound, at)[:2], beside.fate("in", sound, at)[:2])
+        self.assertEqual(beside.counts["in"]["video"], 3000)
+
+    def test_a_picture_meets_the_outage_the_sound_meets(self):
+        link = shaper.Link(shaper.parse("outage 4s 3s"), 1, 500, [96, 97])
+        gone = [at for at in range(0, 10_000, 5)
+                if link.fate("out", rtp(at // 5, 0x99, 97), 5_000_000 + at * 1_000_000)[0]]
+        self.assertEqual(gone, list(range(4000, 7000, 5)))
+
+    def test_a_packet_that_goes_again_has_another_fate(self):
+        link = shaper.Link(shaper.parse("loss 50%"), 1, 500, [96])
+        fates = {link.fate("in", rtp(5, 0x99, 96), at)[0] for at in range(40)}
+        self.assertEqual(fates, {True, False})
+
+    def test_a_marker_does_not_hide_the_payload_type(self):
+        self.assertEqual(shaper.classify(rtp(1, payload_type=0x80 | 96), {96})[0], "video")
+        self.assertEqual(shaper.classify(rtp(1), {96})[0], "rtp")
+
+
 class Changing(unittest.TestCase):
     WALK = "every 2s: | loss 100% | delay 300ms"
 

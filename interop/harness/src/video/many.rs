@@ -28,6 +28,9 @@ use crate::scale::usage;
 
 const CALLS: [usize; 2] = [20, 50];
 const HOLD: Duration = Duration::from_secs(20);
+/// Between a call and the next: FreeSWITCH as it comes refuses more than thirty
+/// sessions a second.
+const APART: Duration = Duration::from_millis(50);
 /// How the line of figures of one process starts, for the one that asked.
 const FIGURES: &str = "  figures ";
 
@@ -143,11 +146,14 @@ fn hold(
     let mut meeting = Meeting::open(place, Through::Echo, Line::Plain, reel)?;
     let (_, _, before, _) = usage();
     for at in 1..=calls {
+        let placed = Instant::now();
         let leg = meeting
             .place(film)
             .map_err(|why| format!("call {at}: {why}"))?;
         meeting
-            .until("a call", PATIENCE, |this, _| Ok(this.is_up(leg, film)))
+            .until("a call", PATIENCE, |this, now| {
+                Ok(this.is_up(leg, film) && now.saturating_duration_since(placed) >= APART)
+            })
             .map_err(|why| format!("call {at}: {why}"))?;
     }
     if film {

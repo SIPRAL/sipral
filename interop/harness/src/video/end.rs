@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use sipral::{
     Account, AccountId, CallHandle, CallMedia, CallVideo, CodecCatalog, Direction, EndpointConfig,
-    Event, MediaConfig, MediaEvent, Rate, UaEvent, VideoEvent,
+    Event, MediaConfig, MediaEvent, Rate, Relays, UaEvent, VideoEvent, VideoFormat,
 };
 
 use super::ledger::{Ledger, Reel, Sent};
@@ -71,7 +71,7 @@ pub(super) struct Asked {
 /// One call.
 pub(super) struct Leg {
     pub(super) call: CallHandle,
-    sockets: Sockets,
+    pub(super) sockets: Sockets,
     camera: Camera,
     /// What this end sent.
     pub(super) ledger: Ledger,
@@ -81,6 +81,8 @@ pub(super) struct Leg {
     /// Re-INVITEs agreed, by either end.
     pub(super) changes: u32,
     pub(super) asked: Asked,
+    /// What the stream last told the encoder to aim for.
+    pub(super) bit_rate: Option<u32>,
     pub(super) ended: bool,
     /// When anything last came to the video's sockets.
     pub(super) heard: Instant,
@@ -142,7 +144,9 @@ impl Leg {
             return Ok(());
         }
         let push = camera.rolling == Rolling::Pushing;
-        let index = if push { 0 } else { camera.next };
+        // not the picture a showing starts with: one the server never gives on
+        // would be taken for it when the next showing's arrives
+        let index = if push { 1 } else { camera.next };
         let taken = endpoint
             .engine
             .video(self.call)
@@ -202,6 +206,9 @@ pub(super) struct End {
     pub(super) account: AccountId,
     pub(super) catalog: CodecCatalog,
     pub(super) reel: Rc<Reel>,
+    /// What its calls' video may be: the film's own format unless a probe
+    /// says otherwise.
+    pub(super) formats: Vec<VideoFormat>,
     ip: IpAddr,
     /// Whether the calls this end answers are given video.
     pub(super) with_video: bool,
@@ -209,6 +216,12 @@ pub(super) struct End {
     pub(super) legs: Vec<Leg>,
     /// What happened to the calls' video, for a failure to tell.
     pub(super) story: Vec<String>,
+    /// The TURN servers this end has relays on, for a probe of those
+    /// ([`super::relayed`]), each with the relays no call holds.
+    pub(super) relays: Vec<Relays>,
+    /// Sockets of this end's that no call is on: bound for one to move to, or
+    /// left by one, with a relay to keep or to give back.
+    pub(super) spare: Vec<Sockets>,
 }
 
 impl End {
@@ -254,17 +267,20 @@ impl End {
             endpoint,
             account,
             catalog,
+            formats: vec![reel.kind().format()],
             reel,
             ip: terms.ip,
             with_video: true,
             registered: terms.server.is_none(),
             legs: Vec::new(),
             story: Vec::new(),
+            relays: Vec::new(),
+            spare: Vec::new(),
         })
     }
 
     fn video_at(&self, at: SocketAddr) -> CallVideo {
-        CallVideo::new(at, vec![self.reel.kind().format()])
+        CallVideo::new(at, self.formats.clone())
     }
 
     /// Place or answer a call with sockets of its own, its audio's beside its
@@ -275,14 +291,21 @@ impl End {
         now: Instant,
         act: impl FnOnce(&mut Endpoint, SocketAddr, CallMedia) -> Result<CallHandle, String>,
     ) -> Result<CallHandle, String> {
-        let audio = Sockets::bind(self.ip)?;
-        let sockets = Sockets::bind(self.ip)?;
+        let mut audio = Sockets::bind(self.ip)?;
+        let mut sockets = Sockets::bind(self.ip)?;
         let mut media = CallMedia::new(self.catalog.clone(), MediaConfig::default());
         if video {
             media = media.video(self.video_at(sockets.local));
         }
+        if !self.relays.is_empty() {
+            media = media
+                .relay(self.first_relay(&mut audio)?)
+                .video_relay(self.first_relay(&mut sockets)?);
+        }
         let call = act(&mut self.endpoint, audio.local, media)?;
-        let audio = Media::beside(audio.rtp, audio.rtcp, now);
+        let through = std::mem::take(&mut audio.through);
+        let mut audio = Media::beside(audio.rtp, audio.rtcp, now);
+        audio.confine(&through);
         self.endpoint.media.insert(call, audio);
         self.legs.push(Leg {
             call,
@@ -300,6 +323,7 @@ impl End {
             video: None,
             changes: 0,
             asked: Asked::default(),
+            bit_rate: None,
             ended: false,
             heard: now,
         });
@@ -382,16 +406,27 @@ impl End {
             let heard = &mut leg.heard;
             leg.sockets.read(|local, from, datagram| {
                 *heard = now;
-                engine.receive_video(local, from, datagram, now);
+                if !super::relayed::takes(&mut self.relays, (local, from), datagram, now) {
+                    engine.receive_video(local, from, datagram, now);
+                }
             });
         }
         for leg in &mut self.legs {
             leg.shoot(&self.endpoint, &self.reel, now)?;
         }
+        if !self.relays.is_empty() {
+            self.run_relays(now);
+        }
         while let Some((call, sent)) = self.endpoint.engine.poll_video(now) {
-            if let Some(leg) = self.legs.iter().find(|leg| leg.call == call) {
-                leg.sockets
-                    .write(sent.local, sent.destination, &sent.payload);
+            let leg = self.legs.iter().find(|leg| leg.call == call);
+            let own = leg.map(|leg| &leg.sockets);
+            if let Some(sockets) = self
+                .spare
+                .iter()
+                .find(|spare| spare.is_at(sent.local))
+                .or(own)
+            {
+                sockets.write(sent.local, sent.destination, &sent.payload);
             }
         }
         Ok(self.take_pictures())
@@ -417,6 +452,7 @@ impl End {
                             leg.asked.total += 1;
                             leg.camera.next = 0;
                         }
+                        VideoEvent::BitRate(told) => leg.bit_rate = Some(told),
                         _ => {}
                     }
                 }

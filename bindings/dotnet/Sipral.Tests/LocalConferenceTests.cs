@@ -171,7 +171,7 @@ public sealed class LocalConferenceTests : IDisposable
                 return whole == 95;
             });
         }
-        catch (TimeoutException)
+        catch (Exception late) when (late is TimeoutException or OperationCanceledException)
         {
         }
         Assert.True(whole >= 95, $"Carol heard {whole} of Bob's 100 frames");
