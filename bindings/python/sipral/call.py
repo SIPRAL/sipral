@@ -16,6 +16,7 @@ from .errors import SipralError
 from .errors import call as _call
 from .media import Media
 from .subscription import Subscription, read_text
+from .video import CallVideo, VideoOptions, VideoSockets
 
 if TYPE_CHECKING:
     from .stack import Stack
@@ -38,7 +39,7 @@ def header_array(fields) -> tuple[object, list[object]]:
     return array, kept
 
 
-class Call:
+class Call(CallVideo):
     """One call handle and its actions.
 
     Built by :meth:`sipral.stack.Stack.place_call` or
@@ -53,7 +54,9 @@ class Call:
         media_socket: socket_module.socket,
         media_address: str,
         text_socket: socket_module.socket | None = None,
+        video_sockets: VideoSockets | None = None,
     ) -> None:
+        self._init_video(video_sockets)
         self.stack = stack
         self.handle = handle
         self._media_socket = media_socket
@@ -166,7 +169,11 @@ class Call:
     # -- actions --------------------------------------------------------
 
     def answer(self) -> None:
-        """Accept, the stack running audio on this call's media socket."""
+        """Accept, the stack running audio on this call's media socket. A call
+        rung with video keeps it."""
+        if self._rung_video is not None:
+            self.answer_with()
+            return
         address = self._media_address.encode("utf-8")
         _call(
             lambda: lib.sipral_call_answer_media(
@@ -185,11 +192,14 @@ class Call:
             "sipral_call_ring",
         )
 
-    def ring_media(self, *, srtp: int = 0, codecs: str | None = None) -> None:
+    def ring_media(
+        self, *, srtp: int = 0, codecs: str | None = None, video: VideoOptions | None = None
+    ) -> None:
         """A 183 with an answer on this call's media socket, so the caller
         hears the application before :meth:`answer`, which reuses the
         session. ``srtp`` and ``codecs`` as for
-        :meth:`sipral.stack.Stack.place_call`."""
+        :meth:`sipral.stack.Stack.place_call`; ``video`` needs the sockets
+        :meth:`sipral.stack.Stack.ring_call` opens for it."""
         address = self._media_address.encode("utf-8")
         address_buf = ffi.new("char[]", address)
         config = ffi.new("sipral_call_config_t *")
@@ -203,6 +213,16 @@ class Call:
             codecs_buf = ffi.new("char[]", codecs_bytes)
             config.codecs = codecs_buf
             config.codecs_len = len(codecs_bytes)
+        filmed = self._answer_video(video)
+        if filmed is not None:
+            _call(
+                lambda: lib.sipral_call_ring_media_with_video(
+                    self.stack.handle, self.handle, config, filmed[0], self.stack.now_ms()
+                ),
+                "sipral_call_ring_media_with_video",
+            )
+            self._rung_video = video
+            return
         _call(
             lambda: lib.sipral_call_ring_media(
                 self.stack.handle, self.handle, config, self.stack.now_ms()
@@ -253,14 +273,14 @@ class Call:
 
     def hold(self) -> None:
         """`sipral_call_hold`."""
-        _call(
+        self.stack._asking(
             lambda: lib.sipral_call_hold(self.stack.handle, self.handle, self.stack.now_ms()),
             "sipral_call_hold",
         )
 
     def resume(self) -> None:
         """`sipral_call_resume`."""
-        _call(
+        self.stack._asking(
             lambda: lib.sipral_call_resume(self.stack.handle, self.handle, self.stack.now_ms()),
             "sipral_call_resume",
         )
@@ -268,7 +288,7 @@ class Call:
     def restart_ice(self) -> None:
         """Re-offer with new ICE credentials (RFC 8445 §9); audio stays on
         the current path until a new `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`."""
-        _call(
+        self.stack._asking(
             lambda: lib.sipral_call_restart_ice(
                 self.stack.handle, self.handle, self.stack.now_ms()
             ),
@@ -456,16 +476,23 @@ class Call:
         audio goes on at `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`.
         With ``nat=Nat.STUN`` this blocks like
         :meth:`sipral.stack.Stack.place_call`.
-        ``SIPRAL_STATUS_WRONG_STATE`` with a change already pending.
+        ``SIPRAL_STATUS_WRONG_STATE`` with a change already pending. Video goes
+        with its call, to a pair of sockets of its own at ``media_host``.
         """
+        with self._video_lock:
+            filmed = self._video_sockets
         sock = self.stack.open_media_socket(media_host, media_port)
         host, port = sock.getsockname()
         moved = f"{host}:{port}"
         address = moved.encode("utf-8")
         public = (public_address or "").encode("utf-8")
+        fresh = VideoOptions(host=media_host) if filmed is not None else None
+        pair = self.stack._map_with_video(sock, moved, fresh, media_host)
         try:
-            self.stack._map_media_socket(sock, moved)
-            _call(
+            if pair is not None and not self._tell_video_at(pair):
+                self.stack.videos.give_back(pair)
+                pair = None
+            self.stack._asking(
                 lambda: lib.sipral_call_media_readdress(
                     self.stack.handle,
                     self.handle,
@@ -478,6 +505,13 @@ class Call:
                 "sipral_call_media_readdress",
             )
         except Exception:
+            if pair is not None and filmed is not None:
+                # the call stays where it was, and its video with it
+                try:
+                    self._tell_video_at(filmed)
+                except SipralError:
+                    pass
+                self.stack.videos.give_back(pair)
             self.stack._forget_media_socket(moved)
             self.stack._close_media_socket(sock, moved)
             raise
@@ -491,12 +525,21 @@ class Call:
         if self.media is not None:
             self.stack._release_stun_socket(moved)
         self.stack._close_media_socket(old, left)
+        if pair is not None and filmed is not None:
+            self._move_video(filmed, pair)
 
     def answer_with(
-        self, *, feedback: bool = False, focus: bool = False, codecs: str | None = None
+        self,
+        *,
+        feedback: bool = False,
+        focus: bool = False,
+        codecs: str | None = None,
+        video: VideoOptions | None = None,
     ) -> None:
         """Accept like :meth:`answer`, plus real-time text (if built with a
-        text socket), RTCP feedback, conference focus, or ``codecs``."""
+        text socket), RTCP feedback, conference focus, ``codecs``, or
+        ``video`` (with the sockets :meth:`sipral.stack.Stack.answer_call`
+        opens for it)."""
         address = self._media_address.encode("utf-8")
         address_buf = ffi.new("char[]", address)
         config = ffi.new("sipral_call_config_t *")
@@ -517,6 +560,15 @@ class Call:
             codecs_buf = ffi.new("char[]", codecs_bytes)
             config.codecs = codecs_buf
             config.codecs_len = len(codecs_bytes)
+        filmed = self._answer_video(video)
+        if filmed is not None:
+            _call(
+                lambda: lib.sipral_call_answer_with_video(
+                    self.stack.handle, self.handle, config, filmed[0], self.stack.now_ms()
+                ),
+                "sipral_call_answer_with_video",
+            )
+            return
         _call(
             lambda: lib.sipral_call_answer_with(
                 self.stack.handle, self.handle, config, self.stack.now_ms()
@@ -645,6 +697,7 @@ class Call:
                 self.hangup()
             except Exception:  # noqa: BLE001 -- best effort on the way out
                 pass
+        self._close_video()
         if self.media is not None:
             self.media.close()
         else:

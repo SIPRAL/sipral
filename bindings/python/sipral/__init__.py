@@ -56,6 +56,7 @@ from .settings import Settings
 from .signalling import InviteLimit, TlsClientCertificate, TlsTrust
 from .stack import TRACE, Stack, features
 from .subscription import ConferencePicture, Participant, Subscription
+from .video import Picture, Video, VideoInfo, VideoNotice, VideoOptions, VideoSent, VideoStatistics
 
 __version__ = "1.4.2"
 
@@ -78,6 +79,7 @@ __all__ = [
     "LocalConferenceNotice",
     "Media",
     "Participant",
+    "Picture",
     "PinnedCertificate",
     "Presence",
     "Protection",
@@ -90,6 +92,12 @@ __all__ = [
     "TlsTrust",
     "TypedText",
     "Verification",
+    "Video",
+    "VideoInfo",
+    "VideoNotice",
+    "VideoOptions",
+    "VideoSent",
+    "VideoStatistics",
     "__version__",
     "advertised_address",
     "features",

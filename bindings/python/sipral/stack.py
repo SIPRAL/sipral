@@ -44,6 +44,7 @@ from .signalling import (
     settle,
     settle_seconds,
 )
+from .video import StackVideos, VideoOptions, VideoSockets, offers_video
 
 __all__ = ["TRACE", "Stack", "features", "route_host"]
 
@@ -758,6 +759,13 @@ class Stack:
         self._farewell_data = ffi.new(f"uint8_t[{_TRANSMIT_BYTES}]")
         self._farewell_destination = ffi.new(f"char[{_ADDRESS_BYTES}]")
 
+        #: The sockets of its calls' videos (:mod:`sipral.video`).
+        self.videos = StackVideos(self)
+        #: Rounds the poll thread has finished, and connections being made
+        #: whose end the stack was not told of (:meth:`_asking`).
+        self._rounds = 0
+        self._streams_unsettled = 0
+
         self._thread = threading.Thread(
             target=self._run, name="sipral-stack", daemon=True
         )
@@ -1105,6 +1113,7 @@ class Stack:
         follow_redirects: bool = False,
         caller: str | None = None,
         privacy: int | None = None,
+        video: VideoOptions | None = None,
     ) -> Call:
         """Place a call, this stack running its audio.
 
@@ -1139,13 +1148,17 @@ class Stack:
         ``SIPRAL_PRIVACY_ID`` withholds the number, ``0`` shows it from an
         account that withholds it, ``None`` keeps the account's.
 
+        ``video`` offers video beside the audio (:mod:`sipral.video`), on a
+        pair of sockets of its own; what becomes of it lands in
+        ``call.video_changes``.
+
         ``media_host`` defaults to the route toward ``destination`` or the
         account's server.
         """
         media_host = self._media_host(media_host, account, destination)
         media_socket = self.open_media_socket(media_host, media_port)
         media_address = format_address(*media_socket.getsockname())
-        self._map_media_socket(media_socket, media_address)
+        videos = self._map_with_video(media_socket, media_address, video, media_host)
         text_socket = self.open_media_socket(media_host) if text else None
 
         target_buf = ffi.new("char[]", target.encode("utf-8"))
@@ -1197,19 +1210,31 @@ class Stack:
 
         out_call = ffi.new("sipral_handle_t *")
         try:
-            _retry(
-                lambda: lib.sipral_call_place(
-                    self.handle, account.handle, config, out_call, self.now_ms()
-                ),
-                "sipral_call_place",
-            )
+            if video is not None and videos is not None:
+                video_config, video_kept = video._config(videos.address)
+                self._asking(
+                    lambda: lib.sipral_call_place_with_video(
+                        self.handle, account.handle, config, video_config, out_call, self.now_ms()
+                    ),
+                    "sipral_call_place_with_video",
+                )
+                del video_kept
+            else:
+                _retry(
+                    lambda: lib.sipral_call_place(
+                        self.handle, account.handle, config, out_call, self.now_ms()
+                    ),
+                    "sipral_call_place",
+                )
         except Exception:
+            if videos is not None:
+                self.videos.give_back(videos)
             self._forget_media_socket(media_address)
             self._close_media_socket(media_socket, media_address)
             if text_socket is not None:
                 self._close_socket(text_socket)
             raise
-        call = Call(self, int(out_call[0]), media_socket, media_address, text_socket)
+        call = Call(self, int(out_call[0]), media_socket, media_address, text_socket, videos)
         self.register_call(call)
         return call
 
@@ -1223,6 +1248,7 @@ class Stack:
         feedback: bool = False,
         focus: bool = False,
         codecs: str | None = None,
+        video: VideoOptions | None = None,
     ) -> Call:
         """Open a media socket for an incoming call and answer it there.
 
@@ -1234,6 +1260,8 @@ class Stack:
         ``text``, ``feedback``, ``focus``, ``codecs`` are as for
         :meth:`place_call`. An answer keeps the offer's order (RFC 3264
         §6.1), so ``codecs`` picks which codecs, not which comes first.
+        ``video`` takes the video the call offers (:meth:`offers_video`);
+        without it that video is refused.
 
         ``media_host`` defaults to the route toward the account's server.
         """
@@ -1244,16 +1272,17 @@ class Stack:
             else:
                 rung.answer()
             return rung
-        call = self._incoming(event, media_host, media_port, text)
+        call = self._incoming(event, media_host, media_port, text, video)
         media_socket, media_address = call._media_socket, call._media_address
         text_socket = call._text_socket
         try:
-            if text or feedback or focus or codecs is not None:
-                call.answer_with(feedback=feedback, focus=focus, codecs=codecs)
+            if text or feedback or focus or codecs is not None or video is not None:
+                call.answer_with(feedback=feedback, focus=focus, codecs=codecs, video=video)
             else:
                 call.answer()
         except Exception:
             self.forget_call(call.handle)
+            call._drop_video()
             self._forget_media_socket(media_address)
             self._close_media_socket(media_socket, media_address)
             if text_socket is not None:
@@ -1262,15 +1291,20 @@ class Stack:
         return call
 
     def _incoming(
-        self, event: _events.Event, media_host: str | None, media_port: int, text: bool
+        self,
+        event: _events.Event,
+        media_host: str | None,
+        media_port: int,
+        text: bool,
+        video: VideoOptions | None = None,
     ) -> Call:
         """The registered, unanswered :class:`Call` with its socket mapped."""
         media_host = self._media_host(media_host, self._account_for(event.account), None)
         media_socket = self.open_media_socket(media_host, media_port)
         media_address = format_address(*media_socket.getsockname())
-        self._map_media_socket(media_socket, media_address)
+        videos = self._map_with_video(media_socket, media_address, video, media_host)
         text_socket = self.open_media_socket(media_host) if text else None
-        call = Call(self, event.call, media_socket, media_address, text_socket)
+        call = Call(self, event.call, media_socket, media_address, text_socket, videos)
         self.register_call(call)
         return call
 
@@ -1283,6 +1317,7 @@ class Stack:
         media_port: int = 0,
         srtp: int = 0,
         codecs: str | None = None,
+        video: VideoOptions | None = None,
     ) -> Call:
         """Say an incoming call is ringing, and build its :class:`Call`.
 
@@ -1290,16 +1325,18 @@ class Stack:
         event, or :meth:`Call.answer`, answers later on it. Without ``media``
         this sends 180 Ringing; with it a 183 with an answer, so the caller
         hears what the application plays before anyone answers (``srtp`` and
-        ``codecs`` as for :meth:`place_call`).
+        ``codecs`` as for :meth:`place_call`). ``video``, with ``media``, shows
+        the caller before the answer, which keeps it.
         """
-        call = self._incoming(event, media_host, media_port, False)
+        call = self._incoming(event, media_host, media_port, False, video if media else None)
         try:
             if media:
-                call.ring_media(srtp=srtp, codecs=codecs)
+                call.ring_media(srtp=srtp, codecs=codecs, video=video)
             else:
                 call.ring()
         except Exception:
             self.forget_call(call.handle)
+            call._drop_video()
             self._forget_media_socket(call._media_address)
             self._close_media_socket(call._media_socket, call._media_address)
             raise
@@ -1315,6 +1352,33 @@ class Stack:
             ),
             "sipral_call_accept_transfer_placed",
         )
+
+    def offers_video(self, call: int | _events.Event) -> bool:
+        """Whether a call's far end offers video: ask it of a
+        `SIPRAL_EVENT_KIND_INCOMING_CALL` before answering."""
+        return offers_video(self, call)
+
+    def _map_with_video(
+        self, sock: socket.socket, address: str, video: VideoOptions | None, media_host: str
+    ) -> VideoSockets | None:
+        """Map a call's audio socket, and the pair opened for ``video``."""
+        pair: VideoSockets | None = None
+        try:
+            if video is not None:
+                pair = self.videos.open(video.host or media_host, video.port)
+            self._ask_mapping(sock, address)
+            if pair is not None:
+                self._ask_mapping(pair.rtp, pair.address)
+            self._await_mapping(address)
+            if pair is not None:
+                self._await_mapping(pair.address)
+        except Exception:
+            self._forget_media_socket(address)
+            self._close_media_socket(sock, address)
+            if pair is not None:
+                self.videos.give_back(pair)
+            raise
+        return pair
 
     def _close_socket(self, sock: socket.socket) -> None:
         """Close a secondary media socket and give its port back to the range."""
@@ -1853,6 +1917,19 @@ class Stack:
         with self._lock:
             return self._calls.get(handle)
 
+    def calls(self) -> list[Call]:
+        """The calls not closed yet."""
+        with self._lock:
+            return list(self._calls.values())
+
+    def hand_over(self, put, *what) -> None:
+        """Run ``put`` on the asyncio loop when one was given, else here."""
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(put, *what)
+        else:
+            put(*what)
+
     def register_call(self, call: Call) -> None:
         """Track a :class:`Call` so events for its handle reach it."""
         with self._lock:
@@ -2094,6 +2171,29 @@ class Stack:
 
     # -- STUN/TURN on a media socket, before it has a call's media handle -
 
+    def _asking(self, ask, where: str) -> None:
+        """Run ``ask``, and once more when its request was too large for a
+        datagram: the stack refuses it with nothing sent and asks for a
+        connection, so it is asked again once that is open or known not to
+        be. ICE with video comes to that."""
+        try:
+            _retry(ask, where)
+            return
+        except SipralError as refused:
+            if (
+                refused.status != lib.SIPRAL_STATUS_NOT_SENT
+                or self._streamed
+                or threading.current_thread() is self._thread
+            ):
+                raise
+        # the round under way may have read its events already
+        heard = self._rounds + 2
+        until = time.monotonic() + _SIGNALLING_PATIENCE + 1.0
+        while time.monotonic() < until and (self._rounds < heard or self._streams_unsettled):
+            if self._closed.wait(0.005):
+                break
+        _retry(ask, where)
+
     def _map_media_socket(self, sock: socket.socket, address: str, *, timeout: float = 7.0) -> None:
         """Map ``sock`` through STUN and wait until a call may use it.
 
@@ -2103,6 +2203,10 @@ class Stack:
         within 5.5 s, a dead TURN server included; ``timeout`` above that only trips if the poll thread
         stopped.
         """
+        self._ask_mapping(sock, address)
+        self._await_mapping(address, timeout)
+
+    def _ask_mapping(self, sock: socket.socket, address: str) -> None:
         if self._nat != lib.SIPRAL_NAT_STUN:
             return
         waiters = {"mapping": threading.Event(), "relay": threading.Event()}
@@ -2122,6 +2226,12 @@ class Stack:
         except Exception:
             self._release_stun_socket(address)
             raise
+
+    def _await_mapping(self, address: str, timeout: float = 7.0) -> None:
+        with self._nat_lock:
+            waiters = self._nat_waiters.get(address)
+        if waiters is None:
+            return
         if not waiters["mapping"].wait(timeout):
             self._release_stun_socket(address)
             raise TimeoutError(f"no NAT mapping answer for {address} within {timeout}s")
@@ -2378,6 +2488,10 @@ class Stack:
             time.sleep(0.001)
         if status == lib.SIPRAL_STATUS_STREAM_BROKEN:
             self._lose_turn_stream(local, tell=False)
+        # what a relay carried for a video reaches it without a datagram
+        pair = self.videos.named(local)
+        if pair is not None and pair.running is not None:
+            pair.running.wake()
 
     def _lose_turn_stream(self, local: str, *, tell: bool) -> None:
         """Close ``local``'s TURN connection; ``tell`` reports it, unless the
@@ -2513,6 +2627,7 @@ class Stack:
                 self._next_stream += 1
                 if opens:
                     self._streams_opening.add(target)
+                    self._streams_unsettled += 1
             if not opens:
                 self._say_no_stream(
                     transport,
@@ -2521,7 +2636,7 @@ class Stack:
                 )
                 continue
             threading.Thread(
-                target=self._open_sip_stream,
+                target=self._settle_sip_stream,
                 args=(transport, target, over, bound),
                 name="sipral-stream",
                 daemon=True,
@@ -2575,6 +2690,15 @@ class Stack:
             if mine is not None and mine.tag == target.client_tag:
                 return mine
         return None
+
+    def _settle_sip_stream(self, *asked) -> None:
+        """:meth:`_open_sip_stream`, and word for :meth:`_asking` that the
+        stack knows its end."""
+        try:
+            self._open_sip_stream(*asked)
+        finally:
+            with self._stream_lock:
+                self._streams_unsettled -= 1
 
     def _open_sip_stream(
         self, transport: int, target: _StreamTarget, over: int = lib.SIPRAL_TRANSPORT_TCP, bound: int | None = None
@@ -3121,6 +3245,7 @@ class Stack:
                         len(to_text),
                         self.now_ms(),
                     )
+            self.videos.before_poll()
             result.size = ffi.sizeof("sipral_poll_result_t")
             status = lib.sipral_stack_poll(self.handle, self.now_ms(), result)
             if status != lib.SIPRAL_STATUS_OK:
@@ -3128,6 +3253,7 @@ class Stack:
             self._drain_transmit()
             self._drain_stun()
             self._drain_farewells()
+            self.videos.after_poll()
             self._see_off()
             self._act_on_turn_streams()
             self._act_on_streams_wanted()
@@ -3139,6 +3265,7 @@ class Stack:
                 lost, self._turn_lost = self._turn_lost, []
             for local in lost:
                 self._lose_turn_stream(local, tell=True)
+            self._rounds += 1
 
     def close(self) -> None:
         """Destroy the stack and everything this wrapper opened.
@@ -3180,6 +3307,7 @@ class Stack:
         for transport in opened:
             self._lose_sip_stream(transport, tell=False)
         lib.sipral_stack_destroy(self.handle)
+        self.videos.close_all()
         self._selector.close()
         with self._nat_lock:
             seeing_off = list(self._seeing_off.values())

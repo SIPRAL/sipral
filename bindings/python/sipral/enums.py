@@ -93,6 +93,9 @@ __all__ = [
     "NetworkProbe",
     "NatKind",
     "ServerReach",
+    "VideoCodec",
+    "H264Input",
+    "VideoChange",
 ]
 
 
@@ -386,3 +389,12 @@ ServerReach = _enum("ServerReach", "SIPRAL_SERVER_REACH_")
 
 #: A `sipral_held_audio_t`: what a held party hears.
 HeldAudio = _enum("HeldAudio", "SIPRAL_HELD_AUDIO_")
+
+#: A `sipral_video_codec_t`.
+VideoCodec = _enum("VideoCodec", "SIPRAL_VIDEO_CODEC_")
+
+#: A `sipral_h264_input_t`: how an H.264 encoder writes a frame.
+H264Input = _enum("H264Input", "SIPRAL_H264_INPUT_")
+
+#: A `sipral_video_change_t`: what became of a call's video.
+VideoChange = _enum("VideoChange", "SIPRAL_VIDEO_CHANGE_")

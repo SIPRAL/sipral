@@ -24,6 +24,7 @@ import hmac as hmac_module
 import socket as socket_module
 import struct
 import threading
+import time
 import unittest
 
 from sipral import SipralError, Stack
@@ -112,10 +113,14 @@ def _routable_address() -> str | None:
                 candidates.append(address)
     except OSError:
         pass
-    return next(
-        (address for address in candidates if not address.startswith("127.") and _reachable(address)),
-        None,
-    )
+    candidates = [address for address in candidates if not address.startswith("127.")]
+    # a security filter, or a machine under load, may drop the first probes
+    deadline = time.monotonic() + 30
+    while candidates:
+        found = next((address for address in candidates if _reachable(address)), None)
+        if found is not None or time.monotonic() > deadline:
+            return found
+    return None
 
 
 def _xor_address(transaction_id: bytes, host: str, port: int) -> bytes:
