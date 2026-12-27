@@ -436,7 +436,8 @@ private:
 /** A call's running video, from SIPRAL_VIDEO_CHANGE_STARTED until it ends; Call::video() gives it, and the
  * handle is released with the object. The application moves its datagrams: what arrives on the video socket
  * or the port after it goes to receive(), and serve() hands out what is to be sent, the far end's pictures
- * and what the encoder is asked. serve() goes to one thread at a time; the rest is safe from any. */
+ * and what the encoder is asked. Or the networking component moves them (Stack::attach_video()), and next()
+ * hands out the rest. serve() and next() go to one thread at a time; the rest is safe from any. */
 class Video {
 public:
     explicit Video(Handle video) : video_(video), room_(1 << 16) {}
@@ -541,7 +542,7 @@ public:
     {
         VideoDue due;
         for (;;) {
-            if (!news(handlers)) {
+            if (!next(handlers)) {
                 due.ended = true;
                 return due;
             }
@@ -569,9 +570,10 @@ public:
         }
     }
 
-private:
-    /** Whether the video goes on. */
-    bool news(const VideoHandlers &handlers)
+    /** The part of serve() that sends nothing, for a video Stack::attach_video() gave to the networking
+     * component: hand out what arrived and what the encoder is asked, after every Stack::run(). Whether the
+     * video goes on. */
+    bool next(const VideoHandlers &handlers)
     {
         for (;;) {
             sipral_video_frame_t frame{};
@@ -602,6 +604,7 @@ private:
         }
     }
 
+private:
     Handle video_;
     detail::PacketRoom packet_;
     std::vector<std::uint8_t> room_;
@@ -938,6 +941,16 @@ public:
         detail::check(sipral_network_media_attach(state_->stack, address.data(), address.size(), call.handle(), media),
                       "sipral_network_media_attach");
         return media;
+    }
+
+    /** Join a socket open_media() gave, another than the audio's, to `call`'s video, once it has started: run()
+     * sends and receives its packets, Video::next() after each has the rest, and Video::serve() is not called.
+     * It closes with the call, its video, or after Call::move_video() took that to another. */
+    void attach_video(std::string_view address, const Call &call, const Video &video)
+    {
+        detail::check(sipral_network_video_attach(state_->stack, address.data(), address.size(), call.handle(),
+                                                  video.handle()),
+                      "sipral_network_video_attach");
     }
 
     /** One frame of this end's audio for `media`, sent by the networking component. */

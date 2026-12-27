@@ -4,8 +4,10 @@
  * Video through the C++ layer, over POSIX sockets on loopback: a call
  * between two stacks, with pictures both ways, the camera off and on,
  * the video taken out and added again, moved to another socket, and one
- * offered to an end that takes none; then a call to the harness's picture
- * echo, named by SIPRAL_VIDEO_ECHO, whose pictures come back as they left.
+ * offered to an end that takes none; a call whose sockets are the
+ * library's own, where it was built with its networking component; then one
+ * to the harness's picture echo, named by SIPRAL_VIDEO_ECHO, whose pictures
+ * come back as they left.
  * The pictures only look like H.264.
  *
  * Exits 0 when every check holds; prints each one that did not.
@@ -426,6 +428,144 @@ void refused()
     alice.call->remove_video();
 }
 
+/** One end with no socket of its own: the networking component's loop, one call and its video. */
+struct Carried {
+    std::string sip = Socket().address();
+    std::vector<sipral_video_event_t> told;
+    sipral::Handle arrived = SIPRAL_HANDLE_NONE;
+    std::vector<sipral::Picture> pictures;
+    int wanted = 0;
+    bool over = false;
+    std::string audio;
+    std::string film;
+    sipral::VideoHandlers handlers;
+    sipral::Stack stack;
+    sipral::Account account;
+    std::optional<sipral::Call> call;
+    std::optional<sipral::Video> video;
+    sipral::Handle media = SIPRAL_HANDLE_NONE;
+
+    explicit Carried(const std::string &server) : stack(options()), account(stack.add_account(line(server)))
+    {
+        handlers.picture = [this](sipral::Picture &&picture) { pictures.push_back(std::move(picture)); };
+        handlers.keyframe_wanted = [this] { ++wanted; };
+        stack.start_network(sipral::NetworkOptions());
+        audio = stack.open_media();
+        film = stack.open_media();
+    }
+    ~Carried()
+    {
+        if (media != SIPRAL_HANDLE_NONE) {
+            sipral_media_release(media);
+        }
+    }
+
+    sipral::StackOptions options()
+    {
+        sipral::StackOptions made;
+        made.bind_address = sip;
+        made.on_event = [this](const sipral::Event &event) {
+            if (event.kind() == SIPRAL_EVENT_KIND_INCOMING_CALL) {
+                arrived = event.call();
+            } else if (event.kind() == SIPRAL_EVENT_KIND_CALL_ENDED) {
+                over = true;
+            }
+        };
+        made.on_video = [this](const sipral_video_event_t &event) { told.push_back(event); };
+        return made;
+    }
+
+    sipral::AccountOptions line(const std::string &server)
+    {
+        sipral::AccountOptions made;
+        made.aor = "sip:phone@127.0.0.1";
+        made.contact = "sip:phone@" + sip;
+        made.registrar_address = server;
+        return made;
+    }
+
+    sipral::VideoOptions filmed() const
+    {
+        sipral::VideoOptions made;
+        made.address = film;
+        return made;
+    }
+
+    void serve()
+    {
+        const std::size_t before = told.size();
+        stack.run(2);
+        for (std::size_t at = before; at < told.size(); ++at) {
+            if (told[at].change == SIPRAL_VIDEO_CHANGE_STARTED) {
+                if (media == SIPRAL_HANDLE_NONE) {
+                    media = stack.attach_media(audio, *call);
+                }
+                video.emplace(call->video());
+                stack.attach_video(film, *call, *video);
+            } else if (told[at].change == SIPRAL_VIDEO_CHANGE_ENDED) {
+                video.reset();
+            }
+        }
+        if (video) {
+            video->next(handlers);
+        }
+    }
+};
+
+/** Whether a socket could be bound at `address`: the component's there is closed. */
+bool closed(const std::string &address)
+{
+    const auto port = static_cast<std::uint16_t>(std::stoi(address.substr(address.rfind(':') + 1)));
+    return Socket(port).port() == port && Socket(static_cast<std::uint16_t>(port + 1)).port() == port + 1;
+}
+
+void over_the_component()
+{
+    if (!sipral::has_network()) {
+        try {
+            Carried lone("127.0.0.1:9");
+            expect(false, "a build without the networking component started it");
+        } catch (const sipral::Error &refused) {
+            expect(refused.status() == SIPRAL_STATUS_NOT_SUPPORTED, "no networking component is not NOT_SUPPORTED");
+        }
+        return;
+    }
+    Carried bob("127.0.0.1:9");
+    Carried alice(bob.sip);
+    const auto until = [&](const std::function<bool()> &held) {
+        const std::uint64_t deadline = sipral::now_ms() + 15000;
+        while (!held() && sipral::now_ms() < deadline) {
+            alice.serve();
+            bob.serve();
+        }
+        return held();
+    };
+    const auto crosses = [&](Carried &from, Carried &to, std::uint8_t fill, std::size_t size) {
+        const Bytes frame = keyframe(fill, size);
+        return from.video->send_frame(frame.data(), frame.size()) == sipral::VideoSent::queued &&
+               until([&] { return !to.pictures.empty() && to.pictures.back().data == frame; });
+    };
+    alice.call = alice.account.place_call("sip:phone@" + bob.sip, alice.audio, alice.filmed());
+    if (!until([&] { return bob.arrived != SIPRAL_HANDLE_NONE; })) {
+        expect(false, "the component carried no call");
+        return;
+    }
+    bob.call = bob.stack.call(bob.arrived);
+    bob.call->answer(bob.audio, bob.filmed());
+    if (!until([&] { return alice.video && bob.video && alice.wanted > 0 && bob.wanted > 0; })) {
+        expect(false, "the video the component carries never started");
+        return;
+    }
+    alice.video->set_bit_rate(4000000);
+    expect(crosses(alice, bob, 1, 90000) && crosses(bob, alice, 2, 3000), "the component lost a picture");
+    const int wanted = alice.wanted;
+    bob.video->request_keyframe();
+    expect(until([&] { return alice.wanted > wanted; }), "the component carried no request for a keyframe");
+    alice.call->hangup();
+    expect(until([&] { return bob.over && closed(alice.film) && closed(bob.film); }),
+           "the component left a video's sockets open");
+}
+
 void echoed()
 {
     const char *tool = std::getenv("SIPRAL_VIDEO_ECHO");
@@ -482,6 +622,7 @@ int main()
     try {
         between_two_stacks();
         refused();
+        over_the_component();
         echoed();
     } catch (const std::exception &thrown) {
         std::fprintf(stderr, "video.cpp: %s\n", thrown.what());
