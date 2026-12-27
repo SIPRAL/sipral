@@ -806,6 +806,19 @@ fn a_configuration_that_says_nothing_usable_is_refused_before_anything_goes_out(
 }
 
 #[test]
+fn a_length_is_judged_before_the_handle_is_looked_up() {
+    let mut info: SipralVideoInfo = unsafe { std::mem::zeroed() };
+    for (size, said) in [
+        (8, SipralStatus::UnsupportedVersion),
+        (size_of::<SipralVideoInfo>(), SipralStatus::InvalidHandle),
+    ] {
+        info.size = size;
+        let status = unsafe { sipral_video_info(SIPRAL_HANDLE_NONE, &raw mut info) };
+        assert_eq!(status, said, "{size}");
+    }
+}
+
+#[test]
 fn a_frame_that_is_none_and_one_too_many_are_told_apart() {
     let mut observed = Observed::default();
     let mut config = video_config();

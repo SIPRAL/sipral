@@ -215,10 +215,17 @@ listed() {
     sed -n '/^pub const SURFACE/,/^};/p' crates/sipral-ffi/src/abi.rs | grep -o "$1" | sort -u
 }
 
-# The same, of the default build: a line under a `#[cfg(feature` is another build's.
+# The same, of the default build: a line under a `#[cfg(feature` that is not
+# on by default is another build's.
 listed_by_default() {
+    local on
+    on=$(sed -n 's/^default = \[\(.*\)\]$/\1/p' crates/sipral-ffi/Cargo.toml | tr -d ' ')
     sed -n '/^pub const SURFACE/,/^};/p' crates/sipral-ffi/src/abi.rs |
-        awk '/#\[cfg\(feature/ { getline; next } { print }' | grep -o "$1" | sort -u
+        awk -v on=",$on," '/#\[cfg\(feature/ {
+            match($0, /"[a-z]+"/)
+            if (!index(on, "," substr($0, RSTART, RLENGTH) ",")) getline
+            next
+        } { print }' | grep -o "$1" | sort -u
 }
 
 # The C library, as the release build of sipral-ffi leaves it: what the abi
@@ -299,6 +306,19 @@ need_library() {
     prep library build_library && return 0
     fail "cargo build -p sipral-ffi --release, the library this area loads:"
     tail -20 "$PREP/library.log" | sed 's/^/        /'
+    return 1
+}
+
+# The harness, built to answer calls with video and send every picture back:
+# each layer's own tests call it (SIPRAL_VIDEO_ECHO names it).
+build_video_echo() {
+    cargo build -p sipral-interop --features video && cp target/debug/sipral-interop "$1/"
+}
+export SIPRAL_VIDEO_ECHO="$PREP/video_echo/sipral-interop"
+need_video_echo() {
+    prep video_echo build_video_echo && return 0
+    fail "cargo build -p sipral-interop --features video, the far end of the video tests:"
+    tail -20 "$PREP/video_echo.log" | sed 's/^/        /'
     return 1
 }
 
@@ -3268,6 +3288,7 @@ area_rust() {
 }
 area_abi() {
     step_the_library
+    need_video_echo
     step_linked_from_c
     step_c_against_glibc
     step_header_and_bindings
@@ -3275,16 +3296,16 @@ area_abi() {
 }
 area_numbers() { step_published_figures; }
 area_swift() { need_library; step_swift; step_xcframework; }
-area_dotnet() { need_library; step_dotnet_compiles; step_dotnet_tests; step_nuget; }
+area_dotnet() { need_library; need_video_echo; step_dotnet_compiles; step_dotnet_tests; step_nuget; }
 area_kotlin() { need_library; step_kotlin_compiles; step_kotlin_on_a_jvm; step_aar; }
-area_jvm() { need_library; step_jvm; step_jvm_package; }
-area_python() { need_library; step_python; step_wheels; step_linux_arm64; }
+area_jvm() { need_library; need_video_echo; step_jvm; step_jvm_package; }
+area_python() { need_library; need_video_echo; step_python; step_wheels; step_linux_arm64; }
 area_pipecat() { need_library; step_pipecat; }
 area_agents() { need_library; step_agents; }
 area_windows() { step_windows_python; step_windows_wpf; }
-area_dart() { need_library; step_dart; step_pub; }
-area_rn() { need_library; step_react_native; step_npm; }
-area_node() { need_library; step_node; }
+area_dart() { need_library; need_video_echo; step_dart; step_pub; }
+area_rn() { need_library; need_video_echo; step_react_native; step_npm; }
+area_node() { need_library; need_video_echo; step_node; }
 area_site() { step_site; }
 
 # --changed: which areas a path reaches. Each line of $ROUTES is

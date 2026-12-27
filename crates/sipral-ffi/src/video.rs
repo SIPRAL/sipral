@@ -955,6 +955,8 @@ entry! {
     /// `info` must point at a `sipral_video_info_t` whose `size` member says how
     /// long it is.
     fn sipral_video_info(video: SipralHandle, info: *mut SipralVideoInfo) {
+        // size first, so a wrong size is reported before anything about the call
+        unsafe { crate::versioned::declared_size(info.cast_const()) }?;
         let mut out = SipralVideoInfo {
             size: size_of::<SipralVideoInfo>(),
             codec: SipralVideoCodec::Unknown as u32,

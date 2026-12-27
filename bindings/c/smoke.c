@@ -50,7 +50,9 @@
     X(sipral_local_conference_config) X(sipral_local_conference_info)         \
     X(sipral_local_conference_member) X(sipral_pinned_certificate)            \
     X(sipral_network_test_config) X(sipral_isup) X(sipral_hooked_message)     \
-    X(sipral_network_config) X(sipral_stream_opening)
+    X(sipral_network_config) X(sipral_stream_opening)                         \
+    X(sipral_video_config) X(sipral_video_info) X(sipral_video_stats)         \
+    X(sipral_video_packet) X(sipral_video_frame) X(sipral_video_event)
 
 static int failures;
 
@@ -1275,6 +1277,66 @@ static sipral_status_t network_config_at(struct fixture *fixture, size_t declare
     return status == SIPRAL_STATUS_NOT_SUPPORTED ? SIPRAL_STATUS_OK : status;
 }
 
+/* No call here has video. The library reads the length the caller declared
+ * before it looks the handle up, so INVALID_HANDLE is the length taken. */
+static sipral_status_t length_read(sipral_status_t status)
+{
+    return status == SIPRAL_STATUS_INVALID_HANDLE ? SIPRAL_STATUS_OK : status;
+}
+
+static sipral_status_t video_config_at(struct fixture *fixture, size_t declared)
+{
+    static const char address[] = "127.0.0.1:40002";
+    sipral_video_config_t config = { 0 };
+    config.size = declared;
+    config.address = address;
+    config.address_len = sizeof address - 1;
+    return length_read(sipral_call_add_video(fixture->stack, SIPRAL_HANDLE_NONE, &config, 0));
+}
+
+static sipral_status_t video_info_at(struct fixture *fixture, size_t declared)
+{
+    (void)fixture;
+    sipral_video_info_t info = { 0 };
+    info.size = declared;
+    return length_read(sipral_video_info(SIPRAL_HANDLE_NONE, &info));
+}
+
+static sipral_status_t video_stats_at(struct fixture *fixture, size_t declared)
+{
+    (void)fixture;
+    sipral_video_stats_t stats = { 0 };
+    stats.size = declared;
+    return length_read(sipral_video_statistics(SIPRAL_HANDLE_NONE, &stats));
+}
+
+static sipral_status_t video_packet_at(struct fixture *fixture, size_t declared)
+{
+    sipral_video_packet_t packet = { 0 };
+    packet.size = declared;
+    packet.data = packet_buffer;
+    packet.capacity = sizeof packet_buffer;
+    packet.destination = destination_buffer;
+    packet.destination_capacity = sizeof destination_buffer;
+    sipral_handle_t call = SIPRAL_HANDLE_NONE;
+    return sipral_stack_poll_video_farewell(fixture->stack, &call, &packet);
+}
+
+static sipral_status_t video_frame_at(struct fixture *fixture, size_t declared)
+{
+    (void)fixture;
+    sipral_video_frame_t frame = { 0 };
+    frame.size = declared;
+    return length_read(sipral_video_next(SIPRAL_HANDLE_NONE, &frame));
+}
+
+static sipral_status_t video_event_at(struct fixture *fixture, size_t declared)
+{
+    sipral_video_event_t event = { 0 };
+    event.size = declared;
+    return sipral_stack_poll_video_event(fixture->stack, &event);
+}
+
 static const struct {
     const char *name;
     sipral_status_t (*at)(struct fixture *fixture, size_t declared);
@@ -1318,6 +1380,12 @@ static const struct {
     { "sipral_isup_t", isup_at },
     { "sipral_network_config_t", network_config_at },
     { "sipral_stream_opening_t", stream_opening_at },
+    { "sipral_video_config_t", video_config_at },
+    { "sipral_video_info_t", video_info_at },
+    { "sipral_video_stats_t", video_stats_at },
+    { "sipral_video_packet_t", video_packet_at },
+    { "sipral_video_frame_t", video_frame_at },
+    { "sipral_video_event_t", video_event_at },
 };
 
 #define HANDOVERS (sizeof handovers / sizeof handovers[0])
