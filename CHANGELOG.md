@@ -54,6 +54,9 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 - **An incoming call rings on Android for as long as it rings.** The call service and the application each posted the same ringing notification, a tenth of a second apart, and Android mutes a ringing notification posted again within a second together with the ring already playing. The service's is now the only one: `SipralCallForeground.awaitShown(id)` tells an application whether the service shows the call, and the sample and Sipral Phone post their own only when Android did not let the service start.
 
 - **Sipral Phone on Android says why a call could not be answered.** An unencrypted call on an account that takes encrypted calls only was refused with the reason "the call ended before it could be answered", because the call leaves the screen before its final status arrives. The reason now follows the status.
+- **An offer with a long list of codecs is read.** One section of a description was read up to 64 attributes. A browser's own list for one stream can be twice that, and the call was then answered as if it had come without an offer. The bounds are now 256 attributes in a section and 512 in all (`sdp::Limits`); the body's own bound of 16 KiB stays.
+
+- **A browser's RTCP reports between its regular ones are read.** They carry no `CNAME`, and the whole packet was dropped, its loss figures and its requests for lost packets with it. RFC 3550 A.2 does not ask for one in what arrives.
 
 - **The connection a large request needs is asked for at once.** A request over the 1300 bytes RFC 3261 §18.1.1 lets a datagram carry is refused where it is made, and `UaEvent::TransportWanted` says what to open; the event waited for the next datagram or timer, so a quiet application that sleeps on `poll_timeout` heard it late or not at all. `poll_event` gives it right after the refusal.
 
@@ -64,6 +67,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 - **A restored registration whose sequence number the registrar has passed registers again by itself.** A registrar answers it 500, or 400 as Asterisk does, and the account stayed `Failed` until the application registered it anew. The first REGISTER of a restored registration refused so is now sent once more under a new `Call-ID` (`docs/15-mobile.md`).
 
 - **The second account on a connection that was replaced registers too.** With several accounts on one connection, the answer to the first `rebind` ended the recovery's wait, and an account bound after it stayed `Unverified` until its next refresh.
+
+- **A call given a relay on another TURN server, on the socket it has, gives the first server's back.** `MediaEngine::readdress_with_relay` and `sipral_call_media_readdress` with a relay allocated from the call's own socket left the old allocation to lapse at its server, up to ten minutes later, where a new one on the same server takes its place there. The deletion now goes unless the two share the server and the way to it, which is what the server knows an allocation by (RFC 8656 §2.2).
 
 - **An answer no longer takes the `o=` version of an offer the far end refused.** When both ends change a call at once, the far end's offer is answered under a version above every one this end has written, which is what tells it the two descriptions apart (RFC 3264 §8; `UserAgent::session_version`).
 

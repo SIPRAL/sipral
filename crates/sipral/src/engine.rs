@@ -3144,6 +3144,10 @@ impl MediaEngine {
                 ice.top_up();
                 ice.handle_timeout(now);
             }
+            #[cfg(feature = "video")]
+            for (_, relay) in self.moving_relays() {
+                relay.handle_timeout(now);
+            }
         }
     }
 
@@ -3163,6 +3167,11 @@ impl MediaEngine {
             let waiting = waiting.chain(self.videos_gathered.values());
             waiting.filter_map(crate::ice::Ice::deadline).min()
         };
+        #[cfg(all(feature = "ice", feature = "video"))]
+        let waiting = [waiting, self.moving_deadline()]
+            .into_iter()
+            .flatten()
+            .min();
         #[cfg(not(feature = "ice"))]
         let waiting = None;
         #[cfg(feature = "video")]
@@ -3245,6 +3254,12 @@ impl MediaEngine {
                 ));
             }
         }
+        #[cfg(feature = "video")]
+        for (call, relay) in self.moving_relays() {
+            if let Some(datagram) = relay.poll_transmit() {
+                return Some((call, datagram));
+            }
+        }
         None
     }
 
@@ -3274,6 +3289,12 @@ impl MediaEngine {
                 ice.handle_datagram(from, data, now),
                 crate::ice::Taken::Consumed
             ) {
+                return true;
+            }
+        }
+        #[cfg(feature = "video")]
+        for (_, relay) in self.moving_relays() {
+            if relay.receive(local, from, data, now) {
                 return true;
             }
         }

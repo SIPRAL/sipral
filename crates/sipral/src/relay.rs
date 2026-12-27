@@ -943,6 +943,86 @@ impl Relay {
     }
 }
 
+/// A relay whose call has yet to use it: refreshed, and its way to the server kept open.
+#[cfg(feature = "video")]
+#[derive(Debug)]
+pub(crate) struct Kept {
+    local: SocketAddr,
+    relays: Relays,
+}
+
+#[cfg(feature = "video")]
+impl Kept {
+    pub(crate) fn new(relay: Relay, keys: &mut KeySource) -> Self {
+        let Relay {
+            local,
+            server,
+            client,
+        } = relay;
+        // the credential is the allocation's own, and nothing else is allocated here
+        let mut relays = Relays::new(server, "", "", keys.block()).over(client.transport());
+        relays.sockets.insert(
+            local,
+            Pending {
+                client,
+                keepalive_at: None,
+                give_up_at: None,
+            },
+        );
+        Self { local, relays }
+    }
+
+    /// The relay, unless its server has ended it.
+    pub(crate) fn take(mut self) -> Option<Relay> {
+        self.relays.take(self.local)
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.relays.poll_timeout()
+    }
+
+    pub(crate) fn handle_timeout(&mut self, now: Instant) {
+        if let Some(pending) = self.relays.sockets.get_mut(&self.local)
+            && pending.keepalive_at.is_none()
+        {
+            pending.keepalive_at = now.checked_add(KEEPALIVE);
+        }
+        self.relays.handle_timeout(now);
+    }
+
+    pub(crate) fn poll_transmit(&mut self) -> Option<RelayDatagram> {
+        self.relays.poll_transmit()
+    }
+
+    pub(crate) fn receive(
+        &mut self,
+        local: SocketAddr,
+        from: SocketAddr,
+        data: &[u8],
+        now: Instant,
+    ) -> bool {
+        self.relays.receive(local, from, data, now)
+    }
+
+    /// As [`Relays::receive_stream`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Relays::receive_stream`].
+    pub(crate) fn receive_stream(
+        &mut self,
+        local: SocketAddr,
+        bytes: &[u8],
+        now: Instant,
+    ) -> Result<bool, FrameError> {
+        self.relays.receive_stream(local, bytes, now)
+    }
+
+    pub(crate) fn stream_closed(&mut self, local: SocketAddr, now: Instant) {
+        self.relays.stream_closed(local, now);
+    }
+}
+
 /// The addresses, and nothing of the credential or the key.
 impl core::fmt::Debug for Relay {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

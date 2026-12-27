@@ -10,6 +10,13 @@
 #
 #   run.sh <harness> [<server>:<port> ...]     without a server, the RTP alone
 #
+# At each server the probes of a call with video follow
+# (interop/harness/src/video/, a file each), the long call at the first server
+# alone and for SIPRAL_VIDEO_MINUTES, ten unless set. SIPRAL_VIDEO_ONLY names
+# the probes to run, "sync first", and leaves the films' own calls out. The one
+# called `relay` runs only when it is named, and the server is then a TURN
+# server, `coturn2` beside it the other (scripts/lab.sh's video_relay_flow).
+#
 # FFmpeg and its encoders are run and nothing of theirs is linked or kept.
 
 set -u
@@ -19,6 +26,9 @@ FILMS=$(mktemp -d)
 trap 'rm -rf "$FILMS"' EXIT
 STATUS=0
 PICTURES=150
+FIRST="${1:-}"
+MINUTES="${SIPRAL_VIDEO_MINUTES:-10}"
+PROBES="${SIPRAL_VIDEO_ONLY:-sync bridge changes move first many long}"
 
 quietly() { ffmpeg -hide_banner -loglevel error -nostdin -y "$@"; }
 said() { printf '  %-5s %s\n' "$1" "$2"; [ "$1" = ok ] || STATUS=1; }
@@ -38,6 +48,39 @@ quietly "${SOURCE[@]}" -c:v libx264 -profile:v baseline -level 3.1 -preset veryf
     && quietly "${SOURCE[@]}" -c:v libvpx -deadline realtime -cpu-used 4 -b:v 900k -g 50 \
         -f ivf "$FILMS/film.ivf" \
     || { said FAIL "the films were not made"; exit 1; }
+
+probe() { SIPRAL_VIDEO_DIR="$FILMS" "$HARNESS" "$@" || STATUS=1; }
+probes() {
+    local server="$1" name
+    for name in $PROBES; do
+        case $name in
+            # the sound and the picture of one moment, given out together
+            sync) probe --video-sync "$server" ;;
+            # two ends the server bridges, and a keyframe asked for by each
+            bridge) probe --video-bridge "$server" ;;
+            # video added, the camera off and on, the video taken out
+            changes) probe --video-changes "$server" ;;
+            # a call that loses its sockets, announced and not
+            move) probe --video-move "$server" ;;
+            # from the answer to the first whole picture
+            first) probe --video-first "$server" ;;
+            # twenty calls at once, then fifty
+            many) probe --video-many "$server" ;;
+            # the film over and over in one call
+            long) [ "$server" != "$FIRST" ] || probe --video-long "$server" "$MINUTES" ;;
+            # a call moved from one TURN server to another and back
+            relay) probe --video-relay "$server" coturn2:3478 ;;
+            *) said FAIL "$name is not a probe" ;;
+        esac
+    done
+}
+
+if [ -n "${SIPRAL_VIDEO_ONLY:-}" ]; then
+    for server in "$@"; do
+        probes "$server"
+    done
+    exit "$STATUS"
+fi
 
 for kind in h264 vp8; do
     case $kind in
@@ -88,5 +131,6 @@ for server in "$@"; do
             said FAIL "${back##*/}: decoded, not the pictures that were sent"
         fi
     done
+    probes "$server"
 done
 exit "$STATUS"

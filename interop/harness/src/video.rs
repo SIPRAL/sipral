@@ -34,15 +34,29 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sipral::{
-    AccountSrtp, CallHandle, CallMedia, CallVideo, EndpointConfig, Event, H264Format, MediaConfig,
-    MediaEvent, OutgoingCall, PacketizationMode, ProfileLevelId, SrtpPolicy, UaEvent, VideoCodec,
-    VideoEvent, VideoFormat, VideoFrameRefused, Vp8Format, WallClock,
+    AccountSrtp, CallHandle, CallMedia, CallVideo, CodecCatalog, EndpointConfig, Event, H264Format,
+    MediaConfig, MediaEvent, OutgoingCall, PacketizationMode, ProfileLevelId, SrtpPolicy, UaEvent,
+    VideoCodec, VideoEvent, VideoFormat, VideoFrameRefused, Vp8Format, WallClock,
 };
 use sipral_rtp::video::{VideoFormat as Payload, VideoRtcp, VideoSession, VideoStreamConfig};
 
 use crate::{Endpoint, catalog, place_call, route_to, run_folded, uri};
 
+mod bridge;
+mod changes;
 pub(crate) mod echo;
+pub(crate) mod end;
+mod first;
+mod ledger;
+mod long;
+mod many;
+mod meeting;
+mod moving;
+mod partner;
+mod relayed;
+mod rough;
+mod sync;
+mod voice;
 
 /// `interop/asterisk/extensions.conf`'s echo.
 const ASTERISK_ECHO: &str = "9008";
@@ -107,6 +121,20 @@ impl Kind {
             Self::Vp8 => VideoCodec::Vp8(Vp8Format::default()),
         };
         VideoFormat::new(self.payload(), codec)
+    }
+
+    /// What of a picture crosses a call. H.264 loses its access unit
+    /// delimiters, which RTP has a marker bit for, and has its start codes
+    /// written anew: the units are what counts.
+    fn plain(self, picture: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Vp8 => picture.to_vec(),
+            Self::H264 => units(picture)
+                .into_iter()
+                .filter(|unit| !is_delimiter(unit))
+                .flat_map(|unit| [&[0, 0, 0, 1], unit].concat())
+                .collect(),
+        }
     }
 
     const fn rtp(self) -> Payload {
@@ -198,21 +226,8 @@ impl Film {
         }
     }
 
-    /// H.264 loses its access unit delimiters, which RTP has a marker bit
-    /// for, and has its start codes written anew: the units are what counts.
     fn same(&self, sent: &[u8], got: &[u8]) -> bool {
-        match self.kind {
-            Kind::Vp8 => sent == got,
-            Kind::H264 => {
-                let kept = |picture| {
-                    units(picture)
-                        .into_iter()
-                        .filter(|unit| !is_delimiter(unit))
-                        .collect::<Vec<_>>()
-                };
-                kept(sent) == kept(got)
-            }
-        }
+        self.kind.plain(sent) == self.kind.plain(got)
     }
 }
 
@@ -275,6 +290,11 @@ struct Sockets {
     rtcp: UdpSocket,
     local: SocketAddr,
     inbox: Vec<u8>,
+    /// The only addresses this end reaches and hears, on a network that lets
+    /// nothing else through; empty for one that lets everything.
+    through: Vec<SocketAddr>,
+    /// Until when this end's pictures are lost on the way.
+    losing: Option<Instant>,
 }
 
 impl Sockets {
@@ -292,18 +312,42 @@ impl Sockets {
             if local.port() % 2 == 0
                 && let Ok(rtcp) = bound(local.port() + 1)
             {
-                return Ok(Self {
-                    rtp,
-                    rtcp,
-                    local,
-                    inbox: vec![0; 65_535],
-                });
+                return Ok(Self::of(rtp, rtcp, local));
             }
         }
         Err("no two ports side by side for video".to_owned())
     }
 
+    fn of(rtp: UdpSocket, control: UdpSocket, local: SocketAddr) -> Self {
+        Self {
+            rtp,
+            rtcp: control,
+            local,
+            inbox: vec![0; 65_535],
+            through: Vec::new(),
+            losing: None,
+        }
+    }
+
+    /// Lose every packet of the pictures sent until `until`; reports and
+    /// checks go.
+    const fn lose_media(&mut self, until: Instant) {
+        self.losing = Some(until);
+    }
+
+    /// Whether `address` is one of the two.
+    fn is_at(&self, address: SocketAddr) -> bool {
+        address.ip() == self.local.ip()
+            && (self.local.port()..=self.local.port() + 1).contains(&address.port())
+    }
+
     fn write(&self, from: SocketAddr, to: SocketAddr, datagram: &[u8]) {
+        if !self.through.is_empty() && !self.through.contains(&to) {
+            return;
+        }
+        if self.losing.is_some_and(|until| Instant::now() < until) && is_media(datagram) {
+            return;
+        }
         let socket = if from.port() == self.local.port() {
             &self.rtp
         } else {
@@ -326,10 +370,19 @@ impl Sockets {
         let control = SocketAddr::new(self.local.ip(), self.local.port() + 1);
         for (socket, local) in [(&self.rtp, self.local), (&self.rtcp, control)] {
             while let Ok((len, from)) = socket.recv_from(&mut self.inbox) {
+                if !self.through.is_empty() && !self.through.contains(&from) {
+                    continue;
+                }
                 each(local, from, self.inbox.get(..len).unwrap_or_default());
             }
         }
     }
+}
+
+/// Whether a datagram is RTP and not RTCP (RFC 5761 §4), a check or a
+/// handshake (RFC 7983 §7).
+fn is_media(datagram: &[u8]) -> bool {
+    matches!(datagram, [128..=191, kind, ..] if !(64..=95).contains(&(kind & 0x7f)))
 }
 
 /// Where the call is.
@@ -358,7 +411,45 @@ pub(crate) struct Lab<'a> {
 enum Line {
     Plain,
     Sdes,
+    Dtls,
     WebRtc,
+}
+
+impl Line {
+    /// As it is said after what a call was: nothing for the plain one.
+    const fn said(self) -> &'static str {
+        match self {
+            Self::Plain => "",
+            Self::Sdes => ", under SDES",
+            Self::Dtls => ", under DTLS-SRTP",
+            Self::WebRtc => ", on a WebRTC line",
+        }
+    }
+
+    /// What such a line's calls offer and answer with.
+    ///
+    /// # Errors
+    /// When the account cannot be made a WebRTC line.
+    fn catalog(
+        self,
+        endpoint: &mut Endpoint,
+        account: sipral::AccountId,
+    ) -> Result<CodecCatalog, String> {
+        Ok(match self {
+            Self::Plain => catalog(),
+            Self::Sdes => catalog().with_srtp(SrtpPolicy::Required),
+            Self::Dtls => catalog().with_srtp(SrtpPolicy::DtlsRequired),
+            Self::WebRtc => {
+                let mut terms = AccountSrtp::default();
+                terms.webrtc = Some(true);
+                endpoint
+                    .engine
+                    .set_account_srtp(account, terms)
+                    .map_err(|why| format!("no WebRTC line: {why}"))?;
+                endpoint.engine.account_catalog(account)
+            }
+        })
+    }
 }
 
 /// One of the calls: the film in it, the account that places it, what that one
@@ -415,12 +506,7 @@ pub(crate) fn run_all(lab: &Lab<'_>) -> u32 {
     let lab = &Lab { server, ..*lab };
     for (at, showing) in showings.iter().enumerate() {
         let (kind, _, line, _) = *showing;
-        let how = match line {
-            Line::Plain => "",
-            Line::Sdes => ", under SDES",
-            Line::WebRtc => ", on a WebRTC line",
-        };
-        let what = format!("a film beside a call in {}{how}", kind.name());
+        let what = format!("a film beside a call in {}{}", kind.name(), line.said());
         let seeds = (
             SEEDS.get(seeds + at).copied().unwrap_or_default(),
             MEDIA_SEEDS.get(seeds + at).copied().unwrap_or_default(),
@@ -436,6 +522,49 @@ pub(crate) fn run_all(lab: &Lab<'_>) -> u32 {
         }
     }
     failures
+}
+
+/// The automatic probes, each by a flag of its own and the place its calls
+/// go: `--video-sync asterisk:5060`, or `direct` for two ends of this binary
+/// with nothing between them. `None` for another flag.
+pub(crate) fn probe(flag: &str, args: &[String]) -> Option<ExitCode> {
+    let run: fn(&[String]) -> Result<u32, String> = match flag {
+        "--video-sync" => sync::run,
+        "--video-bridge" => bridge::run,
+        "--video-changes" => changes::run,
+        "--video-move" => moving::run,
+        "--video-partner" => partner::run,
+        "--video-relay" => relayed::run,
+        "--video-rough" => rough::run,
+        "--video-voice" => voice::run,
+        "--video-first" => first::run,
+        "--video-many" => many::run,
+        "--video-many-one" => many::run_one,
+        "--video-long" => long::run,
+        _ => return None,
+    };
+    Some(match crate::begin_run().and_then(|_| run(args)) {
+        Ok(0) => ExitCode::SUCCESS,
+        Ok(failures) => ExitCode::from(u8::try_from(failures).unwrap_or(u8::MAX)),
+        Err(why) => {
+            println!("  FAIL  {flag} — {why}");
+            ExitCode::FAILURE
+        }
+    })
+}
+
+/// Say what became of one probe, and how many failures that makes.
+fn verdict(what: &str, outcome: Result<String, String>) -> u32 {
+    match outcome {
+        Ok(said) => {
+            println!("  pass  {what}   ({said})");
+            0
+        }
+        Err(why) => {
+            println!("  FAIL  {what} — {why}");
+            1
+        }
+    }
 }
 
 /// One call with one film in it.
@@ -493,19 +622,7 @@ impl<'a> Filming<'a> {
         )?;
         let sockets = Sockets::bind(ip)?;
         let account = endpoint.account(user, lab.pass, lab.server, lab.remote)?;
-        let catalog = match line {
-            Line::Plain => catalog(),
-            Line::Sdes => catalog().with_srtp(SrtpPolicy::Required),
-            Line::WebRtc => {
-                let mut terms = AccountSrtp::default();
-                terms.webrtc = Some(true);
-                endpoint
-                    .engine
-                    .set_account_srtp(account, terms)
-                    .map_err(|why| format!("no WebRTC line: {why}"))?;
-                endpoint.engine.account_catalog(account)
-            }
-        };
+        let catalog = line.catalog(&mut endpoint, account)?;
         let target = uri(&format!("sip:{extension}@{}", lab.server))?;
         let _ = endpoint.agent.register(account, now);
         let mut this = Self {
@@ -920,7 +1037,7 @@ fn take(film: &Film, at: SocketAddr, out: Option<&Path>) -> Result<String, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{access_units, ivf, units};
+    use super::{access_units, is_media, ivf, units};
 
     #[test]
     fn a_stream_is_cut_at_its_delimiters_and_its_units_at_their_start_codes() {
@@ -937,6 +1054,14 @@ mod tests {
         let pictures = access_units(&stream);
         assert_eq!(pictures.len(), 2);
         assert_eq!(units(&pictures[0]), units(&stream)[..3]);
+    }
+
+    #[test]
+    fn a_picture_is_told_from_what_shares_its_port() {
+        assert!(is_media(&[0x80, 96, 0, 1]) && is_media(&[0x90, 0xe1, 0, 1]));
+        assert!(!is_media(&[0x80, 200, 0, 1]), "a sender report");
+        assert!(!is_media(&[0x81, 206, 0, 1]), "a picture loss indication");
+        assert!(!is_media(&[0, 1, 0, 0]) && !is_media(&[22, 0xfe, 0xfd]));
     }
 
     #[test]
