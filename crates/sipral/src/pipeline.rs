@@ -325,24 +325,6 @@ impl Coder {
         }
     }
 
-    /// Fill a frame nobody sent, to lengthen the delay in a pause. Like concealment, but the
-    /// waveform concealer's history continues, since the next frame is the far end's next.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`Coder::conceal`], for codecs that conceal in the decoder.
-    pub(crate) fn stretch(&mut self, out: &mut [i16]) -> Result<usize, MediaError> {
-        let frame = self.frame_samples.min(out.len());
-        if let Kind::Companded(_, concealer)
-        | Kind::Wideband(_, concealer)
-        | Kind::Linear(_, concealer) = &mut self.kind
-        {
-            concealer.stretch(out.get_mut(..frame).unwrap_or_default());
-            return Ok(frame);
-        }
-        self.conceal(out)
-    }
-
     /// Fill a frame missing because the far end is in a pause: G.729 comfort noise continued from
     /// the last SID (B.4.4). `None` otherwise, writing nothing.
     pub(crate) fn pause(&mut self, out: &mut [i16]) -> Option<usize> {
@@ -816,51 +798,6 @@ mod tests {
                 loudness(&concealed) > 100,
                 "{codec} concealed a voiced frame with near-silence"
             );
-        }
-    }
-
-    /// A frame stretched into a pause is whole for every codec, and for the waveform concealer it
-    /// leaves no hole: the next loss is concealed exactly as without the stretch.
-    #[test]
-    fn a_stretched_frame_leaves_the_concealment_as_it_was() {
-        for codec in Codec::ALL {
-            let frame = codec.frame_samples(DEFAULT_FRAME_MS);
-            let mut payload = vec![0_u8; codec.max_payload(DEFAULT_FRAME_MS)];
-            let mut back = vec![0_i16; frame];
-            let mut stretched = Coder::new(codec, DEFAULT_FRAME_MS).unwrap();
-            let mut straight = Coder::new(codec, DEFAULT_FRAME_MS).unwrap();
-            let mut sent = Vec::new();
-            // two tones with no common period, so a history cut at the stretch would pick another
-            // lag
-            let rate = f64::from(codec.sample_rate());
-            for index in 0..25 {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-                let samples: Vec<i16> = (index * frame..(index + 1) * frame)
-                    .map(|n| {
-                        let at = core::f64::consts::TAU * n as f64 / rate;
-                        (6_000.0 * (70.0 * at).sin() + 3_000.0 * (173.0 * at + 1.0).sin()) as i16
-                    })
-                    .collect();
-                let written = straight.encode(&samples, &mut payload).unwrap().octets;
-                sent.push(payload[..written].to_vec());
-            }
-            for packet in &sent[..24] {
-                stretched.decode(packet, &mut back).unwrap();
-                straight.decode(packet, &mut back).unwrap();
-            }
-
-            let mut filler = vec![0_i16; frame];
-            assert_eq!(stretched.stretch(&mut filler).unwrap(), frame, "{codec}");
-            if !matches!(codec, Codec::Pcmu | Codec::Pcma | Codec::G722) {
-                continue;
-            }
-            stretched.decode(&sent[24], &mut back).unwrap();
-            straight.decode(&sent[24], &mut back).unwrap();
-            let (mut after_stretch, mut without) = (vec![0_i16; frame], vec![0_i16; frame]);
-            stretched.conceal(&mut after_stretch).unwrap();
-            straight.conceal(&mut without).unwrap();
-            assert!(loudness(&without) > 100, "{codec} concealed nothing");
-            assert_eq!(after_stretch, without, "{codec}");
         }
     }
 

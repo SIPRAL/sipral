@@ -73,6 +73,13 @@ const SHRINK_HOLD: u32 = 150;
 /// this bounds the delay.
 const EXCESS_MS: u32 = 200;
 
+/// The longest target, in milliseconds, at which a pause keeps the queue's
+/// lowest reading over the floor of the dead band, and the frames that takes
+/// ([`JitterBuffer::delay_held`]): ITU-T G.107 (§7.4) counts nothing against
+/// a delay of up to a hundred, and a frame more in the queue is one more loss
+/// in a row with its neighbour behind it. Over it delay is worth more.
+const SHORT_MS: u64 = 100;
+
 /// Packets each half of the fastest-arrival window covers. The fastest recent
 /// arrival is what delay is measured from, and it has to be recent: the sender
 /// and receiver clocks disagree by a few parts per million, so a minimum kept
@@ -409,8 +416,15 @@ impl Timing {
     /// Take one arrival: what the packet said it was sampled at, when it
     /// turned up, and, for the first packet of a talk spurt, how many ticks
     /// late it may be before its lateness is put down to the sender's clock
-    /// rather than to the path.
-    fn note(&mut self, sequence: u16, timestamp: u32, arrival: u32, spurt: Option<u32>) {
+    /// rather than to the path. Says how many ticks later than the fastest it
+    /// was, or nothing when it was not timed.
+    fn note(
+        &mut self,
+        sequence: u16,
+        timestamp: u32,
+        arrival: u32,
+        spurt: Option<u32>,
+    ) -> Option<u32> {
         self.since_decay = self.since_decay.saturating_add(1);
         self.since_shrink = self.since_shrink.saturating_add(1);
         // RFC 4733 §2.2.1: every packet of a named event carries the instant
@@ -422,7 +436,7 @@ impl Timing {
         let repeated = self.seen && timestamp == self.last_timestamp;
         self.learn_span(sequence, timestamp);
         if repeated {
-            return;
+            return None;
         }
 
         // transit is the offset between the two clocks plus the path delay.
@@ -446,6 +460,7 @@ impl Timing {
 
         let relative = self.relative(transit);
         self.record(relative);
+        Some(relative)
     }
 
     /// How much later than the fastest recent arrival this one was.
@@ -811,7 +826,11 @@ pub struct JitterBuffer {
     /// Pulls since then that had nothing to play: an under-run, or the far
     /// end's pause, which only the next packet played can say.
     silent: u32,
-    /// Pulls in a row that found more queued than the floor of the dead
+    /// How many ticks after the fastest arrival the newest packet came, and
+    /// the pulls since: what [`Self::delay_held`] adds to what is queued.
+    newest_late: u32,
+    waited: u32,
+    /// Pulls in a row that found more delay held than the floor of the dead
     /// band: a frame held that long is one no pull has needed.
     spare: u32,
     loss: LossWindow,
@@ -863,6 +882,8 @@ impl JitterBuffer {
             spurts: Spurts::default(),
             last_played: None,
             silent: 0,
+            newest_late: 0,
+            waited: 0,
             spare: 0,
             loss: LossWindow::new(),
             counts: Counters::default(),
@@ -962,6 +983,7 @@ impl JitterBuffer {
             self.counts.reordered = self.counts.reordered.saturating_add(1);
         } else {
             self.highest = sequence;
+            self.waited = 0;
         }
         let outcome = if displaced > 0 {
             Insert::Displaced(displaced)
@@ -990,6 +1012,8 @@ impl JitterBuffer {
     /// only in a pause, except that a backlog over 200 ms is skipped at
     /// once.
     pub fn pull(&mut self, activity: Activity) -> Pull<'_> {
+        let waited = self.waited;
+        self.waited = waited.saturating_add(1);
         self.pace.pulled();
         self.spurts.hear(activity);
         let arrived = self.arrived.min(self.held);
@@ -1006,31 +1030,29 @@ impl JitterBuffer {
             activity
         };
 
-        if !self.playing && !self.start(activity) {
+        // a pull that starts playout moves nothing: what it finds held was
+        // not there for `gives_up` to announce
+        let started = !self.playing;
+        if started && !self.start(activity) {
             self.note_silence();
             return Pull::Empty;
         }
 
         // the dead band is two packets wide, plus one per extra frame a pull
         // takes, so pulls near an arrival edge do not flap
-        let floor = self.floor();
-        let top = floor.saturating_add(1).saturating_add(self.pace.extra());
+        let (floor, top) = self.band();
         let backlog = self.queued().saturating_sub(top);
         if backlog > self.excess() {
             // more than a pause is worth waiting for, in speech or not
             self.pass_over(backlog);
         }
-        let queued = self.queued();
-        self.spare = if queued > floor {
-            self.spare.saturating_add(1)
-        } else {
-            0
-        };
-        if activity == Activity::Silence {
-            if queued > top || self.spare >= SHRINK_HOLD {
+        let delay = self.delay_held(waited);
+        self.spare = self.spare_after(delay, floor);
+        if activity == Activity::Silence && !started {
+            if delay > top || self.spare >= SHRINK_HOLD {
                 self.shorten();
                 self.spare = 0;
-            } else if arrived > 0 && queued < floor {
+            } else if arrived > 0 && delay < floor {
                 self.counts.stretched = self.counts.stretched.saturating_add(1);
                 return Pull::Stretch;
             }
@@ -1086,6 +1108,66 @@ impl JitterBuffer {
         })
     }
 
+    /// The dead band: the fewest packets a pause leaves queued, and the most
+    /// it lets be.
+    fn band(&self) -> (u16, u16) {
+        let floor = self.floor();
+        (
+            floor,
+            floor.saturating_add(1).saturating_add(self.pace.extra()),
+        )
+    }
+
+    /// The delay held, in packets, `waited` pulls after the newest packet
+    /// came: what the band is compared with.
+    ///
+    /// The target is a wait counted from the fastest arrival. What is queued
+    /// says less than the wait really is by as much as the newest packet was
+    /// late, and by every pull since it came, so on a path with scatter it
+    /// moves by several packets while the delay moves by none, and a pause
+    /// that keeps its lowest reading over the floor holds frames nothing
+    /// asked for. Both are added back here. Up to [`SHORT_MS`] what is queued
+    /// is taken as it is, and those frames are kept.
+    fn delay_held(&self, waited: u32) -> u16 {
+        let queued = self.queued();
+        if self.packets_to_duration(self.target) <= Duration::from_millis(SHORT_MS) {
+            return queued;
+        }
+        let late = self.newest_late / self.timing.span.max(1);
+        let unseen = u16::try_from(late.saturating_add(waited)).unwrap_or(u16::MAX);
+        queued.saturating_add(unseen)
+    }
+
+    /// How many pulls in a row have found more delay held than the floor of
+    /// the band, once this one has found `delay`.
+    const fn spare_after(&self, delay: u16, floor: u16) -> u32 {
+        if delay > floor {
+            self.spare.saturating_add(1)
+        } else {
+            0
+        }
+    }
+
+    /// Whether the next [`Self::pull`], told of a pause, gives up the frame
+    /// due and returns the one after it.
+    ///
+    /// The frame due is still held then, for [`Self::following`] to show. A
+    /// decoder that carries state from one frame to the next wants it before
+    /// the one after it, and a caller that finds it is no pause after all can
+    /// say [`Activity::Speech`] and be given it to play.
+    #[must_use]
+    pub fn gives_up(&self) -> bool {
+        if !self.playing {
+            return false;
+        }
+        let (floor, top) = self.band();
+        if self.queued().saturating_sub(top) > self.excess() {
+            return false;
+        }
+        let delay = self.delay_held(self.waited);
+        delay > top || self.spare_after(delay, floor) >= SHRINK_HOLD
+    }
+
     /// The packet the next [`Self::pull`] plays, when it is already held,
     /// without taking it.
     ///
@@ -1127,6 +1209,8 @@ impl JitterBuffer {
         // under-run can be read across to it, and nor can a spurt
         self.pace.restart();
         self.spurts.end();
+        self.newest_late = 0;
+        self.waited = 0;
         self.spare = 0;
         self.last_played = None;
         self.silent = 0;
@@ -1329,8 +1413,14 @@ impl JitterBuffer {
         // up to the target is lateness the buffer already allows for, so a
         // spurt that starts inside it says nothing worth starting again for
         let allowed = u32::from(self.target).saturating_mul(self.timing.span);
-        self.timing
+        let late = self
+            .timing
             .note(sequence, timestamp, ticks, opens.then_some(allowed));
+        if let Some(late) = late
+            && sequence == self.highest
+        {
+            self.newest_late = late;
+        }
 
         let wanted = self
             .timing
@@ -2223,21 +2313,51 @@ mod tests {
         }
         assert_eq!(buffer.target(), 1);
 
-        // each pull drops one frame until the queue is inside the dead band,
-        // so the sequence played skips every other packet on the way down
+        // the pull that starts playout plays what is due; each one after it
+        // drops one frame until the queue is inside the dead band, so the
+        // sequence played skips every other packet on the way down
         let mut played = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..5 {
             if let Pull::Packet(frame) = buffer.pull(Activity::Silence) {
                 played.push(frame.sequence);
             }
         }
-        assert_eq!(played, vec![1, 3, 5, 6]);
-        assert_eq!(buffer.quality().shrunk, 3);
+        assert_eq!(played, vec![0, 2, 4, 5, 6]);
+        assert_eq!(buffer.quality().shrunk, 2);
         assert_eq!(
             buffer.quality().lost,
             0,
             "a frame given up in a pause is not a frame lost"
         );
+    }
+
+    /// Packets the stream does not play are not timed, and a key held down is
+    /// a second or more of nothing else. The pulls since the last packet that
+    /// was timed are not delay, and the frames in hand are not given up to
+    /// them.
+    #[test]
+    fn packets_that_are_not_timed_do_not_read_as_delay() {
+        let mut buffer = buffer(40, 8);
+        for sequence in 0..8 {
+            insert(&mut buffer, sequence);
+        }
+        for sequence in 8..150 {
+            let bytes = datagram(sequence, false, SPAN);
+            let packet = RtpPacket::parse(&bytes).expect("a packet");
+            let at = FRAME * u32::from(sequence);
+            if sequence < 40 {
+                buffer.insert(&packet, at);
+            } else {
+                buffer.ignore(&packet, at);
+            }
+            assert!(
+                !matches!(buffer.pull(Activity::Silence), Pull::Empty),
+                "packet {sequence}"
+            );
+        }
+        assert_eq!(buffer.target(), 8);
+        assert_eq!(buffer.quality().shrunk, 0);
+        assert!(buffer.held() >= 7, "{} held", buffer.held());
     }
 
     #[test]
@@ -2860,6 +2980,58 @@ mod tests {
             .expect("room");
         out.truncate(n);
         out
+    }
+
+    /// What `gives_up` says before a pull is what a pull told of a pause then
+    /// does, through scatter, losses and stalls. The frame it is about to
+    /// give up is the one `following` shows, and a caller that keeps it for a
+    /// frame of speech is given it whole.
+    #[test]
+    fn a_frame_is_given_up_when_it_was_said_to_be_and_not_otherwise() {
+        let mut buffer = buffer(100, 2);
+        // when each packet comes: scattered, some lost, and held twelve
+        // frames now and then
+        let arrival = |sequence: u32| {
+            let held = (12_u32.saturating_sub(sequence % 150)) * 20;
+            (sequence % 23 != 5).then_some(sequence * 20 + held.max(sequence * 7_919 % 47))
+        };
+        let (mut given_up, mut kept) = (0, 0);
+        for tick in 0..6_000_u32 {
+            for sequence in tick.saturating_sub(20)..=tick {
+                let due = |at: u32| at > tick.saturating_sub(1) * 20 && at <= tick * 20;
+                if let Some(at) = arrival(sequence).filter(|&at| due(at)) {
+                    let bytes = datagram(u16::try_from(sequence).expect("few"), false, SPAN);
+                    let packet = RtpPacket::parse(&bytes).expect("a packet");
+                    buffer.insert(&packet, Duration::from_millis(u64::from(at)));
+                }
+            }
+            let said = buffer.gives_up();
+            let due = buffer.following().map(|frame| frame.sequence);
+            let before = buffer.quality().shrunk;
+            // a caller that finds a word in the frame due plays it instead
+            let keep = said && due.is_some() && tick % 3 == 0;
+            let speaking = tick % 90 < 60 || keep;
+            let played = match buffer.pull(if speaking {
+                Activity::Speech
+            } else {
+                Activity::Silence
+            }) {
+                Pull::Packet(frame) => Some(frame.sequence),
+                _ => None,
+            };
+            // the place of a lost packet is given up too, and counted lost
+            let gone = buffer.quality().shrunk - before;
+            let gives = said && !speaking && due.is_some();
+            assert_eq!(gone, u64::from(gives), "tick {tick}");
+            given_up += gone;
+            if keep {
+                assert_eq!(played, due, "tick {tick}");
+                kept += 1;
+            } else if gone > 0 && due.is_some() && played.is_some() {
+                assert_eq!(played, due.map(|sequence| sequence + 1), "tick {tick}");
+            }
+        }
+        assert!(given_up > 50 && kept > 50, "{given_up} and {kept}");
     }
 
     #[test]

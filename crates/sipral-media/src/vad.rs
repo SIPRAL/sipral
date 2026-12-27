@@ -26,13 +26,15 @@
 //! noise is taken to be unheard, and is itself measured against it: a room
 //! is at or under that, is the floor from its first frame and is a pause
 //! from that frame, and a word that opens the stream is well over it and is
-//! not taken for one.
+//! not taken for one. Later in the stream it brings a floor above
+//! `SEED_MOST` down to it, and leaves a lower one alone: what a jitter buffer
+//! run dry or a far end's mute plays is not the room going quiet, and the
+//! room behind it is the one that comes back.
 //!
 //! A floor every frame clears cannot move at all, and a call makes one: a
-//! room louder than that after the silence, or one that comes back after a
-//! far end's mute or a buffer run dry has let the floor fall, is louder than
-//! the floor for good, and nothing is a pause again. So the quietest ten milliseconds of the last two
-//! seconds are kept as well. When not one frame of those two seconds scored
+//! room louder than that after the silence is louder than the floor for good,
+//! and nothing is a pause again. So the quietest ten milliseconds of the last
+//! two seconds are kept as well. When not one frame of those two seconds scored
 //! as a pause, the floor is raised to twice that quietest stretch, and the
 //! adaptation above takes it from there. Twice, because the least of two
 //! hundred stretches of a steady noise is well under what they average. Two
@@ -316,7 +318,15 @@ impl Vad {
 
         if self.primed {
             if !raw_speech && self.hangover_remaining == 0 {
-                self.adapt_floor(energy);
+                // digital silence says nothing of the room behind it: it
+                // brings a floor down to what a line's noise is at most, as
+                // the first sound after it would, and no further
+                let heard = if energy == 0 {
+                    self.noise_floor.min(SEED_MOST)
+                } else {
+                    energy
+                };
+                self.adapt_floor(heard);
             }
         } else if energy == 0 {
             // what is played before a stream's first packet, not the stream
@@ -703,9 +713,8 @@ mod tests {
     }
 
     /// A room louder than a line's noise goes is over the floor the first
-    /// sound may seed, and one that comes after a far end's mute is over a
-    /// floor that has fallen: every frame clears it, so it never moves. The
-    /// search for the quietest stretch is what finds such a room.
+    /// sound may seed: every frame clears it, so it never moves. The search
+    /// for the quietest stretch is what finds such a room.
     #[test]
     fn a_room_louder_than_the_floor_it_met_is_found_and_its_pauses_with_it() {
         let mut vad = Vad::new(8_000);
@@ -806,20 +815,39 @@ mod tests {
         assert_eq!(vad.noise_floor(), SEED_MOST);
     }
 
+    /// A jitter buffer that ran dry, or a far end that muted, plays digital
+    /// silence in the middle of a call. The room is the same room after it,
+    /// and still a pause: the floor used to follow the silence down, and a
+    /// room whose frames are not all alike then held the detector at speech.
     #[test]
-    fn a_long_run_of_digital_silence_stops_the_floor_where_the_comparison_stops() {
+    fn a_room_is_still_a_pause_after_the_digital_silence_of_a_stream_that_stopped() {
+        let mut vad = Vad::new(8_000);
+        let room = [flat(30, 160), flat(34, 160)];
+        for frame in room.iter().cycle().take(200) {
+            vad.process(frame);
+        }
+        for _ in 0..15 {
+            assert_eq!(vad.process(&flat(0, 160)), Activity::Silence);
+        }
+        for (index, frame) in room.iter().cycle().take(200).enumerate() {
+            assert_eq!(vad.process(frame), Activity::Silence, "frame {index}");
+        }
+    }
+
+    #[test]
+    fn a_long_run_of_near_silence_stops_the_floor_where_the_comparison_stops() {
         let mut vad = Vad::with_hangover_ms(8_000, 0);
         converge(&mut vad, &flat(30, 160)); // energy 900
         assert_eq!(vad.noise_floor(), 900);
 
-        // a muted microphone, or a codec handing over exact zeroes: the floor
-        // falls the whole way down, and it has to stop where the comparison
-        // stops reading it, or what the accessor reports is not what any
-        // decision was made against. `converge` cannot reach this: it stops
-        // at the first frame that does not move the floor, which is the same
-        // frame either way
+        // a line with a last bit of noise and no more: the floor falls the
+        // whole way down, and it has to stop where the comparison stops
+        // reading it, or what the accessor reports is not what any decision
+        // was made against. `converge` cannot reach this: it stops at the
+        // first frame that does not move the floor, which is the same frame
+        // either way
         for _ in 0..200 {
-            assert_eq!(vad.process(&flat(0, 160)), Activity::Silence);
+            assert_eq!(vad.process(&flat(1, 160)), Activity::Silence);
         }
         assert_eq!(vad.noise_floor(), MIN_FLOOR);
 

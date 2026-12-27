@@ -53,6 +53,7 @@ use crate::keying::{self, Opening, Shape};
 use crate::pipeline::{self, Coder, Decoded, EXPECTED_LOSS_AT_START};
 use crate::record::{Recorder, RecordingOptions, RecordingSink};
 use crate::share::{Outbox, Ready};
+use crate::splice::Splice;
 use crate::stats::{FarEnd, StreamStatistics};
 
 /// The largest datagram this session builds; the bound on the two scratch buffers.
@@ -84,10 +85,6 @@ const DRY_CONCEALED_MS: u32 = 60;
 /// decoder's own noise, in milliseconds since its last packet: two of the 400 ms at which such a
 /// sender describes the noise again (RFC 7587 §3.1.3), so that one of them lost leaves no hole.
 const DTX_NOISE_MS: u32 = 800;
-
-/// The loudest sample of digital silence: A-law has no zero, and its silence decodes to eight
-/// (Recommendation G.711, table 1a).
-const UNHEARD: u16 = 8;
 
 /// A datagram to send on the media socket. Borrowed from the session's buffer to avoid allocating
 /// 50 times a second.
@@ -306,6 +303,8 @@ pub struct MediaSession {
     dry: u32,
     /// What tells an Opus sender that stops sending in its pauses.
     pauses: Pauses,
+    /// What the jitter buffer's delay is moved through without a sound.
+    splice: Splice,
     /// The loss percentage the encoder is told to expect, and how many far-end reports it has
     /// followed ([`MediaSession::follow_far_loss`]).
     expected_loss: u32,
@@ -457,6 +456,7 @@ impl MediaSession {
         };
         Ok(Self {
             rtp,
+            splice: Splice::new(coder.frame_samples()),
             coder,
             plan: plan.clone(),
             origin: now,
@@ -726,6 +726,12 @@ impl MediaSession {
     #[cfg(test)]
     pub(crate) fn in_a_pause_for_test(&self) -> bool {
         self.activity == Activity::Silence
+    }
+
+    /// The sequence number due at the earpiece next.
+    #[cfg(test)]
+    pub(crate) fn next_sequence_for_test(&self) -> Option<u16> {
+        self.rtp.next_sequence()
     }
 
     /// Queue an event as the session itself would.
@@ -1400,13 +1406,13 @@ impl MediaSession {
         // detectors listen to the far end before anything of ours is mixed in
         self.signals.heard(room, &mut self.events);
         // the jitter buffer moves its delay only in the far end's pauses, judged on this decoded
-        // frame. A frame it drops or adds there does not go through the decoder, which in a room's
-        // noise costs a call more than the delay is worth: only a pause with nothing in it is one
-        let paused = self.inbound_voice.process(room) == vad::Activity::Silence;
-        self.activity = if paused && room.iter().all(|said| said.unsigned_abs() <= UNHEARD) {
-            Activity::Silence
-        } else {
-            Activity::Speech
+        // frame
+        self.activity = match self.inbound_voice.process(room) {
+            vad::Activity::Speech => Activity::Speech,
+            vad::Activity::Silence => {
+                self.splice.keep(room);
+                Activity::Silence
+            }
         };
         if let Some(error) = self
             .recorder
@@ -1426,108 +1432,82 @@ impl MediaSession {
 
     /// Decode whatever the jitter buffer had for this frame into `room`.
     fn fill(&mut self, room: &mut [i16]) -> Playback {
-        let coder = &mut self.coder;
-        let noise = &mut self.noise;
-        let dry = &mut self.dry;
-        let pauses = &mut self.pauses;
-        let frame_ms = self.frame_ms;
         // the codec arrives on this end's own number for it, which a peer
         // that renumbered a dynamic type (RFC 3264 §6.1) sends with
         let payload_type = self.plan.codec_in;
         // a peer that answered one G.711 law and sends the other: decode with the law it names
         // (same frame shape, RFC 3551 table 4), unless our named events use that number
         let dtmf = self.plan.dtmf_in;
-        let foreign_law = sibling_law(coder.codec()).filter(|&(sibling, _)| dtmf != Some(sibling));
-        match self.rtp.pull(self.activity) {
-            Pull::Packet(frame) if frame.payload_type == COMFORT_NOISE => {
-                if let Ok(described) = ComfortNoise::decode(frame.payload) {
-                    noise.received(described);
-                }
-                noise.fill(room);
-                coder.interrupted();
-                *dry = u32::MAX;
-                Playback::ComfortNoise
-            }
-            Pull::Packet(frame) if frame.payload_type == payload_type => {
-                if coder.makes_noise() {
-                    pauses.heard(&frame, self.frame_ticks);
-                }
-                match coder.decode(frame.payload, room) {
-                    Ok(Decoded::Audio(_)) => {
-                        *dry = 0;
-                        Playback::Packet
+        let mut decoding = Decoding {
+            foreign_law: sibling_law(self.coder.codec())
+                .filter(|&(sibling, _)| dtmf != Some(sibling)),
+            coder: &mut self.coder,
+            noise: &mut self.noise,
+            dry: &mut self.dry,
+            pauses: &mut self.pauses,
+            payload_type,
+            frame_ticks: self.frame_ticks,
+        };
+        // a frame added is the last one played over again, which twice in a row is heard as a
+        // repeat: the next one waits for a frame of the far end's between
+        let activity = if self.splice.follows_one_added() {
+            Activity::Speech
+        } else {
+            self.activity
+        };
+        let mut given_up = GivenUp::Nothing;
+        if activity == Activity::Silence && self.rtp.gives_up() {
+            match self.rtp.following() {
+                None => given_up = GivenUp::Lost,
+                Some(due) if decoding.is_audio(&due) => {
+                    let played = decoding.play(&due, self.splice.ahead());
+                    // the verdict was on the frame before it: this one may open a word. A copy
+                    // of the detector is asked, which hears the frame again if it is played
+                    let mut detector = self.inbound_voice;
+                    if detector.process(self.splice.ahead()) == vad::Activity::Speech {
+                        let _ = self.rtp.pull(Activity::Speech);
+                        self.splice.whole(room);
+                        return played;
                     }
-                    // a G.729 SID-only payload: codec comfort noise
-                    Ok(Decoded::Noise(_)) => {
-                        *dry = u32::MAX;
-                        Playback::ComfortNoise
-                    }
-                    // a corrupt payload is concealed like a loss
-                    Ok(Decoded::Unreadable) | Err(_) => conceal(coder, room),
+                    given_up = GivenUp::Decoded;
                 }
-            }
-            Pull::Packet(frame)
-                if foreign_law.is_some_and(|(sibling, _)| sibling == frame.payload_type) =>
-            {
-                let (_, law) = foreign_law.unwrap_or((0, Law::Mu));
-                let written = law.decode_into(frame.payload, room);
-                if let Some(rest) = room.get_mut(written..) {
-                    rest.fill(0);
-                }
-                *dry = 0;
-                Playback::Packet
-            }
-            // named events are not audio; they were read on arrival (`MediaSession::hear_event`)
-            Pull::Packet(_) => conceal(coder, room),
-            // Opus FEC: rebuild the lost frame from the next packet if it is already here
-            Pull::Conceal => {
-                let rebuilt = self
-                    .rtp
-                    .following()
-                    .filter(|next| next.payload_type == payload_type)
-                    .and_then(|next| coder.recover(next.payload, room));
-                if rebuilt.is_some() {
-                    self.recovered = self.recovered.saturating_add(1);
-                    Playback::Concealed
-                } else {
-                    conceal(coder, room)
-                }
-            }
-            // stretching a pause, or a G.729 Annex B pause where the decoder continues comfort
-            // noise (B.4.5)
-            Pull::Stretch => {
-                if coder.pause(room).is_some() {
-                    Playback::ComfortNoise
-                } else {
-                    stretch(coder, room)
-                }
-            }
-            // The buffer has nothing. Straight after the far end's audio that is a packet late
-            // or lost more often than a far end gone quiet, and the first frames of it are
-            // concealed as a loss is (`DRY_CONCEALED_MS`). After that nothing decoded or
-            // concealed is played, so the concealer's history stops (`Coder::interrupted`)
-            Pull::Empty => {
-                if coder.pause(room).is_some() {
-                    coder.interrupted();
-                    Playback::ComfortNoise
-                } else if *dry < DRY_CONCEALED_MS {
-                    *dry = dry.saturating_add(frame_ms);
-                    conceal(coder, room)
-                } else if pauses.known && *dry < DTX_NOISE_MS {
-                    *dry = dry.saturating_add(frame_ms);
-                    conceal(coder, room);
-                    Playback::ComfortNoise
-                } else if noise.is_silent() {
-                    coder.interrupted();
-                    room.fill(0);
-                    Playback::Silence
-                } else {
-                    coder.interrupted();
-                    noise.fill(room);
-                    Playback::ComfortNoise
-                }
+                Some(_) => {}
             }
         }
+        let played = match self.rtp.pull(activity) {
+            Pull::Packet(frame) => {
+                if given_up == GivenUp::Lost {
+                    // the decoder is told of the frame that did not come before the one that did
+                    decoding.replace(Some(&frame), self.splice.ahead());
+                }
+                decoding.play(&frame, room)
+            }
+            // Opus FEC: rebuild the lost frame from the next packet if it is already here
+            Pull::Conceal => {
+                if given_up == GivenUp::Lost {
+                    decoding.replace(None, self.splice.ahead());
+                }
+                if decoding.replace(self.rtp.following().as_ref(), room) {
+                    self.recovered = self.recovered.saturating_add(1);
+                }
+                Playback::Concealed
+            }
+            // lengthening a pause, or a G.729 Annex B pause where the decoder continues comfort
+            // noise (B.4.5)
+            Pull::Stretch => {
+                if decoding.coder.pause(room).is_some() {
+                    Playback::ComfortNoise
+                } else {
+                    self.splice.again(room);
+                    Playback::Concealed
+                }
+            }
+            Pull::Empty => decoding.dry(room, self.frame_ms),
+        };
+        if given_up != GivenUp::Nothing {
+            self.splice.fade_out(room);
+        }
+        played
     }
 
     /// Remember that audio arrived, and say so if it had stopped.
@@ -2611,6 +2591,7 @@ impl MediaSession {
         // the new decoder has heard nothing it could carry on from
         self.dry = u32::MAX;
         self.pauses = Pauses::default();
+        self.splice = Splice::new(samples);
         self.frame_ms = frame_ms;
         self.frame_ticks = frame_ticks;
         self.payload = vec![0; agreed.max_payload(frame_ms)];
@@ -3135,6 +3116,125 @@ fn conceal(coder: &mut Coder, room: &mut [i16]) -> Playback {
     Playback::Concealed
 }
 
+/// What became of the frame the jitter buffer gives up to shorten its delay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GivenUp {
+    /// None was, or it held no audio.
+    Nothing,
+    /// The decoder has had it, and it is a pause.
+    Decoded,
+    /// It never came: there is only its place to give up.
+    Lost,
+}
+
+/// What a frame out of the jitter buffer is turned into sound with.
+struct Decoding<'a> {
+    coder: &'a mut Coder,
+    noise: &'a mut Generator,
+    dry: &'a mut u32,
+    pauses: &'a mut Pauses,
+    /// The number the codec arrives on, and the other G.711 law with its own.
+    payload_type: u8,
+    foreign_law: Option<(u8, Law)>,
+    frame_ticks: u32,
+}
+
+impl Decoding<'_> {
+    /// The law of a frame in the G.711 law this call did not settle on.
+    fn other_law(&self, frame: &Frame<'_>) -> Option<Law> {
+        self.foreign_law
+            .filter(|&(sibling, _)| sibling == frame.payload_type)
+            .map(|(_, law)| law)
+    }
+
+    /// Whether a frame is the far end's audio, rather than comfort noise or a named event.
+    fn is_audio(&self, frame: &Frame<'_>) -> bool {
+        frame.payload_type != COMFORT_NOISE
+            && (frame.payload_type == self.payload_type || self.other_law(frame).is_some())
+    }
+
+    /// Decode one frame that arrived.
+    fn play(&mut self, frame: &Frame<'_>, room: &mut [i16]) -> Playback {
+        if frame.payload_type == COMFORT_NOISE {
+            if let Ok(described) = ComfortNoise::decode(frame.payload) {
+                self.noise.received(described);
+            }
+            self.noise.fill(room);
+            self.coder.interrupted();
+            *self.dry = u32::MAX;
+            return Playback::ComfortNoise;
+        }
+        if frame.payload_type == self.payload_type {
+            if self.coder.makes_noise() {
+                self.pauses.heard(frame, self.frame_ticks);
+            }
+            return match self.coder.decode(frame.payload, room) {
+                Ok(Decoded::Audio(_)) => {
+                    *self.dry = 0;
+                    Playback::Packet
+                }
+                // a G.729 SID-only payload: codec comfort noise
+                Ok(Decoded::Noise(_)) => {
+                    *self.dry = u32::MAX;
+                    Playback::ComfortNoise
+                }
+                // a corrupt payload is concealed like a loss
+                Ok(Decoded::Unreadable) | Err(_) => conceal(self.coder, room),
+            };
+        }
+        if let Some(law) = self.other_law(frame) {
+            let written = law.decode_into(frame.payload, room);
+            if let Some(rest) = room.get_mut(written..) {
+                rest.fill(0);
+            }
+            *self.dry = 0;
+            return Playback::Packet;
+        }
+        // named events are not audio; they were read on arrival (`MediaSession::hear_event`)
+        conceal(self.coder, room)
+    }
+
+    /// Fill a frame that was lost: from the copy in the packet after it, when that is `next` and
+    /// has one, or by concealing it. Says whether it was the copy.
+    fn replace(&mut self, next: Option<&Frame<'_>>, room: &mut [i16]) -> bool {
+        let rebuilt = next
+            .filter(|next| next.payload_type == self.payload_type)
+            .and_then(|next| self.coder.recover(next.payload, room));
+        if rebuilt.is_none() {
+            conceal(self.coder, room);
+        }
+        rebuilt.is_some()
+    }
+
+    /// Fill a frame the buffer had nothing for.
+    ///
+    /// Straight after the far end's audio that is a packet late or lost more often than a far end
+    /// gone quiet, and the first frames of it are concealed as a loss is ([`DRY_CONCEALED_MS`]).
+    /// After that nothing decoded or concealed is played, so the concealer's history stops
+    /// ([`Coder::interrupted`]).
+    fn dry(&mut self, room: &mut [i16], frame_ms: u32) -> Playback {
+        if self.coder.pause(room).is_some() {
+            self.coder.interrupted();
+            Playback::ComfortNoise
+        } else if *self.dry < DRY_CONCEALED_MS {
+            *self.dry = self.dry.saturating_add(frame_ms);
+            conceal(self.coder, room)
+        } else if self.pauses.known && *self.dry < DTX_NOISE_MS {
+            *self.dry = self.dry.saturating_add(frame_ms);
+            conceal(self.coder, room);
+            Playback::ComfortNoise
+        } else if self.noise.is_silent() {
+            self.coder.interrupted();
+            room.fill(0);
+            Playback::Silence
+        } else {
+            self.coder.interrupted();
+            self.noise.fill(room);
+            Playback::ComfortNoise
+        }
+    }
+}
+
 /// Whether a stream stops in its pauses, read off its packets.
 ///
 /// An Opus sender with DTX on sends nothing while nobody speaks but a frame every 400 ms that
@@ -3162,14 +3262,6 @@ impl Pauses {
         self.known |= stopped || frame.payload.len() <= Self::EMPTY;
         self.last = Some((frame.sequence, frame.timestamp));
     }
-}
-
-/// Lengthen a pause by one frame, concealed like a loss but keeping the stream history.
-fn stretch(coder: &mut Coder, room: &mut [i16]) -> Playback {
-    if coder.stretch(room).is_err() {
-        room.fill(0);
-    }
-    Playback::Concealed
 }
 
 /// Uniform draws on `[0, 1)` for RFC 3550 §6.3.1 report scheduling.

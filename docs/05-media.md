@@ -498,6 +498,17 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   and never less than a frame. One hold on the way, a third of a second in
   which nothing arrives and then all of it at once, is given back within
   seconds and does not cost a minute of extra latency.
+- **The delay held is measured on the target's scale.** The target is a wait
+  counted from the fastest recent arrival. The length of the queue says less
+  than the wait really is whenever the newest packet was late or has not
+  come yet, so on a path with scatter it swings by several packets while the
+  delay does not move. Kept over the target at its lowest reading, it held
+  two or three frames the target had not asked for, and every pause gave
+  some of them up and took them back. With a target over 100 ms the
+  buffer adds to the queue what the newest packet was late by and the pulls
+  since it came. Up to 100 ms, which ITU-T G.107 §7.4 counts nothing
+  against, those frames are kept: they are what has the packet after a loss
+  already there to conceal it from.
 - **Adjustment happens in silence.** Time scaling during talk spurts is audible;
   stretching or dropping a pause is not. Silence detection drives the
   adjustment schedule.
@@ -560,8 +571,8 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   empties the buffer in every one of them, and the next spurt, starting in
   what the earpiece still hears as a pause, waits for its second packet
   rather than starting on one and being stretched on the next pull: a
-  stretch there is a frame the codec conceals from the last audio it
-  decoded, the end of the spurt before, played just ahead of the new one.
+  stretch there is a frame made from the last pause played, just ahead of
+  the new spurt.
   The pause's dead band is two packets wide
   above that floor, as it is above any target, so a pull that lands either
   side of an arrival from one frame to the next is not answered with a
@@ -633,10 +644,11 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   it for the rest of the call, and nothing would be a pause again. The first
   sound after such silence seeds the floor no higher than a line's noise
   goes (-50 dBm0), so a room is the floor from its first frame and a word
-  that opens the call is not taken for one. A room louder than that, or one
-  that comes back after the far end's mute has let the floor fall, clears
-  the floor with every frame, and a floor moves only on frames under it. So
-  the detector also keeps the quietest ten milliseconds of the last two
+  that opens the call is not taken for one. Digital silence later in the
+  call, the far end's mute or a buffer run dry, brings the floor down to
+  that level and no further, so the room that comes back is still a pause. A
+  room louder than that level clears the floor with every frame, and a floor
+  moves only on frames under it. So the detector also keeps the quietest ten milliseconds of the last two
   seconds, and when not one frame of those two seconds came under the bar it
   raises the floor to twice that stretch, from where the floor follows the
   room as it does any background. Ten milliseconds whatever the length of
@@ -644,13 +656,28 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   the frame, and no frame of fluent speech is quiet. Without the two, a
   headless agent on a call with a microphone at the far end is never told
   that the caller has stopped talking.
-- **The buffer moves its delay only where there is nothing to hear.** The
-  facade calls a frame a pause for the buffer when the detector does and the
-  frame is digital silence as well. A frame the buffer drops or adds does
-  not go through the decoder: in a room's noise the decoder's next frame
-  starts from the wrong place, and on links that hold packets up, where the
-  buffer moves often, the lab's score of the call fell by more than the
-  shorter delay was worth.
+- **The buffer moves its delay in every pause the detector finds.** A room
+  is as good a pause as digital silence, and most calls have no other. After
+  one hold of 300 ms on the way a buffer that waits for digital silence
+  keeps that delay for the rest of the call; in a room's pauses it is given
+  back within some fifteen seconds of ordinary speech. The three points
+  below are what let it move there without being heard.
+- **A move of the delay does not disturb the decoder.** G.722, G.729 and
+  Opus decode each frame from where the one before it left them. The frame
+  the buffer gives up is therefore decoded like any other before it goes
+  (`JitterBuffer::gives_up` says that the next pull will), and fades into
+  the frame after it over a quarter of a frame, five milliseconds of twenty;
+  one that was lost is concealed first, in its own place. The frame the
+  buffer adds never reaches the decoder: it is the last ten milliseconds
+  played, backwards and then forwards again, so it opens on the last sample
+  heard and closes on the sample the next frame carries on from. Everything
+  decoded after a move is sample for sample what a decoder that met no move
+  makes of the same packets. Two frames are never added one after the
+  other, which would be heard as a repeat.
+- **A frame is given up only once it has been heard to be a pause.** The
+  verdict a pull is told is on the frame before the one it gives up, and a
+  word can open between the two. The frame decoded ahead is shown to a copy
+  of the detector, and one that is not a pause is played.
 - **An Opus far end that stops in its pauses is heard to go on.** Such a
   sender describes the room's noise in one frame every 400 ms and sends
   nothing between (RFC 7587 §3.1.3), and no signalling says it will. Its
@@ -749,8 +776,8 @@ Mobile networks lose packets every day; every codec here has an answer to it:
   starts the history again, since a history joined across a hole can look
   periodic where the signal is not, and the next gap would repeat that
   false period with a click at its first sample. A frame the jitter buffer
-  plays to stretch a pause is no hole: nothing the far end sent is missing,
-  and the history goes on across it. What starts again is the audio, not
+  adds to a pause is no hole: nothing the far end sent is missing, the
+  concealer is not told of it, and the history goes on across it. What starts again is the audio, not
   the pitch: a 10 ms frame holds a single cycle of a voice at 100 Hz, too
   little to measure one, so a gap that opens that soon after another
   repeats the longest whole number of cycles of the pitch measured before

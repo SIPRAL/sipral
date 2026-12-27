@@ -882,6 +882,20 @@ impl RtpSession {
         self.inbound.buffer.following()
     }
 
+    /// The sequence number the next [`RtpSession::pull`] is due to take, once
+    /// a first packet has arrived ([`JitterBuffer::next_sequence`]).
+    #[must_use]
+    pub const fn next_sequence(&self) -> Option<u16> {
+        self.inbound.buffer.next_sequence()
+    }
+
+    /// Whether the next [`RtpSession::pull`], told of a pause, gives up the
+    /// frame due and returns the one after it ([`JitterBuffer::gives_up`]).
+    #[must_use]
+    pub fn gives_up(&self) -> bool {
+        self.inbound.buffer.gives_up()
+    }
+
     /// Write the next packet into `out` and say how long it is.
     ///
     /// `samples` is how many sampling periods this payload covers — 160 for
