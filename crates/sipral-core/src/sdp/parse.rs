@@ -36,19 +36,21 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The defaults: 16 KiB total, 2 KiB per line, 16 streams, 256 attributes
-    /// overall and 64 per section, 64 formats on one `m=` line.
+    /// The defaults: 16 KiB total, 2 KiB per line, 16 streams, 512 attributes
+    /// overall and 256 per section, 64 formats on one `m=` line.
     ///
     /// Sized for real calls with ICE and SRTP. The body is a quarter of
     /// [`crate::msg::Limits::DEFAULT`]. A line fits the longest `a=crypto`
-    /// (under 200 bytes) and `a=candidate` (under 150). The total attribute
-    /// bound is four full sections, so a peer cannot fill all sixteen streams.
+    /// (under 200 bytes) and `a=candidate` (under 150). A browser's
+    /// `m=video` names fourteen formats in some 120 attributes before its
+    /// candidates. The total is two full sections, so a peer cannot fill all
+    /// sixteen streams.
     pub const DEFAULT: Self = Self {
         max_body_bytes: 16_384,
         max_line_bytes: 2_048,
         max_media: 16,
-        max_attributes: 256,
-        max_attributes_per_section: 64,
+        max_attributes: 512,
+        max_attributes_per_section: 256,
         max_formats: 64,
     };
 }
@@ -769,19 +771,43 @@ m=audio 5006 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\n";
         assert!(parse(OFFER.as_bytes()).is_ok());
         // many streams within their own budget still exceed the total
         let mut extra = String::new();
-        for n in 0..5 {
+        for n in 0..9 {
             let _ = write!(extra, "m=audio {} RTP/AVP 0\r\n", 5000 + n * 2);
             extra.push_str(&"a=x\r\n".repeat(60));
         }
         let flood = format!("{OFFER}{extra}");
         assert_eq!(
             parse(flood.as_bytes()).unwrap_err(),
-            SdpError::TooManyAttributes { limit: 256 }
+            SdpError::TooManyAttributes { limit: 512 }
         );
         let long = format!("{OFFER}a={}\r\n", "x".repeat(20_000));
         assert_eq!(
             parse(long.as_bytes()).unwrap_err(),
             SdpError::BodyTooLarge { limit: 16_384 }
+        );
+    }
+
+    #[test]
+    fn a_browsers_picture_with_every_format_it_knows_is_read() {
+        let mut offer = format!("{OFFER}m=video 9 UDP/TLS/RTP/SAVPF");
+        for payload in 96..110 {
+            let _ = write!(offer, " {payload}");
+        }
+        offer.push_str("\r\n");
+        for payload in 96..110 {
+            let _ = write!(offer, "a=rtpmap:{payload} H264/90000\r\n");
+            for said in ["goog-remb", "transport-cc", "ccm fir", "nack", "nack pli"] {
+                let _ = write!(offer, "a=rtcp-fb:{payload} {said}\r\n");
+            }
+            let _ = write!(offer, "a=fmtp:{payload} packetization-mode=1\r\n");
+        }
+        for n in 0..25 {
+            let _ = write!(offer, "a=extmap:{} urn:x\r\n", n + 1);
+        }
+        let read = parse(offer.as_bytes()).expect("123 attributes");
+        assert_eq!(
+            read.media.last().map(|media| media.attributes.len()),
+            Some(123)
         );
     }
 

@@ -97,24 +97,6 @@ function follow(session) {
   return call;
 }
 
-// Offer VP8 for the picture and nothing else, as a phone that knows its far
-// end does. Chrome's own offer names fourteen codecs in a hundred and twenty
-// attributes, past what the stack reads of one stream (sixty-four,
-// `sipral_core::sdp::Limits`): it then takes the call for one that offered
-// nothing.
-function offerVp8(pc) {
-  const add = pc.addTrack.bind(pc);
-  pc.addTrack = (track, ...streams) => {
-    const sender = add(track, ...streams);
-    if (track.kind === 'video') {
-      const { codecs } = RTCRtpReceiver.getCapabilities('video');
-      pc.getTransceivers().find((one) => one.sender === sender)
-        .setCodecPreferences(codecs.filter(({ mimeType }) => mimeType === 'video/VP8'));
-    }
-    return sender;
-  };
-}
-
 window.video = {
   async start({ socket, uri, user, password }) {
     camera = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 640, height: 360 } });
@@ -150,7 +132,6 @@ window.video = {
   async dial(target) {
     const call = follow(ua.call(target, {
       mediaStream: camera,
-      eventHandlers: { peerconnection: ({ peerconnection }) => offerVp8(peerconnection) },
     }));
     await within(call.confirmed, 20000, 'the call from this phone');
   },

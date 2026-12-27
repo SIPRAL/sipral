@@ -217,15 +217,17 @@ impl<'a> ReceivedRtcp<'a> {
         Self::with_feedback(datagram, form)
     }
 
-    /// Read a datagram of either form, a report that names no CNAME
-    /// included: a browser sends its feedback behind one, and puts the CNAME
-    /// in its Regular packets alone.
+    /// [`ReceivedRtcp::parse`], taking a report that names no CNAME as well:
+    /// a browser sends its feedback behind one, and puts the CNAME in its
+    /// Regular packets alone.
     ///
     /// # Errors
     /// [`ReceiveError`], naming what did not hold.
-    #[cfg(feature = "video")]
-    pub(crate) fn parse_unnamed(datagram: &'a [u8]) -> Result<Self, ReceiveError> {
-        match Self::parse(datagram, &ReducedSize::new(true)) {
+    pub(crate) fn parse_unnamed(
+        datagram: &'a [u8],
+        policy: ReducedSize,
+    ) -> Result<Self, ReceiveError> {
+        match Self::parse(datagram, &policy) {
             Err(ReceiveError::Compound(crate::RtcpError::MissingCname)) => {
                 Self::with_feedback(datagram, RtcpForm::Compound)
             }

@@ -43,6 +43,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
+- **An offer with a long list of codecs is read.** One section of a description was read up to 64 attributes. A browser's own list for one stream can be twice that, and the call was then answered as if it had come without an offer. The bounds are now 256 attributes in a section and 512 in all (`sdp::Limits`); the body's own bound of 16 KiB stays.
+
+- **A browser's RTCP reports between its regular ones are read.** They carry no `CNAME`, and the whole packet was dropped, its loss figures and its requests for lost packets with it. RFC 3550 A.2 does not ask for one in what arrives.
+
 - **The connection a large request needs is asked for at once.** A request over the 1300 bytes RFC 3261 §18.1.1 lets a datagram carry is refused where it is made, and `UaEvent::TransportWanted` says what to open; the event waited for the next datagram or timer, so a quiet application that sleeps on `poll_timeout` heard it late or not at all. `poll_event` gives it right after the refusal.
 
 - **The Swift package builds on Linux again.** `UDPSocket` passed glibc's `IPPROTO_IPV6` where `setsockopt` takes an `Int32`, so the package compiled on Apple's platforms alone.

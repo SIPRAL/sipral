@@ -1631,7 +1631,7 @@ impl RtpSession {
         // (a compound one is read below like any other, and its feedback is
         // counted once its origin has been believed)
         if let Some(policy) = self.feedback.as_ref().map(|state| *state.reduced_size())
-            && let Ok(received) = ReceivedRtcp::parse(datagram, &policy)
+            && let Ok(received) = ReceivedRtcp::parse_unnamed(datagram, policy)
             && received.form() == RtcpForm::ReducedSize
         {
             if !self.rtcp_origin_accepted(from) {
@@ -1641,15 +1641,17 @@ impl RtpSession {
             self.take_feedback(&received);
             return RtcpReceived::Feedback;
         }
-        let compound = match CompoundPacket::parse(datagram) {
-            Ok(compound) => compound,
+        // §A.2's checks on what arrives do not ask for a CNAME, and a browser
+        // leaves it out of the reports it sends between its Regular ones
+        let compound = match CompoundPacket::read(datagram) {
+            Ok((compound, _)) => compound,
             Err(error) => return RtcpReceived::Malformed(error),
         };
         if !self.rtcp_origin_accepted(from) {
             return RtcpReceived::ForeignAddress;
         }
         if let Some(policy) = self.feedback.as_ref().map(|state| *state.reduced_size())
-            && let Ok(received) = ReceivedRtcp::parse(datagram, &policy)
+            && let Ok(received) = ReceivedRtcp::parse_unnamed(datagram, policy)
         {
             self.take_feedback(&received);
         }
@@ -3894,6 +3896,23 @@ mod tests {
             ),
             RtcpReceived::Malformed(_)
         ));
+    }
+
+    #[test]
+    fn a_report_without_a_cname_is_believed() {
+        // as a browser writes one between its Regular packets: an RR alone
+        let mut session = session();
+        establish(&mut session, 7, addr(PEER));
+        let mut report = vec![0x81, 201, 0, 7];
+        report.extend_from_slice(&7_u32.to_be_bytes());
+        report.extend_from_slice(&session.outbound.ssrc.to_be_bytes());
+        report.extend_from_slice(&[64, 0, 0, 9]);
+        report.extend_from_slice(&[0; 16]);
+        assert_eq!(
+            session.rtcp_receive(&mut report, addr(PEER_RTCP), Duration::from_secs(1), 0),
+            RtcpReceived::Report
+        );
+        assert_eq!(session.far_reports, 1, "its report on this stream counts");
     }
 
     #[test]

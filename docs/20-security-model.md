@@ -82,8 +82,8 @@ never read from a field past a bound: a request whose top `Via` is longer than t
 whose `Via` had to be left out, is not answered, since that `Via`'s `maddr`
 and port would decide where the answer lands. A second, separate `sdp::Limits`
 (`crates/sipral-core/src/sdp/parse.rs:41`) does the same for a body once it
-is one: 16 KiB total, 2 KiB per line, 16 media blocks, 256 attributes overall
-and 64 per section. Both are sized against what a real offer carries — ICE
+is one: 16 KiB total, 2 KiB per line, 16 media blocks, 512 attributes overall
+and 256 per section. Both are sized against what a real offer carries — ICE
 candidates and an `a=crypto` key included — with room to spare, and refuse an
 attacker's megabyte of `a=` lines.
 

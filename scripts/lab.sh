@@ -4335,9 +4335,10 @@ if [ "$WANT" = video ]; then
         elif ! docker build -q -t sipral-lab-browser interop/browser >/dev/null 2>&1; then
             fail "docker build interop/browser"
         else
-            # seven links of three seeds, a minute's call each and as much for
-            # its film to be compared
-            timeout $((LAB_START_APT_S + 21 * 180)) \
+            # seven links of three seeds in each codec, a minute's call each and
+            # as much for its film to be compared
+            codecs=$(set -- ${SIPRAL_VIDEO_CODECS:-vp8}; echo $#)
+            timeout $((LAB_START_APT_S + codecs * 21 * 180)) \
                 bash interop/video/links.sh "$HARNESS" \
                 && pass "the picture stayed on the screen, and like the film" \
                 || fail "a picture over a bad link"
