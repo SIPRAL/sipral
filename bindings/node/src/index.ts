@@ -105,6 +105,7 @@ export {
   SipralDnsAnswer,
   SipralDnsRecordType,
   SipralDomainIdentity,
+  SipralH264Input,
   SipralDomainRules,
   SipralDtmf,
   SipralDtmfDetection,
@@ -146,6 +147,8 @@ export {
   SipralVerificationOutcome,
   SipralVerificationStage,
   SipralVerstat,
+  SipralVideoChange,
+  SipralVideoCodec,
 } from './sipral_abi.js';
 export {
   type AccountOptions,
@@ -164,4 +167,14 @@ export {
   systemResolver,
 } from './stack.js';
 export { type ConferencePicture, type Participant, Subscription, type WatchedDialog } from './subscription.js';
+export {
+  type Picture,
+  Video,
+  type VideoEvents,
+  type VideoInfo,
+  type VideoNotice,
+  type VideoOptions,
+  type VideoSent,
+  type VideoStatistics,
+} from './video.js';
 export { type ClientCertificate, type ConnectOptions, type Refusal, TlsTrust, classify, parsePin, sipDomainOf } from './tls.js';
