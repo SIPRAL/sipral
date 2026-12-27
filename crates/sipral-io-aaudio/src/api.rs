@@ -46,6 +46,10 @@ pub(crate) const PRESET_VOICE_COMMUNICATION: i32 = 7;
 /// with no echo canceller and no gain control in its path, on every device
 /// (where `UNPROCESSED` is optional).
 pub(crate) const PRESET_VOICE_RECOGNITION: i32 = 6;
+/// `AAUDIO_SESSION_ID_NONE`, with which "effects cannot be used" on the
+/// stream, and `AAUDIO_SESSION_ID_ALLOCATE`, with which they can.
+pub(crate) const SESSION_NONE: i32 = -1;
+pub(crate) const SESSION_ALLOCATE: i32 = 0;
 /// `AAUDIO_CALLBACK_RESULT_CONTINUE`, `AAUDIO_CALLBACK_RESULT_STOP`.
 pub(crate) const CALLBACK_CONTINUE: i32 = 0;
 pub(crate) const CALLBACK_STOP: i32 = 1;
@@ -92,6 +96,7 @@ pub(crate) struct Api {
     pub(crate) set_usage: SetInt,
     pub(crate) set_content_type: SetInt,
     pub(crate) set_input_preset: SetInt,
+    pub(crate) set_session_id: SetInt,
     pub(crate) set_data_callback: unsafe extern "C" fn(*mut Builder, DataCallback, *mut c_void),
     pub(crate) set_error_callback: unsafe extern "C" fn(*mut Builder, ErrorCallback, *mut c_void),
     pub(crate) open_stream: unsafe extern "C" fn(*mut Builder, *mut *mut RawStream) -> Code,
@@ -211,6 +216,7 @@ impl Api {
             set_usage: find!(c"AAudioStreamBuilder_setUsage"),
             set_content_type: find!(c"AAudioStreamBuilder_setContentType"),
             set_input_preset: find!(c"AAudioStreamBuilder_setInputPreset"),
+            set_session_id: find!(c"AAudioStreamBuilder_setSessionId"),
             set_data_callback: find!(c"AAudioStreamBuilder_setDataCallback"),
             set_error_callback: find!(c"AAudioStreamBuilder_setErrorCallback"),
             open_stream: find!(c"AAudioStreamBuilder_openStream"),

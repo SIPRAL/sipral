@@ -77,6 +77,19 @@ const fn input_preset(echo_cancellation: bool) -> i32 {
     }
 }
 
+/// The audio session a call's microphone opens with. The platform's echo
+/// canceller is an effect, and AAudio attaches effects only to a stream with a
+/// session: without one a phone may put the microphone on its memory-mapped
+/// path, where the canceller cannot run and some phones deliver silence for
+/// as long as the call's audio mode is set.
+const fn input_session(echo_cancellation: bool) -> i32 {
+    if echo_cancellation {
+        api::SESSION_ALLOCATE
+    } else {
+        api::SESSION_NONE
+    }
+}
+
 /// Why a stream did not open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -235,6 +248,7 @@ impl Stream {
                 Usage::Microphone => {
                     (api.set_performance_mode)(builder, api::PERFORMANCE_LOW_LATENCY);
                     (api.set_input_preset)(builder, input_preset(config.echo_cancellation));
+                    (api.set_session_id)(builder, input_session(config.echo_cancellation));
                     (api.set_content_type)(builder, api::CONTENT_SPEECH);
                 }
                 Usage::Call => {

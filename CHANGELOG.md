@@ -43,6 +43,12 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
+- **The microphone is heard on Android phones that open it on a memory-mapped path.** In device mode the microphone opened with the voice-communication preset and no audio session, and without a session AAudio can attach no effect, the platform's echo canceller included. On an Android 16 phone the system then took the memory-mapped path and gave the call silence from its first second to its last. The microphone now opens with a session of its own (`AAUDIO_SESSION_ID_ALLOCATE`) whenever the platform's canceller is wanted, and the voice arrives.
+
+- **An incoming call rings on Android for as long as it rings.** The call service and the application each posted the same ringing notification, a tenth of a second apart, and Android mutes a ringing notification posted again within a second together with the ring already playing. The service's is now the only one: `SipralCallForeground.awaitShown(id)` tells an application whether the service shows the call, and the sample and Sipral Phone post their own only when Android did not let the service start.
+
+- **Sipral Phone on Android says why a call could not be answered.** An unencrypted call on an account that takes encrypted calls only was refused with the reason "the call ended before it could be answered", because the call leaves the screen before its final status arrives. The reason now follows the status.
+
 - **The connection a large request needs is asked for at once.** A request over the 1300 bytes RFC 3261 §18.1.1 lets a datagram carry is refused where it is made, and `UaEvent::TransportWanted` says what to open; the event waited for the next datagram or timer, so a quiet application that sleeps on `poll_timeout` heard it late or not at all. `poll_event` gives it right after the refusal.
 
 - **The Swift package builds on Linux again.** `UDPSocket` passed glibc's `IPPROTO_IPV6` where `setsockopt` takes an `Int32`, so the package compiled on Apple's platforms alone.

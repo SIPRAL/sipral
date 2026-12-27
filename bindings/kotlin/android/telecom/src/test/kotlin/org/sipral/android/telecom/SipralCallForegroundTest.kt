@@ -21,7 +21,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.sipral.SipralEvent
 import org.sipral.SipralEventKind
 import org.sipral.idiomatic.SipralAnnounced
@@ -278,6 +280,21 @@ class SipralCallForegroundTest {
         waitFor { android.starts == 1 }
         following.cancel()
         waitFor { android.stops == 1 }
+    }
+
+    /** An application posts a ringing call itself only when the service does
+     * not show it: the same ringing notification twice is silenced. */
+    @Test
+    fun theApplicationHearsWhetherTheServiceShowsTheCall() = rig {
+        invite(INCOMING)
+        waitFor { android.starts == 1 }
+        val id = bridge.calls.value.single().id
+        assertFalse(runBlocking { SipralCallForeground.awaitShown(id) }, "the start has not run yet")
+        val told = scope.async { SipralCallForeground.awaitShown(id) }
+        SipralCallForeground.entered(id)
+        assertTrue(runBlocking { told.await() })
+        bridge.reject(id)
+        assertFalse(runBlocking { SipralCallForeground.awaitShown("another call") })
     }
 
     @Test
