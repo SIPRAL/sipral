@@ -1736,8 +1736,10 @@ Xcode instead, the team goes in `bindings/swift/samples/SipralPhone/Local.xcconf
 would write it into the project.
 
 **Store readiness.** `NSMicrophoneUsageDescription`; `UIBackgroundModes`
-`voip` (PushKit's VoIP pushes) and `audio` (a call keeps its audio while
-the screen is off or another application is in front); `aps-environment` in
+`voip` (PushKit's VoIP pushes, and CallKit itself: without it every call
+is refused with `CXErrorCodeRequestTransactionError.unentitled`, code 1,
+on a device, push or no push) and `audio` (a call keeps its audio while the
+screen is off or another application is in front); `aps-environment` in
 the entitlements, which the export turns into `production`. The privacy
 manifest declares no tracking, no collected data, and the required-reason
 APIs the device binary actually references, read with `nm -u`:

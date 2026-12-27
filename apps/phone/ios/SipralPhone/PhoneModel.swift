@@ -80,6 +80,10 @@ final class PhoneModel: ObservableObject {
     private var stack: SipralStack?
     private var account: Account?
     private var voicemailWatch: SipralSubscription?
+    /// The registration kept across processes: one that was stopped with
+    /// its binding standing leaves it on the server, and a server that
+    /// takes a single device refuses the next until it lapses.
+    private let lifecycle = SipralAppLifecycle(store: KeychainSnapshotStore(service: "org.sipral.phone.registration"))
     private var monitor: NetworkMonitor?
     private var eventTask: Task<Void, Never>?
     private var inBackground = false
@@ -116,6 +120,7 @@ final class PhoneModel: ObservableObject {
         moreFeaturesClosedAt = store.moreFeaturesClosedAt
         let log = self.log
         history.saveFailed = { error in log.note("recents not saved: \(error)") }
+        lifecycle.storageFailed = { error in log.note("registration record: \(error)") }
         readMicrophone()
     }
 
@@ -269,7 +274,7 @@ final class PhoneModel: ObservableObject {
                 let text = suppressed == 0 ? message : "\(message) (\(suppressed) lines turned away before this one)"
                 log.stack(level: "\(level)", target: target, message: text)
             }
-            try? stack.coldStart()
+            try lifecycle.launched(stack)
             let events = stack.events()
             eventTask = Task { [weak self] in
                 for await event in events {
@@ -298,7 +303,13 @@ final class PhoneModel: ObservableObject {
             localAddress = stack.bindAddress
             note("stack on \(stack.bindAddress) (\(settings.transport.label) to \(server)), account \(settings.aor)")
             if settings.registers {
-                try account.register()
+                if lifecycle.restore(account, key: settings.aor) {
+                    // the record says where the binding stood; only an answer says it still stands
+                    note("continuing the registration the last run left")
+                    try account.refreshBinding()
+                } else {
+                    try account.register()
+                }
             } else {
                 registration = .off
                 note("not registering: calls go straight to \(server)")
@@ -312,6 +323,7 @@ final class PhoneModel: ObservableObject {
             monitor.stop()
             self.monitor = nil
             account = nil
+            lifecycle.stack = nil
             stack?.close()
             stack = nil
         }
@@ -333,6 +345,8 @@ final class PhoneModel: ObservableObject {
         }
         offer = nil
         await unregisterAccount()
+        if let account { lifecycle.forget(key: account.aor) }
+        lifecycle.stack = nil
         eventTask?.cancel()
         eventTask = nil
         monitor?.stop()

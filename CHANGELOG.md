@@ -43,6 +43,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
+- **Sipral Phone places and takes calls on an iPhone.** The application asks CallKit for every call and did not declare the `voip` background mode, without which iOS refuses each of them on a device; the simulator, where CallKit is not used, did not show it. Found on the first run on a phone.
+
+- **Sipral Phone on iPhone continues the registration its last run left.** Stopped with its binding standing, it registered beside the old one at the next start, and a server that takes one device for each account refused it, for minutes. The registration is now kept in the keychain and continued with the same `Call-ID`, as the Android application already did.
+
 - **The microphone is heard on Android phones that open it on a memory-mapped path.** In device mode the microphone opened with the voice-communication preset and no audio session, and without a session AAudio can attach no effect, the platform's echo canceller included. On an Android 16 phone the system then took the memory-mapped path and gave the call silence from its first second to its last. The microphone now opens with a session of its own (`AAUDIO_SESSION_ID_ALLOCATE`) whenever the platform's canceller is wanted, and the voice arrives.
 
 - **An incoming call rings on Android for as long as it rings.** The call service and the application each posted the same ringing notification, a tenth of a second apart, and Android mutes a ringing notification posted again within a second together with the ring already playing. The service's is now the only one: `SipralCallForeground.awaitShown(id)` tells an application whether the service shows the call, and the sample and Sipral Phone post their own only when Android did not let the service start.
