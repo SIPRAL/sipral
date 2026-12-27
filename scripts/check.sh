@@ -2491,10 +2491,13 @@ step_windows_python() {
     elif ! ssh "${ssh_args[@]}" "cd /d $base\\$run && set CARGO_TARGET_DIR=$base\\target&& %USERPROFILE%\\.cargo\\bin\\cargo.exe build --release -p sipral-ffi" >"$work/out" 2>&1; then
         fail "the python bindings on Windows: cargo build --release -p sipral-ffi failed:"
         tail -40 "$work/out" | sed 's/^/        /'
+    elif ! ssh "${ssh_args[@]}" "cd /d $base\\$run && set CARGO_TARGET_DIR=$base\\target&& %USERPROFILE%\\.cargo\\bin\\cargo.exe build --release -p sipral-interop --features video" >"$work/out" 2>&1; then
+        fail "the python bindings on Windows: cargo build -p sipral-interop --features video, the far end of the video tests:"
+        tail -40 "$work/out" | sed 's/^/        /'
     elif ! ssh "${ssh_args[@]}" "(if not exist $base\\venv\\Scripts\\python.exe $py -m venv $base\\venv) && $base\\venv\\Scripts\\python.exe -m pip install --disable-pip-version-check -q cffi" >"$work/out" 2>&1; then
         fail "the python bindings on Windows: the virtual environment with cffi under $base\\venv:"
         tail -20 "$work/out" | sed 's/^/        /'
-    elif ssh "${ssh_args[@]}" "cd /d $base\\$run && set SIPRAL_LIBRARY=$base\\target\\release\\sipral_ffi.dll&& set PYTHONDONTWRITEBYTECODE=1&& $base\\venv\\Scripts\\python.exe -m unittest discover -s bindings\\python\\tests -t bindings\\python" >"$work/out" 2>&1; then
+    elif ssh "${ssh_args[@]}" "cd /d $base\\$run && set SIPRAL_LIBRARY=$base\\target\\release\\sipral_ffi.dll&& set SIPRAL_VIDEO_ECHO=$base\\target\\release\\sipral-interop.exe&& set PYTHONDONTWRITEBYTECODE=1&& $base\\venv\\Scripts\\python.exe -m unittest discover -s bindings\\python\\tests -t bindings\\python" >"$work/out" 2>&1; then
         pass "python -m unittest discover, bindings/python/tests, on Windows x64 ($(grep -E '^Ran [0-9]+ tests' "$work/out" | head -1))"
     else
         fail "python -m unittest discover, bindings/python/tests, on Windows x64:"

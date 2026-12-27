@@ -257,7 +257,7 @@ class _TwoStacks(unittest.IsolatedAsyncioTestCase):
         return None
 
     async def asyncSetUp(self) -> None:
-        host = _routable_address()
+        host = _routable_address("127.0.0.1")
         if host is None:
             self.skipTest("no routable address on this machine for ICE to gather a host candidate from")
         self.host = host

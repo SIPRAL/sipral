@@ -19,6 +19,7 @@ server that never answers; the 401 round (RFC 8656 Section 9) needs
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import hmac as hmac_module
 import socket as socket_module
@@ -63,16 +64,16 @@ _REFRESH_SUCCESS = 0x0104
 _REFRESH_ERROR = 0x0114
 
 
-def _reachable(address: str) -> bool:
-    """Whether a datagram from loopback, and one from ``address`` itself,
-    arrive at ``address``: not so for a VPN's point-to-point address, which
+def _reachable(address: str, sources: tuple[str, ...]) -> bool:
+    """Whether a datagram from each of ``sources``, and one from ``address``
+    itself, arrive at ``address``: not so for a VPN's point-to-point address, which
     holds the default route while no local socket can reach it."""
     receiver = socket_module.socket(socket_module.AF_INET, socket_module.SOCK_DGRAM)
     senders = []
     try:
         receiver.bind((address, 0))
         receiver.settimeout(0.5)
-        for source in ("127.0.0.1", address):
+        for source in (*sources, address):
             sender = socket_module.socket(socket_module.AF_INET, socket_module.SOCK_DGRAM)
             senders.append(sender)
             sender.bind((source, 0))
@@ -88,10 +89,13 @@ def _reachable(address: str) -> bool:
             sender.close()
 
 
-def _routable_address() -> str | None:
+@functools.cache
+def _routable_address(*sources: str) -> str | None:
     """This host's default-route address, or ``None``; when a VPN tunnel holds
     the default route on an address local sockets cannot reach, another of
-    this host's own addresses that they can.
+    this host's own addresses that they can. ``sources`` are the other
+    addresses the test sends to it from: Windows routes nothing there from
+    loopback. Asked once for each, since a machine without one waits it out.
 
     ICE excludes loopback host candidates (RFC 8445 Section 5.1.1.1). A UDP
     `connect` picks a source address without sending anything.
@@ -117,7 +121,7 @@ def _routable_address() -> str | None:
     # a security filter, or a machine under load, may drop the first probes
     deadline = time.monotonic() + 30
     while candidates:
-        found = next((address for address in candidates if _reachable(address)), None)
+        found = next((address for address in candidates if _reachable(address, sources)), None)
         if found is not None or time.monotonic() > deadline:
             return found
     return None
@@ -606,7 +610,7 @@ class TurnAllocationIsGivenBackWhenTheCallEnds(unittest.IsolatedAsyncioTestCase)
     PUBLIC_PORT = 40002
 
     async def asyncSetUp(self) -> None:
-        host = _routable_address()
+        host = _routable_address("127.0.0.1")
         if host is None:
             self.skipTest("no routable address on this machine for ICE to gather a host candidate from")
         self.host = host
@@ -709,7 +713,7 @@ class TurnAllocationIsGivenBackWhenTheCallIsClosedAtItsEnd(unittest.IsolatedAsyn
     PUBLIC_PORT = 40004
 
     async def asyncSetUp(self) -> None:
-        host = _routable_address()
+        host = _routable_address("127.0.0.1")
         if host is None:
             self.skipTest("no routable address on this machine for ICE to gather a host candidate from")
         self.host = host
@@ -815,7 +819,7 @@ class ACallThatMovesGivesItsOldRelayBack(unittest.IsolatedAsyncioTestCase):
     NEXT_NONCE = "fedcba9876543210"
 
     async def asyncSetUp(self) -> None:
-        host = _routable_address()
+        host = _routable_address("127.0.0.1")
         if host is None:
             self.skipTest("no routable address on this machine for ICE to gather a host candidate from")
         self.host = host
@@ -901,7 +905,7 @@ class TwoStacksTalkThroughIce(unittest.IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        host = _routable_address()
+        host = _routable_address("127.0.0.1")
         if host is None:
             self.skipTest("no routable address on this machine to gather a host candidate from")
         self.host = host
@@ -987,7 +991,7 @@ class TwoStacksTrickleIce(unittest.IsolatedAsyncioTestCase):
     """
 
     async def asyncSetUp(self) -> None:
-        host = _routable_address()
+        host = _routable_address("127.0.0.1")
         if host is None:
             self.skipTest("no routable address on this machine to gather a host candidate from")
         self.host = host

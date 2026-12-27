@@ -171,7 +171,7 @@ class ALiteStackAnsweringAFullOne(unittest.IsolatedAsyncioTestCase):
     lite end has only one candidate."""
 
     async def test_the_pair_the_full_end_nominates_carries_audio_both_ways(self) -> None:
-        host = _routable_address()
+        host = _routable_address("127.0.0.1")
         if host is None:
             self.skipTest("no routable address on this machine to gather a host candidate from")
         loop = asyncio.get_running_loop()

@@ -173,7 +173,7 @@ class EachAccountHoldsItsCallsToItsOwnPolicy(_TwoStacks):
         # ABI 1.4. A WebRTC line offers ICE, which keeps loopback out of its
         # candidates (RFC 8445 Section 5.1.1.1): two stacks of their own, on
         # this host's routable address, that set no ICE themselves.
-        host = _routable_address()
+        host = _routable_address("127.0.0.1")
         if host is None:
             self.skipTest("no routable address on this machine for ICE to gather a host candidate from")
         loop = asyncio.get_running_loop()

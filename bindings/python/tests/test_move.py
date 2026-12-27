@@ -76,7 +76,7 @@ class ACallMovesWithTheNetwork(_Pair):
     alice_host = "127.0.0.1"
 
     async def asyncSetUp(self) -> None:
-        self.host = _routable_address()
+        self.host = _routable_address("127.0.0.1")
         if self.host is None or self.host.startswith("127."):
             self.skipTest("no address besides loopback on this machine to move to")
         if sys.platform == "win32":
@@ -170,7 +170,7 @@ class TheSignallingPortSurvivesAMove(unittest.TestCase):
     it at the new address."""
 
     def setUp(self) -> None:
-        self.host = _routable_address()
+        self.host = _routable_address("127.0.0.1")
         if self.host is None or self.host.startswith("127."):
             self.skipTest("no address besides loopback on this machine to move to")
 
