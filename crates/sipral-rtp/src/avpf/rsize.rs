@@ -214,6 +214,28 @@ impl<'a> ReceivedRtcp<'a> {
         if form == RtcpForm::Compound {
             CompoundPacket::parse(datagram).map_err(ReceiveError::Compound)?;
         }
+        Self::with_feedback(datagram, form)
+    }
+
+    /// Read a datagram of either form, a report that names no CNAME
+    /// included: a browser sends its feedback behind one, and puts the CNAME
+    /// in its Regular packets alone.
+    ///
+    /// # Errors
+    /// [`ReceiveError`], naming what did not hold.
+    #[cfg(feature = "video")]
+    pub(crate) fn parse_unnamed(datagram: &'a [u8]) -> Result<Self, ReceiveError> {
+        match Self::parse(datagram, &ReducedSize::new(true)) {
+            Err(ReceiveError::Compound(crate::RtcpError::MissingCname)) => {
+                Self::with_feedback(datagram, RtcpForm::Compound)
+            }
+            read => read,
+        }
+    }
+
+    /// The datagram, once every packet in it is whole and every feedback
+    /// message parses.
+    fn with_feedback(datagram: &'a [u8], form: RtcpForm) -> Result<Self, ReceiveError> {
         let mut rest = datagram;
         while !rest.is_empty() {
             let (packet, next) = split(rest)?;
@@ -245,7 +267,9 @@ impl<'a> ReceivedRtcp<'a> {
     #[must_use]
     pub fn compound(&self) -> Option<CompoundPacket<'a>> {
         match self.form {
-            RtcpForm::Compound => CompoundPacket::parse(self.datagram).ok(),
+            RtcpForm::Compound => CompoundPacket::read(self.datagram)
+                .ok()
+                .map(|(read, _)| read),
             RtcpForm::ReducedSize => None,
         }
     }

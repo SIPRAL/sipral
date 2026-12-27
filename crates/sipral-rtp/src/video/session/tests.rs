@@ -554,6 +554,46 @@ fn a_frame_that_cannot_be_decoded_sends_a_pli_at_once() {
 }
 
 #[test]
+fn a_report_and_a_pli_without_a_cname_are_read() {
+    // as a browser writes its RTCP between the Regular packets, on a line
+    // that did not agree to reduced size: RR, then the PLI, and no SDES
+    let start = Instant::now();
+    let pli = PictureFeedbackSupport {
+        pli: true,
+        ..PictureFeedbackSupport::default()
+    };
+    let mut alice_end = session(
+        &config(0x1111_1111, 96, 1000, 5000, bob(), VideoFormat::Vp8).with_feedback(pli),
+        start,
+    );
+    alice_end.send_frame(&vp8_keyframe(3000), start).unwrap();
+    drain(&mut alice_end, start, start + Duration::from_millis(100));
+    let (report, sent) = next_rtcp(&mut alice_end, start, start);
+    // the middle of the report's 64-bit time, and back at once
+    let last_report = [report[10], report[11], report[12], report[13]];
+    let mut datagram = vec![0x81, 201, 0, 7];
+    datagram.extend_from_slice(&0x2222_2222_u32.to_be_bytes());
+    datagram.extend_from_slice(&0x1111_1111_u32.to_be_bytes());
+    datagram.extend_from_slice(&[0; 12]);
+    datagram.extend_from_slice(&last_report);
+    datagram.extend_from_slice(&[0; 4]);
+    datagram.extend_from_slice(&[0x81, 206, 0, 2]);
+    datagram.extend_from_slice(&0x2222_2222_u32.to_be_bytes());
+    datagram.extend_from_slice(&0x1111_1111_u32.to_be_bytes());
+    let arrived = sent + Duration::from_millis(80);
+    assert_eq!(
+        alice_end.receive_rtcp(&datagram, bob(), arrived, ntp(start, arrived)),
+        VideoRtcpReceived::Read
+    );
+    assert_eq!(asked(&mut alice_end), 1);
+    let round_trip = alice_end.round_trip_time().expect("the report is read too");
+    assert!(
+        round_trip.abs_diff(Duration::from_millis(80)) < Duration::from_millis(1),
+        "{round_trip:?}"
+    );
+}
+
+#[test]
 fn a_repeated_fir_keeps_its_number_and_is_answered_once() {
     let start = Instant::now();
     let (mut alice_end, _) = pair(VideoFormat::Vp8, start);

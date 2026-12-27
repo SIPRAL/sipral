@@ -15,7 +15,7 @@ use super::{
 use crate::avpf::{
     AvpfConfig, AvpfTimer, FeedbackPacket, FirSeen, FirSequence, FullIntraRequestBuilder,
     GenericNackBuilder, NackEntry, PictureFeedback, PictureFeedbackSupport, PictureLossIndication,
-    ReceivedRtcp, ReducedSize, RegularPacket,
+    ReceivedRtcp, RegularPacket,
 };
 use crate::rtcp::{
     CNAME, ChunkBuilder, CompoundBuilder, GoodbyeBuilder, ReceiverReportBuilder, ReportBlock,
@@ -850,8 +850,9 @@ impl VideoSession {
             Protection::Clear => datagram,
         };
         // this end sends compound packets only, but a request for a keyframe that
-        // comes by itself is not worth a frozen picture (RFC 5506 §3.4.2)
-        let received = match ReceivedRtcp::parse(plain, &ReducedSize::new(true)) {
+        // comes by itself is not worth a frozen picture (RFC 5506 §3.4.2), and
+        // neither is one behind a report without a CNAME
+        let received = match ReceivedRtcp::parse_unnamed(plain) {
             Ok(received) => received,
             Err(error) => return VideoRtcpReceived::Dropped(VideoRtcpDiscard::Malformed(error)),
         };
