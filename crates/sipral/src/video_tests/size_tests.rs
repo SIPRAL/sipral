@@ -45,7 +45,6 @@ fn an_offer_with_ice_dtls_and_video_is_refused_a_datagram_and_says_what_to_open(
         )))
     );
     assert_eq!(caller.outbound(), Vec::<Vec<u8>>::new(), "nothing was sent");
-    caller.agent.handle_timeout(now);
     let (protocol, destination, request, limit) = wanted(&mut caller, now).expect("a stream");
     assert_eq!(protocol, TransportProtocol::Tcp);
     assert_eq!((destination, limit), (callee_sip(), 1300));
@@ -67,15 +66,11 @@ fn wanted(caller: &mut Stack, now: Instant) -> Option<(TransportProtocol, Socket
 }
 
 #[test]
-#[ignore = "the event waits in the endpoint for the next datagram or timer, and no timer is set"]
 fn the_stream_an_offer_is_refused_a_datagram_for_is_asked_for_at_once() {
     let now = Instant::now();
     let mut caller = caller(now);
     assert!(place(&mut caller, UDP, now).is_err());
-    assert!(
-        wanted(&mut caller, now).is_some() || caller.agent.poll_timeout().is_some(),
-        "nothing to hear now and nothing to wake for"
-    );
+    assert!(wanted(&mut caller, now).is_some());
 }
 
 #[test]
