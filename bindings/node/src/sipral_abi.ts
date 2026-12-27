@@ -14234,6 +14234,37 @@ export class Sipral {
    */
   readonly sipral_video_request_keyframe: (video: Wide, now_ms: Wide) => number;
 
+  /**
+   * Give a call's video to a socket sipral_network_media_open opened at `address`, one of its
+   * own beside the audio's, once `SIPRAL_VIDEO_CHANGE_STARTED` has come and `sipral_call_video`
+   * has given `video`: from now on sipral_network_run does all that
+   * `sipral_video_poll_transmit`, `sipral_video_receive` and `sipral_stack_poll_video_farewell`
+   * have an application do. It is the one sender of the video's packets, on time and in order:
+   * call neither of the first two for it. RTCP has the port after the socket's, opened with it.
+   *
+   * The rest stays the application's, from any thread: `sipral_video_send_frame`, whose packets
+   * leave at once even while the loop waits, and `sipral_video_next`, to be called until it has
+   * nothing after every sipral_network_run. What it has to say waits there until read.
+   *
+   * The socket closes, and its port goes back, once the call no longer describes a video on it:
+   * the call or its video ended, or `sipral_call_move_video` took it to another socket, which is
+   * attached under the same handle; the old one then goes on taking pictures until none has come
+   * for a second. After a `SIPRAL_VIDEO_CHANGE_ENDED` with a `SIPRAL_VIDEO_CHANGE_STARTED` right
+   * behind it, attach the new handle at the same address. A socket the call never came to
+   * describe its video on, refused or not moved to, is closed with
+   * sipral_network_media_close.
+   *
+   * `SIPRAL_STATUS_INVALID_ARGUMENT` for an address the component has no socket at, or one a
+   * call's audio is attached to; `SIPRAL_STATUS_WRONG_STATE` for a video that is over;
+   * `SIPRAL_STATUS_TRANSPORT_DOWN` when the port after the socket's, RTCP's, is another
+   * program's.
+   *
+   * Safety
+   *
+   * `address` must be readable for `address_len` bytes.
+   */
+  readonly sipral_network_video_attach: (stack: Wide, address: Pointer, address_len: number, call: Wide, video: Wide) => number;
+
   private constructor(library: ReturnType<typeof koffi.load>, path: string) {
     this.path = path;
     this.sipral_last_error_message = library.func('sipral_status_t sipral_last_error_message(char *buffer, size_t capacity, size_t *out_needed)');
@@ -14472,6 +14503,7 @@ export class Sipral {
     this.sipral_video_poll_transmit = library.func('sipral_status_t sipral_video_poll_transmit(sipral_handle_t video, uint64_t now_ms, sipral_video_packet_t *packet)');
     this.sipral_video_next = library.func('sipral_status_t sipral_video_next(sipral_handle_t video, sipral_video_frame_t *frame)');
     this.sipral_video_request_keyframe = library.func('sipral_status_t sipral_video_request_keyframe(sipral_handle_t video, uint64_t now_ms)');
+    this.sipral_network_video_attach = library.func('sipral_status_t sipral_network_video_attach(sipral_handle_t stack, const char *address, size_t address_len, sipral_handle_t call, sipral_handle_t video)');
   }
 }
 

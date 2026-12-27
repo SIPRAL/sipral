@@ -7063,3 +7063,17 @@ Java_org_sipral_SipralNative_sipral_1video_1request_1keyframe(JNIEnv *env, jobje
     return (jint)status;
 }
 
+JNIEXPORT jint JNICALL
+Java_org_sipral_SipralNative_sipral_1network_1video_1attach(JNIEnv *env, jobject self, jlong stack, jbyteArray address, jlong call, jlong video)
+{
+    (void)env;
+    (void)self;
+    jbyte *address_data = address ? (*env)->GetByteArrayElements(env, address, NULL) : NULL;
+    jsize address_size = address ? (*env)->GetArrayLength(env, address) : 0;
+    sipral_status_t status = sipral_network_video_attach((sipral_handle_t)stack, (const char *)address_data, (size_t)address_size, (sipral_handle_t)call, (sipral_handle_t)video);
+    if (address) {
+        (*env)->ReleaseByteArrayElements(env, address, address_data, JNI_ABORT);
+    }
+    return (jint)status;
+}
+

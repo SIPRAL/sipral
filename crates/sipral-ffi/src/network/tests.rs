@@ -49,6 +49,9 @@ use crate::stack::tests::{Observed, config, create, record};
 use crate::stack::{SipralTransport, sipral_stack_destroy, with_stack};
 use crate::status::SipralStatus;
 
+#[cfg(feature = "video")]
+mod video;
+
 /// The SIP domain, which has no address of its own: only an SRV record.
 const DOMAIN: &str = "example.test";
 
@@ -1648,7 +1651,7 @@ mod relayed {
     }
 
     /// `address` as an XOR'd address attribute of type `kind` (RFC 8489 §14.2).
-    fn xored(kind: u16, address: SocketAddr) -> Vec<u8> {
+    pub(super) fn xored(kind: u16, address: SocketAddr) -> Vec<u8> {
         let IpAddr::V4(ip) = address.ip() else {
             panic!("these tests are IPv4");
         };
@@ -1667,7 +1670,7 @@ mod relayed {
     }
 
     /// A success response to `request` carrying `body` (RFC 8489 §5).
-    fn success(request: &[u8], method: u16, body: &[u8]) -> Vec<u8> {
+    pub(super) fn success(request: &[u8], method: u16, body: &[u8]) -> Vec<u8> {
         let mut out = (method | 0x0100).to_be_bytes().to_vec();
         out.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
         out.extend_from_slice(&request[4..20]);

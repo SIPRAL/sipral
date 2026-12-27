@@ -11679,4 +11679,35 @@ final class Sipral {
   late final int Function(int video, int nowMs) videoRequestKeyframe = library.lookupFunction<
       ffi.Int32 Function(SipralHandle video, ffi.Uint64 nowMs),
       int Function(int video, int nowMs)>('sipral_video_request_keyframe');
+
+  /// Give a call's video to a socket sipral_network_media_open opened at `address`, one of its
+  /// own beside the audio's, once `SIPRAL_VIDEO_CHANGE_STARTED` has come and `sipral_call_video`
+  /// has given `video`: from now on sipral_network_run does all that
+  /// `sipral_video_poll_transmit`, `sipral_video_receive` and `sipral_stack_poll_video_farewell`
+  /// have an application do. It is the one sender of the video's packets, on time and in order:
+  /// call neither of the first two for it. RTCP has the port after the socket's, opened with it.
+  ///
+  /// The rest stays the application's, from any thread: `sipral_video_send_frame`, whose packets
+  /// leave at once even while the loop waits, and `sipral_video_next`, to be called until it has
+  /// nothing after every sipral_network_run. What it has to say waits there until read.
+  ///
+  /// The socket closes, and its port goes back, once the call no longer describes a video on it:
+  /// the call or its video ended, or `sipral_call_move_video` took it to another socket, which is
+  /// attached under the same handle; the old one then goes on taking pictures until none has come
+  /// for a second. After a `SIPRAL_VIDEO_CHANGE_ENDED` with a `SIPRAL_VIDEO_CHANGE_STARTED` right
+  /// behind it, attach the new handle at the same address. A socket the call never came to
+  /// describe its video on, refused or not moved to, is closed with
+  /// sipral_network_media_close.
+  ///
+  /// `SIPRAL_STATUS_INVALID_ARGUMENT` for an address the component has no socket at, or one a
+  /// call's audio is attached to; `SIPRAL_STATUS_WRONG_STATE` for a video that is over;
+  /// `SIPRAL_STATUS_TRANSPORT_DOWN` when the port after the socket's, RTCP's, is another
+  /// program's.
+  ///
+  /// Safety
+  ///
+  /// `address` must be readable for `address_len` bytes.
+  late final int Function(int stack, ffi.Pointer<ffi.Char> address, int addressLen, int call, int video) networkVideoAttach = library.lookupFunction<
+      ffi.Int32 Function(SipralHandle stack, ffi.Pointer<ffi.Char> address, ffi.Size addressLen, SipralHandle call, SipralHandle video),
+      int Function(int stack, ffi.Pointer<ffi.Char> address, int addressLen, int call, int video)>('sipral_network_video_attach');
 }

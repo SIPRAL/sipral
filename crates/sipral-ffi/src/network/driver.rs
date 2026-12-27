@@ -60,6 +60,9 @@ use crate::transport::{
     sipral_stack_transport_failed_with,
 };
 
+#[cfg(feature = "video")]
+pub(super) mod video;
+
 /// The first transport number the component binds its connections under; the ones below are
 /// the application's to choose.
 const FIRST_STREAM: u32 = 1 << 31;
@@ -145,6 +148,12 @@ enum Naming {
 struct Media {
     /// The call and its media handle, once attached.
     attached: Option<(SipralHandle, SipralHandle)>,
+    /// The call's video, once attached in place of its audio.
+    #[cfg(feature = "video")]
+    video: Option<video::Carried>,
+    /// The socket at the port after this one, a video's RTCP's (RFC 3550 §11). Audio sends its RTCP
+    /// from the media socket, so attaching it closes this one.
+    rtcp: Option<SocketAddr>,
     /// The port reserved from the stack's range, to give back if no call took it.
     reserved: Option<u32>,
     named: Naming,
@@ -180,6 +189,9 @@ struct Driver {
 /// One stack's network.
 struct Shared {
     stack: SipralHandle,
+    /// Ends the loop's wait, which holds the driver's lock.
+    #[cfg(feature = "video")]
+    waker: sipral_net::Waker,
     notes: Arc<Mutex<Vec<Seen>>>,
     driver: Mutex<Driver>,
     running: AtomicBool,
@@ -698,6 +710,8 @@ pub(super) unsafe fn start(
             now_ms,
         )?;
     }
+    #[cfg(feature = "video")]
+    let waker = network.waker();
     let notes = Arc::new(Mutex::new(Vec::new()));
     let noting = Arc::clone(&notes);
     let observer: Observer = Arc::new(move |event: &SipralEvent| {
@@ -713,6 +727,8 @@ pub(super) unsafe fn start(
         stack,
         Arc::new(Shared {
             stack,
+            #[cfg(feature = "video")]
+            waker,
             notes,
             driver: Mutex::new(Driver {
                 network,
@@ -778,6 +794,19 @@ pub(crate) fn forget(stack: SipralHandle) {
     drop(gone);
 }
 
+/// Have the loop of `stack` do a turn now rather than when its wait is over: a video was given
+/// something to send, on any thread. Nothing when the component does not run.
+#[cfg(feature = "video")]
+pub(crate) fn wake(stack: SipralHandle) {
+    let waker = locked(&NETWORKS)
+        .iter()
+        .find(|(handle, _)| *handle == stack)
+        .map(|(_, shared)| shared.waker.clone());
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
 pub(super) fn run(stack: SipralHandle, now_ms: u64, wait_ms: u32) -> Result<(), Fail> {
     let shared = find(stack)?;
     if shared.running.swap(true, Ordering::AcqRel) {
@@ -806,7 +835,7 @@ pub(super) fn run(stack: SipralHandle, now_ms: u64, wait_ms: u32) -> Result<(), 
     done
 }
 
-/// Poll the stack, then do everything that follows from it; how long until it is due again.
+/// Poll the stack, then do everything that follows from it; how long until something is due again.
 fn turn(shared: &Shared, clock: &Clock) -> Result<Duration, Fail> {
     let stack = shared.stack;
     let mut polled = SipralPollResult {
@@ -824,18 +853,31 @@ fn turn(shared: &Shared, clock: &Clock) -> Result<Duration, Fail> {
     )?;
     let mut driver = locked(&shared.driver);
     farewells(shared, &mut driver, clock);
+    #[cfg(feature = "video")]
+    video::farewells(shared, &mut driver, clock);
     let released = name(shared, &mut driver, clock);
     stun(shared, &mut driver, clock);
     close_released(shared, &mut driver, &released);
     see_off(shared, &mut driver);
+    #[cfg(feature = "video")]
+    for local in video::left(&driver) {
+        close_when_answered(shared, &mut driver, local);
+    }
     media(shared, &mut driver, clock);
+    #[cfg(feature = "video")]
+    let videos = video::send(shared, &mut driver, clock);
+    #[cfg(feature = "video")]
+    video::look(shared, &mut driver);
     act(shared, &mut driver);
     flush(stack, &mut driver, clock);
-    Ok(if polled.has_deadline == 0 {
+    let due = if polled.has_deadline == 0 {
         IDLE
     } else {
         Duration::from_millis(polled.next_poll_in_ms).min(IDLE)
-    })
+    };
+    #[cfg(feature = "video")]
+    let due = due.min(videos);
+    Ok(due)
 }
 
 /// Name the media sockets opened since the last turn to the stack's STUN client, and release
@@ -877,6 +919,16 @@ fn close_released(shared: &Shared, driver: &mut Driver, released: &[SocketAddr])
     }
 }
 
+/// Close the media socket at `local`, and the one at the port after it.
+fn close_sockets(driver: &mut Driver, local: SocketAddr) -> Option<Media> {
+    let media = driver.media.remove(&local)?;
+    driver.network.close_media(local);
+    if let Some(rtcp) = media.rtcp {
+        driver.network.close_media(rtcp);
+    }
+    Some(media)
+}
+
 /// Close a media socket nothing uses any more, or keep it while the stack still gives its relay
 /// back ([`Naming::SeeingOff`]).
 fn close_when_answered(shared: &Shared, driver: &mut Driver, local: SocketAddr) {
@@ -884,14 +936,20 @@ fn close_when_answered(shared: &Shared, driver: &mut Driver, local: SocketAddr) 
     if held(shared.stack, local) {
         if let Some(media) = driver.media.get_mut(&local) {
             media.attached = None;
+            #[cfg(feature = "video")]
+            {
+                media.video = None;
+            }
             media.named = Naming::SeeingOff;
+            if let Some(rtcp) = media.rtcp.take() {
+                driver.network.close_media(rtcp);
+            }
         }
         return;
     }
-    let Some(media) = driver.media.remove(&local) else {
+    let Some(media) = close_sockets(driver, local) else {
         return;
     };
-    driver.network.close_media(local);
     if let Some(port) = media.reserved {
         let _ = patiently(|| unsafe { sipral_stack_rtp_port_release(shared.stack, port) });
     }
@@ -1018,6 +1076,8 @@ fn act(shared: &Shared, driver: &mut Driver) {
                     // the port came back to the range with the call; the farewells went first
                     close_when_answered(shared, driver, local);
                 }
+                #[cfg(feature = "video")]
+                end_videos(shared, driver, call);
             }
             Seen::Turn {
                 open: true,
@@ -1053,6 +1113,29 @@ fn act(shared: &Shared, driver: &mut Driver) {
     if !later.is_empty() {
         // ahead of what a poll noted meanwhile, in the order they were asked
         locked(&shared.notes).splice(0..0, later);
+    }
+}
+
+/// Release the sockets an ended call never described its video on, opened for a move that was not
+/// made. The others close as those of any video that is over ([`video::left`]).
+#[cfg(feature = "video")]
+fn end_videos(shared: &Shared, driver: &mut Driver, call: SipralHandle) {
+    let mut unnamed = Vec::new();
+    for (local, media) in &mut driver.media {
+        if !media
+            .video
+            .is_some_and(|of| of.call == call && !of.described)
+        {
+            continue;
+        }
+        if media.named == Naming::Named {
+            media.named = Naming::Releasing;
+        } else {
+            unnamed.push(*local);
+        }
+    }
+    for local in unnamed {
+        close_when_answered(shared, driver, local);
     }
 }
 
@@ -1496,13 +1579,18 @@ fn media_arrived(
     data: &mut [u8],
     clock: &Clock,
 ) {
+    #[cfg(feature = "video")]
+    if video::arrived(shared, local, remote, data, clock) {
+        return;
+    }
     let known = locked(&shared.driver)
         .media
-        .get(&local)
-        .map(|media| media.attached);
-    let from = remote.to_string();
+        .iter()
+        .find(|(at, media)| **at == local || media.rtcp == Some(local))
+        .map(|(_, media)| media.attached);
     match known {
         Some(Some((_, handle))) => {
+            let from = remote.to_string();
             let mut arrival: u32 = 0;
             let _ = unsafe {
                 sipral_media_receive(
@@ -1517,21 +1605,33 @@ fn media_arrived(
             };
         }
         Some(None) => {
-            let to = local.to_string();
-            let _ = unsafe {
-                sipral_stack_receive_stun(
-                    shared.stack,
-                    data.as_ptr(),
-                    data.len(),
-                    from.as_ptr().cast(),
-                    from.len(),
-                    to.as_ptr().cast(),
-                    to.len(),
-                    clock.now(),
-                )
-            };
+            let _ = early(shared, local, remote, data, clock);
         }
         None => {}
+    }
+}
+
+/// Hand the stack a packet no handle of a call's takes.
+fn early(
+    shared: &Shared,
+    local: SocketAddr,
+    remote: SocketAddr,
+    data: &[u8],
+    clock: &Clock,
+) -> SipralStatus {
+    let from = remote.to_string();
+    let to = local.to_string();
+    unsafe {
+        sipral_stack_receive_stun(
+            shared.stack,
+            data.as_ptr(),
+            data.len(),
+            from.as_ptr().cast(),
+            from.len(),
+            to.as_ptr().cast(),
+            to.len(),
+            clock.now(),
+        )
     }
 }
 
@@ -1750,28 +1850,20 @@ pub(super) unsafe fn media_open(
             .copied()
             .collect();
         for local in stale {
-            driver.media.remove(&local);
-            driver.network.close_media(local);
+            close_sockets(&mut driver, local);
             locked(&shared.senders).retain(|_, (to, _)| *to != local);
         }
     }
-    let since = Instant::now();
-    let opened = loop {
-        let opened = driver.network.open_media(at);
-        // a socket closed at that port a moment ago is let go by its reader within its read
-        // timeout, and by a sender an audio thread holds once its frame is out
-        let closing = opened
-            .as_ref()
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrInUse);
-        if !closing || at.port() == 0 || since.elapsed() >= PATIENCE {
-            break opened;
-        }
-        drop(driver);
-        std::thread::sleep(Duration::from_millis(5));
-        driver = locked(&shared.driver);
-    };
-    let bound = match opened {
-        Ok(bound) => bound,
+    // the port after it too, until it is known whether a call's audio or its video comes here: the
+    // system would otherwise choose one whose next is taken
+    #[cfg(feature = "video")]
+    let open = Network::open_media_pair;
+    #[cfg(not(feature = "video"))]
+    let open = |network: &mut Network, at| Ok((network.open_media(at)?, None));
+    let opened;
+    (driver, opened) = once_closed(&shared, driver, at, open);
+    let (bound, rtcp) = match opened {
+        Ok(opened) => opened,
         Err(error) => {
             drop(driver);
             if let Some(port) = reserved {
@@ -1787,6 +1879,9 @@ pub(super) unsafe fn media_open(
         bound,
         Media {
             attached: None,
+            #[cfg(feature = "video")]
+            video: None,
+            rtcp,
             reserved,
             // named at the next turn, with that turn's clock
             named: Naming::Asking,
@@ -1794,6 +1889,30 @@ pub(super) unsafe fn media_open(
     );
     drop(driver);
     unsafe { copy_out(&bound.to_string(), buffer, capacity, out_needed) }
+}
+
+/// `open` at `at`, again while a socket closed at that port a moment ago is let go: by its reader
+/// within its read timeout, and by a sender an audio thread holds once its frame is out. The
+/// driver's lock is let go between two tries.
+fn once_closed<'a, T>(
+    shared: &'a Shared,
+    mut driver: MutexGuard<'a, Driver>,
+    at: SocketAddr,
+    open: impl Fn(&mut Network, SocketAddr) -> std::io::Result<T>,
+) -> (MutexGuard<'a, Driver>, std::io::Result<T>) {
+    let since = Instant::now();
+    loop {
+        let opened = open(&mut driver.network, at);
+        let closing = opened
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrInUse);
+        if !closing || at.port() == 0 || since.elapsed() >= PATIENCE {
+            return (driver, opened);
+        }
+        drop(driver);
+        std::thread::sleep(Duration::from_millis(5));
+        driver = locked(&shared.driver);
+    }
 }
 
 pub(super) fn media_attach(
@@ -1810,6 +1929,7 @@ pub(super) fn media_attach(
     socket.attached = Some((call, media));
     // a port a call took comes back with it
     socket.reserved = None;
+    let rtcp = socket.rtcp.take();
     // a call described before its socket was named has no mapping to wait for
     if socket.named == Naming::Asking {
         socket.named = Naming::Never;
@@ -1818,6 +1938,9 @@ pub(super) fn media_attach(
         .network
         .media_sender(local)
         .ok_or_else(|| no_socket(local))?;
+    if let Some(rtcp) = rtcp {
+        driver.network.close_media(rtcp);
+    }
     drop(driver);
     locked(&shared.senders).insert(media, (local, sender));
     Ok(())
@@ -1887,10 +2010,9 @@ pub(super) fn media_close(stack: SipralHandle, local: SocketAddr) -> Result<(), 
         socket.named = Naming::Releasing;
         return Ok(());
     }
-    let Some(socket) = driver.media.remove(&local) else {
+    let Some(socket) = close_sockets(&mut driver, local) else {
         return Err(no_socket(local));
     };
-    driver.network.close_media(local);
     drop(driver);
     locked(&shared.senders).retain(|_, (at, _)| *at != local);
     if let Some(port) = socket.reserved {
