@@ -633,10 +633,11 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   it for the rest of the call, and nothing would be a pause again. The first
   sound after such silence seeds the floor no higher than a line's noise
   goes (-50 dBm0), so a room is the floor from its first frame and a word
-  that opens the call is not taken for one. A room louder than that, or one
-  that comes back after the far end's mute has let the floor fall, clears
-  the floor with every frame, and a floor moves only on frames under it. So
-  the detector also keeps the quietest ten milliseconds of the last two
+  that opens the call is not taken for one. Digital silence later in the
+  call, the far end's mute or a buffer run dry, brings the floor down to
+  that level and no further, so the room that comes back is still a pause. A
+  room louder than that level clears the floor with every frame, and a floor
+  moves only on frames under it. So the detector also keeps the quietest ten milliseconds of the last two
   seconds, and when not one frame of those two seconds came under the bar it
   raises the floor to twice that stretch, from where the floor follows the
   room as it does any background. Ten milliseconds whatever the length of
