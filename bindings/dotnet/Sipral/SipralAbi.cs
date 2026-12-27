@@ -4686,6 +4686,20 @@ public struct SipralAccountConfig
     /// Zero.
     /// </summary>
     public uint Reserved113;
+    /// <summary>
+    /// The longest, in seconds, the account's registration waits before
+    /// trying again after failing: the wait starts under 30 seconds and
+    /// doubles with each failure in a row up to this, so that a phone is
+    /// reachable again soon after a long outage of its registrar. Zero
+    /// for RFC 5626 §4.5's 1800; under 30 is taken as 30. A
+    /// `Retry-After` the registrar sends is still honoured above it.
+    /// ABI 1.18.
+    /// </summary>
+    public uint RegistrationRetryMaxSeconds;
+    /// <summary>
+    /// Zero.
+    /// </summary>
+    public uint Reserved118;
 
     /// <summary>A zeroed one with its size filled in, which is
     /// what every struct here has to be handed over as.</summary>
@@ -5414,6 +5428,33 @@ public struct SipralStreamStats
     /// Feedback held back for lack of RTCP bandwidth.
     /// </summary>
     public ulong FeedbackSuppressed;
+    /// <summary>
+    /// Whether the far end has reported on what this end sends it (RFC
+    /// 3550 SS6.4.1): zero until its first report, and always with a far
+    /// end that sends no RTCP. Every `far_*` member is meaningless while
+    /// this is zero. ABI 1.18, as they are.
+    /// </summary>
+    public uint HasFarReport;
+    /// <summary>
+    /// The share of this end's packets the far end lost over the interval
+    /// of its last report, as the report's own 256ths (multiply by 100
+    /// and divide by 256 for a percentage).
+    /// </summary>
+    public uint FarLossRate256;
+    /// <summary>
+    /// The packets of this end's the far end has lost since it began to
+    /// hear it. Zero where it counted more duplicates than losses.
+    /// </summary>
+    public ulong FarPacketsLost;
+    /// <summary>
+    /// The interarrival jitter the far end measures.
+    /// </summary>
+    public ulong FarJitterUs;
+    /// <summary>
+    /// How long ago that report arrived. One comes about every five
+    /// seconds, so an older one says the far end's reports have stopped.
+    /// </summary>
+    public ulong FarReportAgeMs;
 
     /// <summary>A zeroed one with its size filled in, which is
     /// what every struct here has to be handed over as.</summary>
@@ -9752,7 +9793,7 @@ public static partial class Sipral
     /// The ABI's minor version, raised by anything the header gains. Rules:
     /// Versioning section of `docs/08-ffi.md`.
     /// </summary>
-    public const uint AbiVersionMinor = 17;
+    public const uint AbiVersionMinor = 18;
 
     /// <summary>
     /// The ABI's patch version, raised by a fix that changes no declaration.
@@ -10148,13 +10189,13 @@ public static partial class Sipral
         ("sipral_poll_result_t", Marshal.SizeOf<SipralPollResult>(), 48, 28, 32),
         ("sipral_stack_settings_t", Marshal.SizeOf<SipralStackSettings>(), 136, 128, 136),
         ("sipral_header_t", Marshal.SizeOf<SipralHeader>(), 32, 16, 16),
-        ("sipral_account_config_t", Marshal.SizeOf<SipralAccountConfig>(), 536, 304, 312),
+        ("sipral_account_config_t", Marshal.SizeOf<SipralAccountConfig>(), 544, 312, 320),
         ("sipral_call_config_t", Marshal.SizeOf<SipralCallConfig>(), 192, 116, 116),
         ("sipral_codec_info_t", Marshal.SizeOf<SipralCodecInfo>(), 32, 28, 28),
         ("sipral_codec_candidate_t", Marshal.SizeOf<SipralCodecCandidate>(), 24, 20, 20),
         ("sipral_path_candidate_t", Marshal.SizeOf<SipralPathCandidate>(), 88, 60, 64),
         ("sipral_media_info_t", Marshal.SizeOf<SipralMediaInfo>(), 104, 92, 96),
-        ("sipral_stream_stats_t", Marshal.SizeOf<SipralStreamStats>(), 328, 312, 328),
+        ("sipral_stream_stats_t", Marshal.SizeOf<SipralStreamStats>(), 360, 344, 360),
         ("sipral_media_packet_t", Marshal.SizeOf<SipralMediaPacket>(), 64, 36, 36),
         ("sipral_processor_frame_t", Marshal.SizeOf<SipralProcessorFrame>(), 64, 32, 32),
         ("sipral_transmit_t", Marshal.SizeOf<SipralTransmit>(), 88, 48, 48),

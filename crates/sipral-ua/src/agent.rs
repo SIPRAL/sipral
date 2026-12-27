@@ -42,8 +42,8 @@ use crate::message::{MessageHandle, SentMessage};
 use crate::parked::Parked;
 use crate::referral::Referrals;
 use crate::registration::{
-    Registration, backoff_delay, echoed, granted_expiry, holds_as_sent, min_expires,
-    read_registrar_info, retry_after,
+    BACKOFF_LIMIT, Registration, backoff_delay_within, echoed, granted_expiry, holds_as_sent,
+    min_expires, read_registrar_info, retry_after,
 };
 use crate::renegotiate::ParkedOffer;
 use crate::screening::Guard;
@@ -1607,6 +1607,16 @@ impl UserAgent {
         self.retry_later(account, None, None, None, now);
     }
 
+    /// The longest `account` waits to register again, or to look its
+    /// registrar up again: its [`Account::registration_retry_max`], or RFC
+    /// 5626 §4.5's default.
+    pub(crate) fn registration_retry(&self, account: AccountId) -> Duration {
+        self.accounts
+            .get(&account)
+            .and_then(Account::registration_retry_limit)
+            .unwrap_or(BACKOFF_LIMIT)
+    }
+
     /// Something recoverable: schedule the next attempt (RFC 5626 §4.5).
     pub(crate) fn retry_later(
         &mut self,
@@ -1617,6 +1627,7 @@ impl UserAgent {
         now: Instant,
     ) {
         let entropy = self.endpoint.token();
+        let limit = self.registration_retry(account);
         let Some(reg) = self.registrations.get_mut(&account) else {
             return;
         };
@@ -1626,7 +1637,8 @@ impl UserAgent {
             reg.refused();
         }
         // RFC 5626 §4.5: Retry-After may lengthen the wait
-        let wait = backoff_delay(reg.failures, &entropy).max(asked_for.unwrap_or(Duration::ZERO));
+        let wait = backoff_delay_within(reg.failures, limit, &entropy)
+            .max(asked_for.unwrap_or(Duration::ZERO));
         // a de-registration is retried as a de-registration
         if !reg.unregistering {
             reg.state = RegistrationState::Retrying;

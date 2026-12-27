@@ -209,6 +209,23 @@ fn end_system_delay(nominal: Duration, packet_time: Duration) -> u16 {
     duration_to_field_ms(nominal.saturating_add(packet_time))
 }
 
+/// One RFC 3550 §6.4.1 report block of the far end's about the packets this
+/// session sent it: what became of them on the way there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FarReport {
+    /// The packets it lost since its report before, in 256ths of those
+    /// expected.
+    pub fraction_lost: u8,
+    /// The packets it has lost since it first heard this session. Negative
+    /// when duplicates outnumber the losses (appendix A.3).
+    pub cumulative_lost: i32,
+    /// The interarrival jitter it measures.
+    pub jitter: Duration,
+    /// When the report arrived, on the clock `now` is given on.
+    pub arrived: Duration,
+}
+
 /// One RTP stream in each direction, plus the RTCP that goes with it.
 ///
 /// Sans-I/O: the caller hands in datagrams with their source address, pulls
@@ -222,9 +239,10 @@ pub struct RtpSession {
     cname: String,
     timer: IntervalTimer,
     round_trip: Option<Duration>,
-    /// The fraction of this session's own packets the far end last reported
-    /// lost (RFC 3550 §6.4.1), in 256ths, and how many reports have said so.
-    far_loss: Option<(u8, u64)>,
+    /// What the far end last reported of this session's own packets, and how
+    /// many reports have said something of them.
+    far_report: Option<FarReport>,
+    far_reports: u64,
     /// The last RFC 3611 §4.7 VoIP Metrics block the far end sent about this
     /// session's own stream: what it measured of the audio it received from
     /// here.
@@ -431,7 +449,8 @@ impl RtpSession {
             cname: config.cname.clone(),
             timer: IntervalTimer::new(config.rtcp_bandwidth, first_report_size, unit_interval),
             round_trip: None,
-            far_loss: None,
+            far_report: None,
+            far_reports: 0,
             far_voip_metrics: None,
             security: Protection::Clear,
             feedback: None,
@@ -1663,9 +1682,9 @@ impl RtpSession {
                     if Some(sr.ssrc()) == self.inbound.source {
                         self.inbound.rtcp.on_sender_report(sr.info(), ntp);
                     }
-                    self.note_report(sr.reports(), ntp);
+                    self.note_report(sr.reports(), now, ntp);
                 }
-                RtcpPacket::ReceiverReport(rr) => self.note_report(rr.reports(), ntp),
+                RtcpPacket::ReceiverReport(rr) => self.note_report(rr.reports(), now, ntp),
                 RtcpPacket::Goodbye(bye) => {
                     // `source` from RTP, or `rtcp_source` when only RTCP
                     // named the peer
@@ -1766,14 +1785,26 @@ impl RtpSession {
 
     /// Whichever of a report's blocks describes this session's own SSRC
     /// carries the round trip to whoever sent it (§6.4.1, A.3: LSR and
-    /// DLSR), and how much of what this end sent it lost since its last
-    /// report.
-    fn note_report(&mut self, reports: impl Iterator<Item = ReportBlock>, arrival_ntp: u64) {
+    /// DLSR), and what became there of the packets this end sent.
+    fn note_report(
+        &mut self,
+        reports: impl Iterator<Item = ReportBlock>,
+        now: Duration,
+        arrival_ntp: u64,
+    ) {
         for block in reports {
             if block.ssrc == self.outbound.ssrc {
                 self.round_trip = round_trip_time(&block, arrival_ntp);
-                let count = self.far_loss.map_or(0, |(_, count)| count);
-                self.far_loss = Some((block.fraction_lost, count.saturating_add(1)));
+                self.far_reports = self.far_reports.saturating_add(1);
+                self.far_report = Some(FarReport {
+                    fraction_lost: block.fraction_lost,
+                    cumulative_lost: block.cumulative_lost,
+                    jitter: Duration::from_nanos(
+                        u64::from(block.jitter).saturating_mul(1_000_000_000)
+                            / u64::from(self.outbound.clock_rate.max(1)),
+                    ),
+                    arrived: now,
+                });
             }
         }
     }
@@ -1792,8 +1823,17 @@ impl RtpSession {
     /// "fraction lost"), and the count of reports so far, to tell a new one
     /// from a re-read. `None` until the first.
     #[must_use]
-    pub const fn far_loss(&self) -> Option<(u8, u64)> {
-        self.far_loss
+    pub fn far_loss(&self) -> Option<(u8, u64)> {
+        self.far_report
+            .map(|report| (report.fraction_lost, self.far_reports))
+    }
+
+    /// What the far end's last report said of this session's own packets:
+    /// their loss and their jitter on the way there. `None` until the first,
+    /// and for as long as the far end sends no RTCP.
+    #[must_use]
+    pub const fn far_report(&self) -> Option<FarReport> {
+        self.far_report
     }
 
     /// What the far end measured of the audio this session sent it: the last

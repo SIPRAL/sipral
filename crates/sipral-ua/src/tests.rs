@@ -2395,6 +2395,36 @@ fn the_backoff_doubles_across_consecutive_failures() {
 }
 
 #[test]
+fn an_account_may_cap_how_long_its_registration_waits_to_try_again() {
+    // a registrar gone for an hour: the wait stops growing at two minutes,
+    // and a longer Retry-After is still what the registrar said
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let id = agent.add_account(account().registration_retry_max(Duration::from_secs(120)));
+    let mut at = t0;
+    let mut wait_after = |extra: &str| {
+        agent.register(id, at).expect("the REGISTER goes");
+        let request = sent(&mut agent);
+        let refused = reply(&request, 503, "Service Unavailable", extra);
+        deliver(&mut agent, &refused, at);
+        let wait = events(&mut agent)
+            .into_iter()
+            .find_map(|event| match event {
+                UaEvent::RegistrationFailed { retry_in, .. } => retry_in,
+                _ => None,
+            })
+            .expect("a retry is scheduled");
+        at += wait;
+        wait.as_secs()
+    };
+    for bound in [60, 120, 120, 120, 120, 120] {
+        let wait = wait_after("");
+        assert!((bound / 2..=bound).contains(&wait), "{wait} of {bound}");
+    }
+    assert_eq!(wait_after("Retry-After: 600\r\n"), 600);
+}
+
+#[test]
 fn a_success_forgets_the_failures_that_came_before_it() {
     let t0 = Instant::now();
     let mut agent = agent(t0);

@@ -654,15 +654,10 @@ pub(crate) fn backoff_bound_within(failures: u32, max: Duration) -> Duration {
 }
 
 /// "a uniform random time between 50 and 100% of the upper-bound wait time",
-/// spread by `entropy`.
+/// spread by `entropy`, with `max` as max-time.
 ///
 /// `entropy` is a hex token; its first 32 bits are used. The modulo bias is
 /// negligible at these ranges.
-pub(crate) fn backoff_delay(failures: u32, entropy: &[u8]) -> Duration {
-    backoff_delay_within(failures, BACKOFF_LIMIT, entropy)
-}
-
-/// The same wait with `max` as max-time.
 pub(crate) fn backoff_delay_within(failures: u32, max: Duration, entropy: &[u8]) -> Duration {
     let bound = backoff_bound_within(failures, max).as_secs();
     let half = bound / 2;
@@ -1090,8 +1085,8 @@ impl UserAgent {
 mod tests {
     use super::{
         BACKOFF_LIMIT, BACKOFF_MAX, MAGIC, Registration, SNAPSHOT_VERSION, SnapshotError,
-        backoff_bound_within, backoff_delay, backoff_delay_within, freeze, refresh_after,
-        refresh_within, spread, thaw,
+        backoff_bound_within, backoff_delay_within, freeze, refresh_after, refresh_within, spread,
+        thaw,
     };
     use crate::event::RegistrationState;
     use sipral_core::dialog::CallId;
@@ -1260,7 +1255,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for nonce in 0_u32..500 {
             let token = format!("{nonce:08x}{nonce:08x}").into_bytes();
-            let delay = backoff_delay(3, &token);
+            let delay = backoff_delay_within(3, BACKOFF_LIMIT, &token);
             assert!(delay >= Duration::from_secs(120), "{delay:?}");
             assert!(delay <= Duration::from_secs(240), "{delay:?}");
             seen.insert(delay);
@@ -1273,7 +1268,7 @@ mod tests {
         // RFC 5626 §4.5: first retry between 30 and 60 seconds
         for nonce in 0_u32..200 {
             let token = format!("{nonce:016x}").into_bytes();
-            let delay = backoff_delay(1, &token);
+            let delay = backoff_delay_within(1, BACKOFF_LIMIT, &token);
             assert!(delay >= Duration::from_secs(30), "{delay:?}");
             assert!(delay <= Duration::from_secs(60), "{delay:?}");
         }

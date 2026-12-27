@@ -63,7 +63,7 @@ use crate::advertise::check_contact;
 use crate::agent::UserAgent;
 use crate::error::UaError;
 use crate::event::{RegistrationState, UaEvent};
-use crate::registration::{backoff_delay, spread};
+use crate::registration::{backoff_delay_within, spread};
 
 /// The shortest a located address is held before the name is looked up again,
 /// whatever the DNS said.
@@ -632,11 +632,12 @@ impl UserAgent {
     fn on_locate_failed(&mut self, account: AccountId, reason: LocateError, now: Instant) {
         self.locations.relocating.retain(|id| *id != account);
         let entropy = self.endpoint.token();
+        let limit = self.registration_retry(account);
         let Some(location) = self.locations.held.get_mut(&account) else {
             return;
         };
         location.failures = location.failures.saturating_add(1);
-        let retry_in = backoff_delay(location.failures, &entropy);
+        let retry_in = backoff_delay_within(location.failures, limit, &entropy);
         let waiting = location.waiting.take();
         // a REGISTER that was waiting backs off as the registration does, and
         // its retry looks the name up again; anything else looks again here

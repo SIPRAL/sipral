@@ -264,7 +264,7 @@ pub use sipral_nat::turn::TurnError as TurnFailure;
 pub use siprec::{RecordTo, RecordingDatagram};
 #[cfg(feature = "redaction")]
 pub use state::{AccountState, CallSnapshot, EngineState, LISTED, MediaState, StreamState};
-pub use stats::StreamStatistics;
+pub use stats::{FarEnd, StreamStatistics};
 #[cfg(feature = "video")]
 pub use video::{CallVideo, VideoDatagram, VideoFrameRefused, VideoShare, VideoStream};
 

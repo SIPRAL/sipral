@@ -2570,7 +2570,7 @@ public enum Sipral {
 
     /// The ABI's minor version, raised by anything the header gains. Rules:
     /// Versioning section of `docs/08-ffi.md`.
-    public static let abiVersionMinor: UInt32 = 17
+    public static let abiVersionMinor: UInt32 = 18
 
     /// The ABI's patch version, raised by a fix that changes no declaration.
     public static let abiVersionPatch: UInt32 = 0
@@ -2909,13 +2909,13 @@ public enum Sipral {
         ("sipral_poll_result_t", MemoryLayout<sipral_poll_result_t>.size, 48, 28, 32),
         ("sipral_stack_settings_t", MemoryLayout<sipral_stack_settings_t>.size, 136, 128, 136),
         ("sipral_header_t", MemoryLayout<sipral_header_t>.size, 32, 16, 16),
-        ("sipral_account_config_t", MemoryLayout<sipral_account_config_t>.size, 536, 304, 312),
+        ("sipral_account_config_t", MemoryLayout<sipral_account_config_t>.size, 544, 312, 320),
         ("sipral_call_config_t", MemoryLayout<sipral_call_config_t>.size, 192, 116, 116),
         ("sipral_codec_info_t", MemoryLayout<sipral_codec_info_t>.size, 32, 28, 28),
         ("sipral_codec_candidate_t", MemoryLayout<sipral_codec_candidate_t>.size, 24, 20, 20),
         ("sipral_path_candidate_t", MemoryLayout<sipral_path_candidate_t>.size, 88, 60, 64),
         ("sipral_media_info_t", MemoryLayout<sipral_media_info_t>.size, 104, 92, 96),
-        ("sipral_stream_stats_t", MemoryLayout<sipral_stream_stats_t>.size, 328, 312, 328),
+        ("sipral_stream_stats_t", MemoryLayout<sipral_stream_stats_t>.size, 360, 344, 360),
         ("sipral_media_packet_t", MemoryLayout<sipral_media_packet_t>.size, 64, 36, 36),
         ("sipral_processor_frame_t", MemoryLayout<sipral_processor_frame_t>.size, 64, 32, 32),
         ("sipral_transmit_t", MemoryLayout<sipral_transmit_t>.size, 88, 48, 48),

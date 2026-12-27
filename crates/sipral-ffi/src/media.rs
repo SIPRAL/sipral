@@ -820,6 +820,23 @@ record! {
         pub reduced_size_packets: u64,
         /// Feedback held back for lack of RTCP bandwidth.
         pub feedback_suppressed: u64,
+        /// Whether the far end has reported on what this end sends it (RFC
+        /// 3550 SS6.4.1): zero until its first report, and always with a far
+        /// end that sends no RTCP. Every `far_*` member is meaningless while
+        /// this is zero. ABI 1.18, as they are.
+        pub has_far_report: u32,
+        /// The share of this end's packets the far end lost over the interval
+        /// of its last report, as the report's own 256ths (multiply by 100
+        /// and divide by 256 for a percentage).
+        pub far_loss_rate_256: u32,
+        /// The packets of this end's the far end has lost since it began to
+        /// hear it. Zero where it counted more duplicates than losses.
+        pub far_packets_lost: u64,
+        /// The interarrival jitter the far end measures.
+        pub far_jitter_us: u64,
+        /// How long ago that report arrived. One comes about every five
+        /// seconds, so an older one says the far end's reports have stopped.
+        pub far_report_age_ms: u64,
     }
 }
 
@@ -1006,6 +1023,7 @@ pub(crate) fn stream_stats(record: &StreamStatistics) -> SipralStreamStats {
     let quality = record.quality;
     let voip = record.voip_metrics;
     let counts = record.feedback_counts;
+    let far = record.far_end;
     SipralStreamStats {
         size: size_of::<SipralStreamStats>(),
         codec: named_codec(record.codec) as u32,
@@ -1058,6 +1076,11 @@ pub(crate) fn stream_stats(record: &StreamStatistics) -> SipralStreamStats {
         early_packets: counts.early_packets,
         reduced_size_packets: counts.reduced_size_packets,
         feedback_suppressed: counts.suppressed,
+        has_far_report: u32::from(far.is_some()),
+        far_loss_rate_256: far.map_or(0, |far| u32::from(far.fraction_lost)),
+        far_packets_lost: far.map_or(0, |far| far.lost),
+        far_jitter_us: far.map_or(0, |far| micros(far.jitter)),
+        far_report_age_ms: far.map_or(0, |far| millis(far.age)),
     }
 }
 
@@ -2963,6 +2986,11 @@ a=sendrecv\r\n";
             early_packets: u64::MAX,
             reduced_size_packets: u64::MAX,
             feedback_suppressed: u64::MAX,
+            has_far_report: u32::MAX,
+            far_loss_rate_256: u32::MAX,
+            far_packets_lost: u64::MAX,
+            far_jitter_us: u64::MAX,
+            far_report_age_ms: u64::MAX,
         }
     }
 
@@ -3632,6 +3660,47 @@ a=sendrecv\r\n";
         );
     }
 
+    /// A receiver report about this end's stream (RFC 3550 SS6.4.2): a
+    /// quarter lost lately, seven in all, eighty units of an 8 kHz clock.
+    #[test]
+    fn the_statistics_say_what_the_far_end_reported_of_this_end() {
+        let mut observed = Observed::default();
+        let (stack, call) = media_call(&mut observed);
+        let media = media_of(stack, call);
+        let mut buffers = Buffers::new();
+        let mut packet = buffers.packet();
+        let samples = [2_000_i16; FRAME];
+        let status = unsafe {
+            sipral_media_capture(media, 0, samples.as_ptr(), samples.len(), &raw mut packet)
+        };
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let sent = unsafe { std::slice::from_raw_parts(packet.data.cast::<u8>(), packet.len) };
+
+        let mut report = vec![0x81, 201, 0, 7, 0, 0, 0, 9];
+        report.extend_from_slice(&sent[8..12]);
+        report.extend([64, 0, 0, 7]);
+        report.extend([0, 0, 0, 1, 0, 0, 0, 80]);
+        report.extend([0; 8]);
+        // and the CNAME every compound packet carries
+        report.extend([0x81, 202, 0, 2, 0, 0, 0, 9, 1, 1, b'a', 0]);
+        assert_eq!(
+            arrive(media, &mut report, PEER_MEDIA, 1_100),
+            SipralArrival::Control
+        );
+        let read = statistics(media, 1_350);
+        assert_eq!(read.has_far_report, 1);
+        assert_eq!(read.far_loss_rate_256, 64);
+        assert_eq!(read.far_packets_lost, 7);
+        assert_eq!(read.far_jitter_us, 10_000);
+        assert_eq!(read.far_report_age_ms, 250);
+        assert_eq!(read.packets_lost, 0, "this end lost none");
+        assert_eq!(unsafe { sipral_media_release(media) }, SipralStatus::Ok);
+        assert_eq!(
+            unsafe { crate::stack::sipral_stack_destroy(stack) },
+            SipralStatus::Ok
+        );
+    }
+
     #[test]
     fn the_statistics_count_what_went_out_and_what_came_in() {
         let mut observed = Observed::default();
@@ -3645,6 +3714,9 @@ a=sendrecv\r\n";
         assert_eq!(idle.has_round_trip, 0, "no report has come back");
         assert!((idle.score - 100.0).abs() < 0.1, "read {}", idle.score);
         assert_eq!(idle.suffering, 0);
+
+        assert_eq!(idle.has_far_report, 0, "nor one of the far end's");
+        assert_eq!(idle.far_report_age_ms, 0);
 
         for _ in 0..5 {
             assert_eq!(capture_one(media, &[2_000; FRAME]), FRAME + 12);

@@ -37,6 +37,9 @@ pub struct StreamStatistics {
     /// Round trip from RTCP. `None` until a report returns, which on a short call may never happen
     /// (the first is delayed, RFC 3550 §6.2) and never does with a peer that sends no RTCP.
     pub round_trip: Option<Duration>,
+    /// What the far end last said it receives of this end: the loss and jitter of the packets sent.
+    /// `None` until its first report, and always with a peer that sends no RTCP.
+    pub far_end: Option<FarEnd>,
     /// Packets this end has put on the wire.
     pub packets_sent: u64,
     /// Payload octets in them, not counting headers.
@@ -65,6 +68,42 @@ pub struct StreamStatistics {
     /// What the feedback did: NACKs sent and received, Early and reduced-size packets, Regular ones
     /// suppressed by `trr-int`. Zero without feedback.
     pub feedback_counts: sipral_rtp::avpf::FeedbackCounts,
+}
+
+/// How this end's audio arrives at the far end, as its last RTCP report has it (RFC 3550 §6.4.1).
+///
+/// The rest of [`StreamStatistics`] is what this end hears. This is the other direction, which only
+/// the far end can measure: what to read when the person called says the voice breaks up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FarEnd {
+    /// The share of packets lost on the way there over the interval of that report, in 256ths as
+    /// the report carries it. [`FarEnd::loss_rate`] is the same from 0 to 1.
+    pub fraction_lost: u8,
+    /// Packets lost on the way there since the call's media began. Zero where the far end counted
+    /// more duplicates than losses.
+    pub lost: u64,
+    /// The interarrival jitter there.
+    pub jitter: Duration,
+    /// How long ago the report arrived. One comes about every five seconds.
+    pub age: Duration,
+}
+
+impl FarEnd {
+    pub(crate) fn of(report: sipral_rtp::FarReport, now: Duration) -> Self {
+        Self {
+            fraction_lost: report.fraction_lost,
+            lost: u64::try_from(report.cumulative_lost).unwrap_or(0),
+            jitter: report.jitter,
+            age: now.saturating_sub(report.arrived),
+        }
+    }
+
+    /// The share of packets lost on the way there over the interval of the report, from 0 to 1.
+    #[must_use]
+    pub fn loss_rate(&self) -> f32 {
+        f32::from(self.fraction_lost) / 256.0
+    }
 }
 
 impl StreamStatistics {
@@ -124,6 +163,7 @@ mod tests {
             codec: Codec::G722,
             quality: Quality::default(),
             round_trip: None,
+            far_end: None,
             packets_sent: 0,
             octets_sent: 0,
             fec_recovered: 0,

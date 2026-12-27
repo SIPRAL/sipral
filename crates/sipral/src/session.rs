@@ -53,7 +53,7 @@ use crate::keying::{self, Opening, Shape};
 use crate::pipeline::{self, Coder, Decoded, EXPECTED_LOSS_AT_START};
 use crate::record::{Recorder, RecordingOptions, RecordingSink};
 use crate::share::{Outbox, Ready};
-use crate::stats::StreamStatistics;
+use crate::stats::{FarEnd, StreamStatistics};
 
 /// The largest datagram this session builds; the bound on the two scratch buffers.
 ///
@@ -744,6 +744,10 @@ impl MediaSession {
             codec: self.codec(),
             quality: self.rtp.quality(),
             round_trip: self.rtp.round_trip_time(),
+            far_end: self
+                .rtp
+                .far_report()
+                .map(|report| FarEnd::of(report, self.elapsed(now))),
             packets_sent: self.packets_sent,
             octets_sent: self.octets_sent,
             fec_recovered: self.recovered,

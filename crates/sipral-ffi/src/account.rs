@@ -337,6 +337,16 @@ record! {
         pub subscription_retry_max_seconds: u32,
         /// Zero.
         pub reserved_1_13: u32,
+        /// The longest, in seconds, the account's registration waits before
+        /// trying again after failing: the wait starts under 30 seconds and
+        /// doubles with each failure in a row up to this, so that a phone is
+        /// reachable again soon after a long outage of its registrar. Zero
+        /// for RFC 5626 §4.5's 1800; under 30 is taken as 30. A
+        /// `Retry-After` the registrar sends is still honoured above it.
+        /// ABI 1.18.
+        pub registration_retry_max_seconds: u32,
+        /// Zero.
+        pub reserved_1_18: u32,
     }
 }
 
@@ -738,8 +748,8 @@ unsafe fn password_of(config: &SipralAccountConfig) -> Result<Option<&str>, Fail
     }
 }
 
-/// The account's notifications: unsolicited message summaries, and how long a
-/// lapsed subscription may wait at most before it asks again.
+/// The account's notifications, unsolicited message summaries, and how long a
+/// failed subscription or registration may wait at most before it asks again.
 fn with_subscription_options(
     mut account: Account,
     config: &SipralAccountConfig,
@@ -750,6 +760,11 @@ fn with_subscription_options(
     if config.subscription_retry_max_seconds != 0 {
         account = account.subscription_retry_max(Duration::from_secs(u64::from(
             config.subscription_retry_max_seconds,
+        )));
+    }
+    if config.registration_retry_max_seconds != 0 {
+        account = account.registration_retry_max(Duration::from_secs(u64::from(
+            config.registration_retry_max_seconds,
         )));
     }
     Ok(account)
@@ -1166,6 +1181,8 @@ pub(crate) mod tests {
             tls_client_tag_len: 0,
             subscription_retry_max_seconds: 0,
             reserved_1_13: 0,
+            registration_retry_max_seconds: 0,
+            reserved_1_18: 0,
         }
     }
 
@@ -1252,6 +1269,36 @@ pub(crate) mod tests {
             ..account_config()
         };
         assert_eq!(limit(&too_short), Some(Duration::from_secs(30)));
+        assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+    }
+
+    #[test]
+    fn a_registration_retry_max_reaches_the_account() {
+        let mut observed = Observed::default();
+        let handle = stack(&mut observed);
+        let limit = |seconds: u32| {
+            let config = SipralAccountConfig {
+                registration_retry_max_seconds: seconds,
+                ..account_config()
+            };
+            let (status, account) = add(handle, &config);
+            assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+            with_stack(handle, |state| {
+                let id = state.accounts.get(account).map_err(handle_failed)?;
+                Ok(state.agent.account(id).map(|account| {
+                    (
+                        account.registration_retry_limit(),
+                        account.subscription_retry_limit(),
+                    )
+                }))
+            })
+            .expect("a live account")
+        };
+        assert_eq!(limit(0), Some((None, None)), "zero keeps RFC 5626's");
+        let two_minutes = Some(Duration::from_secs(120));
+        assert_eq!(limit(120), Some((two_minutes, None)));
+        let shortest = Some(Duration::from_secs(30));
+        assert_eq!(limit(5), Some((shortest, None)));
         assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
     }
 

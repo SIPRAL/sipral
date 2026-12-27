@@ -3624,6 +3624,20 @@ final class SipralAccountConfig extends ffi.Struct {
   /// Zero.
   @ffi.Uint32()
   external int reserved113;
+
+  /// The longest, in seconds, the account's registration waits before
+  /// trying again after failing: the wait starts under 30 seconds and
+  /// doubles with each failure in a row up to this, so that a phone is
+  /// reachable again soon after a long outage of its registrar. Zero
+  /// for RFC 5626 §4.5's 1800; under 30 is taken as 30. A
+  /// `Retry-After` the registrar sends is still honoured above it.
+  /// ABI 1.18.
+  @ffi.Uint32()
+  external int registrationRetryMaxSeconds;
+
+  /// Zero.
+  @ffi.Uint32()
+  external int reserved118;
 }
 
 /// What a call is placed with.
@@ -4258,6 +4272,33 @@ final class SipralStreamStats extends ffi.Struct {
   /// Feedback held back for lack of RTCP bandwidth.
   @ffi.Uint64()
   external int feedbackSuppressed;
+
+  /// Whether the far end has reported on what this end sends it (RFC
+  /// 3550 SS6.4.1): zero until its first report, and always with a far
+  /// end that sends no RTCP. Every `far_*` member is meaningless while
+  /// this is zero. ABI 1.18, as they are.
+  @ffi.Uint32()
+  external int hasFarReport;
+
+  /// The share of this end's packets the far end lost over the interval
+  /// of its last report, as the report's own 256ths (multiply by 100
+  /// and divide by 256 for a percentage).
+  @ffi.Uint32()
+  external int farLossRate256;
+
+  /// The packets of this end's the far end has lost since it began to
+  /// hear it. Zero where it counted more duplicates than losses.
+  @ffi.Uint64()
+  external int farPacketsLost;
+
+  /// The interarrival jitter the far end measures.
+  @ffi.Uint64()
+  external int farJitterUs;
+
+  /// How long ago that report arrived. One comes about every five
+  /// seconds, so an older one says the far end's reports have stopped.
+  @ffi.Uint64()
+  external int farReportAgeMs;
 }
 
 /// One datagram on its way out, written into the caller's own buffers.
@@ -7138,7 +7179,7 @@ final class Sipral {
 
   /// The ABI's minor version, raised by anything the header gains. Rules:
   /// Versioning section of `docs/08-ffi.md`.
-  static const int abiVersionMinor = 17;
+  static const int abiVersionMinor = 18;
 
   /// The ABI's patch version, raised by a fix that changes no declaration.
   static const int abiVersionPatch = 0;
@@ -7423,13 +7464,13 @@ final class Sipral {
         'sipral_poll_result_t': [ffi.sizeOf<SipralPollResult>(), 48, 28, 32],
         'sipral_stack_settings_t': [ffi.sizeOf<SipralStackSettings>(), 136, 128, 136],
         'sipral_header_t': [ffi.sizeOf<SipralHeader>(), 32, 16, 16],
-        'sipral_account_config_t': [ffi.sizeOf<SipralAccountConfig>(), 536, 304, 312],
+        'sipral_account_config_t': [ffi.sizeOf<SipralAccountConfig>(), 544, 312, 320],
         'sipral_call_config_t': [ffi.sizeOf<SipralCallConfig>(), 192, 116, 116],
         'sipral_codec_info_t': [ffi.sizeOf<SipralCodecInfo>(), 32, 28, 28],
         'sipral_codec_candidate_t': [ffi.sizeOf<SipralCodecCandidate>(), 24, 20, 20],
         'sipral_path_candidate_t': [ffi.sizeOf<SipralPathCandidate>(), 88, 60, 64],
         'sipral_media_info_t': [ffi.sizeOf<SipralMediaInfo>(), 104, 92, 96],
-        'sipral_stream_stats_t': [ffi.sizeOf<SipralStreamStats>(), 328, 312, 328],
+        'sipral_stream_stats_t': [ffi.sizeOf<SipralStreamStats>(), 360, 344, 360],
         'sipral_media_packet_t': [ffi.sizeOf<SipralMediaPacket>(), 64, 36, 36],
         'sipral_processor_frame_t': [ffi.sizeOf<SipralProcessorFrame>(), 64, 32, 32],
         'sipral_transmit_t': [ffi.sizeOf<SipralTransmit>(), 88, 48, 48],

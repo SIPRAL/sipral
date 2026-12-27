@@ -3916,6 +3916,61 @@ fn hold_reaches_the_media_and_resume_gives_it_back() {
     );
 }
 
+/// What the far end hears of this end is only known from its reports: one packet in five lost on
+/// the way there shows in the sender's statistics, where before the first report there is nothing
+/// rather than a zero, and an older report says its age.
+#[test]
+fn what_the_far_end_loses_of_this_end_is_in_the_statistics() {
+    let line = |port: u16| {
+        format!(
+            "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+             m=audio {port} RTP/AVP 0\r\n"
+        )
+    };
+    let now = Instant::now();
+    let (ours, theirs) = plan_pair(&line(40_000), &line(40_002));
+    let mut sender = session(&theirs, &ours, now);
+    let mut receiver = session(&ours, &theirs, now);
+    let from_sender: SocketAddr = "192.0.2.1:40002".parse().expect("an address");
+    let from_receiver: SocketAddr = "192.0.2.1:40001".parse().expect("an address");
+    let mut samples = vec![0_i16; 160];
+    let mut phase = 0;
+    let (mut at, mut lost, mut told) = (now, 0_u64, None);
+    for index in 0..1_000 {
+        tone(&mut samples, 8_000, &mut phase);
+        let datagram = sender
+            .capture(&samples, at)
+            .expect("it encodes")
+            .map(|out| out.payload.to_vec());
+        if let Some(mut datagram) = datagram {
+            // every fourth of the packets that arrive took 8 ms longer
+            let late = Duration::from_millis(if index % 5 == 0 { 8 } else { 0 });
+            if index % 5 == 2 {
+                lost += 1;
+            } else {
+                receiver.receive(&mut datagram, from_sender, at + late);
+            }
+        }
+        receiver.playback(&mut samples.clone());
+        while let Some(report) = receiver.poll_rtcp(at) {
+            let mut report = report.payload.to_vec();
+            if told.is_none() {
+                assert_eq!(sender.statistics(at).far_end, None, "nothing said yet");
+            }
+            sender.receive_control(&mut report, from_receiver, at);
+            told = Some((at, lost));
+        }
+        at += TICK;
+    }
+    let (reported, lost) = told.expect("the far end reported");
+    let far = sender.statistics(at).far_end.expect("a report");
+    assert!((0.18..=0.22).contains(&far.loss_rate()), "{far:?}");
+    assert!(far.lost.abs_diff(lost) <= 2, "{far:?} of {lost} lost");
+    let (least, most) = (Duration::from_millis(1), Duration::from_millis(8));
+    assert!((least..=most).contains(&far.jitter), "{far:?}");
+    assert_eq!(far.age, at - reported, "how long ago it was said");
+}
+
 /// A6's other half: loss and jitter the receiver works out for itself, but the
 /// round-trip time only exists because reports went both ways, and it only
 /// reaches the application because this crate carries it.

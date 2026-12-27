@@ -1514,6 +1514,8 @@ pub(crate) mod tests {
             tls_client_tag_len: 0,
             subscription_retry_max_seconds: 0,
             reserved_1_13: 0,
+            registration_retry_max_seconds: 0,
+            reserved_1_18: 0,
         }
     }
 

@@ -471,11 +471,11 @@ jni_event_callback(const sipral_event_t *event, void *user_data)
         }
     }
     if (built && (event->kind == SIPRAL_EVENT_KIND_MEDIA_STATISTICS || event->kind == SIPRAL_EVENT_KIND_MEDIA_STALLED || event->kind == SIPRAL_EVENT_KIND_MEDIA_STARTED || event->kind == SIPRAL_EVENT_KIND_MEDIA_CHANGED || event->kind == SIPRAL_EVENT_KIND_MEDIA_RESUMED || event->kind == SIPRAL_EVENT_KIND_MEDIA_FAILED || event->kind == SIPRAL_EVENT_KIND_RECORDING_STOPPED || event->kind == SIPRAL_EVENT_KIND_DIGIT_RECEIVED || event->kind == SIPRAL_EVENT_KIND_MEDIA_SECURED || event->kind == SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN || event->kind == SIPRAL_EVENT_KIND_QUALITY_REPORT_SENT || event->kind == SIPRAL_EVENT_KIND_MEDIA_UNJOINED || event->kind == SIPRAL_EVENT_KIND_IN_BAND_DIGIT) && JNI_REACHES(event, sipral_event_t, payload.media.statistics) && event->payload.media.statistics != NULL) {
-        payloadMediaStatistics = (*env)->NewLongArray(env, 49);
+        payloadMediaStatistics = (*env)->NewLongArray(env, 54);
         if (payloadMediaStatistics == NULL) {
             built = 0;
         } else {
-            jlong slots[49];
+            jlong slots[54];
             slots[0] = (jlong)event->payload.media.statistics->size;
             slots[1] = (jlong)event->payload.media.statistics->codec;
             slots[2] = (jlong)event->payload.media.statistics->has_round_trip;
@@ -533,7 +533,12 @@ jni_event_callback(const sipral_event_t *event, void *user_data)
             slots[46] = (jlong)event->payload.media.statistics->early_packets;
             slots[47] = (jlong)event->payload.media.statistics->reduced_size_packets;
             slots[48] = (jlong)event->payload.media.statistics->feedback_suppressed;
-            (*env)->SetLongArrayRegion(env, payloadMediaStatistics, 0, 49, slots);
+            slots[49] = (jlong)event->payload.media.statistics->has_far_report;
+            slots[50] = (jlong)event->payload.media.statistics->far_loss_rate_256;
+            slots[51] = (jlong)event->payload.media.statistics->far_packets_lost;
+            slots[52] = (jlong)event->payload.media.statistics->far_jitter_us;
+            slots[53] = (jlong)event->payload.media.statistics->far_report_age_ms;
+            (*env)->SetLongArrayRegion(env, payloadMediaStatistics, 0, 54, slots);
         }
     }
     if (built) {
@@ -2674,7 +2679,7 @@ Java_org_sipral_SipralNative_sipral_1account_1push_1echo(JNIEnv *env, jobject se
 }
 
 JNIEXPORT jint JNICALL
-Java_org_sipral_SipralNative_sipral_1account_1add(JNIEnv *env, jobject self, jlong stack, jbyteArray configAor, jbyteArray configRegistrar, jbyteArray configContact, jbyteArray configRegistrarAddress, jbyteArray configDisplayName, jbyteArray configAuthUser, jbyteArray configAuthPassword, jbyteArray configInstanceId, jlong configExpiresSeconds, jbyteArray configHeadersBytes, jlongArray configHeadersLengths, jlong configTransport, jbyteArray configPushProvider, jbyteArray configPushPrid, jbyteArray configPushParam, jlong configPushWakesItself, jbyteArray configQualityReportUri, jlong configSessionTimer, jlong configSessionIntervalSeconds, jlong configPrivacy, jbyteArray configTrustedPeers, jlong configSrtp, jbyteArray configSrtpSuites, jlong configStirVerification, jbyteArray configStirKey, jbyteArray configStirCertificateUrl, jbyteArray configStirOrig, jbyteArray configStirOrigid, jlong configStirAttestation, jlong configRecordingInClear, jlong configKeepaliveMs, jbyteArray configServerUri, jbyteArray configTlsPinSha256, jlong configServerNaptr, jlong configReserved, jlong configStreamProtocol, jlong configReserved35, jbyteArray configRealms, jbyteArray configWebsocketHost, jbyteArray configWebsocketResource, jlong configWebrtc, jlong configReserved14, jlong configUnsolicitedMwi, jlong configReserved110, jbyteArray configTlsClientTag, jlong configSubscriptionRetryMaxSeconds, jlong configReserved113, jlongArray account)
+Java_org_sipral_SipralNative_sipral_1account_1add(JNIEnv *env, jobject self, jlong stack, jbyteArray configAor, jbyteArray configRegistrar, jbyteArray configContact, jbyteArray configRegistrarAddress, jbyteArray configDisplayName, jbyteArray configAuthUser, jbyteArray configAuthPassword, jbyteArray configInstanceId, jlong configExpiresSeconds, jbyteArray configHeadersBytes, jlongArray configHeadersLengths, jlong configTransport, jbyteArray configPushProvider, jbyteArray configPushPrid, jbyteArray configPushParam, jlong configPushWakesItself, jbyteArray configQualityReportUri, jlong configSessionTimer, jlong configSessionIntervalSeconds, jlong configPrivacy, jbyteArray configTrustedPeers, jlong configSrtp, jbyteArray configSrtpSuites, jlong configStirVerification, jbyteArray configStirKey, jbyteArray configStirCertificateUrl, jbyteArray configStirOrig, jbyteArray configStirOrigid, jlong configStirAttestation, jlong configRecordingInClear, jlong configKeepaliveMs, jbyteArray configServerUri, jbyteArray configTlsPinSha256, jlong configServerNaptr, jlong configReserved, jlong configStreamProtocol, jlong configReserved35, jbyteArray configRealms, jbyteArray configWebsocketHost, jbyteArray configWebsocketResource, jlong configWebrtc, jlong configReserved14, jlong configUnsolicitedMwi, jlong configReserved110, jbyteArray configTlsClientTag, jlong configSubscriptionRetryMaxSeconds, jlong configReserved113, jlong configRegistrationRetryMaxSeconds, jlong configReserved118, jlongArray account)
 {
     (void)env;
     (void)self;
@@ -2798,6 +2803,8 @@ Java_org_sipral_SipralNative_sipral_1account_1add(JNIEnv *env, jobject self, jlo
     config_value.tls_client_tag_len = (size_t)configTlsClientTag_size;
     config_value.subscription_retry_max_seconds = (uint32_t)configSubscriptionRetryMaxSeconds;
     config_value.reserved_1_13 = (uint32_t)configReserved113;
+    config_value.registration_retry_max_seconds = (uint32_t)configRegistrationRetryMaxSeconds;
+    config_value.reserved_1_18 = (uint32_t)configReserved118;
     sipral_handle_t account_value = 0;
     int ready = 1;
     jbyte *configHeaders_pinned = NULL;
@@ -3964,7 +3971,7 @@ Java_org_sipral_SipralNative_sipral_1media_1statistics(JNIEnv *env, jobject self
     stats_value.size = sizeof stats_value;
     sipral_status_t status = sipral_media_statistics((sipral_handle_t)media, (uint64_t)nowMs, &stats_value);
     {
-        jlong slots[49];
+        jlong slots[54];
         slots[0] = (jlong)stats_value.size;
         slots[1] = (jlong)stats_value.codec;
         slots[2] = (jlong)stats_value.has_round_trip;
@@ -4022,7 +4029,12 @@ Java_org_sipral_SipralNative_sipral_1media_1statistics(JNIEnv *env, jobject self
         slots[46] = (jlong)stats_value.early_packets;
         slots[47] = (jlong)stats_value.reduced_size_packets;
         slots[48] = (jlong)stats_value.feedback_suppressed;
-        (*env)->SetLongArrayRegion(env, stats, 0, 49, slots);
+        slots[49] = (jlong)stats_value.has_far_report;
+        slots[50] = (jlong)stats_value.far_loss_rate_256;
+        slots[51] = (jlong)stats_value.far_packets_lost;
+        slots[52] = (jlong)stats_value.far_jitter_us;
+        slots[53] = (jlong)stats_value.far_report_age_ms;
+        (*env)->SetLongArrayRegion(env, stats, 0, 54, slots);
     }
     return (jint)status;
 }

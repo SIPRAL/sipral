@@ -4633,9 +4633,36 @@ data class SipralStreamStats(
      * Feedback held back for lack of RTCP bandwidth.
      */
     val feedbackSuppressed: Long,
+    /**
+     * Whether the far end has reported on what this end sends it (RFC
+     * 3550 SS6.4.1): zero until its first report, and always with a far
+     * end that sends no RTCP. Every `far_*` member is meaningless while
+     * this is zero. ABI 1.18, as they are.
+     */
+    val hasFarReport: Long,
+    /**
+     * The share of this end's packets the far end lost over the interval
+     * of its last report, as the report's own 256ths (multiply by 100
+     * and divide by 256 for a percentage).
+     */
+    val farLossRate256: Long,
+    /**
+     * The packets of this end's the far end has lost since it began to
+     * hear it. Zero where it counted more duplicates than losses.
+     */
+    val farPacketsLost: Long,
+    /**
+     * The interarrival jitter the far end measures.
+     */
+    val farJitterUs: Long,
+    /**
+     * How long ago that report arrived. One comes about every five
+     * seconds, so an older one says the far end's reports have stopped.
+     */
+    val farReportAgeMs: Long,
 ) {
     internal companion object {
-        const val SLOTS: Int = 49
+        const val SLOTS: Int = 54
 
         fun of(slots: LongArray): SipralStreamStats = SipralStreamStats(
             slots[0],
@@ -4687,6 +4714,11 @@ data class SipralStreamStats(
             slots[46],
             slots[47],
             slots[48],
+            slots[49],
+            slots[50],
+            slots[51],
+            slots[52],
+            slots[53],
         )
     }
 }
@@ -6061,6 +6093,20 @@ class SipralAccountConfig(
      * Zero.
      */
     val reserved113: Long = 0,
+    /**
+     * The longest, in seconds, the account's registration waits before
+     * trying again after failing: the wait starts under 30 seconds and
+     * doubles with each failure in a row up to this, so that a phone is
+     * reachable again soon after a long outage of its registrar. Zero
+     * for RFC 5626 §4.5's 1800; under 30 is taken as 30. A
+     * `Retry-After` the registrar sends is still honoured above it.
+     * ABI 1.18.
+     */
+    val registrationRetryMaxSeconds: Long = 0,
+    /**
+     * Zero.
+     */
+    val reserved118: Long = 0,
 )
 
 /**
@@ -9193,7 +9239,7 @@ class SipralException(val status: SipralStatus?, message: String) :
 internal object SipralNative {
     init {
         System.loadLibrary("sipral_jni")
-        agree(1, 17)
+        agree(1, 18)
     }
 
     /**
@@ -9241,7 +9287,7 @@ internal object SipralNative {
     external fun sipral_account_refresh_binding(stack: Long, account: Long, nowMs: Long): Int
     external fun sipral_announcement_forget(stack: Long, announcement: Long): Int
     external fun sipral_account_push_echo(stack: Long, account: Long, echo: LongArray): Int
-    external fun sipral_account_add(stack: Long, configAor: ByteArray?, configRegistrar: ByteArray?, configContact: ByteArray?, configRegistrarAddress: ByteArray?, configDisplayName: ByteArray?, configAuthUser: ByteArray?, configAuthPassword: ByteArray?, configInstanceId: ByteArray?, configExpiresSeconds: Long, configHeadersBytes: ByteArray?, configHeadersLengths: LongArray?, configTransport: Long, configPushProvider: ByteArray?, configPushPrid: ByteArray?, configPushParam: ByteArray?, configPushWakesItself: Long, configQualityReportUri: ByteArray?, configSessionTimer: Long, configSessionIntervalSeconds: Long, configPrivacy: Long, configTrustedPeers: ByteArray?, configSrtp: Long, configSrtpSuites: ByteArray?, configStirVerification: Long, configStirKey: ByteArray?, configStirCertificateUrl: ByteArray?, configStirOrig: ByteArray?, configStirOrigid: ByteArray?, configStirAttestation: Long, configRecordingInClear: Long, configKeepaliveMs: Long, configServerUri: ByteArray?, configTlsPinSha256: ByteArray?, configServerNaptr: Long, configReserved: Long, configStreamProtocol: Long, configReserved35: Long, configRealms: ByteArray?, configWebsocketHost: ByteArray?, configWebsocketResource: ByteArray?, configWebrtc: Long, configReserved14: Long, configUnsolicitedMwi: Long, configReserved110: Long, configTlsClientTag: ByteArray?, configSubscriptionRetryMaxSeconds: Long, configReserved113: Long, account: LongArray): Int
+    external fun sipral_account_add(stack: Long, configAor: ByteArray?, configRegistrar: ByteArray?, configContact: ByteArray?, configRegistrarAddress: ByteArray?, configDisplayName: ByteArray?, configAuthUser: ByteArray?, configAuthPassword: ByteArray?, configInstanceId: ByteArray?, configExpiresSeconds: Long, configHeadersBytes: ByteArray?, configHeadersLengths: LongArray?, configTransport: Long, configPushProvider: ByteArray?, configPushPrid: ByteArray?, configPushParam: ByteArray?, configPushWakesItself: Long, configQualityReportUri: ByteArray?, configSessionTimer: Long, configSessionIntervalSeconds: Long, configPrivacy: Long, configTrustedPeers: ByteArray?, configSrtp: Long, configSrtpSuites: ByteArray?, configStirVerification: Long, configStirKey: ByteArray?, configStirCertificateUrl: ByteArray?, configStirOrig: ByteArray?, configStirOrigid: ByteArray?, configStirAttestation: Long, configRecordingInClear: Long, configKeepaliveMs: Long, configServerUri: ByteArray?, configTlsPinSha256: ByteArray?, configServerNaptr: Long, configReserved: Long, configStreamProtocol: Long, configReserved35: Long, configRealms: ByteArray?, configWebsocketHost: ByteArray?, configWebsocketResource: ByteArray?, configWebrtc: Long, configReserved14: Long, configUnsolicitedMwi: Long, configReserved110: Long, configTlsClientTag: ByteArray?, configSubscriptionRetryMaxSeconds: Long, configReserved113: Long, configRegistrationRetryMaxSeconds: Long, configReserved118: Long, account: LongArray): Int
     external fun sipral_account_remove(stack: Long, account: Long): Int
     external fun sipral_account_register(stack: Long, account: Long, nowMs: Long): Int
     external fun sipral_account_unregister(stack: Long, account: Long, nowMs: Long): Int
@@ -9444,7 +9490,7 @@ object Sipral {
      * The ABI's minor version, raised by anything the header gains. Rules:
      * Versioning section of `docs/08-ffi.md`.
      */
-    const val ABI_VERSION_MINOR: Long = 17
+    const val ABI_VERSION_MINOR: Long = 18
 
     /**
      * The ABI's patch version, raised by a fix that changes no declaration.
@@ -9842,13 +9888,13 @@ object Sipral {
         "sipral_poll_result_t" to intArrayOf(48, 28, 32),
         "sipral_stack_settings_t" to intArrayOf(136, 128, 136),
         "sipral_header_t" to intArrayOf(32, 16, 16),
-        "sipral_account_config_t" to intArrayOf(536, 304, 312),
+        "sipral_account_config_t" to intArrayOf(544, 312, 320),
         "sipral_call_config_t" to intArrayOf(192, 116, 116),
         "sipral_codec_info_t" to intArrayOf(32, 28, 28),
         "sipral_codec_candidate_t" to intArrayOf(24, 20, 20),
         "sipral_path_candidate_t" to intArrayOf(88, 60, 64),
         "sipral_media_info_t" to intArrayOf(104, 92, 96),
-        "sipral_stream_stats_t" to intArrayOf(328, 312, 328),
+        "sipral_stream_stats_t" to intArrayOf(360, 344, 360),
         "sipral_media_packet_t" to intArrayOf(64, 36, 36),
         "sipral_processor_frame_t" to intArrayOf(64, 32, 32),
         "sipral_transmit_t" to intArrayOf(88, 48, 48),
@@ -10620,7 +10666,7 @@ object Sipral {
         val configWebsocketResource = config.websocketResource?.toByteArray(Charsets.UTF_8)
         val configTlsClientTag = config.tlsClientTag?.toByteArray(Charsets.UTF_8)
         val accountSlot = LongArray(1)
-        check(SipralNative.sipral_account_add(stack, configAor, configRegistrar, configContact, configRegistrarAddress, configDisplayName, configAuthUser, configAuthPassword, configInstanceId, config.expiresSeconds, configHeadersBytes, configHeadersLengths, config.transport, configPushProvider, configPushPrid, configPushParam, config.pushWakesItself, configQualityReportUri, config.sessionTimer, config.sessionIntervalSeconds, config.privacy, configTrustedPeers, config.srtp, configSrtpSuites, config.stirVerification, config.stirKey, configStirCertificateUrl, configStirOrig, configStirOrigid, config.stirAttestation, config.recordingInClear, config.keepaliveMs, configServerUri, configTlsPinSha256, config.serverNaptr, config.reserved, config.streamProtocol, config.reserved35, configRealms, configWebsocketHost, configWebsocketResource, config.webrtc, config.reserved14, config.unsolicitedMwi, config.reserved110, configTlsClientTag, config.subscriptionRetryMaxSeconds, config.reserved113, accountSlot))
+        check(SipralNative.sipral_account_add(stack, configAor, configRegistrar, configContact, configRegistrarAddress, configDisplayName, configAuthUser, configAuthPassword, configInstanceId, config.expiresSeconds, configHeadersBytes, configHeadersLengths, config.transport, configPushProvider, configPushPrid, configPushParam, config.pushWakesItself, configQualityReportUri, config.sessionTimer, config.sessionIntervalSeconds, config.privacy, configTrustedPeers, config.srtp, configSrtpSuites, config.stirVerification, config.stirKey, configStirCertificateUrl, configStirOrig, configStirOrigid, config.stirAttestation, config.recordingInClear, config.keepaliveMs, configServerUri, configTlsPinSha256, config.serverNaptr, config.reserved, config.streamProtocol, config.reserved35, configRealms, configWebsocketHost, configWebsocketResource, config.webrtc, config.reserved14, config.unsolicitedMwi, config.reserved110, configTlsClientTag, config.subscriptionRetryMaxSeconds, config.reserved113, config.registrationRetryMaxSeconds, config.reserved118, accountSlot))
         return accountSlot[0]
     }
 

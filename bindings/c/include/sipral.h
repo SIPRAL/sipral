@@ -136,7 +136,7 @@ typedef uint64_t sipral_handle_t;
  * The ABI's minor version, raised by anything the header gains. Rules:
  * Versioning section of `docs/08-ffi.md`.
  */
-#define SIPRAL_ABI_VERSION_MINOR ((uint32_t)17)
+#define SIPRAL_ABI_VERSION_MINOR ((uint32_t)18)
 
 /**
  * The ABI's patch version, raised by a fix that changes no declaration.
@@ -5173,6 +5173,20 @@ struct sipral_account_config {
      * Zero.
      */
     uint32_t reserved_1_13;
+    /**
+     * The longest, in seconds, the account's registration waits before
+     * trying again after failing: the wait starts under 30 seconds and
+     * doubles with each failure in a row up to this, so that a phone is
+     * reachable again soon after a long outage of its registrar. Zero
+     * for RFC 5626 §4.5's 1800; under 30 is taken as 30. A
+     * `Retry-After` the registrar sends is still honoured above it.
+     * ABI 1.18.
+     */
+    uint32_t registration_retry_max_seconds;
+    /**
+     * Zero.
+     */
+    uint32_t reserved_1_18;
 };
 
 /**
@@ -5835,6 +5849,33 @@ struct sipral_stream_stats {
      * Feedback held back for lack of RTCP bandwidth.
      */
     uint64_t feedback_suppressed;
+    /**
+     * Whether the far end has reported on what this end sends it (RFC
+     * 3550 SS6.4.1): zero until its first report, and always with a far
+     * end that sends no RTCP. Every `far_*` member is meaningless while
+     * this is zero. ABI 1.18, as they are.
+     */
+    uint32_t has_far_report;
+    /**
+     * The share of this end's packets the far end lost over the interval
+     * of its last report, as the report's own 256ths (multiply by 100
+     * and divide by 256 for a percentage).
+     */
+    uint32_t far_loss_rate_256;
+    /**
+     * The packets of this end's the far end has lost since it began to
+     * hear it. Zero where it counted more duplicates than losses.
+     */
+    uint64_t far_packets_lost;
+    /**
+     * The interarrival jitter the far end measures.
+     */
+    uint64_t far_jitter_us;
+    /**
+     * How long ago that report arrived. One comes about every five
+     * seconds, so an older one says the far end's reports have stopped.
+     */
+    uint64_t far_report_age_ms;
 };
 
 /**

@@ -65,7 +65,9 @@ pub use emodel::{
     BurstRatio, CodecFamily, CodecQualityModel, EModelInputs, EModelReport, codec_quality_model,
     evaluate as evaluate_e_model,
 };
-pub use endpoint::{Discard, Received, RtcpReceived, RtpSession, StreamConfig, StreamFormat};
+pub use endpoint::{
+    Discard, FarReport, Received, RtcpReceived, RtpSession, StreamConfig, StreamFormat,
+};
 pub use mid::{MID, MID_PACKETS};
 pub use playout::{Activity, BufferConfig, Frame, Insert, JitterBuffer, MAX_DEPTH, Pull, Quality};
 pub use rtcp::{
