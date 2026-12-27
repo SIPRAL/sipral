@@ -13938,8 +13938,9 @@ export class Sipral {
   readonly sipral_call_place_with_video: (stack: Wide, account: Wide, config: Pointer, video: Pointer, out_call: Pointer, now_ms: Wide) => number;
 
   /**
-   * `sipral_call_ring_media`, describing the video too, for a call answered
-   * with `sipral_call_answer_with_video` afterwards.
+   * `sipral_call_ring_media`, describing the video too. The call keeps the
+   * video it rang with, answered with `sipral_call_answer_with` or with
+   * `sipral_call_answer_with_video`.
    *
    * Safety
    *

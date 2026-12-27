@@ -12779,8 +12779,9 @@ sipral_status_t sipral_network_media_close(sipral_handle_t stack, const char *ad
 sipral_status_t sipral_call_place_with_video(sipral_handle_t stack, sipral_handle_t account, const sipral_call_config_t *config, const sipral_video_config_t *video, sipral_handle_t *out_call, uint64_t now_ms);
 
 /**
- * `sipral_call_ring_media`, describing the video too, for a call answered
- * with `sipral_call_answer_with_video` afterwards.
+ * `sipral_call_ring_media`, describing the video too. The call keeps the
+ * video it rang with, answered with `sipral_call_answer_with` or with
+ * `sipral_call_answer_with_video`.
  *
  * Safety
  *

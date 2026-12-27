@@ -587,8 +587,9 @@ entry! {
 }
 
 entry! {
-    /// `sipral_call_ring_media`, describing the video too, for a call answered
-    /// with `sipral_call_answer_with_video` afterwards.
+    /// `sipral_call_ring_media`, describing the video too. The call keeps the
+    /// video it rang with, answered with `sipral_call_answer_with` or with
+    /// `sipral_call_answer_with_video`.
     ///
     /// # Safety
     ///

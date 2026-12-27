@@ -11383,8 +11383,9 @@ final class Sipral {
       ffi.Int32 Function(SipralHandle stack, SipralHandle account, ffi.Pointer<SipralCallConfig> config, ffi.Pointer<SipralVideoConfig> video, ffi.Pointer<SipralHandle> outCall, ffi.Uint64 nowMs),
       int Function(int stack, int account, ffi.Pointer<SipralCallConfig> config, ffi.Pointer<SipralVideoConfig> video, ffi.Pointer<SipralHandle> outCall, int nowMs)>('sipral_call_place_with_video');
 
-  /// `sipral_call_ring_media`, describing the video too, for a call answered
-  /// with `sipral_call_answer_with_video` afterwards.
+  /// `sipral_call_ring_media`, describing the video too. The call keeps the
+  /// video it rang with, answered with `sipral_call_answer_with` or with
+  /// `sipral_call_answer_with_video`.
   ///
   /// Safety
   ///
