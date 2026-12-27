@@ -1801,6 +1801,20 @@ impl Ice {
         }
     }
 
+    /// The allocations this agent holds, each by what its server knows it by: the socket, the
+    /// server and how it is reached (RFC 8656 §2.2).
+    pub(crate) fn allocations(&self) -> Vec<(SocketAddr, SocketAddr, crate::TurnTransport)> {
+        let relays = match &self.running {
+            Running::Full(full) => full.agent.shared_relays(),
+            Running::Lite(_) => Vec::new(),
+        };
+        let mut held = Vec::new();
+        for relay in relays {
+            held.push((self.local, relay.server(), relay.transport()));
+        }
+        held
+    }
+
     /// The socket the application bound for this call.
     pub(crate) const fn local(&self) -> SocketAddr {
         self.local

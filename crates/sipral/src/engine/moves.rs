@@ -382,25 +382,25 @@ impl MediaEngine {
             }
             Path::Moved(local, next) => {
                 managed.restarting = Some(local);
-                let at = next.local();
+                let beside = next.allocations();
                 let left = share::lock(&held).session.move_ice(*next);
                 if let Some(left) = left {
                     self.leave_fork_relay(call);
-                    self.see_off(left, at, now);
+                    self.see_off(left, &beside, now);
                 }
             }
         }
     }
 
-    /// Have the relays of `left`, whose stream is on the socket at `next` now, deleted from the one
-    /// they are on ([`MediaEngine::poll_releasing_relay`]).
-    pub(super) fn see_off(&mut self, left: Ice, next: SocketAddr, now: Instant) {
-        // a socket bound again at the same address: the server would take the deletion for the new
-        // allocation's, which has the 5-tuple now (RFC 8656 §2.2)
-        if left.local() == next {
-            return;
-        }
-        let relays = left.leave(&mut self.keys, now);
+    /// Have the relays of `left`, whose stream runs an agent with the allocations `next` now,
+    /// deleted from the socket they are on ([`MediaEngine::poll_releasing_relay`]).
+    pub(super) fn see_off(
+        &mut self,
+        left: Ice,
+        next: &[(SocketAddr, SocketAddr, crate::TurnTransport)],
+        now: Instant,
+    ) {
+        let relays = left.leave(next, &mut self.keys, now);
         self.keep_releasing(relays);
     }
 

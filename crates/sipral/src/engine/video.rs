@@ -1453,7 +1453,7 @@ impl MediaEngine {
             let next = NextSocket {
                 address,
                 public,
-                relay: Some(relay),
+                relay: Some(crate::relay::Kept::new(relay, &mut self.keys)),
             };
             self.move_video_next(call, next);
             return Ok(());

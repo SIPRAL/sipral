@@ -384,10 +384,17 @@ impl MediaEngine {
     /// The next datagram of an agent that waits for its video, for an application that polls the
     /// videos here.
     pub(super) fn poll_waiting_video(&mut self) -> Option<(CallHandle, VideoDatagram)> {
-        self.videos_gathered.iter_mut().find_map(|(call, agent)| {
+        let waiting = self.videos_gathered.iter_mut().find_map(|(call, agent)| {
             let way = agent.take_probe()?;
             let probe = agent.probe().to_vec();
             Some((*call, VideoDatagram::over(agent.local(), way, probe)))
+        });
+        waiting.or_else(|| {
+            self.moving_relays().find_map(|(call, relay)| {
+                let sent = relay.poll_transmit()?;
+                let way = (sent.destination, sent.transport);
+                Some((call, VideoDatagram::over(sent.local, way, sent.payload)))
+            })
         })
     }
 
@@ -429,6 +436,11 @@ impl MediaEngine {
             .map(|(_, server)| server)
             .or_else(|| running.as_ref().map(|(_, server)| *server))
         else {
+            for (_, relay) in self.moving_relays() {
+                if relay.receive_stream(local, bytes, now)? {
+                    return Ok(true);
+                }
+            }
             return Ok(false);
         };
         let mut frame = Vec::new();
@@ -486,6 +498,9 @@ impl MediaEngine {
         }
         for held in self.videos_at(local) {
             video::lock(held).stream.stream_closed(now);
+        }
+        for (_, relay) in self.moving_relays() {
+            relay.stream_closed(local, now);
         }
     }
 

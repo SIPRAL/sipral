@@ -824,6 +824,35 @@ fn a_relay_left_behind_goes_back_from_the_socket_it_is_on() {
     assert!(!net.ends[CALLER].relays.holds(caller_media()));
 }
 
+/// The socket stays and its relay is on another server: the one left on the first server goes back.
+/// On the same server the new allocation has the 5-tuple of the old one, and the deletion would be
+/// taken for its own.
+#[test]
+fn a_call_given_a_relay_on_another_server_gives_the_first_one_back() {
+    for (server, goes_back) in [("198.51.100.20:3478", true), (SERVER, false)] {
+        // before ICE lets go of a relay it has no use for
+        let mut net = Net::connected(&catalog(), &catalog(), [true, false]);
+        net.carry(Duration::from_secs(1));
+        let now = net.now;
+        let engine = &mut net.ends[CALLER].stack.engine;
+        let mut relays = engine.relays(at(server), "alice", "correct horse");
+        relays.allocate(caller_media(), now);
+        while let Some(request) = relays.poll_transmit() {
+            let reply = answer(&request.payload).expect("an answer");
+            assert!(relays.receive(caller_media(), request.destination, &reply, now));
+        }
+        let relay = relays.take(caller_media()).expect("the relay");
+        net.change(CALLER, caller_media(), None, Some(relay))
+            .expect("the offer goes");
+        let left = net.ends[CALLER].stack.engine.poll_releasing_relay();
+        assert_eq!(
+            left.map(|relay| (relay.local(), relay.server())),
+            goes_back.then(|| (caller_media(), at(SERVER))),
+            "with its next one on {server}"
+        );
+    }
+}
+
 /// The far end is reached through its relay alone, from whichever socket the caller has.
 #[test]
 fn a_call_to_a_far_end_behind_its_relay_moves() {

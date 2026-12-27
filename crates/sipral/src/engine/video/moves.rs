@@ -15,6 +15,7 @@ use super::super::{Handed, describe_stream_ice, withdraw_stream_ice};
 use super::{CallsVideo, MediaEngine, free_tag, managed_video};
 use crate::error::MediaError;
 use crate::ice::{LocalIce, moves::Path};
+use crate::relay::Kept;
 use crate::video;
 
 /// The socket a call's video moves to with the next offer of its call.
@@ -22,7 +23,9 @@ use crate::video;
 pub(in super::super) struct NextSocket {
     pub(super) address: SocketAddr,
     pub(super) public: Option<SocketAddr>,
-    pub(super) relay: Option<crate::Relay>,
+    /// Alive for as long as the offer takes to come: after a move that crossed another change of
+    /// the call, that is until it is made again.
+    pub(super) relay: Option<Kept>,
 }
 
 /// Write on `offer` what becomes of its video's ICE.
@@ -47,13 +50,13 @@ impl MediaEngine {
     /// Keep `next` for the offer to come. The relay of one that never came to that goes back.
     pub(super) fn move_video_next(&mut self, call: CallHandle, next: NextSocket) {
         let before = self.video_moves.insert(call, next);
-        self.return_relay(before.and_then(|before| before.relay));
+        self.return_relay(before.and_then(|before| before.relay?.take()));
     }
 
     /// The call's video is over, and goes nowhere.
     pub(super) fn forget_video_move(&mut self, call: CallHandle) {
         let next = self.video_moves.remove(&call);
-        self.return_relay(next.and_then(|next| next.relay));
+        self.return_relay(next.and_then(|next| next.relay?.take()));
     }
 
     pub(super) fn return_relay(&mut self, relay: Option<crate::Relay>) {
@@ -86,21 +89,28 @@ impl MediaEngine {
             return Ok(None);
         };
         let keys = &mut self.keys;
-        let mut none = None;
-        let (at, relay) = self.video_moves.get_mut(&call).map_or(
-            ((given.video.address, given.video.public), &mut none),
-            |next| ((next.address, next.public), &mut next.relay),
-        );
-        running
-            .path(agreed, at, relay, restart, keys, now)
-            .map(Some)
+        let next = self.video_moves.get_mut(&call);
+        let mut relay = next.and_then(|next| next.relay.take()?.take());
+        let next = self.video_moves.get_mut(&call);
+        let at = next
+            .as_ref()
+            .map_or((given.video.address, given.video.public), |next| {
+                (next.address, next.public)
+            });
+        let path = running.path(agreed, at, &mut relay, restart, keys, now);
+        if let Some(next) = next {
+            next.relay = relay.map(|relay| Kept::new(relay, keys));
+        }
+        path.map(Some)
     }
 
     /// The offer did not go: the video waits to be moved with the next one.
     pub(in super::super) fn video_stays(&mut self, call: CallHandle, path: Option<Path>) {
         let relay = path.and_then(Path::into_relay);
         match self.video_moves.get_mut(&call) {
-            Some(next) if relay.is_some() => next.relay = relay,
+            Some(next) if relay.is_some() => {
+                next.relay = relay.map(|relay| Kept::new(relay, &mut self.keys));
+            }
             _ => self.return_relay(relay),
         }
     }
@@ -119,7 +129,24 @@ impl MediaEngine {
         if let Some(held) = self.videos.get(&call) {
             video::lock(held).stream.set_local(next.address);
         }
-        self.return_relay(next.relay);
+        self.return_relay(next.relay.and_then(Kept::take));
+    }
+
+    /// The relays of the sockets videos are to move to, each with its call.
+    pub(in super::super) fn moving_relays(
+        &mut self,
+    ) -> impl Iterator<Item = (CallHandle, &mut Kept)> {
+        self.video_moves
+            .iter_mut()
+            .filter_map(|(call, next)| Some((*call, next.relay.as_mut()?)))
+    }
+
+    pub(in super::super) fn moving_deadline(&self) -> Option<Instant> {
+        let relays = self
+            .video_moves
+            .values()
+            .filter_map(|next| next.relay.as_ref());
+        relays.filter_map(Kept::deadline).min()
     }
 
     /// Take up what the offer said of the video's ICE, as `take_up` for the audio's.
@@ -141,11 +168,11 @@ impl MediaEngine {
                 local
             }
             Path::Moved(local, next) => {
-                let at = next.local();
+                let beside = next.allocations();
                 let left = video::lock(&held).stream.move_ice(*next);
                 if let Some(left) = left {
                     self.leave_video_fork_relay(call);
-                    self.see_off(left, at, now);
+                    self.see_off(left, &beside, now);
                 }
                 local
             }

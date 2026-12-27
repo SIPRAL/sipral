@@ -156,11 +156,21 @@ impl Ice {
     /// Take the relays off the socket this agent leaves, for [`crate::Relays::see_off`]: each with
     /// the Refresh that deletes it (RFC 8656 §8) still to go from that socket, or gone already and
     /// not answered.
-    pub(crate) fn leave(self, keys: &mut KeySource, now: Instant) -> Vec<Relay> {
+    ///
+    /// One that shares its socket, server and transport with an allocation of `next`, the agent
+    /// that takes over, is left alone: on a socket bound again at the same address the server
+    /// would take the deletion for the new allocation's (RFC 8656 §2.2).
+    pub(crate) fn leave(
+        self,
+        next: &[(SocketAddr, SocketAddr, crate::TurnTransport)],
+        keys: &mut KeySource,
+        now: Instant,
+    ) -> Vec<Relay> {
         if self.shared_relay().is_none() {
             return self.into_releasing();
         }
         let mut relays = self.into_relays();
+        relays.retain(|relay| !next.contains(&(relay.local(), relay.server(), relay.transport())));
         for relay in &mut relays {
             relay.ask_back(keys, now);
         }

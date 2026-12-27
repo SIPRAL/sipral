@@ -53,6 +53,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **The second account on a connection that was replaced registers too.** With several accounts on one connection, the answer to the first `rebind` ended the recovery's wait, and an account bound after it stayed `Unverified` until its next refresh.
 
+- **A call given a relay on another TURN server, on the socket it has, gives the first server's back.** `MediaEngine::readdress_with_relay` and `sipral_call_media_readdress` with a relay allocated from the call's own socket left the old allocation to lapse at its server, up to ten minutes later, where a new one on the same server takes its place there. The deletion now goes unless the two share the server and the way to it, which is what the server knows an allocation by (RFC 8656 §2.2).
+
 - **An answer no longer takes the `o=` version of an offer the far end refused.** When both ends change a call at once, the far end's offer is answered under a version above every one this end has written, which is what tells it the two descriptions apart (RFC 3264 §8; `UserAgent::session_version`).
 
 - **A call that did move to a new address no longer reports that it could not.** When this end's re-INVITE with a new media address crossed one from the far end, the answer to the far end's carried the new address and the call moved, and `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED` was raised all the same for the change that no longer had to be sent.
