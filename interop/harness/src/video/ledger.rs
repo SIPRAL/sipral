@@ -41,6 +41,11 @@ impl Reel {
         self.film.kind
     }
 
+    /// Write pictures of another film of the same codec.
+    pub(super) fn write(&self, path: &std::path::Path, of: &[Vec<u8>]) -> Result<(), String> {
+        self.film.write(path, of)
+    }
+
     pub(super) const fn len(&self) -> usize {
         self.film.pictures.len()
     }

@@ -372,9 +372,12 @@
 #                               (interop/video/run.sh). Then a call that
 #                               leaves its relays on one TURN server for new
 #                               ones on another and comes back to one that
-#                               waited eleven minutes.
+#                               waited eleven minutes, and a call each way
+#                               with baresip and with linphone
+#                               (interop/video/partners.sh).
 #                               SIPRAL_VIDEO_ONLY names those to run, of "sync
-#                               bridge changes move first many long relay"
+#                               bridge changes move first many long relay
+#                               baresip linphone"
 #   scripts/lab.sh volume       a hundred calls (SIPRAL_VOLUME_CALLS) at once
 #                               rather than one -- SIPRAL_VOLUME_STAGGER_MS
 #                               apart, held on the tone for
@@ -4288,7 +4291,7 @@ video_relay_flow() {
 }
 
 if [ "$WANT" = video ]; then
-    VIDEO_KNOWN="sync bridge changes move first many long relay"
+    VIDEO_KNOWN="sync bridge changes move first many long relay baresip linphone"
     for name in ${SIPRAL_VIDEO_ONLY:-}; do
         case " $VIDEO_KNOWN " in
             *" $name "*) ;;
@@ -4310,6 +4313,13 @@ if [ "$WANT" = video ]; then
             && pass "every relay left was given back at once, and the one that waited carried the call" \
             || fail "a call with video moved between two TURN servers"
     fi
+    for partner in $(video_parts "baresip linphone"); do
+        step "a call with video each way with $partner"
+        timeout $((LAB_START_APT_S + 1200)) \
+            bash interop/video/partners.sh "$HARNESS" "$LAB_NETWORK" "$partner" \
+            && pass "$partner: its picture arrived, ours was on its screen, and each sent a keyframe when asked" \
+            || fail "a call with video with $partner"
+    done
 fi
 
 # A hundred calls (or SIPRAL_VOLUME_CALLS) at once rather than one,
