@@ -34,6 +34,11 @@ class Choosing(unittest.TestCase):
         self.assertEqual(lab.line("sipral-dtls", "opus"), "voice-dtls-opus")
         self.assertEqual(lab.line("sipral-echo", "opus"), "voice-opus")
 
+    def test_a_placed_call_offers_the_codec_measured(self):
+        self.assertEqual(set(lab.OFFERED), set(lab.CODECS))
+        self.assertTrue(lab.places("sipral-dtls-placed@cookie"))
+        self.assertFalse(lab.places("sipral-dtls"))
+
     def test_every_line_a_client_registers_as_is_one_asterisk_has(self):
         lines = (lab.HERE / "asterisk" / "pjsip.conf").read_text(encoding="utf-8")
         for client in lab.CLIENTS:

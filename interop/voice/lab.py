@@ -133,6 +133,7 @@ LINKS = {
 CHANGING = ("clean", "lossy", "mobile", "wifi", "bursts", "loss10")
 
 CODECS = {"g711": 8000, "g722": 16000, "opus": 48000}
+OFFERED = {"g711": "PCMU,PCMA", "g722": "G722", "opus": "opus"}
 BROWSER_IMAGE = "sipral-lab-browser"
 QUIET_PATIENCE_S = 1800.0
 PRESSURE_MOST = 10.0
@@ -447,7 +448,10 @@ class Cell:
         user = line(client, codec)
         rate = CODECS[codec]
         word = client.partition("@")[2]
-        call = f"--call sip:{extension}@asterisk " if places(client) else ""
+        # one codec offered: with ICE and DTLS beside the whole catalogue the
+        # INVITE is past what a datagram may carry (RFC 3261 18.1.1)
+        call = (f"--codecs {OFFERED[codec]} --call sip:{extension}@asterisk "
+                if places(client) else "")
         client, which = variant(client).removesuffix("-placed"), program(client)
         head = ["run", "-d", "--name", f"{self.name}-client",
                 "--network", f"container:{self.name}-pod",
