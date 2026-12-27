@@ -31,6 +31,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "sipral.h"
 
@@ -310,6 +311,302 @@ inline std::optional<FarEnd> far_end(const sipral_stream_stats_t &stats) noexcep
                   stats.far_report_age_ms};
 }
 
+/** The video of a call: what sipral_video_config_t takes. Zero and empty leave each to the library. */
+struct VideoOptions {
+    /** The video socket, `host:port`: one of its own beside the audio's, which the application opens and
+     * serves, and whose next port takes RTCP unless the ends agree to share one. */
+    std::string address;
+    /** The codecs, most preferred first: `H264,VP8`. */
+    std::string codecs;
+    /** The H.264 `profile-level-id` as a number, 0x42e01f by default. */
+    std::uint32_t h264_profile_level_id = 0;
+    /** How the encoder writes a frame: Annex B, or each unit behind its length. */
+    sipral_h264_input_t h264_input = SIPRAL_H264_INPUT_DEFAULT;
+    /** SIPRAL_DIRECTION_RECV_ONLY has this end's camera off. */
+    sipral_direction_t direction = static_cast<sipral_direction_t>(0);
+};
+
+/** One encoded frame of the far end's, whole. */
+struct Picture {
+    /** H.264 as an Annex B stream, or a VP8 frame. */
+    std::vector<std::uint8_t> data;
+    sipral_video_codec_t codec;
+    /** Whether it decodes on its own. */
+    bool keyframe;
+    /** Whether something was lost since the frame before it. */
+    bool after_loss;
+    /** Its RTP timestamp, on the 90 kHz clock. */
+    std::uint32_t timestamp;
+    /** When its last packet came, on now_ms()'s clock. */
+    std::uint64_t arrived_ms;
+    /** When to show it for the picture to match the sound, on the same clock. */
+    std::uint64_t show_at_ms;
+};
+
+/** One packet to send, valid inside the function it is given to. */
+struct VideoPacket {
+    const std::uint8_t *data;
+    std::size_t len;
+    std::string_view destination;
+    /** Which socket it leaves from, by its port: the video's, or the one after it for RTCP. */
+    std::uint32_t from_port;
+    /** UDP, or TCP or TLS for bytes to write on that socket's connection to the TURN server. */
+    sipral_transport_t protocol;
+};
+
+/** What became of a frame given to Video::send_frame. */
+enum class VideoSent {
+    /** On its way, paced. */
+    queued,
+    /** Dropped: more waits already than leaves at the encoder's bit rate. A keyframe is asked for next. */
+    too_fast,
+    /** Dropped: the direction does not send, the video has no keys or no path yet, or it is over. */
+    not_sending,
+};
+
+/** What Video::serve hands out, on the thread that called it. A picture whose function is empty is
+ * dropped. */
+struct VideoHandlers {
+    /** Send this on its socket. */
+    std::function<void(const VideoPacket &)> send;
+    /** A frame of the far end's, for the decoder. */
+    std::function<void(Picture &&)> picture;
+    /** The far end needs a keyframe: the encoder's next frame should be one. Said when frames can go too. */
+    std::function<void()> keyframe_wanted;
+    /** What the encoder is to aim for, in bits a second, once Video::adapt_bit_rate was called. */
+    std::function<void(std::uint32_t)> bit_rate;
+};
+
+/** What Video::serve left. */
+struct VideoDue {
+    /** Whether the video is over: it is not to be served again. */
+    bool ended = false;
+    /** Whether the stack is to be polled at once: the far end is asked for a keyframe by SIP. */
+    bool poll_stack = false;
+    /** How long until something may be due, in milliseconds; empty when only a datagram or a frame makes it so. */
+    std::optional<std::uint64_t> wait_ms;
+};
+
+namespace detail {
+
+inline sipral_video_config_t video_config(const VideoOptions &options)
+{
+    sipral_video_config_t config{};
+    config.size = sizeof config;
+    config.address = options.address.data();
+    config.address_len = options.address.size();
+    config.codecs = options.codecs.empty() ? nullptr : options.codecs.data();
+    config.codecs_len = options.codecs.size();
+    config.h264_profile_level_id = options.h264_profile_level_id;
+    config.h264_input = options.h264_input;
+    config.direction = options.direction;
+    return config;
+}
+
+/** A sipral_video_packet_t and the room it writes into. */
+class PacketRoom {
+public:
+    PacketRoom() : data_(SIPRAL_MEDIA_PACKET_BYTES), destination_(SIPRAL_ADDRESS_BYTES) {}
+
+    sipral_video_packet_t *fresh()
+    {
+        packet_ = sipral_video_packet_t{};
+        packet_.size = sizeof packet_;
+        packet_.data = data_.data();
+        packet_.capacity = data_.size();
+        packet_.destination = destination_.data();
+        packet_.destination_capacity = destination_.size();
+        return &packet_;
+    }
+    const sipral_video_packet_t &raw() const noexcept { return packet_; }
+    VideoPacket packet() const
+    {
+        return {packet_.data, packet_.len, std::string_view(packet_.destination, packet_.destination_len),
+                packet_.from_port, packet_.protocol};
+    }
+
+private:
+    std::vector<std::uint8_t> data_;
+    std::vector<char> destination_;
+    sipral_video_packet_t packet_{};
+};
+
+} // namespace detail
+
+/** A call's running video, from SIPRAL_VIDEO_CHANGE_STARTED until it ends; Call::video() gives it, and the
+ * handle is released with the object. The application moves its datagrams: what arrives on the video socket
+ * or the port after it goes to receive(), and serve() hands out what is to be sent, the far end's pictures
+ * and what the encoder is asked. serve() goes to one thread at a time; the rest is safe from any. */
+class Video {
+public:
+    explicit Video(Handle video) : video_(video), room_(1 << 16) {}
+    Video(const Video &) = delete;
+    Video &operator=(const Video &) = delete;
+    Video(Video &&other) noexcept
+        : video_(std::exchange(other.video_, SIPRAL_HANDLE_NONE)), packet_(std::move(other.packet_)),
+          room_(std::move(other.room_)) {}
+    Video &operator=(Video &&other) noexcept
+    {
+        std::swap(video_, other.video_);
+        std::swap(packet_, other.packet_);
+        std::swap(room_, other.room_);
+        return *this;
+    }
+    ~Video()
+    {
+        if (video_ != SIPRAL_HANDLE_NONE) {
+            sipral_video_release(video_);
+        }
+    }
+
+    Handle handle() const noexcept { return video_; }
+
+    /** What it runs with now: codec, direction, whether it sends and is encrypted, what the far end decodes. */
+    sipral_video_info_t info() const
+    {
+        sipral_video_info_t info{};
+        info.size = sizeof info;
+        detail::check(sipral_video_info(video_, &info), "sipral_video_info");
+        return info;
+    }
+
+    /** What it has counted since it started; once it is over, what it had counted by then. */
+    sipral_video_stats_t statistics() const
+    {
+        sipral_video_stats_t stats{};
+        stats.size = sizeof stats;
+        detail::check(sipral_video_statistics(video_, &stats), "sipral_video_statistics");
+        return stats;
+    }
+
+    /** The H.264 parameter sets out of the far end's description, as Annex B; empty when it gave none. */
+    std::vector<std::uint8_t> parameter_sets() const
+    {
+        std::vector<std::uint8_t> sets;
+        std::size_t needed = 0;
+        sipral_status_t status = sipral_video_parameter_sets(video_, nullptr, 0, &needed);
+        while (status == SIPRAL_STATUS_BUFFER_TOO_SMALL) {
+            sets.resize(needed);
+            status = sipral_video_parameter_sets(video_, sets.data(), sets.size(), &needed);
+        }
+        detail::check(status, "sipral_video_parameter_sets");
+        sets.resize(needed);
+        return sets;
+    }
+
+    /** One encoded frame, captured at `captured_ms` on now_ms()'s clock; serve() then has its packets. The
+     * first H.264 keyframe carries its parameter sets: one with none before it is INVALID_ARGUMENT. */
+    VideoSent send_frame(const std::uint8_t *data, std::size_t len, std::uint64_t captured_ms = now_ms())
+    {
+        sipral_status_t status = sipral_video_send_frame(video_, data, len, captured_ms, nullptr);
+        if (status == SIPRAL_STATUS_WRONG_STATE || status == SIPRAL_STATUS_STALE_HANDLE) {
+            return VideoSent::not_sending;
+        }
+        if (status == SIPRAL_STATUS_EXHAUSTED) {
+            return VideoSent::too_fast;
+        }
+        detail::check(status, "sipral_video_send_frame");
+        return VideoSent::queued;
+    }
+
+    /** Have the far end's reports settle the encoder's bit rate, up to `most`: VideoHandlers::bit_rate. */
+    void adapt_bit_rate(std::uint32_t most)
+    {
+        detail::check(sipral_video_adapt_bit_rate(video_, most, now_ms()), "sipral_video_adapt_bit_rate");
+    }
+    /** What an encoder that does not follow adapt_bit_rate() is set to, so that its frames are paced to match. */
+    void set_bit_rate(std::uint32_t bits_per_second)
+    {
+        detail::check(sipral_video_set_bit_rate(video_, bits_per_second, now_ms()), "sipral_video_set_bit_rate");
+    }
+    /** Ask the far end for a keyframe, after a decoder failed or was made anew. */
+    void request_keyframe()
+    {
+        detail::check(sipral_video_request_keyframe(video_, now_ms()), "sipral_video_request_keyframe");
+    }
+
+    /** A datagram that arrived on the video socket or the port after it, from `from`, whatever it is; true
+     * when it was this video's. serve() next. */
+    bool receive(const std::uint8_t *data, std::size_t len, std::string_view from)
+    {
+        std::uint32_t taken = 0;
+        return sipral_video_receive(video_, data, len, from.data(), from.size(), now_ms(), &taken) ==
+                   SIPRAL_STATUS_OK &&
+               taken != 0;
+    }
+
+    /** Hand out what arrived and what is due. Call once there is a video, after each receive(), send_frame()
+     * and request, after each change told of it, and when the wait it returned has passed. */
+    VideoDue serve(const VideoHandlers &handlers)
+    {
+        VideoDue due;
+        for (;;) {
+            if (!news(handlers)) {
+                due.ended = true;
+                return due;
+            }
+            for (;;) {
+                sipral_status_t status = sipral_video_poll_transmit(video_, now_ms(), packet_.fresh());
+                if (status == SIPRAL_STATUS_WRONG_STATE || status == SIPRAL_STATUS_STALE_HANDLE) {
+                    due.ended = true;
+                    return due;
+                }
+                detail::check(status, "sipral_video_poll_transmit");
+                due.poll_stack = due.poll_stack || packet_.raw().poll_stack != 0;
+                if (packet_.raw().len == 0) {
+                    break;
+                }
+                if (handlers.send) {
+                    handlers.send(packet_.packet());
+                }
+            }
+            if (packet_.raw().has_news == 0) {
+                if (packet_.raw().has_deadline != 0) {
+                    due.wait_ms = packet_.raw().next_poll_in_ms;
+                }
+                return due;
+            }
+        }
+    }
+
+private:
+    /** Whether the video goes on. */
+    bool news(const VideoHandlers &handlers)
+    {
+        for (;;) {
+            sipral_video_frame_t frame{};
+            frame.size = sizeof frame;
+            frame.data = room_.data();
+            frame.capacity = room_.size();
+            sipral_status_t status = sipral_video_next(video_, &frame);
+            if (status == SIPRAL_STATUS_BUFFER_TOO_SMALL) {
+                room_.resize(frame.len + frame.len / 2);
+                continue;
+            }
+            if (status == SIPRAL_STATUS_WRONG_STATE || status == SIPRAL_STATUS_STALE_HANDLE) {
+                return false;
+            }
+            detail::check(status, "sipral_video_next");
+            if (frame.kind == SIPRAL_VIDEO_NEWS_NONE) {
+                return true;
+            }
+            if (frame.kind == SIPRAL_VIDEO_NEWS_FRAME && handlers.picture) {
+                handlers.picture(Picture{std::vector<std::uint8_t>(frame.data, frame.data + frame.len), frame.codec,
+                                         frame.keyframe != 0, frame.after_loss != 0, frame.timestamp,
+                                         frame.arrived_ms, frame.show_at_ms});
+            } else if (frame.kind == SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED && handlers.keyframe_wanted) {
+                handlers.keyframe_wanted();
+            } else if (frame.kind == SIPRAL_VIDEO_NEWS_BIT_RATE && handlers.bit_rate) {
+                handlers.bit_rate(frame.bit_rate);
+            }
+        }
+    }
+
+    Handle video_;
+    detail::PacketRoom packet_;
+    std::vector<std::uint8_t> room_;
+};
+
 /** What a stack is made with (sipral_stack_config_t, the members most programs set). */
 struct StackOptions {
     /** Where its main transport listens, `host:port`. */
@@ -317,6 +614,9 @@ struct StackOptions {
     sipral_transport_t transport = SIPRAL_TRANSPORT_UDP;
     /** Called for every event, on the thread inside poll() or run(). */
     std::function<void(const Event &)> on_event;
+    /** Called for what becomes of each call's video, on the same thread, after the events: its call, a
+     * change such as SIPRAL_VIDEO_CHANGE_STARTED, and why for SIPRAL_VIDEO_CHANGE_FAILED. */
+    std::function<void(const sipral_video_event_t &)> on_video;
     /** ICE for every call (SIPRAL_ICE_OFFERED or _REQUIRED); zero for none. */
     sipral_ice_t ice = static_cast<sipral_ice_t>(0);
     /** SIPRAL_NAT_STUN asks stun_server, `host:port`, where each socket appears from (06-nat.md). */
@@ -392,7 +692,70 @@ public:
         return out;
     }
 
+    /** Whether the far end's last description has video: for a call that came in, whether to answer with
+     * some; for a running one without, whether the far end wants it. */
+    bool offers_video() const
+    {
+        std::uint32_t offers = 0;
+        detail::check(sipral_call_offers_video(stack_, call_, &offers), "sipral_call_offers_video");
+        return offers != 0;
+    }
+    /** Answer with the audio at `media_address` and the video the call offers, if it offers any. */
+    void answer(std::string_view media_address, const VideoOptions &video)
+    {
+        sipral_call_config_t config = media_at(media_address);
+        sipral_video_config_t filmed = detail::video_config(video);
+        detail::check(sipral_call_answer_with_video(stack_, call_, &config, &filmed, now_ms()),
+                      "sipral_call_answer_with_video");
+    }
+    /** Ring with the audio and the video already up, for an answer() with both afterwards. */
+    void ring(std::string_view media_address, const VideoOptions &video)
+    {
+        sipral_call_config_t config = media_at(media_address);
+        sipral_video_config_t filmed = detail::video_config(video);
+        detail::check(sipral_call_ring_media_with_video(stack_, call_, &config, &filmed, now_ms()),
+                      "sipral_call_ring_media_with_video");
+    }
+    /** Offer video in a running call that has none, or take what the far end added
+     * (SIPRAL_VIDEO_CHANGE_OFFERED); StackOptions::on_video says what came of it. */
+    void add_video(const VideoOptions &video)
+    {
+        sipral_video_config_t filmed = detail::video_config(video);
+        detail::check(sipral_call_add_video(stack_, call_, &filmed, now_ms()), "sipral_call_add_video");
+    }
+    /** Take the video out and leave the audio. Its socket is still needed for Stack::video_farewells(). */
+    void remove_video() { detail::check(sipral_call_remove_video(stack_, call_, now_ms()), "sipral_call_remove_video"); }
+    /** Which way pictures may flow: SIPRAL_DIRECTION_RECV_ONLY turns this end's camera off. */
+    void direct_video(sipral_direction_t direction)
+    {
+        detail::check(sipral_call_direct_video(stack_, call_, direction, now_ms()), "sipral_call_direct_video");
+    }
+    /** Move the video to the socket at `address`, before the sipral_call_media_readdress that moves the audio
+     * and tells the far end of both; `public_address` is that socket seen from outside, when known. */
+    void move_video(std::string_view address, std::string_view public_address = {})
+    {
+        detail::check(sipral_call_move_video(stack_, call_, address.data(), address.size(), public_address.data(),
+                                             public_address.size()),
+                      "sipral_call_move_video");
+    }
+    /** The call's running video, once SIPRAL_VIDEO_CHANGE_STARTED was told. */
+    Video video() const
+    {
+        Handle out = SIPRAL_HANDLE_NONE;
+        detail::check(sipral_call_video(stack_, call_, &out), "sipral_call_video");
+        return Video(out);
+    }
+
 private:
+    static sipral_call_config_t media_at(std::string_view address) noexcept
+    {
+        sipral_call_config_t config{};
+        config.size = sizeof config;
+        config.media_address = address.data();
+        config.media_address_len = address.size();
+        return config;
+    }
+
     Handle stack_;
     Handle call_;
 };
@@ -441,6 +804,23 @@ public:
         detail::check(sipral_call_place(stack_, account_, &config, &call, now_ms()), "sipral_call_place");
         return Call(stack_, call);
     }
+    /** The same with video offered beside the audio. SIPRAL_STATUS_NOT_SENT for a request too large for a
+     * datagram, as one with ICE may be: place it again once the connection
+     * SIPRAL_EVENT_KIND_TRANSPORT_WANTED asks for is open or refused. */
+    Call place_call(std::string_view target, std::string_view media_address, const VideoOptions &video)
+    {
+        sipral_call_config_t config{};
+        config.size = sizeof config;
+        config.target = target.data();
+        config.target_len = target.size();
+        config.media_address = media_address.data();
+        config.media_address_len = media_address.size();
+        sipral_video_config_t filmed = detail::video_config(video);
+        Handle call = SIPRAL_HANDLE_NONE;
+        detail::check(sipral_call_place_with_video(stack_, account_, &config, &filmed, &call, now_ms()),
+                      "sipral_call_place_with_video");
+        return Call(stack_, call);
+    }
 
 private:
     friend class Stack;
@@ -464,6 +844,7 @@ public:
     explicit Stack(StackOptions options) : state_(std::make_unique<State>())
     {
         state_->on_event = std::move(options.on_event);
+        state_->on_video = std::move(options.on_video);
         state_->bind_address = std::move(options.bind_address);
         auto seed = detail::entropy();
         auto media_seed = detail::entropy();
@@ -514,6 +895,22 @@ public:
         sipral_poll_result_t result{};
         result.size = sizeof result;
         state_->settle(sipral_stack_poll(state_->stack, now_ms(), &result), "sipral_stack_poll");
+    }
+
+    /** The last packets of videos that ended, each from the socket its video had: call after every poll(),
+     * and before closing that socket. */
+    void video_farewells(const std::function<void(const VideoPacket &)> &send)
+    {
+        detail::PacketRoom room;
+        for (;;) {
+            Handle call = SIPRAL_HANDLE_NONE;
+            detail::check(sipral_stack_poll_video_farewell(state_->stack, &call, room.fresh()),
+                          "sipral_stack_poll_video_farewell");
+            if (room.raw().len == 0) {
+                return;
+            }
+            send(room.packet());
+        }
     }
 
     /** Hand this stack's sockets, TLS and lookups to the library (sipral_network_*). */
@@ -625,6 +1022,7 @@ private:
         bool network = false;
         std::string bind_address;
         std::function<void(const Event &)> on_event;
+        std::function<void(const sipral_video_event_t &)> on_video;
         /** The hook, read by whichever thread the stack runs on and replaced by any. */
         std::shared_ptr<const std::function<Verdict(const Hooked &)>> hook;
         std::mutex hook_lock;
@@ -634,10 +1032,31 @@ private:
 
         void settle(sipral_status_t status, const char *call)
         {
+            tell_videos();
             if (thrown) {
                 std::rethrow_exception(std::exchange(thrown, nullptr));
             }
             detail::check(status, call);
+        }
+
+        /** Without a handler they stay for sipral_stack_poll_video_event. */
+        void tell_videos()
+        {
+            while (on_video) {
+                sipral_video_event_t event{};
+                event.size = sizeof event;
+                if (sipral_stack_poll_video_event(stack, &event) != SIPRAL_STATUS_OK ||
+                    event.change == SIPRAL_VIDEO_CHANGE_NONE) {
+                    return;
+                }
+                try {
+                    on_video(event);
+                } catch (...) {
+                    if (!thrown) {
+                        thrown = std::current_exception();
+                    }
+                }
+            }
         }
     };
 

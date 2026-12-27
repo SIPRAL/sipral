@@ -1197,6 +1197,20 @@ step_linked_from_c() {
             fail "bindings/cpp/smoke.cpp does not compile:"
             sed 's/^/        /' "$work/cxx"
         fi
+        if c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -I bindings/c/include \
+            -o "$work/video-cpp" bindings/cpp/video.cpp \
+            -L"$ROOT/target/release" -lsipral_ffi -Wl,-rpath,"$ROOT/target/release" \
+            >"$work/cxx-video" 2>&1; then
+            if ran=$("$work/video-cpp" 2>&1); then
+                pass "bindings/cpp/video.cpp"
+            else
+                fail "bindings/cpp/video.cpp did not come back zero:"
+                printf '%s\n' "$ran" | sed 's/^/        /'
+            fi
+        else
+            fail "bindings/cpp/video.cpp does not compile:"
+            sed 's/^/        /' "$work/cxx-video"
+        fi
         if c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -I bindings/c/include -I bindings/cpp/include \
             -o "$work/register-and-hold-cpp" interop/network/register-and-hold.cpp \
             -L"$ROOT/target/release" -lsipral_ffi -Wl,-rpath,"$ROOT/target/release" \
