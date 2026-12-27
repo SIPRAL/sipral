@@ -362,7 +362,15 @@
 #                               interop/harness/src/inband.rs's module doc
 #   scripts/lab.sh video        a film beside a call to Asterisk's echo and to
 #                               FreeSWITCH's, in H.264 and in VP8, and each
-#                               film to and from FFmpeg's own RTP
+#                               film to and from FFmpeg's own RTP; then the
+#                               probes, at each server: sound and picture in
+#                               step, two ends the server bridges, video that
+#                               joins and leaves a call, a call that changes
+#                               sockets, the first picture after the answer,
+#                               twenty and fifty calls at once, and at Asterisk
+#                               one call for SIPRAL_VIDEO_MINUTES (10).
+#                               SIPRAL_VIDEO_ONLY names those to run, of "sync
+#                               bridge changes move first many long"
 #                               (interop/video/run.sh)
 #   scripts/lab.sh volume       a hundred calls (SIPRAL_VOLUME_CALLS) at once
 #                               rather than one -- SIPRAL_VOLUME_STAGGER_MS
@@ -4215,9 +4223,13 @@ fi
 
 if [ "$WANT" = video ]; then
     step "a film beside a call -- straight at Asterisk and FreeSWITCH, and to and from FFmpeg"
-    lab_run "the films" $((2 * LAB_START_APT_S + 10 * LAB_CALL_S)) \
+    # twenty minutes for the probes at each server, and the long call's own
+    lab_run "the films" $((2 * LAB_START_APT_S + 10 * LAB_CALL_S + 2400 \
+        + 60 * ${SIPRAL_VIDEO_MINUTES:-10})) \
         --network "$LAB_NETWORK" \
         ${SIPRAL_HARNESS_SEED:+-e SIPRAL_HARNESS_SEED} \
+        ${SIPRAL_VIDEO_MINUTES:+-e SIPRAL_VIDEO_MINUTES} \
+        ${SIPRAL_VIDEO_ONLY:+-e SIPRAL_VIDEO_ONLY} \
         -v "$HARNESS:/harness:ro" \
         -v "$ROOT/interop/video:/video:ro" \
         debian:trixie-slim bash -c '
@@ -4225,7 +4237,7 @@ if [ "$WANT" = video ]; then
             apt-get -qq update >/dev/null 2>&1
             apt-get -qq install -y --no-install-recommends ffmpeg >/dev/null 2>&1
             bash /video/run.sh /harness asterisk:5060 freeswitch:5090' \
-        && pass "every picture came back as it was sent" \
+        && pass "every picture arrived as it was sent, and every probe held" \
         || fail "a film beside a call"
 fi
 
