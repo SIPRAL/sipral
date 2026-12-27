@@ -6,7 +6,8 @@
 #
 #   scripts/fuzz.sh            five minutes a target
 #   scripts/fuzz.sh 3600       an hour a target
-#   scripts/fuzz.sh 60 parse   one target, one minute
+#   scripts/fuzz.sh 60 parse   one target, one minute; more names, more targets
+#   scripts/fuzz.sh 3600 video the six that read a call's video, an hour each
 #
 # Not a part of scripts/check.sh: forty-four targets at five minutes each
 # would add more than three and a half hours to every commit and buy very little, since the
@@ -28,7 +29,10 @@ set -uo pipefail
 cd "$(dirname "$0")/../fuzz"
 
 SECONDS_EACH="${1:-300}"
-ONLY="${2:-}"
+[ $# -eq 0 ] || shift
+ONLY=" ${*:-} "
+VIDEO="video_session video_assembler video_h264 video_vp8 sdp_video rtcp_fb"
+ONLY="${ONLY/ video / $VIDEO }"
 
 command -v cargo-fuzz >/dev/null 2>&1 || {
     printf 'cargo-fuzz is not installed: cargo install cargo-fuzz\n'
@@ -37,9 +41,20 @@ command -v cargo-fuzz >/dev/null 2>&1 || {
     exit 2
 }
 
+TARGETS=" $(cargo fuzz list | tr '\n' ' ')"
+for target in $ONLY; do
+    case "$TARGETS" in
+        *" $target "*) ;;
+        *) printf '%s is not a fuzz target\n' "$target"; exit 2 ;;
+    esac
+done
+
 FAIL=0
-for target in $(cargo fuzz list); do
-    [ -n "$ONLY" ] && [ "$target" != "$ONLY" ] && continue
+for target in $TARGETS; do
+    case "$ONLY" in
+        "  " | *" $target "*) ;;
+        *) continue ;;
+    esac
     printf '\n%s, %s seconds\n' "$target" "$SECONDS_EACH"
     FOUND="target/corpus/$target"
     mkdir -p "$FOUND"
