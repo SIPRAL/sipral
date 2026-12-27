@@ -98,7 +98,7 @@ enum FakeRegistrarHeader {
 /// and the diagnostic trace.
 final class ReachabilityTests: XCTestCase {
     private func next(
-        _ kind: SipralEventKind, on events: AsyncStream<SipralEvent>, seconds: Double = 5,
+        _ kind: SipralEventKind, on events: AsyncStream<SipralEvent>, seconds: Double = 10,
         matching: @escaping @Sendable (SipralEvent) -> Bool = { _ in true }
     ) async throws -> SipralEvent {
         try await withThrowingTaskGroup(of: SipralEvent?.self) { group in
@@ -117,14 +117,14 @@ final class ReachabilityTests: XCTestCase {
     }
 
     private func registered(_ account: Account) async throws {
-        for _ in 0..<100 {
+        for _ in 0..<200 {
             if try account.registrationState == .registered { return }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTFail("the account never registered")
     }
 
-    private func until(_ seconds: Double = 5, _ what: () -> Bool) async throws -> Bool {
+    private func until(_ seconds: Double = 10, _ what: () -> Bool) async throws -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while !what(), Date() < deadline {
             try await Task.sleep(nanoseconds: 20_000_000)

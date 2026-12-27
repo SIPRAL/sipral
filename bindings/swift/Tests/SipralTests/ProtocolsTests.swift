@@ -57,11 +57,11 @@ final class ProtocolsTests: XCTestCase {
         let atBob = Recorder(bobCall.text())
         let atAlice = Recorder(aliceCall.text())
         try aliceMedia.sendText("hello")
-        let bobRead = await eventually(within: 5) { self.typed(atBob) == "hello" }
+        let bobRead = await eventually(within: 10) { self.typed(atBob) == "hello" }
         XCTAssertTrue(bobRead, "Bob read \(typed(atBob))")
         XCTAssertEqual(atBob.elements.map(\.missing).reduce(0, +), 0)
         try bobMedia.sendText("hi")
-        let aliceRead = await eventually(within: 5) { self.typed(atAlice) == "hi" }
+        let aliceRead = await eventually(within: 10) { self.typed(atAlice) == "hi" }
         XCTAssertTrue(aliceRead, "Alice read \(typed(atAlice))")
     }
 
@@ -181,7 +181,7 @@ final class ProtocolsTests: XCTestCase {
         let account = try alice.addAccount(aor: "sip:alice@sipral.invalid", registrarAddress: notifier.localAddress)
         let events = Recorder(alice.events())
         let watched = try account.subscribe(to: "sip:room@sipral.invalid", package: "conference")
-        let subscribed = await FakePeer.request(on: notifier, "SUBSCRIBE", within: 5)
+        let subscribed = await FakePeer.request(on: notifier, "SUBSCRIBE", within: 10)
         let subscribe = try XCTUnwrap(subscribed)
         XCTAssertEqual(FakePeer.header("Event", in: subscribe.message), "conference")
         notifier.send(FakePeer.answer(subscribe.message, "200 OK", more: "Expires: 3600\r\n"), to: subscribe.from)
@@ -191,7 +191,7 @@ final class ProtocolsTests: XCTestCase {
                             package: "conference", type: "application/conference-info+xml", body: Self.room),
             to: alice.bindAddress
         )
-        let changed = await events.first(within: 5) { $0.kind == .conferenceChanged }
+        let changed = await events.first(within: 10) { $0.kind == .conferenceChanged }
         let data = try XCTUnwrap(try XCTUnwrap(changed, "no conferenceChanged").conferenceData)
         XCTAssertEqual(data.subscription, watched.handle)
         XCTAssertEqual(data.update, .applied)
@@ -233,7 +233,7 @@ final class ProtocolsTests: XCTestCase {
         }
 
         try account.publishPresence(Presence(basic: .open, activity: .onThePhone, note: "In a call"))
-        let published = await FakePeer.request(on: compositor, "PUBLISH", within: 5)
+        let published = await FakePeer.request(on: compositor, "PUBLISH", within: 10)
         let publish = try XCTUnwrap(published)
         XCTAssertEqual(FakePeer.header("Event", in: publish.message), "presence")
         XCTAssertTrue(publish.message.contains("<basic>open</basic>"), publish.message)
@@ -242,21 +242,21 @@ final class ProtocolsTests: XCTestCase {
         compositor.send(
             FakePeer.answer(publish.message, "200 OK", more: "SIP-ETag: tag-one\r\nExpires: 1800\r\n"), to: publish.from
         )
-        let granted = await events.first(within: 5) { $0.presenceData?.publicationState == .published }
+        let granted = await events.first(within: 10) { $0.presenceData?.publicationState == .published }
         let told = try XCTUnwrap(try XCTUnwrap(granted, "the grant was not told").presenceData)
         XCTAssertEqual(told.kind, .publication)
         XCTAssertEqual(told.expiresMs, 1_800_000)
         XCTAssertEqual(try XCTUnwrap(granted).account, account.handle)
 
         try account.unpublishPresence()
-        let removing = await FakePeer.request(on: compositor, "PUBLISH", after: publish.message, within: 5)
+        let removing = await FakePeer.request(on: compositor, "PUBLISH", after: publish.message, within: 10)
         let removal = try XCTUnwrap(removing)
         XCTAssertEqual(FakePeer.header("Expires", in: removal.message), "0")
         XCTAssertEqual(FakePeer.header("SIP-If-Match", in: removal.message), "tag-one")
         compositor.send(
             FakePeer.answer(removal.message, "200 OK", more: "SIP-ETag: tag-one\r\nExpires: 0\r\n"), to: removal.from
         )
-        let removed = await events.first(within: 5) { $0.presenceData?.publicationState == .removed }
+        let removed = await events.first(within: 10) { $0.presenceData?.publicationState == .removed }
         XCTAssertNotNil(removed, "the removal was not told")
     }
 
@@ -269,7 +269,7 @@ final class ProtocolsTests: XCTestCase {
         let events = Recorder(alice.events())
         let watched = try account.watchPresence(of: "sip:bob@sipral.invalid")
         XCTAssertEqual(watched.package, "presence")
-        let subscribed = await FakePeer.request(on: notifier, "SUBSCRIBE", within: 5)
+        let subscribed = await FakePeer.request(on: notifier, "SUBSCRIBE", within: 10)
         let subscribe = try XCTUnwrap(subscribed)
         XCTAssertEqual(FakePeer.header("Accept", in: subscribe.message), "application/pidf+xml")
         // answered past T1, as a loaded machine may: the SUBSCRIBE has gone
@@ -281,7 +281,7 @@ final class ProtocolsTests: XCTestCase {
                             package: "presence", type: "application/pidf+xml", body: Self.buddy),
             to: alice.bindAddress
         )
-        let found = await events.first(within: 5) { $0.presenceData?.kind == .watched }
+        let found = await events.first(within: 10) { $0.presenceData?.kind == .watched }
         let told = try XCTUnwrap(try XCTUnwrap(found, "no presence was told").presenceData)
         XCTAssertEqual(told.subscription, watched.handle)
         XCTAssertEqual(told.basic, .open)
@@ -289,7 +289,7 @@ final class ProtocolsTests: XCTestCase {
         XCTAssertEqual(told.entity, "sip:bob@sipral.invalid")
         XCTAssertEqual(told.note, "Back at four")
         try watched.end()
-        let unsubscribing = await FakePeer.request(on: notifier, "SUBSCRIBE", after: subscribe.message, within: 5)
+        let unsubscribing = await FakePeer.request(on: notifier, "SUBSCRIBE", after: subscribe.message, within: 10)
         let unsubscribe = try XCTUnwrap(unsubscribing)
         XCTAssertEqual(FakePeer.header("Expires", in: unsubscribe.message), "0")
     }

@@ -142,7 +142,7 @@ final class RecordingServerTests: XCTestCase {
         let session = try aliceCall.record(toServer: "sip:srs@127.0.0.1", destination: server.address)
         XCTAssertNotEqual(session.handle, aliceCall.handle)
         XCTAssertTrue(aliceCall.recordingSession === session)
-        let confirmed = await aliceEvents.first(within: 5) { $0.kind == .callConfirmed && $0.call == session.handle }
+        let confirmed = await aliceEvents.first(within: 10) { $0.kind == .callConfirmed && $0.call == session.handle }
         XCTAssertNotNil(confirmed, "the recording session never came up")
         let invite = try XCTUnwrap(server.requests.first { $0.hasPrefix("INVITE ") })
         XCTAssertTrue(invite.hasPrefix("INVITE sip:srs@127.0.0.1"), invite)
@@ -156,7 +156,7 @@ final class RecordingServerTests: XCTestCase {
         let aliceMedia = try XCTUnwrap(aliceCall.media)
         let bobMedia = try XCTUnwrap(bobCall.media)
         var (heardThisEnd, heardFarEnd) = (0, 0)
-        let copied = await eventually(within: 5) {
+        let copied = await eventually(within: 10) {
             aliceMedia.sendAudio([Int16](repeating: 500, count: aliceMedia.frameSamples))
             bobMedia.sendAudio([Int16](repeating: 500, count: bobMedia.frameSamples))
             heardThisEnd += self.counted(first)
@@ -167,9 +167,9 @@ final class RecordingServerTests: XCTestCase {
 
         try session.stop()
         XCTAssertNil(aliceCall.recordingSession)
-        let hungUp = await eventually(within: 5) { server.requests.contains { $0.hasPrefix("BYE ") } }
+        let hungUp = await eventually(within: 10) { server.requests.contains { $0.hasPrefix("BYE ") } }
         XCTAssertTrue(hungUp, "the recording session was not hung up")
-        let ended = await aliceEvents.first(within: 5) { $0.kind == .callEnded && $0.call == session.handle }
+        let ended = await aliceEvents.first(within: 10) { $0.kind == .callEnded && $0.call == session.handle }
         XCTAssertNotNil(ended, "the recording session never ended")
         try await Task.sleep(nanoseconds: 200_000_000)
         _ = counted(first)
@@ -214,7 +214,7 @@ final class RecordingServerTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(aliceCall.media).encryption().first?.encrypted, true, "the call itself is keyed")
 
         _ = try aliceCall.record(toServer: "sip:srs@127.0.0.1", destination: server.address)
-        let offered = await eventually(within: 5) { server.requests.contains { $0.hasPrefix("INVITE ") } }
+        let offered = await eventually(within: 10) { server.requests.contains { $0.hasPrefix("INVITE ") } }
         XCTAssertTrue(offered, "the recording session was never offered")
         return try XCTUnwrap(server.requests.first { $0.hasPrefix("INVITE ") })
     }

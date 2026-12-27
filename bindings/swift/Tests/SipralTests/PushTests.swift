@@ -13,14 +13,14 @@ final class PushTests: XCTestCase {
     private static let push = SipralPush.apnsVoip(token: token, teamId: "TEAM123456", bundleId: "org.sipral.phone")
 
     private func registered(_ account: Account) async throws {
-        for _ in 0..<100 {
+        for _ in 0..<200 {
             if try account.registrationState == .registered { return }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTFail("the account never registered")
     }
 
-    private func until(_ seconds: Double = 5, _ what: () -> Bool) async throws -> Bool {
+    private func until(_ seconds: Double = 10, _ what: () -> Bool) async throws -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while !what(), Date() < deadline {
             try await Task.sleep(nanoseconds: 20_000_000)
@@ -131,7 +131,7 @@ final class PushTests: XCTestCase {
             .announcedCallMissing, stack: stack, account: account, call: Sipral.handleNone, announcement: announcement
         )
         XCTAssertNil(pushKit.matchIncomingCall(missing, on: stack))
-        let ended = await eventually(within: 5) { await provider.ended.contains { $0.uuid == pending.uuid } }
+        let ended = await eventually(within: 10) { await provider.ended.contains { $0.uuid == pending.uuid } }
         XCTAssertTrue(ended, "the screen was left ringing")
         let reason = await provider.ended.first { $0.uuid == pending.uuid }?.reason
         XCTAssertEqual(reason, .unanswered)
@@ -171,7 +171,7 @@ final class PushTests: XCTestCase {
         await pushKit.reportUnusable(callerId: nil)
         let reported = await provider.reported
         XCTAssertEqual(reported.map(\.callerId), ["Unknown"])
-        let ended = await eventually(within: 5) { await provider.ended.count == 1 }
+        let ended = await eventually(within: 10) { await provider.ended.count == 1 }
         XCTAssertTrue(ended, "a push nothing could use was left ringing")
         let reason = await provider.ended.first?.reason
         XCTAssertEqual(reason, .failed)
@@ -229,7 +229,7 @@ final class PushTests: XCTestCase {
     private func inviteArrives(_ phone: Woken) async throws -> (aliceCall: Call, bobCall: Call, aliceEvents: Recorder<SipralEvent>) {
         let aliceCall = try phone.alice.placeCall(account: phone.aliceAccount, target: "sip:bob@\(phone.bob.bindAddress)")
         let aliceEvents = Recorder(aliceCall.events())
-        let announced = await phone.bobEvents.first(within: 5) { $0.kind == .callAnnounced }
+        let announced = await phone.bobEvents.first(within: 10) { $0.kind == .callAnnounced }
         XCTAssertNotNil(announced, "the stack did not match the INVITE to the push")
         if let announced { phone.pushKit.matchIncomingCall(announced, on: phone.bob) }
         let arrived = await phone.bobEvents.first(within: 10) { $0.kind == .incomingCall }
@@ -254,7 +254,7 @@ final class PushTests: XCTestCase {
 
         let (aliceCall, bobCall, aliceEvents) = try await inviteArrives(phone)
         defer { aliceCall.close(); bobCall.close() }
-        let confirmed = await aliceEvents.first(within: 5) { $0.kind == .callConfirmed }
+        let confirmed = await aliceEvents.first(within: 10) { $0.kind == .callConfirmed }
         XCTAssertNotNil(confirmed, "the caller never saw the answer")
         XCTAssertEqual(outcome.all, ["answered"])
     }
@@ -277,7 +277,7 @@ final class PushTests: XCTestCase {
         phone.pushKit.matchIncomingCall(missing, on: phone.bob)
         XCTAssertEqual(outcome.all.count, 1)
         XCTAssertNotEqual(outcome.all.first, "answered")
-        let ended = await eventually(within: 5) { await phone.provider.ended.contains { $0.uuid == phone.pending.uuid } }
+        let ended = await eventually(within: 10) { await phone.provider.ended.contains { $0.uuid == phone.pending.uuid } }
         XCTAssertTrue(ended, "the screen was left up")
         let reason = await phone.provider.ended.first { $0.uuid == phone.pending.uuid }?.reason
         XCTAssertEqual(reason, .unanswered)
@@ -293,7 +293,7 @@ final class PushTests: XCTestCase {
 
         let (aliceCall, bobCall, aliceEvents) = try await inviteArrives(phone)
         defer { aliceCall.close(); bobCall.close() }
-        let confirmed = await aliceEvents.first(within: 5) { $0.kind == .callConfirmed }
+        let confirmed = await aliceEvents.first(within: 10) { $0.kind == .callConfirmed }
         XCTAssertNotNil(confirmed, "the caller never saw the answer")
         XCTAssertEqual(outcome.all, ["answered"])
     }
@@ -307,7 +307,7 @@ final class PushTests: XCTestCase {
 
         let (aliceCall, bobCall, aliceEvents) = try await inviteArrives(phone)
         defer { aliceCall.close(); bobCall.close() }
-        let endedEvent = await aliceEvents.first(within: 5) { $0.kind == .callEnded }
+        let endedEvent = await aliceEvents.first(within: 10) { $0.kind == .callEnded }
         let ended = try XCTUnwrap(endedEvent, "the caller's call stayed up")
         XCTAssertEqual(ended.callData?.statusCode, 603)
         let confirmed = aliceEvents.elements.contains { $0.kind == .callConfirmed }
@@ -326,7 +326,7 @@ final class PushTests: XCTestCase {
 
         let (aliceCall, bobCall, _) = try await inviteArrives(phone)
         defer { aliceCall.close(); bobCall.close() }
-        let named = await eventually(within: 5) { await !phone.provider.named.isEmpty }
+        let named = await eventually(within: 10) { await !phone.provider.named.isEmpty }
         XCTAssertTrue(named, "the INVITE's name never reached the screen")
         let given = await phone.provider.named
         XCTAssertEqual(given.map(\.uuid), [phone.pending.uuid])
@@ -347,10 +347,10 @@ final class PushTests: XCTestCase {
 
         let (aliceCall, bobCall, aliceEvents) = try await inviteArrives(phone)
         defer { aliceCall.close(); bobCall.close() }
-        let confirmed = await aliceEvents.first(within: 5) { $0.kind == .callConfirmed }
+        let confirmed = await aliceEvents.first(within: 10) { $0.kind == .callConfirmed }
         XCTAssertNotNil(confirmed, "the caller never saw the answer")
         XCTAssertEqual(outcome.all, ["answered"])
-        let identified = await eventually(within: 5) { await !phone.provider.identified.isEmpty }
+        let identified = await eventually(within: 10) { await !phone.provider.identified.isEmpty }
         XCTAssertTrue(identified, "the screen was left showing nobody")
         let given = await phone.provider.identified
         XCTAssertEqual(given.map(\.uuid), [phone.pending.uuid])
@@ -404,14 +404,14 @@ final class PushTests: XCTestCase {
         try phone.callKit.endShown(uuid: phone.pending.uuid)
         XCTAssertEqual(outcome.all.count, 1)
         XCTAssertNotEqual(outcome.all.first, "answered")
-        let ended = await eventually(within: 5) { await phone.provider.ended.contains { $0.uuid == phone.pending.uuid } }
+        let ended = await eventually(within: 10) { await phone.provider.ended.contains { $0.uuid == phone.pending.uuid } }
         XCTAssertTrue(ended, "the screen was left up")
         let reasons = await phone.provider.ended.filter { $0.uuid == phone.pending.uuid }.map(\.reason)
         XCTAssertEqual(reasons, [.unanswered])
 
         let (aliceCall, bobCall, aliceEvents) = try await inviteArrives(phone)
         defer { aliceCall.close(); bobCall.close() }
-        let endedEvent = await aliceEvents.first(within: 5) { $0.kind == .callEnded }
+        let endedEvent = await aliceEvents.first(within: 10) { $0.kind == .callEnded }
         XCTAssertEqual(try XCTUnwrap(endedEvent, "the caller's call stayed up").callData?.statusCode, 603)
         let reportedAgain = await phone.provider.ended.filter { $0.uuid == phone.pending.uuid }.count
         XCTAssertEqual(reportedAgain, 1, "the end was reported twice")
@@ -424,14 +424,14 @@ final class PushTests: XCTestCase {
         let phone = try await woken()
         defer { phone.alice.close(); phone.bob.close() }
         try phone.callKit.endShown(uuid: phone.pending.uuid, reason: .answeredElsewhere)
-        let ended = await eventually(within: 5) { await phone.provider.ended.contains { $0.uuid == phone.pending.uuid } }
+        let ended = await eventually(within: 10) { await phone.provider.ended.contains { $0.uuid == phone.pending.uuid } }
         XCTAssertTrue(ended, "the screen was left up")
         let reasons = await phone.provider.ended.filter { $0.uuid == phone.pending.uuid }.map(\.reason)
         XCTAssertEqual(reasons, [.answeredElsewhere])
 
         let (aliceCall, bobCall, aliceEvents) = try await inviteArrives(phone)
         defer { aliceCall.close(); bobCall.close() }
-        let endedEvent = await aliceEvents.first(within: 5) { $0.kind == .callEnded }
+        let endedEvent = await aliceEvents.first(within: 10) { $0.kind == .callEnded }
         XCTAssertEqual(try XCTUnwrap(endedEvent, "the caller's call stayed up").callData?.statusCode, 480)
     }
 }

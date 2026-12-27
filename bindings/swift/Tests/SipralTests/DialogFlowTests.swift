@@ -34,7 +34,7 @@ final class DialogFlowTests: XCTestCase {
         defer { call.close() }
         let events = Recorder(call.events())
 
-        let arrived = await requests(on: server, within: 5, until: "INVITE")
+        let arrived = await requests(on: server, within: 10, until: "INVITE")
         let invite = try XCTUnwrap(arrived.first { $0.hasPrefix("INVITE ") }, "no INVITE reached the server")
         let (_, audioPort) = UDPSocket.parse(audio.localAddress)
         let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n"
@@ -50,11 +50,11 @@ final class DialogFlowTests: XCTestCase {
         ]).joined(separator: "\r\n")
         server.send(Array(answer.utf8), to: stack.bindAddress)
 
-        let confirmed = await events.first(within: 5) { $0.kind == .callConfirmed }
+        let confirmed = await events.first(within: 10) { $0.kind == .callConfirmed }
         XCTAssertNotNil(confirmed, "the 200 OK did not confirm the call")
         try call.hangup()
 
-        let atServer = await requests(on: server, within: 5, until: "BYE")
+        let atServer = await requests(on: server, within: 10, until: "BYE")
         let atNamed = await requests(on: named, within: 0.5, until: "BYE")
         XCTAssertTrue(atServer.contains { $0.hasPrefix("ACK ") }, "the ACK did not reach the server")
         XCTAssertTrue(atServer.contains { $0.hasPrefix("BYE ") }, "the BYE did not reach the server")

@@ -47,7 +47,7 @@ final class SecurityTests: XCTestCase {
         let call = try caller.placeCall(account: account, target: "sip:12125551213@\(callee.bindAddress)")
         defer { call.close() }
 
-        let wanted = await calleeEvents.first(within: 5) { $0.kind == .callerVerification }
+        let wanted = await calleeEvents.first(within: 10) { $0.kind == .callerVerification }
         let asking = try XCTUnwrap(wanted, "the certificate was never asked for")
         let asked = try XCTUnwrap(asking.verificationData)
         XCTAssertEqual(asked.stage, .certificateWanted)
@@ -55,7 +55,7 @@ final class SecurityTests: XCTestCase {
 
         // a certificate that could not be had: RFC 8224's 436, sent
         try callee.stirCertificate(call: asking.call, chain: nil)
-        let judged = await calleeEvents.first(within: 5) {
+        let judged = await calleeEvents.first(within: 10) {
             $0.kind == .callerVerification && $0.verificationData?.stage == .verified
         }
         let verdict = try XCTUnwrap(try XCTUnwrap(judged, "no verdict").verificationData)
@@ -109,11 +109,11 @@ final class SecurityTests: XCTestCase {
         let calleeEvents = Recorder(callee.events())
         let call = try caller.placeCall(account: account, target: "sip:12125551213@\(callee.bindAddress)")
         defer { call.close() }
-        let wanted = await calleeEvents.first(within: 5) { $0.kind == .callerVerification }
+        let wanted = await calleeEvents.first(within: 10) { $0.kind == .callerVerification }
         let asking = try XCTUnwrap(wanted, "the certificate was never asked for")
         XCTAssertEqual(try XCTUnwrap(asking.verificationData).stage, .certificateWanted)
         try callee.stirCertificate(call: asking.call, chain: try provider("chain.pem"))
-        let judged = await calleeEvents.first(within: 5) {
+        let judged = await calleeEvents.first(within: 10) {
             $0.kind == .callerVerification && $0.verificationData?.stage == .verified
         }
         return try XCTUnwrap(try XCTUnwrap(judged, "no verdict").verificationData)

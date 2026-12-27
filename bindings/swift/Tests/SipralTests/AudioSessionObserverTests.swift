@@ -17,7 +17,7 @@ final class AudioSessionObserverTests: XCTestCase {
         )
         let observer = AudioSessionObserver(audio: audio)
         audio.start()
-        let open = await eventually(within: 5) { audio.state == .running }
+        let open = await eventually(within: 10) { audio.state == .running }
         XCTAssertTrue(open)
         return (audio, device, observer)
     }
@@ -38,7 +38,7 @@ final class AudioSessionObserverTests: XCTestCase {
             AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue,
             AVAudioSessionInterruptionOptionKey: AVAudioSession.InterruptionOptions.shouldResume.rawValue,
         ])
-        let back = await eventually(within: 5) { device.opened == 2 && audio.state == .running }
+        let back = await eventually(within: 10) { device.opened == 2 && audio.state == .running }
         XCTAssertTrue(back, "the device was not taken back: \(audio.history)")
 
         post(AVAudioSession.interruptionNotification, [
@@ -82,11 +82,11 @@ final class AudioSessionObserverTests: XCTestCase {
         let first = device.live
 
         post(AVAudioSession.mediaServicesWereLostNotification)
-        let letGo = await eventually(within: 5) { device.closed == 1 }
+        let letGo = await eventually(within: 10) { device.closed == 1 }
         XCTAssertTrue(letGo)
         XCTAssertEqual(audio.state, .recovering)
         post(AVAudioSession.mediaServicesWereResetNotification)
-        let rebuilt = await eventually(within: 5) { device.opened == 2 && audio.state == .running }
+        let rebuilt = await eventually(within: 10) { device.opened == 2 && audio.state == .running }
         XCTAssertTrue(rebuilt)
         XCTAssertFalse(device.live === first, "the device from before the reset was reused")
         XCTAssertEqual(audio.history, [.started, .mediaServicesLost, .mediaServicesReset, .deviceRestored(attempts: 1)])

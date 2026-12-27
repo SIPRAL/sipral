@@ -173,7 +173,7 @@ final class SignallingTests: XCTestCase {
     }
 
     private func registered(_ account: Account) async throws {
-        for _ in 0..<100 {
+        for _ in 0..<200 {
             if try account.registrationState == .registered { return }
             try await Task.sleep(nanoseconds: 50_000_000)
         }

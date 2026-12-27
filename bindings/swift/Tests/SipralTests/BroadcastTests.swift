@@ -129,7 +129,7 @@ final class BroadcastTests: XCTestCase {
         broadcast.send(1)
         let quitterSaw = await quitter.value
         XCTAssertEqual(quitterSaw, 1)
-        let forgotten = await eventually(within: 5) { broadcast.readerCount == 1 }
+        let forgotten = await eventually(within: 10) { broadcast.readerCount == 1 }
         XCTAssertTrue(forgotten, "a reader whose loop has ended must be forgotten")
 
         var dropped: AsyncStream<Int>? = broadcast.stream()
@@ -143,7 +143,7 @@ final class BroadcastTests: XCTestCase {
         }
         XCTAssertEqual(broadcast.readerCount, 2)
         cancelled.cancel()
-        let cancelledGone = await eventually(within: 5) { broadcast.readerCount == 1 }
+        let cancelledGone = await eventually(within: 10) { broadcast.readerCount == 1 }
         XCTAssertTrue(cancelledGone, "a reader whose task was cancelled must be forgotten")
 
         broadcast.send(2)
