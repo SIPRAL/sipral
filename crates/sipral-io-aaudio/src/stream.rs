@@ -90,6 +90,15 @@ const fn input_session(echo_cancellation: bool) -> i32 {
     }
 }
 
+/// The performance mode of a stream: a call is worth the short buffers, a
+/// ringtone is not.
+const fn performance(usage: Usage) -> i32 {
+    match usage {
+        Usage::Microphone | Usage::Call => api::PERFORMANCE_LOW_LATENCY,
+        Usage::Ring => api::PERFORMANCE_NONE,
+    }
+}
+
 /// Why a stream did not open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -244,20 +253,18 @@ impl Stream {
             (api.set_channel_count)(builder, 1);
             (api.set_format)(builder, api::FORMAT_I16);
             (api.set_sharing_mode)(builder, api::SHARING_SHARED);
+            (api.set_performance_mode)(builder, performance(config.usage));
             match config.usage {
                 Usage::Microphone => {
-                    (api.set_performance_mode)(builder, api::PERFORMANCE_LOW_LATENCY);
                     (api.set_input_preset)(builder, input_preset(config.echo_cancellation));
                     (api.set_session_id)(builder, input_session(config.echo_cancellation));
                     (api.set_content_type)(builder, api::CONTENT_SPEECH);
                 }
                 Usage::Call => {
-                    (api.set_performance_mode)(builder, api::PERFORMANCE_LOW_LATENCY);
                     (api.set_usage)(builder, api::USAGE_VOICE_COMMUNICATION);
                     (api.set_content_type)(builder, api::CONTENT_SPEECH);
                 }
                 Usage::Ring => {
-                    (api.set_performance_mode)(builder, api::PERFORMANCE_NONE);
                     (api.set_usage)(builder, api::USAGE_NOTIFICATION_RINGTONE);
                     (api.set_content_type)(builder, api::CONTENT_SONIFICATION);
                 }
