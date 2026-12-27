@@ -594,6 +594,44 @@ fn a_report_and_a_pli_without_a_cname_are_read() {
 }
 
 #[test]
+fn a_request_for_a_keyframe_nobody_agreed_to_is_heard() {
+    // Asterisk describes no feedback on the leg it bridges to, and sends it a
+    // FIR for what the other leg asked by SIP INFO: an SR, the CNAME, the FIR
+    let start = Instant::now();
+    let none = PictureFeedbackSupport::default();
+    let plain = config(0x1111_1111, 96, 1000, 5000, bob(), VideoFormat::Vp8).with_feedback(none);
+    let from = 0x2222_2222_u32.to_be_bytes();
+    let to = 0x1111_1111_u32.to_be_bytes();
+    let head = [
+        &[0x80, 200, 0, 6][..],
+        &from,
+        &[0; 20],
+        &[0x81, 202, 0, 3],
+        &from,
+        &[1, 4, b'l', b'a', b'b', b's', 0, 0],
+    ]
+    .concat();
+    let fir = [&[0x84, 206, 0, 4][..], &from, &to, &to, &[1, 0, 0, 0]].concat();
+    let pli = [&[0x81, 206, 0, 2][..], &from, &to].concat();
+    for (what, request) in [("FIR", fir), ("PLI", pli)] {
+        let mut stream = session(&plain, start);
+        stream.send_frame(&vp8_keyframe(3000), start).unwrap();
+        drain(&mut stream, start, start + Duration::from_millis(100));
+        let arrived = start + Duration::from_secs(2);
+        assert_eq!(
+            stream.receive_rtcp(
+                &[head.as_slice(), &request].concat(),
+                bob(),
+                arrived,
+                ntp(start, arrived)
+            ),
+            VideoRtcpReceived::Read
+        );
+        assert_eq!(asked(&mut stream), 1, "{what}");
+    }
+}
+
+#[test]
 fn a_repeated_fir_keeps_its_number_and_is_answered_once() {
     let start = Instant::now();
     let (mut alice_end, _) = pair(VideoFormat::Vp8, start);

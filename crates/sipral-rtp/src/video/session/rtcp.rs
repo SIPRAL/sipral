@@ -960,14 +960,14 @@ impl VideoSession {
             if !picture.asks(self.ssrc) {
                 continue;
             }
+            // heard whatever the descriptions said: Asterisk names no feedback
+            // and makes a FIR all the same of a request the far end of its
+            // bridge sent it by SIP INFO, and there is nobody else to tell
             asked |= match picture {
-                PictureFeedback::Pli(_) => self.rtcp.feedback.pli,
-                PictureFeedback::Fir(fir) => {
-                    self.rtcp.feedback.fir
-                        && fir.entry_for(self.ssrc).is_some_and(|entry| {
-                            self.rtcp.fir_seen.is_new(fir.sender_ssrc(), entry) || answer_lost
-                        })
-                }
+                PictureFeedback::Pli(_) => true,
+                PictureFeedback::Fir(fir) => fir.entry_for(self.ssrc).is_some_and(|entry| {
+                    self.rtcp.fir_seen.is_new(fir.sender_ssrc(), entry) || answer_lost
+                }),
             };
         }
         asked
