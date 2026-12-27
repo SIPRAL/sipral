@@ -83,6 +83,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **The jitter buffer gives delay back in a pause that has a room in it.** It moved only in digital silence, which a far end with a microphone never sends, so what one hold on the way made it take stayed for the rest of the call. It now moves in every pause the voice activity detector finds: after a hold of 300 ms, in ordinary speech, the delay is back within some fifteen seconds (`docs/05-media.md`, "Jitter buffer").
 
+- **A path with a lot of scatter costs a call less delay.** Where packets arrive tens of milliseconds early or late of one another, as over a mobile network, the jitter buffer read its queue at its shortest and held two or three frames more than its target asked for. Once the target is over 100 ms it now counts how late the newest packet was as well, and holds what the target says.
+
 - **The jitter buffer no longer gives up the first frame of a word.** It shortened its delay on the detector's verdict about the frame before the one it dropped, so a word that opened right after a pause could lose its first 20 ms. The frame is now heard before it goes, and played when it is not a pause.
 
 - **Delay taken for one hold on the way is given back in seconds.** After a hold of a third of a second the jitter buffer's target came down one frame every three seconds, most of a minute in all, and a last frame stayed for the rest of the call. The target now gives back half of what it holds over what the path asks for at each step, and a frame no pull has needed for three seconds goes in the next pause.

@@ -498,6 +498,17 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   and never less than a frame. One hold on the way, a third of a second in
   which nothing arrives and then all of it at once, is given back within
   seconds and does not cost a minute of extra latency.
+- **The delay held is measured on the target's scale.** The target is a wait
+  counted from the fastest recent arrival. The length of the queue says less
+  than the wait really is whenever the newest packet was late or has not
+  come yet, so on a path with scatter it swings by several packets while the
+  delay does not move. Kept over the target at its lowest reading, it held
+  two or three frames the target had not asked for, and every pause gave
+  some of them up and took them back. With a target over 100 ms the
+  buffer adds to the queue what the newest packet was late by and the pulls
+  since it came. Up to 100 ms, which ITU-T G.107 §7.4 counts nothing
+  against, those frames are kept: they are what has the packet after a loss
+  already there to conceal it from.
 - **Adjustment happens in silence.** Time scaling during talk spurts is audible;
   stretching or dropping a pause is not. Silence detection drives the
   adjustment schedule.

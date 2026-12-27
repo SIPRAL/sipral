@@ -1001,6 +1001,18 @@ fn the_delay_one_hold_cost_is_given_back_within_half_a_minute() {
     }
 }
 
+/// On a path with scatter the queue's length swings by several packets while
+/// the delay does not. The pauses used to hold its lowest reading over the
+/// target, which kept fifty milliseconds nothing asked for and moved the
+/// delay up and down in every one of them.
+#[test]
+fn a_scattered_path_costs_the_delay_its_target_asks_for_and_little_more() {
+    let mobile = few(&MOBILE, Codec::Pcmu);
+    assert!(mobile.target > 100.0, "{mobile:?}");
+    assert!(mobile.delay < mobile.target + 25.0, "{mobile:?}");
+    assert!(mobile.moves < 25.0, "{mobile:?}");
+}
+
 /// The verdict the buffer moves on is on the frame before the one it gives
 /// up, and a word opens in one frame. The frame due is heard before it goes,
 /// and a word is played.
