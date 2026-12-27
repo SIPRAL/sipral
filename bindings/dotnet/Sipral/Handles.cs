@@ -76,6 +76,18 @@ public sealed class MediaSafeHandle : SipralSafeHandle
     }
 }
 
+/// <summary>One <c>sipral_call_video</c> handle. Released with
+/// <c>sipral_video_release</c>.</summary>
+public sealed class VideoSafeHandle : SipralSafeHandle
+{
+    /// <summary><c>sipral_video_release</c>.</summary>
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.sipral_video_release(Value);
+        return true;
+    }
+}
+
 /// <summary>
 /// One call handle. The ABI has no release for it: it goes stale once
 /// <c>CALL_ENDED</c> is delivered. It is a safe handle anyway, with a no-op

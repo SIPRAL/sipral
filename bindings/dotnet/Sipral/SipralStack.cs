@@ -1016,8 +1016,7 @@ public sealed partial class SipralStack : IDisposable
         mediaHost = MediaHostFor(mediaHost, account, destination);
         var mediaSocket = OpenMediaSocket(mediaHost, mediaPort);
         var mediaAddress = FormatAddress((IPEndPoint)mediaSocket.LocalEndPoint!);
-        MapMediaSocket(mediaSocket, mediaAddress);
-        var textSocket = options is { Text: true } ? OpenMediaSocket(mediaHost) : null;
+        var (textSocket, videoSockets) = OpenBeside(options, mediaHost, mediaSocket, mediaAddress);
         var textAddressBytes = textSocket is null ? null : Encoding.UTF8.GetBytes(FormatAddress((IPEndPoint)textSocket.LocalEndPoint!));
 
         var targetBytes = Encoding.UTF8.GetBytes(target);
@@ -1068,23 +1067,65 @@ public sealed partial class SipralStack : IDisposable
 
             try
             {
-                SipralErrors.Call(() => NativeMethods.sipral_call_place(Handle, account.Handle, config, out callHandle, NowMs), "sipral_call_place");
+                if (videoSockets is not null)
+                {
+                    options!.Video!.With(videoSockets.Address, video => Asking(
+                        () => NativeMethods.sipral_call_place_with_video(Handle, account.Handle, config, video, out callHandle, NowMs),
+                        "sipral_call_place_with_video"));
+                }
+                else
+                {
+                    Asking(() => NativeMethods.sipral_call_place(Handle, account.Handle, config, out callHandle, NowMs), "sipral_call_place");
+                }
             }
             catch
             {
-                ForgetMediaSocket(mediaAddress);
-                CloseMediaSocket(mediaSocket, mediaAddress);
-                if (textSocket is not null)
-                {
-                    CloseSocket(textSocket);
-                }
+                Abandon(mediaSocket, mediaAddress, textSocket, videoSockets);
                 throw;
             }
         }
 
-        var call = new Call(this, callHandle, mediaSocket, mediaAddress, textSocket);
+        var call = new Call(this, callHandle, mediaSocket, mediaAddress, textSocket, videoSockets);
         Track(call, mediaAddress);
         return call;
+    }
+
+    // What a call carries beside its audio, on sockets of its own, and the
+    // mapping of all of them; nothing stays open when one cannot be had.
+    private (Socket? Text, VideoSockets? Video) OpenBeside(
+        SipralCallOptions? options, string mediaHost, Socket mediaSocket, string mediaAddress)
+    {
+        Socket? text = null;
+        VideoSockets? video = null;
+        try
+        {
+            text = options is { Text: true } ? OpenMediaSocket(mediaHost) : null;
+            video = options?.Video is { } wanted ? OpenVideo(wanted.Host ?? mediaHost, wanted.Port) : null;
+            MapMediaSockets(video is null
+                ? [(mediaSocket, mediaAddress)]
+                : [(mediaSocket, mediaAddress), (video.Rtp, video.Address)]);
+            return (text, video);
+        }
+        catch
+        {
+            Abandon(mediaSocket, mediaAddress, text, video);
+            throw;
+        }
+    }
+
+    // Close the sockets of a call that was never made.
+    private void Abandon(Socket mediaSocket, string mediaAddress, Socket? textSocket, VideoSockets? videoSockets)
+    {
+        ForgetMediaSocket(mediaAddress);
+        CloseMediaSocket(mediaSocket, mediaAddress);
+        if (textSocket is not null)
+        {
+            CloseSocket(textSocket);
+        }
+        if (videoSockets is not null)
+        {
+            GiveBackVideo(videoSockets);
+        }
     }
 
     /// <summary>
@@ -1098,10 +1139,9 @@ public sealed partial class SipralStack : IDisposable
         mediaHost = MediaHostFor(mediaHost, AccountFor(args.Account), null);
         var mediaSocket = OpenMediaSocket(mediaHost, mediaPort);
         var mediaAddress = FormatAddress((IPEndPoint)mediaSocket.LocalEndPoint!);
-        MapMediaSocket(mediaSocket, mediaAddress);
-        var textSocket = options is { Text: true } ? OpenMediaSocket(mediaHost) : null;
+        var (textSocket, videoSockets) = OpenBeside(options, mediaHost, mediaSocket, mediaAddress);
 
-        var call = new Call(this, args.Call, mediaSocket, mediaAddress, textSocket);
+        var call = new Call(this, args.Call, mediaSocket, mediaAddress, textSocket, videoSockets);
         Track(call, mediaAddress);
         try
         {
@@ -1117,12 +1157,7 @@ public sealed partial class SipralStack : IDisposable
         catch
         {
             ForgetCall(call.Handle);
-            ForgetMediaSocket(mediaAddress);
-            CloseMediaSocket(mediaSocket, mediaAddress);
-            if (textSocket is not null)
-            {
-                CloseSocket(textSocket);
-            }
+            Abandon(mediaSocket, mediaAddress, textSocket, videoSockets);
             throw;
         }
         return call;
@@ -1167,17 +1202,21 @@ public sealed partial class SipralStack : IDisposable
     /// <see cref="Call.Answer"/>, not <see cref="AnswerCall"/>, which would
     /// open a second socket. An INVITE without an offer is
     /// <see cref="SipralStatus.WrongState"/>, with nothing sent.
+    /// <paramref name="video"/> has the caller see something too; one rung
+    /// without it takes video only after the answer
+    /// (<see cref="Call.AddVideo"/>).
     /// </summary>
-    public Call RingCallWithMedia(SipralEventArgs args, string? mediaHost = null, int mediaPort = 0, SipralSrtp srtp = 0, string? codecs = null)
+    public Call RingCallWithMedia(SipralEventArgs args, string? mediaHost = null, int mediaPort = 0, SipralSrtp srtp = 0, string? codecs = null, SipralVideoOptions? video = null)
     {
         mediaHost = MediaHostFor(mediaHost, AccountFor(args.Account), null);
         var mediaSocket = OpenMediaSocket(mediaHost, mediaPort);
         var mediaAddress = FormatAddress((IPEndPoint)mediaSocket.LocalEndPoint!);
-        MapMediaSocket(mediaSocket, mediaAddress);
+        var (_, videoSockets) = OpenBeside(
+            video is null ? null : new SipralCallOptions { Video = video }, mediaHost, mediaSocket, mediaAddress);
 
         var mediaAddressBytes = Encoding.UTF8.GetBytes(mediaAddress);
         var codecsBytes = codecs is null ? null : Encoding.UTF8.GetBytes(codecs);
-        var call = new Call(this, args.Call, mediaSocket, mediaAddress);
+        var call = new Call(this, args.Call, mediaSocket, mediaAddress, videoSockets: videoSockets);
         Track(call, mediaAddress);
         using (var mediaPin = Pin(mediaAddressBytes))
         using (var codecsPin = Pin(codecsBytes))
@@ -1190,13 +1229,22 @@ public sealed partial class SipralStack : IDisposable
             config.CodecsLen = (nuint)(codecsBytes?.Length ?? 0);
             try
             {
-                SipralErrors.Call(() => NativeMethods.sipral_call_ring_media(Handle, args.Call, config, NowMs), "sipral_call_ring_media");
+                if (video is not null)
+                {
+                    video.With(videoSockets!.Address, described => SipralErrors.Call(
+                        () => NativeMethods.sipral_call_ring_media_with_video(Handle, args.Call, config, described, NowMs),
+                        "sipral_call_ring_media_with_video"));
+                    call.RungWith(video);
+                }
+                else
+                {
+                    SipralErrors.Call(() => NativeMethods.sipral_call_ring_media(Handle, args.Call, config, NowMs), "sipral_call_ring_media");
+                }
             }
             catch
             {
                 ForgetCall(call.Handle);
-                ForgetMediaSocket(mediaAddress);
-                CloseMediaSocket(mediaSocket, mediaAddress);
+                Abandon(mediaSocket, mediaAddress, null, videoSockets);
                 throw;
             }
         }
@@ -1740,42 +1788,55 @@ public sealed partial class SipralStack : IDisposable
     // (never the poll thread) until NatMapping, and NatRelay with TURN. The
     // stack answers within 5.5 s whatever either server does, so the 7 s
     // timeout only fires if the poll thread has stopped.
-    internal void MapMediaSocket(Socket sock, string address, TimeSpan? timeout = null)
+    internal void MapMediaSocket(Socket sock, string address, TimeSpan? timeout = null) =>
+        MapMediaSockets([(sock, address)], timeout);
+
+    // The same for the sockets of one call, all asked at once.
+    internal void MapMediaSockets((Socket Socket, string Address)[] sockets, TimeSpan? timeout = null)
     {
         if (_nat != SipralNat.Stun)
         {
             return;
         }
         var wait = timeout ?? TimeSpan.FromSeconds(7);
-        var waiters = (Mapping: new ManualResetEventSlim(false), Relay: new ManualResetEventSlim(false));
-        lock (_natLock)
-        {
-            _stunSockets[address] = sock;
-            _natWaiters[address] = waiters;
-        }
-        var localBytes = ToSBytes(address);
+        var asked = new List<(string Address, ManualResetEventSlim Mapping, ManualResetEventSlim Relay)>();
         try
         {
-            SipralErrors.Call(
-                () => NativeMethods.sipral_stack_nat_map(Handle, localBytes, (nuint)localBytes.Length, NowMs),
-                "sipral_stack_nat_map");
+            foreach (var (socket, address) in sockets)
+            {
+                var waiters = (Mapping: new ManualResetEventSlim(false), Relay: new ManualResetEventSlim(false));
+                asked.Add((address, waiters.Mapping, waiters.Relay));
+                lock (_natLock)
+                {
+                    _stunSockets[address] = socket;
+                    _natWaiters[address] = waiters;
+                }
+                var localBytes = ToSBytes(address);
+                SipralErrors.Call(
+                    () => NativeMethods.sipral_stack_nat_map(Handle, localBytes, (nuint)localBytes.Length, NowMs),
+                    "sipral_stack_nat_map");
+            }
+            foreach (var (address, mapping, relay) in asked)
+            {
+                if (!mapping.Wait(wait))
+                {
+                    throw new TimeoutException($"no NAT mapping answer for {address} within {wait}");
+                }
+                // place/answer refuse the socket until its NAT_RELAY arrives,
+                // allocated or not
+                if (_turn && !relay.Wait(wait))
+                {
+                    throw new TimeoutException($"no TURN allocation answer for {address} within {wait}");
+                }
+            }
         }
         catch
         {
-            ReleaseStunSocket(address);
+            foreach (var (address, _, _) in asked)
+            {
+                ReleaseStunSocket(address);
+            }
             throw;
-        }
-        if (!waiters.Mapping.Wait(wait))
-        {
-            ReleaseStunSocket(address);
-            throw new TimeoutException($"no NAT mapping answer for {address} within {wait}");
-        }
-        // place/answer refuse the socket until its NAT_RELAY arrives,
-        // allocated or not
-        if (_turn && !waiters.Relay.Wait(wait))
-        {
-            ReleaseStunSocket(address);
-            throw new TimeoutException($"no TURN allocation answer for {address} within {wait}");
         }
     }
 
@@ -2047,6 +2108,8 @@ public sealed partial class SipralStack : IDisposable
                 }
             }
 
+            // before the poll that makes their goodbyes
+            NoteVideoOver();
             var result = SipralPollResult.Sized();
             var status = NativeMethods.sipral_stack_poll(Handle, NowMs, ref result);
             if (status != SipralStatus.Ok)
@@ -2056,6 +2119,7 @@ public sealed partial class SipralStack : IDisposable
             DrainTransmit();
             DrainStun();
             DrainFarewells();
+            ActOnVideo();
             SeeOff();
             ActOnTurnStreams();
             ActOnStreamsWanted();
@@ -2065,6 +2129,7 @@ public sealed partial class SipralStack : IDisposable
             {
                 LoseTurnStream(lost, tell: true);
             }
+            Interlocked.Increment(ref _rounds);
         }
     }
 
@@ -2239,6 +2304,10 @@ public sealed partial class SipralStack : IDisposable
                 Thread.Sleep(1);
                 continue;
             }
+            if (_videoPlaces.TryGetValue(local, out var video))
+            {
+                video.Running?.Wake();
+            }
             return status != SipralStatus.StreamBroken;
         }
         return true;
@@ -2318,6 +2387,7 @@ public sealed partial class SipralStack : IDisposable
             LoseTurnStream(local, tell: false);
         }
         CloseSipStreams();
+        CloseVideoSockets();
         _events.Writer.TryComplete();
 
         CloseLink();

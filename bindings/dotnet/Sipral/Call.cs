@@ -20,7 +20,7 @@ namespace Sipral;
 /// <see cref="SipralStack.PlaceCall"/> or <see cref="SipralStack.AnswerCall"/>,
 /// and registered with the stack before the caller sees it.
 /// </summary>
-public sealed class Call : IDisposable
+public sealed partial class Call : IDisposable
 {
     private readonly SipralStack _stack;
     private readonly CallSafeHandle _handle = new();
@@ -87,8 +87,9 @@ public sealed class Call : IDisposable
     /// this call; see <see cref="SipralStack.EventReceived"/>.</summary>
     public event EventHandler<SipralEventArgs>? EventReceived;
 
-    internal Call(SipralStack stack, ulong handle, Socket mediaSocket, string mediaAddress, Socket? textSocket = null)
+    internal Call(SipralStack stack, ulong handle, Socket mediaSocket, string mediaAddress, Socket? textSocket = null, VideoSockets? videoSockets = null)
     {
+        _videoSockets = videoSockets;
         _stack = stack;
         _handle.SetValue(handle);
         _mediaSocket = mediaSocket;
@@ -174,9 +175,15 @@ public sealed class Call : IDisposable
     }
 
     /// <summary><c>sipral_call_answer_media</c>: accept on this call's media
-    /// socket.</summary>
+    /// socket, with the video <see cref="SipralStack.RingCallWithMedia"/> was
+    /// given, if any.</summary>
     public void Answer()
     {
+        if (_rungVideo is not null)
+        {
+            AnswerWith(new SipralCallOptions());
+            return;
+        }
         var address = ToSBytes(_mediaAddress);
         SipralErrors.Call(() => NativeMethods.sipral_call_answer_media(_stack.Handle, Handle, address, (nuint)address.Length, _stack.NowMs), "sipral_call_answer_media");
     }
@@ -200,7 +207,12 @@ public sealed class Call : IDisposable
         config.Feedback = (uint)(options.Feedback ? SipralToggle.On : SipralToggle.Default);
         config.Focus = options.Focus ? 1u : 0u;
         config.IceTrickle = (uint)options.IceTrickle;
-        SipralErrors.Call(() => NativeMethods.sipral_call_answer_with(_stack.Handle, Handle, config, _stack.NowMs), "sipral_call_answer_with");
+        if (!AnswerWithVideo(options.Video, video => SipralErrors.Call(
+            () => NativeMethods.sipral_call_answer_with_video(_stack.Handle, Handle, config, video, _stack.NowMs),
+            "sipral_call_answer_with_video")))
+        {
+            SipralErrors.Call(() => NativeMethods.sipral_call_answer_with(_stack.Handle, Handle, config, _stack.NowMs), "sipral_call_answer_with");
+        }
     }
 
     /// <summary><c>sipral_call_reject</c>: 486 Busy Here, 603 Decline, or
@@ -219,21 +231,23 @@ public sealed class Call : IDisposable
     /// <summary><c>sipral_call_hold</c>.</summary>
     public void Hold()
     {
-        SipralErrors.Call(() => NativeMethods.sipral_call_hold(_stack.Handle, Handle, _stack.NowMs), "sipral_call_hold");
+        _stack.Asking(() => NativeMethods.sipral_call_hold(_stack.Handle, Handle, _stack.NowMs), "sipral_call_hold");
     }
 
     /// <summary><c>sipral_call_resume</c>.</summary>
     public void Resume()
     {
-        SipralErrors.Call(() => NativeMethods.sipral_call_resume(_stack.Handle, Handle, _stack.NowMs), "sipral_call_resume");
+        _stack.Asking(() => NativeMethods.sipral_call_resume(_stack.Handle, Handle, _stack.NowMs), "sipral_call_resume");
     }
 
     /// <summary><c>sipral_call_restart_ice</c>: re-offer with new ICE
-    /// credentials (RFC 8445 §9); audio stays on the current path until a
-    /// new <see cref="SipralEventKind.MediaPathChosen"/>.</summary>
+    /// credentials (RFC 8445 §9), the video's too; audio stays on the current
+    /// path until a new <see cref="SipralEventKind.MediaPathChosen"/>, and a
+    /// video that had lost its own says
+    /// <see cref="SipralVideoChange.PathFound"/>.</summary>
     public void RestartIce()
     {
-        SipralErrors.Call(() => NativeMethods.sipral_call_restart_ice(_stack.Handle, Handle, _stack.NowMs), "sipral_call_restart_ice");
+        _stack.Asking(() => NativeMethods.sipral_call_restart_ice(_stack.Handle, Handle, _stack.NowMs), "sipral_call_restart_ice");
     }
 
     /// <summary><c>sipral_call_transfer</c>: blind transfer to
@@ -324,7 +338,9 @@ public sealed class Call : IDisposable
     /// (<see cref="SipralEventKind.SessionChanged"/> or
     /// <see cref="SipralEventKind.SessionChangeFailed"/>); the old one is
     /// closed. Under ICE the re-INVITE offers a restart from the new socket,
-    /// and audio goes on at <see cref="SipralEventKind.MediaPathChosen"/>.
+    /// and audio goes on at <see cref="SipralEventKind.MediaPathChosen"/>. A
+    /// video moves with its call, to sockets of its own at
+    /// <paramref name="mediaHost"/>.
     ///
     /// With <see cref="SipralNat.Stun"/> this blocks like
     /// <see cref="SipralStack.PlaceCall"/> while the new socket learns its
@@ -338,13 +354,24 @@ public sealed class Call : IDisposable
         var address = SipralStack.FormatAddress((IPEndPoint)socket.LocalEndPoint!);
         var addressBytes = ToSBytes(address);
         var publicBytes = publicAddress is null ? null : ToSBytes(publicAddress);
+        VideoSockets? oldVideo;
+        lock (_mediaLock)
+        {
+            oldVideo = _videoSockets;
+        }
+        VideoSockets? freshVideo = null;
+        var videoMoves = false;
         try
         {
+            freshVideo = oldVideo is null ? null : _stack.OpenVideo(mediaHost, 0);
             if (!_stack.OnPollThread)
             {
-                _stack.MapMediaSocket(socket, address);
+                _stack.MapMediaSockets(freshVideo is null
+                    ? [(socket, address)]
+                    : [(socket, address), (freshVideo.Rtp, freshVideo.Address)]);
             }
-            SipralErrors.Call(
+            videoMoves = freshVideo is not null && TellVideoAt(freshVideo);
+            _stack.Asking(
                 () => NativeMethods.sipral_call_media_readdress(
                     _stack.Handle, Handle, addressBytes, (nuint)addressBytes.Length,
                     publicBytes!, (nuint)(publicBytes?.Length ?? 0), _stack.NowMs),
@@ -352,6 +379,14 @@ public sealed class Call : IDisposable
         }
         catch
         {
+            if (videoMoves)
+            {
+                TellVideoAt(oldVideo!);
+            }
+            if (freshVideo is not null)
+            {
+                _stack.GiveBackVideo(freshVideo);
+            }
             _stack.ForgetMediaSocket(address);
             _stack.CloseMediaSocket(socket, address);
             throw;
@@ -375,6 +410,18 @@ public sealed class Call : IDisposable
             _stack.ReleaseStunSocket(address);
         }
         _stack.CloseMediaSocket(old, left);
+        if (freshVideo is null)
+        {
+            return;
+        }
+        if (videoMoves)
+        {
+            MoveVideo(oldVideo!, freshVideo);
+        }
+        else
+        {
+            _stack.GiveBackVideo(freshVideo);
+        }
     }
 
     /// <summary><c>sipral_call_send_dtmf</c>. <see cref="SipralDtmf.Rtp"/>
@@ -664,6 +711,7 @@ public sealed class Call : IDisposable
                 _stack.CloseSocket(_textSocket);
             }
         }
+        CloseVideo();
         _stack.ForgetCall(Handle);
         _events.Writer.TryComplete();
         _dtmf.Writer.TryComplete();
@@ -692,6 +740,13 @@ public sealed record SipralCallOptions(bool Text = false, bool Feedback = false,
     /// answering this picks which codecs, not which first. An unknown name
     /// is <see cref="SipralStatus.InvalidArgument"/>.</summary>
     public string? Codecs { get; init; }
+
+    /// <summary>Video beside the audio, on a pair of sockets of its own;
+    /// <see cref="Call.VideoChanged"/> says what became of it. Placing offers
+    /// it. Answering takes what the far end offers
+    /// (<see cref="SipralStack.OffersVideo"/>) or adds later; without it an
+    /// offered video is refused and the call goes on with its audio.</summary>
+    public SipralVideoOptions? Video { get; init; }
 
     /// <summary>Follow a 3xx to its targets in preference order (RFC 3261
     /// §8.1.3.4). Off by default: a 3xx ends the call and its
