@@ -15,9 +15,9 @@ private final class Phone: @unchecked Sendable {
     let aor: String
     var address = ""
 
-    init(_ name: String, audio: AudioMode = .application, host: String = "127.0.0.1", codecs: String? = nil) throws {
+    init(_ name: String, audio: AudioMode = .application, host: String = "127.0.0.1", codecs: String? = nil, video: Camera? = nil) throws {
         aor = "sip:\(name)@sipral.invalid"
-        core = SipralReactCore(emit: { [weak self] event in self?.record(event) }, audio: { _ in audio })
+        core = SipralReactCore(emit: { [weak self] event in self?.record(event) }, audio: { _ in audio }, video: { video.map { camera in { camera.take($0, $1) } } })
         var options = SipralOpenOptions(bindHost: host)
         options.codecs = codecs
         address = try core.open(options)
@@ -49,6 +49,40 @@ private final class Phone: @unchecked Sendable {
         }
         XCTFail("\(aor) never saw \(what); saw \(events.map { $0["kind"] as? String ?? "?" })", file: file, line: line)
         throw SipralRefusal("timedOut", what)
+    }
+}
+
+/// The application's own code: the video each call has, and its pictures.
+private final class Camera: CallVideoReceiver, @unchecked Sendable {
+    private let lock = NSLock()
+    private var heldVideos: [(call: String, video: CallVideo?)] = []
+    private var heldFrames: [[UInt8]] = []
+    private var asked = 0
+
+    var videos: [(call: String, video: CallVideo?)] { lock.withLock { heldVideos } }
+    var frames: [[UInt8]] { lock.withLock { heldFrames } }
+    var wanted: Int { lock.withLock { asked } }
+
+    func take(_ call: String, _ video: CallVideo?) {
+        video?.setReceiver(self)
+        lock.withLock { heldVideos.append((call, video)) }
+    }
+
+    func video(_ video: CallVideo, received frame: VideoFrame) { lock.withLock { heldFrames.append(frame.data) } }
+    func videoNeedsKeyframe(_ video: CallVideo) { lock.withLock { asked += 1 } }
+    func video(_ video: CallVideo, bitRate: Int) {}
+
+    /// A keyframe that only looks like H.264. Of 3000 bytes it takes more
+    /// than a packet: a source is believed after two in a row (RFC 3550 A.1).
+    static func keyframe(_ fill: UInt8) -> [UInt8] {
+        [0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x06, 0xe2, 0, 0, 0, 1, 0x65]
+            + [UInt8](repeating: fill | 0x80, count: 3000)
+    }
+
+    /// The same as VideoToolbox writes one: each unit after its length.
+    static func encoded(_ fill: UInt8) -> [UInt8] {
+        [0, 0, 0, 4, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 4, 0x68, 0xce, 0x06, 0xe2, 0, 0, 0x0b, 0xb9, 0x65]
+            + [UInt8](repeating: fill | 0x80, count: 3000)
     }
 }
 
@@ -373,6 +407,26 @@ final class SipralReactCoreTests: XCTestCase {
         })
         await fulfillment(of: [refused], timeout: 10)
         XCTAssertEqual(code, "invalidHandle")
+
+        let line = try core.addAccount(SipralAccountOptions(aor: "sip:a@sipral.invalid", registrarAddress: "127.0.0.1:9"))
+        let testing = expectation(description: "networkTest resolved")
+        var number: Any?
+        bridge.networkTest(line, echoCall: "", echoMs: 0, timeoutMs: 1000, resolve: { value in
+            number = value
+            testing.fulfill()
+        }, reject: { code, message, _ in XCTFail("networkTest refused: \(code) \(message)") })
+        await fulfillment(of: [testing], timeout: 10)
+        XCTAssertNotNil(number as? Int, "a number has to cross as one")
+
+        let filming = expectation(description: "a call with video refused")
+        bridge.placeCall(line, target: "sip:b@127.0.0.1:9", options: ["video": NSNumber(value: true)], resolve: { _ in
+            XCTFail("video nobody carries was taken")
+        }, reject: { refusal, _, _ in
+            code = refusal
+            filming.fulfill()
+        })
+        await fulfillment(of: [filming], timeout: 10)
+        XCTAssertEqual(code, "notSupported")
 
         let options = SipralOpenOptions(["bindHost": "192.0.2.10", "bindPort": NSNumber(value: 5070), "manualAudio": NSNumber(value: true), "signalling": "tls"])
         XCTAssertEqual(options.bindHost, "192.0.2.10")
@@ -860,6 +914,110 @@ final class SipralReactCoreTests: XCTestCase {
 
     /// A status reaches JavaScript by its name, and one this build has no
     /// name for as the platform's, as the Android half says it.
+    /// Video asked for as JavaScript asks, its pictures through the hook
+    /// alone: placed, answered, the camera off, taken out and added again.
+    func testPicturesGoThroughTheApplicationsOwnCode() async throws {
+        let filming = Camera()
+        let showing = Camera()
+        let alice = try Phone("alice", video: filming)
+        let bob = try Phone("bob", video: showing)
+        defer { alice.core.close(); bob.core.close() }
+        func change(_ name: String) -> ([String: Any]) -> Bool {
+            { $0["kind"] as? String == "videoChanged" && $0["videoChange"] as? String == name }
+        }
+
+        refusal("invalidArgument") { _ = try SipralReactCore.videoOptions(["videoDirection": "sideways"]) }
+        let options = try SipralReactCore.videoOptions(["videoCodecs": "H264"])
+        let line = try alice.core.addAccount(SipralAccountOptions(aor: alice.aor, registrarAddress: bob.address))
+        _ = try bob.core.addAccount(SipralAccountOptions(aor: bob.aor, registrarAddress: alice.address))
+        let placed = try alice.core.placeCall(line, "sip:bob@\(bob.address)", destination: nil, codecs: nil, video: options)
+        let rang = try await bob.await("the incoming call") { $0["kind"] as? String == "incomingCall" }
+        let taken = try XCTUnwrap(rang["call"] as? String)
+        XCTAssertTrue(try bob.core.offersVideo(taken))
+        try bob.core.answer(taken, video: options)
+        _ = try await alice.await("the video started", change("started"))
+        _ = try await bob.await("the video started", change("started"))
+        XCTAssertEqual(filming.videos.map(\.call) + showing.videos.map(\.call), [placed, taken])
+        let camera = try XCTUnwrap(filming.videos.first?.video)
+
+        let info = try alice.core.callVideo(placed)
+        XCTAssertEqual(info["codec"] as? String, "h264")
+        XCTAssertEqual(info["direction"] as? String, "sendRecv")
+        XCTAssertEqual(info["sending"] as? Bool, true)
+        let asked = await waitFor(15) { filming.wanted > 0 }
+        XCTAssertTrue(asked, "no keyframe was asked for")
+        try camera.sendFrame(Camera.encoded(1))
+        let came = await waitFor(15) { showing.frames == [Camera.keyframe(1)] }
+        XCTAssertTrue(came, "the picture never came")
+        XCTAssertEqual(try alice.core.videoStatistics(placed)["framesSent"] as? Double, 1)
+        let before = filming.wanted
+        try bob.core.requestKeyframe(taken)
+        let heard = await waitFor(15) { filming.wanted > before }
+        XCTAssertTrue(heard, "the keyframe asked for was never heard of")
+
+        try alice.core.directVideo(placed, "recvOnly")
+        _ = try await alice.await("the camera off", change("changed"))
+        XCTAssertEqual(try alice.core.callVideo(placed)["direction"] as? String, "recvOnly")
+        try alice.core.adaptVideoBitRate(placed, upTo: 900_000)
+
+        try alice.core.removeVideo(placed)
+        _ = try await alice.await("the video's end", change("ended"))
+        _ = try await bob.await("the video's end", change("ended"))
+        XCTAssertNil(filming.videos.last?.video)
+        XCTAssertNil(showing.videos.last?.video)
+        refusal("wrongState") { _ = try alice.core.videoStatistics(placed) }
+        try alice.core.addVideo(placed, options)
+        _ = try await bob.await("the video offered", change("offered"))
+        let added = await waitFor(15) { (try? bob.core.addVideo(taken, options)) != nil }
+        XCTAssertTrue(added, "the video could not be taken")
+        let again = await waitFor(15) { filming.videos.count == 3 && showing.videos.count == 3 }
+        XCTAssertTrue(again, "the video never started again")
+
+        try alice.core.hangup(placed)
+        let over = await waitFor(15) { filming.videos.count == 4 && showing.videos.count == 4 }
+        XCTAssertTrue(over && filming.videos[3].video == nil && showing.videos[3].video == nil, "the call's end kept its video")
+    }
+
+    func testPicturesComeBackFromTheEcho() async throws {
+        let tool = try XCTUnwrap(
+            ProcessInfo.processInfo.environment["SIPRAL_VIDEO_ECHO"],
+            "SIPRAL_VIDEO_ECHO names the harness: cargo build -p sipral-interop --features video"
+        )
+        let camera = Camera()
+        let phone = try Phone("caller", video: camera)
+        defer { phone.core.close() }
+        // a port the system gave out and has back
+        let spare = try Phone("spare")
+        let there = spare.address
+        spare.core.close()
+        let echo = Process()
+        echo.executableURL = URL(fileURLWithPath: tool)
+        echo.arguments = ["--video-echo", there]
+        let said = Pipe()
+        echo.standardOutput = said
+        try echo.run()
+        defer { echo.terminate(); echo.waitUntilExit() }
+        let ready = String(decoding: said.fileHandleForReading.availableData, as: UTF8.self)
+        XCTAssertTrue(ready.hasPrefix("echoing pictures"), ready)
+
+        let line = try phone.core.addAccount(SipralAccountOptions(aor: phone.aor, registrarAddress: there))
+        _ = try phone.core.placeCall(line, "sip:echo@\(there)", destination: nil, codecs: nil, video: VideoOptions())
+        let started = await waitFor(15) { !camera.videos.isEmpty }
+        XCTAssertTrue(started, "the echo's video never started")
+        let video = try XCTUnwrap(camera.videos.first?.video)
+        for at in UInt8(1)...10 {
+            let frame = Camera.keyframe(at)
+            var back = false
+            // like an encoder, which goes on: the echo drops what comes before
+            // the ACK that brings its call up
+            for _ in 0..<30 where !back {
+                try video.sendFrame(Camera.encoded(at))
+                back = await waitFor(0.5) { camera.frames.last == frame }
+            }
+            XCTAssertTrue(back, "picture \(at) never came back")
+        }
+    }
+
     func testALibraryRefusalIsNamedByItsStatus() {
         XCTAssertEqual(SipralReactCore.refusal(of: SipralError(status: .busy, message: "")).code, "busy")
         XCTAssertEqual(SipralReactCore.refusal(of: SipralError(code: 999, message: "")).code, "platform")

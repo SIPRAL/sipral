@@ -207,6 +207,11 @@ static void put(NSMutableDictionary *into, NSString *key, id _Nullable value)
   if (options.followRedirects().has_value()) {
     put(given, @"followRedirects", @(options.followRedirects().value()));
   }
+  if (options.video().has_value()) {
+    put(given, @"video", @(options.video().value()));
+  }
+  put(given, @"videoCodecs", options.videoCodecs());
+  put(given, @"videoDirection", options.videoDirection());
   [_bridge placeCall:account target:target options:given resolve:resolve reject:reject];
 }
 
@@ -217,6 +222,11 @@ static void put(NSMutableDictionary *into, NSString *key, id _Nullable value)
 {
   NSMutableDictionary *given = [NSMutableDictionary dictionary];
   put(given, @"codecs", options.codecs());
+  if (options.video().has_value()) {
+    put(given, @"video", @(options.video().value()));
+  }
+  put(given, @"videoCodecs", options.videoCodecs());
+  put(given, @"videoDirection", options.videoDirection());
   [_bridge answer:call options:given resolve:resolve reject:reject];
 }
 
@@ -277,6 +287,62 @@ static void put(NSMutableDictionary *into, NSString *key, id _Nullable value)
           reject:(RCTPromiseRejectBlock)reject
 {
   [_bridge sendDtmf:call digits:digits resolve:resolve reject:reject];
+}
+
+- (void)offersVideo:(NSString *)call resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+  [_bridge offersVideo:call resolve:resolve reject:reject];
+}
+
+- (void)addVideo:(NSString *)call
+         options:(JS::NativeSipral::NativeVideoOptions &)options
+         resolve:(RCTPromiseResolveBlock)resolve
+          reject:(RCTPromiseRejectBlock)reject
+{
+  NSMutableDictionary *given = [NSMutableDictionary dictionary];
+  put(given, @"videoCodecs", options.videoCodecs());
+  put(given, @"videoDirection", options.videoDirection());
+  [_bridge addVideo:call options:given resolve:resolve reject:reject];
+}
+
+- (void)removeVideo:(NSString *)call resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+  [_bridge removeVideo:call resolve:resolve reject:reject];
+}
+
+- (void)directVideo:(NSString *)call
+          direction:(NSString *)direction
+            resolve:(RCTPromiseResolveBlock)resolve
+             reject:(RCTPromiseRejectBlock)reject
+{
+  [_bridge directVideo:call direction:direction resolve:resolve reject:reject];
+}
+
+- (void)callVideo:(NSString *)call resolve:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject
+{
+  [_bridge callVideo:call resolve:resolve reject:reject];
+}
+
+- (void)videoStatistics:(NSString *)call
+                resolve:(RCTPromiseResolveBlock)resolve
+                 reject:(RCTPromiseRejectBlock)reject
+{
+  [_bridge videoStatistics:call resolve:resolve reject:reject];
+}
+
+- (void)requestKeyframe:(NSString *)call
+                resolve:(RCTPromiseResolveBlock)resolve
+                 reject:(RCTPromiseRejectBlock)reject
+{
+  [_bridge requestKeyframe:call resolve:resolve reject:reject];
+}
+
+- (void)adaptVideoBitRate:(NSString *)call
+                     most:(double)most
+                  resolve:(RCTPromiseResolveBlock)resolve
+                   reject:(RCTPromiseRejectBlock)reject
+{
+  [_bridge adaptVideoBitRate:call most:most resolve:resolve reject:reject];
 }
 
 - (void)activateAudio:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject

@@ -358,6 +358,8 @@ export interface PlaceCallOptions {
    * the call with its status.
    */
   followRedirects?: boolean;
+  /** Offer video beside the audio; {@link VideoOptions} says who carries it. */
+  video?: VideoOptions;
 }
 
 export interface AnswerOptions {
@@ -366,7 +368,62 @@ export interface AnswerOptions {
    * order: an answer keeps the offer's order (RFC 3264 §6.1).
    */
   codecs?: string;
+  /** Take the video the call offers, which is refused without it. */
+  video?: VideoOptions;
 }
+
+/** Which way a video's pictures may flow; "recvOnly" has this end's camera off. */
+export type VideoDirection = 'sendRecv' | 'sendOnly' | 'recvOnly' | 'inactive';
+
+/**
+ * What a call's video may be. Its encoded pictures go to and from the
+ * application's own native code, never through JavaScript: that code sets
+ * `SipralReactVideo.hook` when the application starts, and a call asked for
+ * with video is refused as `notSupported` until it has.
+ */
+export interface VideoOptions {
+  /** The codecs, most preferred first ("H264,VP8"). */
+  codecs?: string;
+  /** Both ways when left out. */
+  direction?: VideoDirection;
+}
+
+/** What a call's video runs with. */
+export interface CallVideo {
+  codec: 'h264' | 'vp8' | 'unknown';
+  direction: VideoDirection;
+  /** Whether pictures are taken for sending: not on hold, nor before the video has its keys and its path. */
+  sending: boolean;
+  encrypted: boolean;
+  /** Left out before it is known. */
+  roundTripMs?: number;
+}
+
+/** What a call's video has counted since it started. */
+export interface VideoStatistics {
+  packetsSent: number;
+  bytesSent: number;
+  framesSent: number;
+  keyframesSent: number;
+  /** Times this end's encoder was asked for a keyframe. */
+  keyframesRequested: number;
+  packetsReceived: number;
+  packetsLost: number;
+  framesReceived: number;
+  /** Pictures of the far end's given up on. */
+  framesDropped: number;
+  /** Times this end needed a keyframe of the far end's. */
+  keyframesNeeded: number;
+  jitterMs: number;
+  /** Packets the far end counted lost, left out until it reported. */
+  farLost?: number;
+}
+
+/**
+ * What became of a call's video: running, its terms changed, over, refused by
+ * the far end, offered by it to a call that has none, or failed.
+ */
+export type VideoChange = 'started' | 'changed' | 'ended' | 'refused' | 'offered' | 'failed' | 'pathFound';
 
 /** Whether a call was placed here or arrived here. */
 export type CallDirection = 'outgoing' | 'incoming';

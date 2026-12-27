@@ -112,11 +112,12 @@ class SipralModule(context: ReactApplicationContext) : NativeSipralSpec(context)
             options.text("destination"),
             options.text("codecs"),
             options.flag("followRedirects") ?: false,
+            options.video(),
         )
     }
 
     override fun answer(call: String, options: ReadableMap, promise: Promise) = settle(promise) {
-        core.answer(call, options.text("codecs"))
+        core.answer(call, options.text("codecs"), options.video())
     }
 
     override fun ring(call: String, promise: Promise) = settle(promise) { core.ring(call) }
@@ -137,6 +138,27 @@ class SipralModule(context: ReactApplicationContext) : NativeSipralSpec(context)
         settle(promise) { core.rejectTransfer(call, code.toInt()) }
 
     override fun sendDtmf(call: String, digits: String, promise: Promise) = settle(promise) { core.sendDtmf(call, digits) }
+
+    override fun offersVideo(call: String, promise: Promise) = settle(promise) { core.offersVideo(call) }
+
+    override fun addVideo(call: String, options: ReadableMap, promise: Promise) = settle(promise) {
+        core.addVideo(call, SipralReactCore.videoOptions(options.text("videoCodecs"), options.text("videoDirection")))
+    }
+
+    override fun removeVideo(call: String, promise: Promise) = settle(promise) { core.removeVideo(call) }
+
+    override fun directVideo(call: String, direction: String, promise: Promise) =
+        settle(promise) { core.directVideo(call, direction) }
+
+    override fun callVideo(call: String, promise: Promise) = settle(promise) { written(core.callVideo(call)) }
+
+    override fun videoStatistics(call: String, promise: Promise) =
+        settle(promise) { written(core.videoStatistics(call)) }
+
+    override fun requestKeyframe(call: String, promise: Promise) = settle(promise) { core.requestKeyframe(call) }
+
+    override fun adaptVideoBitRate(call: String, most: Double, promise: Promise) =
+        settle(promise) { core.adaptVideoBitRate(call, most) }
 
     override fun activateAudio(promise: Promise) = settle(promise) { core.activateAudio() }
 
@@ -199,6 +221,10 @@ class SipralModule(context: ReactApplicationContext) : NativeSipralSpec(context)
             reject = { code, message, cause -> promise.reject(code, message, cause) },
             action = action,
         )
+
+    /** The video a call is to have, or null for none. */
+    private fun ReadableMap.video() =
+        if (flag("video") == true) SipralReactCore.videoOptions(text("videoCodecs"), text("videoDirection")) else null
 
     private fun ReadableMap.text(key: String): String? =
         if (hasKey(key) && !isNull(key)) getString(key) else null

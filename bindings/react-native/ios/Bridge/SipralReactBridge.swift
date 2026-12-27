@@ -5,6 +5,7 @@
 // serial queue, so calls keep JavaScript's order and never block its thread.
 
 import Foundation
+import Sipral
 
 @objc(SipralReactBridge)
 public final class SipralReactBridge: NSObject {
@@ -75,10 +76,11 @@ public final class SipralReactBridge: NSObject {
         resolve: @escaping Resolve, reject: @escaping Reject
     ) {
         settle(resolve, reject) {
-            try self.core.placeCall(
+            let video = try Self.video(options)
+            return try self.core.placeCall(
                 account, target,
                 destination: options["destination"] as? String, codecs: options["codecs"] as? String,
-                followRedirects: (options["followRedirects"] as? NSNumber)?.boolValue ?? false
+                followRedirects: (options["followRedirects"] as? NSNumber)?.boolValue ?? false, video: video
             )
         }
     }
@@ -86,7 +88,9 @@ public final class SipralReactBridge: NSObject {
     @objc public func answer(
         _ call: String, options: [String: Any], resolve: @escaping Resolve, reject: @escaping Reject
     ) {
-        settle(resolve, reject) { try self.core.answer(call, codecs: options["codecs"] as? String) }
+        settle(resolve, reject) {
+            try self.core.answer(call, codecs: options["codecs"] as? String, video: try Self.video(options))
+        }
     }
 
     @objc public func ring(_ call: String, resolve: @escaping Resolve, reject: @escaping Reject) {
@@ -123,6 +127,49 @@ public final class SipralReactBridge: NSObject {
 
     @objc public func sendDtmf(_ call: String, digits: String, resolve: @escaping Resolve, reject: @escaping Reject) {
         settle(resolve, reject) { try self.core.sendDtmf(call, digits) }
+    }
+
+    @objc public func offersVideo(_ call: String, resolve: @escaping Resolve, reject: @escaping Reject) {
+        settle(resolve, reject) { try self.core.offersVideo(call) }
+    }
+
+    @objc public func addVideo(
+        _ call: String, options: [String: Any], resolve: @escaping Resolve, reject: @escaping Reject
+    ) {
+        settle(resolve, reject) { try self.core.addVideo(call, try SipralReactCore.videoOptions(options)) }
+    }
+
+    @objc public func removeVideo(_ call: String, resolve: @escaping Resolve, reject: @escaping Reject) {
+        settle(resolve, reject) { try self.core.removeVideo(call) }
+    }
+
+    @objc public func directVideo(
+        _ call: String, direction: String, resolve: @escaping Resolve, reject: @escaping Reject
+    ) {
+        settle(resolve, reject) { try self.core.directVideo(call, direction) }
+    }
+
+    @objc public func callVideo(_ call: String, resolve: @escaping Resolve, reject: @escaping Reject) {
+        settle(resolve, reject) { try self.core.callVideo(call) }
+    }
+
+    @objc public func videoStatistics(_ call: String, resolve: @escaping Resolve, reject: @escaping Reject) {
+        settle(resolve, reject) { try self.core.videoStatistics(call) }
+    }
+
+    @objc public func requestKeyframe(_ call: String, resolve: @escaping Resolve, reject: @escaping Reject) {
+        settle(resolve, reject) { try self.core.requestKeyframe(call) }
+    }
+
+    @objc public func adaptVideoBitRate(
+        _ call: String, most: Double, resolve: @escaping Resolve, reject: @escaping Reject
+    ) {
+        settle(resolve, reject) { try self.core.adaptVideoBitRate(call, upTo: Int(most)) }
+    }
+
+    /// The video a call is to have, or nil for none.
+    private static func video(_ options: [String: Any]) throws -> VideoOptions? {
+        (options["video"] as? NSNumber)?.boolValue == true ? try SipralReactCore.videoOptions(options) : nil
     }
 
     @objc public func activateAudio(resolve: @escaping Resolve, reject: @escaping Reject) {
@@ -195,9 +242,8 @@ public final class SipralReactBridge: NSObject {
         queue.async {
             do {
                 let result = try action()
-                // a handle or an address as a string, a record as a
-                // dictionary, and nothing for an action that returns none
-                resolve((result as? String) ?? (result as? [String: Any]))
+                // nothing for an action that returns none
+                resolve(result is Void ? nil : result)
             } catch {
                 let refused = SipralReactCore.refusal(of: error)
                 reject(refused.code, refused.message, error)

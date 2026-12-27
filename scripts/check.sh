@@ -3313,7 +3313,7 @@ area_abi() {
 area_numbers() { step_published_figures; }
 area_swift() { need_library; step_swift; step_xcframework; }
 area_dotnet() { need_library; need_video_echo; step_dotnet_compiles; step_dotnet_tests; step_nuget; }
-area_kotlin() { need_library; step_kotlin_compiles; step_kotlin_on_a_jvm; step_aar; }
+area_kotlin() { need_library; need_video_echo; step_kotlin_compiles; step_kotlin_on_a_jvm; step_aar; }
 area_jvm() { need_library; need_video_echo; step_jvm; step_jvm_package; }
 area_python() { need_library; need_video_echo; step_python; step_wheels; step_linux_arm64; }
 area_pipecat() { need_library; step_pipecat; }

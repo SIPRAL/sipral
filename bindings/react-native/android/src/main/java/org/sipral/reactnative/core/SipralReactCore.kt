@@ -14,23 +14,30 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import org.sipral.Sipral
 import org.sipral.SipralAudioActivation
 import org.sipral.SipralAudioDirection
 import org.sipral.SipralCallEndReason
 import org.sipral.SipralCallState
+import org.sipral.SipralDirection
 import org.sipral.SipralEvent
 import org.sipral.SipralEventKind
 import org.sipral.SipralHeader
 import org.sipral.SipralHeldAudio
 import org.sipral.SipralException
 import org.sipral.SipralLocateFailure
+import org.sipral.SipralMediaFault
 import org.sipral.SipralRegistrationFailure
 import org.sipral.SipralRegistrationState
 import org.sipral.SipralSrtp
 import org.sipral.SipralTransport
+import org.sipral.SipralVideoChange
+import org.sipral.SipralVideoCodec
+import org.sipral.idiomatic.CallVideo
 import org.sipral.idiomatic.SipralAccount
 import org.sipral.idiomatic.SipralAccountSecurity
 import org.sipral.idiomatic.SipralAudioMode
@@ -39,6 +46,8 @@ import org.sipral.idiomatic.SipralClient
 import org.sipral.idiomatic.SipralHookVerdict
 import org.sipral.idiomatic.SipralSubscription
 import org.sipral.idiomatic.SipralTlsTrust
+import org.sipral.idiomatic.VideoNews
+import org.sipral.idiomatic.VideoOptions
 import org.sipral.idiomatic.digitOf
 import org.sipral.idiomatic.declinedChallengeOf
 import org.sipral.idiomatic.locateOf
@@ -130,15 +139,39 @@ data class SipralAccountOptions(
 }
 
 /**
+ * What carries a call's pictures in an application's own native code: the
+ * camera and its encoder, the decoder and the view. Pictures never cross into
+ * JavaScript, which only places, answers and changes the video.
+ */
+fun interface SipralVideoHook {
+    /** [call], by the handle JavaScript knows as its `id`, has [video] from
+     * now on, or none when null. Set [CallVideo.listener] here for its
+     * pictures and what the encoder is asked, and give it frames with
+     * [CallVideo.sendFrame], H.264 as MediaCodec writes it (Annex B). On a
+     * thread of the module's, which waits. */
+    fun onVideo(call: String, video: CallVideo?)
+}
+
+/** Where the application says who carries its calls' pictures, before a call
+ * is placed or answered with video, which is refused until then. */
+object SipralReactVideo {
+    @Volatile
+    @JvmStatic
+    var hook: SipralVideoHook? = null
+}
+
+/**
  * One client and what hangs off it. [emit] is called with each event,
  * flattened, on the thread that collects the client's events.
  *
  * [audio] decides who runs the calls' audio: [SipralReactCore.deviceAudio]
  * on a phone, `SipralAudioMode.Application` in a test that has no devices.
+ * [video] is who carries the calls' pictures.
  */
 class SipralReactCore(
     private val emit: (Map<String, Any>) -> Unit,
     private val audio: (manual: Boolean) -> SipralAudioMode = ::deviceAudio,
+    private val video: () -> SipralVideoHook? = { SipralReactVideo.hook },
 ) {
     private var client: SipralClient? = null
     private var scope: CoroutineScope? = null
@@ -146,7 +179,7 @@ class SipralReactCore(
      * the route toward the far end the Kotlin layer picks. */
     private var mediaHost: String? = null
     private val accounts = ConcurrentHashMap<String, SipralAccount>()
-    private val calls = SipralCallBook<SipralCall>()
+    private val calls = SipralCallBook<Kept>()
     private val arrived = ConcurrentHashMap<String, SipralEvent>()
     private val transfers = ConcurrentHashMap<String, SipralEvent>()
     /** Each mailbox subscription, and the account it is of: the library
@@ -355,7 +388,9 @@ class SipralReactCore(
         destination: String?,
         codecs: String?,
         followRedirects: Boolean = false,
+        video: VideoOptions? = null,
     ): String = guarded {
+        carried(video)
         val call = open().placeCall(
             accountOf(account),
             target,
@@ -363,15 +398,17 @@ class SipralReactCore(
             destination = destination,
             codecs = codecs,
             followRedirects = followRedirects,
+            video = video,
         )
         keep(call)
     }
 
-    fun answer(call: String, codecs: String? = null) = guarded {
+    fun answer(call: String, codecs: String? = null, video: VideoOptions? = null) = guarded {
+        carried(video)
         val event = arrived.remove(call)
             ?: throw SipralRefusal("wrongState", "call $call is not waiting to be answered")
         try {
-            keep(open().answerCall(event, mediaHost = mediaHost, codecs = codecs))
+            keep(open().answerCall(event, mediaHost = mediaHost, codecs = codecs, video = video))
         } catch (refused: Exception) {
             arrived[call] = event
             throw refused
@@ -400,7 +437,7 @@ class SipralReactCore(
     fun hangup(call: String) = guarded {
         val kept = calls[call]
         if (kept != null) {
-            kept.hangup()
+            kept.call.hangup()
         } else {
             val event = arrived.remove(call) ?: throw SipralRefusal("invalidHandle", "no call $call")
             open().rejectCall(event)
@@ -432,6 +469,63 @@ class SipralReactCore(
     }
 
     fun sendDtmf(call: String, digits: String) = guarded { callOf(call).sendDtmf(digits) }
+
+    /** Whether [call], arrived or running, was last offered video. */
+    fun offersVideo(call: String): Boolean = guarded {
+        val handle = calls[call]?.call?.handle ?: arrived[call]?.call
+            ?: throw SipralRefusal("invalidHandle", "no call $call")
+        open().offersVideo(handle)
+    }
+
+    fun addVideo(call: String, options: VideoOptions) = guarded {
+        carried(options)
+        callOf(call).addVideo(options)
+    }
+
+    fun removeVideo(call: String) = guarded { callOf(call).removeVideo() }
+
+    fun directVideo(call: String, direction: String) = guarded { callOf(call).directVideo(videoDirection(direction)) }
+
+    /** What the call's video runs with, as the spec's NativeCallVideo. */
+    fun callVideo(call: String): Map<String, Any> = guarded {
+        val info = videoOf(call).info()
+        val read = linkedMapOf<String, Any>(
+            "codec" to camel(SipralVideoCodec.of(info.codec.toInt())?.name ?: "UNKNOWN"),
+            "direction" to camel(SipralDirection.of(info.direction.toInt())?.name ?: "UNKNOWN"),
+            "sending" to (info.sending != 0L),
+            "encrypted" to (info.encrypted != 0L),
+        )
+        if (info.hasRoundTrip != 0L) {
+            read["roundTripMs"] = info.roundTripUs / 1000.0
+        }
+        read
+    }
+
+    /** What it has counted, as the spec's NativeVideoStatistics. */
+    fun videoStatistics(call: String): Map<String, Any> = guarded {
+        val counted = videoOf(call).statistics()
+        val read = linkedMapOf<String, Any>(
+            "packetsSent" to counted.packetsSent.toDouble(),
+            "bytesSent" to counted.bytesSent.toDouble(),
+            "framesSent" to counted.framesSent.toDouble(),
+            "keyframesSent" to counted.keyframesSent.toDouble(),
+            "keyframesRequested" to counted.keyframesRequested.toDouble(),
+            "packetsReceived" to counted.packetsReceived.toDouble(),
+            "packetsLost" to counted.packetsLost.toDouble(),
+            "framesReceived" to counted.framesReceived.toDouble(),
+            "framesDropped" to counted.framesDropped.toDouble(),
+            "keyframesNeeded" to counted.keyframesNeeded.toDouble(),
+            "jitterMs" to counted.jitterUs / 1000.0,
+        )
+        if (counted.hasFarLost != 0L) {
+            read["farLost"] = counted.farLost.toDouble()
+        }
+        read
+    }
+
+    fun requestKeyframe(call: String) = guarded { videoOf(call).requestKeyframe() }
+
+    fun adaptVideoBitRate(call: String, most: Double) = guarded { videoOf(call).adaptBitRate(most.toLong()) }
 
     fun activateAudio() = guarded { devices().activate() }
 
@@ -533,8 +627,48 @@ class SipralReactCore(
      * `CALL_ENDED` went by before it could be ([SipralCallBook]). */
     private fun keep(call: SipralCall): String {
         val id = call.handle.toString()
-        calls.keep(id, call, call.ended)
+        calls.keep(id, Kept(call, watchVideo(id, call)), call.ended)
         return id
+    }
+
+    /** A call and what tells of its video, over together. */
+    private class Kept(val call: SipralCall, private val watch: Job?) : AutoCloseable {
+        override fun close() {
+            watch?.cancel()
+            call.close()
+        }
+    }
+
+    /** Tell [video] and JavaScript what becomes of [call]'s video, one that
+     * started before this listened included. */
+    private fun watchVideo(id: String, call: SipralCall): Job? = scope?.launch(start = CoroutineStart.UNDISPATCHED) {
+        var told: CallVideo? = null
+        try {
+            call.videoChanges
+                .onSubscription { if (call.video != null) emit(VideoNews(SipralVideoChange.STARTED)) }
+                .collect { news ->
+                    val now = call.video
+                    if (news.change == SipralVideoChange.STARTED && now === told) {
+                        return@collect
+                    }
+                    if (now !== told) {
+                        told = now
+                        video()?.onVideo(id, now)
+                    }
+                    emit(videoEvent(id, news))
+                }
+        } finally {
+            if (told != null) {
+                video()?.onVideo(id, null)
+            }
+        }
+    }
+
+    /** Pictures nobody carries are refused rather than sent black. */
+    private fun carried(options: VideoOptions?) {
+        if (options != null && video() == null) {
+            throw SipralRefusal("notSupported", "no native code of the application carries video: SipralReactVideo.hook is not set")
+        }
     }
 
     /** How many calls are kept, for the module's own check. */
@@ -547,7 +681,10 @@ class SipralReactCore(
         accounts[id] ?: throw SipralRefusal("invalidHandle", "no account $id")
 
     private fun callOf(id: String): SipralCall =
-        calls[id] ?: throw SipralRefusal("invalidHandle", "no call $id answered or placed")
+        calls[id]?.call ?: throw SipralRefusal("invalidHandle", "no call $id answered or placed")
+
+    private fun videoOf(id: String): CallVideo =
+        callOf(id).video ?: throw SipralRefusal("wrongState", "call $id has no video running")
 
     private fun devices() = open().audio
         ?: throw SipralRefusal("notSupported", "the library runs no audio devices on this client")
@@ -567,6 +704,26 @@ class SipralReactCore(
             "input" -> SipralAudioDirection.INPUT
             "output" -> SipralAudioDirection.OUTPUT
             else -> throw SipralRefusal("invalidArgument", "a direction is input or output, not $named")
+        }
+
+        /** A video's direction by the name JavaScript gives it. */
+        fun videoDirection(named: String): SipralDirection =
+            SipralDirection.entries.firstOrNull { it != SipralDirection.UNKNOWN && camel(it.name) == named }
+                ?: throw SipralRefusal("invalidArgument", "a video's direction is sendRecv, sendOnly, recvOnly or inactive, not $named")
+
+        /** What a call's video may be, from the members JavaScript gives. */
+        fun videoOptions(codecs: String?, direction: String?): VideoOptions = guarded {
+            VideoOptions(codecs = codecs, direction = direction?.let(::videoDirection) ?: SipralDirection.SEND_RECV)
+        }
+
+        /** One change of a call's video as the spec's NativeEvent. */
+        fun videoEvent(call: String, news: VideoNews): Map<String, Any> {
+            val flat = linkedMapOf<String, Any>(
+                "kind" to "videoChanged", "kindName" to "video changed", "account" to "", "call" to call,
+                "videoChange" to camel(news.change.name),
+            )
+            news.fault?.takeIf { it != SipralMediaFault.NONE }?.let { flat["videoFault"] = camel(it.name) }
+            return flat
         }
 
         /** The bytes [hex] writes, two digits each. */

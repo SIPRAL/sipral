@@ -951,6 +951,64 @@ describe('closing', () => {
   });
 });
 
+describe('video', () => {
+  it('crosses with a call placed and one answered, its options beside the call\'s', async () => {
+    const {client, native} = await opened();
+    const account = await client.addAccount({aor: 'sip:alice@example.com', registrarAddress: '203.0.113.5:5060'});
+    await client.placeCall(account, 'sip:bob@example.com', {codecs: 'PCMU', video: {codecs: 'VP8', direction: 'recvOnly'}});
+    expect(native.calls.at(-1)?.args[2]).toEqual({
+      codecs: 'PCMU',
+      video: true,
+      videoCodecs: 'VP8',
+      videoDirection: 'recvOnly',
+    });
+    native.emit({kind: 'incomingCall', call: '70'});
+    const arrived = client.callList.find((call) => call.id === '70') as SipralCall;
+    expect(await arrived.video.offered()).toBe(true);
+    await arrived.answer({video: {}});
+    expect(native.calls.at(-1)).toEqual({method: 'answer', args: ['70', {video: true}]});
+    const upside = {video: {direction: 'upside' as 'recvOnly'}};
+    expect((await refusal(client.placeCall(account, 'sip:bob@example.com', upside))).code).toBe('invalidArgument');
+    expect(native.methods().filter((method) => method === 'placeCall')).toHaveLength(1);
+  });
+
+  it('is added, turned, read, measured and taken out of a running call', async () => {
+    const {native, call} = await confirmedCall();
+    await call.video.add({codecs: 'H264'});
+    await call.video.direct('recvOnly');
+    expect((await call.video.read()).codec).toBe('h264');
+    expect((await call.video.statistics()).framesSent).toBe(1);
+    await call.video.requestKeyframe();
+    await call.video.adaptBitRate(900000);
+    await call.video.remove();
+    expect(native.calls.slice(-7)).toEqual([
+      {method: 'addVideo', args: [call.id, {videoCodecs: 'H264'}]},
+      {method: 'directVideo', args: [call.id, 'recvOnly']},
+      {method: 'callVideo', args: [call.id]},
+      {method: 'videoStatistics', args: [call.id]},
+      {method: 'requestKeyframe', args: [call.id]},
+      {method: 'adaptVideoBitRate', args: [call.id, 900000]},
+      {method: 'removeVideo', args: [call.id]},
+    ]);
+    expect((await refusal(call.video.adaptBitRate(0))).code).toBe('invalidArgument');
+    expect((await refusal(call.video.direct('' as 'recvOnly'))).code).toBe('invalidArgument');
+    native.failNext('addVideo', 'notSupported', 'no hook');
+    expect((await refusal(call.video.add())).code).toBe('notSupported');
+  });
+
+  it('says what becomes of it, on the call and on the client', async () => {
+    const {client, native, call} = await confirmedCall();
+    const onCall: string[] = [];
+    const onClient: string[] = [];
+    call.on('videoChanged', (event) => onCall.push(`${event.change} ${event.fault}`));
+    client.on('videoChanged', (event) => onClient.push(`${event.call.id} ${event.change}`));
+    native.emit({kind: 'videoChanged', call: call.id, videoChange: 'started'});
+    native.emit({kind: 'videoChanged', call: call.id, videoChange: 'failed', videoFault: 'ice'});
+    expect(onCall).toEqual(['started none', 'failed ice']);
+    expect(onClient).toEqual([`${call.id} started`, `${call.id} failed`]);
+  });
+});
+
 describe('a server named by a URI', () => {
   it('crosses as serverUri, and exactly one of the two names the server', async () => {
     const {client, native} = await opened();

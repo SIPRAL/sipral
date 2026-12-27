@@ -167,14 +167,39 @@ public struct SipralAccountOptions {
     }
 }
 
+/// Where the application says who carries its calls' pictures: its own Swift,
+/// with the camera and its encoder, the decoder and the view. Pictures never
+/// cross into JavaScript, which only places, answers and changes the video.
+public enum SipralReactVideo {
+    /// A call, by the handle JavaScript knows as its `id`, has this video from
+    /// now on, or none when nil. Give it a receiver here
+    /// (`CallVideo.setReceiver`) for its pictures and what the encoder is
+    /// asked, and frames with `CallVideo.sendFrame`, H.264 as VideoToolbox
+    /// writes it (`.lengthPrefixed`). On a thread of the module's, which
+    /// waits.
+    public typealias Hook = @Sendable (_ call: String, _ video: CallVideo?) -> Void
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var held: Hook?
+
+    /// Set before a call is placed or answered with video, which is refused
+    /// until then.
+    public static var hook: Hook? {
+        get { lock.withLock { held } }
+        set { lock.withLock { held = newValue } }
+    }
+}
+
 /// One stack and what hangs off it. `emit` is called with each event,
 /// flattened, on the task that reads the stack's events.
 ///
 /// `audio` decides who runs the calls' audio: `deviceAudio` on a phone,
-/// `.application` in a test that has no devices.
+/// `.application` in a test that has no devices. `video` is who carries the
+/// calls' pictures.
 public final class SipralReactCore: @unchecked Sendable {
     private let emit: @Sendable ([String: Any]) -> Void
     private let audio: (Bool) throws -> AudioMode
+    private let video: @Sendable () -> SipralReactVideo.Hook?
     private let lock = NSRecursiveLock()
     private var stack: SipralStack?
     private var reader: Task<Void, Never>?
@@ -198,9 +223,11 @@ public final class SipralReactCore: @unchecked Sendable {
 
     public init(
         emit: @escaping @Sendable ([String: Any]) -> Void,
-        audio: @escaping (Bool) throws -> AudioMode = SipralReactCore.deviceAudio
+        audio: @escaping (Bool) throws -> AudioMode = SipralReactCore.deviceAudio,
+        video: @escaping @Sendable () -> SipralReactVideo.Hook? = { SipralReactVideo.hook }
     ) {
         self.emit = emit
+        self.video = video
         self.audio = audio
     }
 
@@ -428,21 +455,24 @@ public final class SipralReactCore: @unchecked Sendable {
     }
 
     public func placeCall(
-        _ account: String, _ target: String, destination: String?, codecs: String?, followRedirects: Bool = false
+        _ account: String, _ target: String, destination: String?, codecs: String?, followRedirects: Bool = false,
+        video: VideoOptions? = nil
     ) throws -> String {
         try guarded {
-            keep(try open().placeCall(
+            try carried(video)
+            return keep(try open().placeCall(
                 account: try accountOf(account), target: target, mediaHost: mediaHost,
-                destination: destination, codecs: codecs, followRedirects: followRedirects
+                destination: destination, codecs: codecs, followRedirects: followRedirects, video: video
             ))
         }
     }
 
-    public func answer(_ call: String, codecs: String? = nil) throws {
+    public func answer(_ call: String, codecs: String? = nil, video: VideoOptions? = nil) throws {
         try guarded {
+            try carried(video)
             let event = try take(call, from: \.arrived, "call \(call) is not waiting to be answered")
             do {
-                _ = keep(try open().answerCall(event, mediaHost: mediaHost, codecs: codecs))
+                _ = keep(try open().answerCall(event, mediaHost: mediaHost, codecs: codecs, video: video))
             } catch {
                 locked { arrived[call] = event }
                 throw error
@@ -520,6 +550,76 @@ public final class SipralReactCore: @unchecked Sendable {
 
     public func sendDtmf(_ call: String, _ digits: String) throws {
         try guarded { try callOf(call).sendDtmf(digits) }
+    }
+
+    /// Whether the call, arrived or running, was last offered video.
+    public func offersVideo(_ call: String) throws -> Bool {
+        try guarded {
+            if let event = locked({ arrived[call] }) {
+                return try open().offersVideo(event)
+            }
+            return try callOf(call).offersVideo()
+        }
+    }
+
+    public func addVideo(_ call: String, _ options: VideoOptions) throws {
+        try guarded {
+            try carried(options)
+            try callOf(call).addVideo(options)
+        }
+    }
+
+    public func removeVideo(_ call: String) throws {
+        try guarded { try callOf(call).removeVideo() }
+    }
+
+    public func directVideo(_ call: String, _ direction: String) throws {
+        try guarded { try callOf(call).setVideoDirection(try Self.videoDirection(direction)) }
+    }
+
+    /// What the call's video runs with, as the spec's NativeCallVideo.
+    public func callVideo(_ call: String) throws -> [String: Any] {
+        try guarded {
+            let info = try videoOf(call).info()
+            var read: [String: Any] = [
+                "codec": String(describing: info.codec),
+                "direction": String(describing: info.direction),
+                "sending": info.sending,
+                "encrypted": info.encrypted,
+            ]
+            info.roundTripUs.map { read["roundTripMs"] = Double($0) / 1000 }
+            return read
+        }
+    }
+
+    /// What it has counted, as the spec's NativeVideoStatistics.
+    public func videoStatistics(_ call: String) throws -> [String: Any] {
+        try guarded {
+            let counted = try videoOf(call).statistics()
+            var read: [String: Any] = [
+                "packetsSent": Double(counted.packetsSent),
+                "bytesSent": Double(counted.bytesSent),
+                "framesSent": Double(counted.framesSent),
+                "keyframesSent": Double(counted.keyframesSent),
+                "keyframesRequested": Double(counted.keyframesRequested),
+                "packetsReceived": Double(counted.packetsReceived),
+                "packetsLost": Double(counted.packetsLost),
+                "framesReceived": Double(counted.framesReceived),
+                "framesDropped": Double(counted.framesDropped),
+                "keyframesNeeded": Double(counted.keyframesNeeded),
+                "jitterMs": Double(counted.jitterUs) / 1000,
+            ]
+            counted.farLost.map { read["farLost"] = Double($0) }
+            return read
+        }
+    }
+
+    public func requestKeyframe(_ call: String) throws {
+        try guarded { try videoOf(call).requestKeyframe() }
+    }
+
+    public func adaptVideoBitRate(_ call: String, upTo most: Int) throws {
+        try guarded { try videoOf(call).adaptBitRate(upTo: most) }
     }
 
     public func activateAudio() throws {
@@ -628,6 +728,38 @@ public final class SipralReactCore: @unchecked Sendable {
         }
     }
 
+    /// A video's direction by the name JavaScript gives it.
+    static func videoDirection(_ named: String) throws -> SipralDirection {
+        let all: [SipralDirection] = [.sendRecv, .sendOnly, .recvOnly, .inactive]
+        guard let found = all.first(where: { String(describing: $0) == named }) else {
+            throw SipralRefusal(
+                "invalidArgument", "a video's direction is sendRecv, sendOnly, recvOnly or inactive, not \(named)"
+            )
+        }
+        return found
+    }
+
+    /// What a call's video may be, from the members JavaScript gives.
+    public static func videoOptions(_ options: [String: Any]) throws -> VideoOptions {
+        var made = VideoOptions(codecs: options["videoCodecs"] as? String)
+        if let named = options["videoDirection"] as? String {
+            made.direction = try videoDirection(named)
+        }
+        return made
+    }
+
+    /// One change of a call's video as the spec's NativeEvent.
+    static func videoEvent(_ call: String, _ event: CallVideoEvent) -> [String: Any] {
+        var flat: [String: Any] = [
+            "kind": "videoChanged", "kindName": "video changed", "account": "", "call": call,
+            "videoChange": String(describing: event.change),
+        ]
+        if event.fault != .none {
+            flat["videoFault"] = String(describing: event.fault)
+        }
+        return flat
+    }
+
     /// Every SRTP policy, by the name JavaScript gives it.
     private static let srtpCases: [SipralSrtp] = [
         .notOffered, .offered, .required, .dtls, .dtlsRequired, .dtlsOrSdes, .bestEffort,
@@ -675,7 +807,45 @@ public final class SipralReactCore: @unchecked Sendable {
     private func keep(_ call: Call) -> String {
         let id = String(call.handle)
         locked { calls[id] = call }
+        watchVideo(of: call, id)
         return id
+    }
+
+    /// Tell `video` and JavaScript what becomes of the call's video, one that
+    /// started before this listened included, until the call is closed.
+    private func watchVideo(of call: Call, _ id: String) {
+        let changes = call.videoEvents()
+        let started = call.video == nil ? [] : [CallVideoEvent(change: .started)]
+        Task { [emit, video] in
+            var told: CallVideo?
+            func tell(_ event: CallVideoEvent) {
+                let now = call.video
+                if event.change == .started, now === told {
+                    return
+                }
+                if now !== told {
+                    told = now
+                    video()?(id, now)
+                }
+                emit(Self.videoEvent(id, event))
+            }
+            started.forEach(tell)
+            for await event in changes {
+                tell(event)
+            }
+            if told != nil {
+                video()?(id, nil)
+            }
+        }
+    }
+
+    /// Pictures nobody carries are refused rather than sent black.
+    private func carried(_ options: VideoOptions?) throws {
+        if options != nil, video() == nil {
+            throw SipralRefusal(
+                "notSupported", "no native code of the application carries video: SipralReactVideo.hook is not set"
+            )
+        }
     }
 
     private func take(
@@ -702,6 +872,13 @@ public final class SipralReactCore: @unchecked Sendable {
             throw SipralRefusal("invalidHandle", "no call \(id) answered or placed")
         }
         return call
+    }
+
+    private func videoOf(_ id: String) throws -> CallVideo {
+        guard let video = try callOf(id).video else {
+            throw SipralRefusal("wrongState", "call \(id) has no video running")
+        }
+        return video
     }
 
     private func devices() throws -> AudioDevices {
