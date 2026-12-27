@@ -43,6 +43,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
+- **The screen stays off when it is turned off during a call on Android.** Sipral Phone and the Android sample asked for the display to be woken for as long as a call was up, not only while it rang, and some phones turned the screen back on within half a second of the user turning it off. It is now asked for only while an incoming call rings.
+
 - **Sipral Phone places and takes calls on an iPhone.** The application asks CallKit for every call and did not declare the `voip` background mode, without which iOS refuses each of them on a device; the simulator, where CallKit is not used, did not show it. Found on the first run on a phone.
 
 - **Sipral Phone on iPhone continues the registration its last run left.** Stopped with its binding standing, it registered beside the old one at the next start, and a server that takes one device for each account refused it, for minutes. The registration is now kept in the keychain and continued with the same `Call-ID`, as the Android application already did.
