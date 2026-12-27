@@ -62,7 +62,7 @@ final class SipralMediaStatistics {
   /// The round trip RTCP measured, in microseconds, or null before it has.
   final int? roundTripUs;
 
-  /// Frames played as nothing, because nothing had arrived in time.
+  /// Frames the jitter buffer had nothing for, because nothing had arrived in time.
   final int framesUnderrun;
 
   /// The fraction of packets lost.

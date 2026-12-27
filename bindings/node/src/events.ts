@@ -106,7 +106,7 @@ export interface MediaStatistics {
   readonly jitterUs: number;
   /** The round trip RTCP measured, in microseconds, or null before it has. */
   readonly roundTripUs: number | null;
-  /** Frames played as nothing, because nothing had arrived in time. */
+  /** Frames the jitter buffer had nothing for, because nothing had arrived in time. */
   readonly framesUnderrun: number;
   /** The fraction of packets lost. */
   readonly lossRate: number;

@@ -575,6 +575,47 @@ mod tests {
         );
     }
 
+    /// What is played before a call's first packet is digital silence, and the detector's noise
+    /// floor was seeded there; a caller's room is louder than that for the rest of the call. The
+    /// agent was told the caller had started talking at the first frame of the room, and never
+    /// that they had stopped.
+    #[test]
+    fn a_caller_in_a_room_is_heard_to_stop_talking() {
+        let mut session =
+            HeadlessSession::open("call-1".to_owned(), audio(), 8_000, 4, 4).expect("same rate");
+        for _ in 0..10 {
+            assert_eq!(session.hear(&[0; 160]), None);
+        }
+        let room: Vec<i16> = (0..160)
+            .map(|n| if n % 16 < 8 { 40 } else { -40 })
+            .collect();
+        // the room alone, before the caller says anything, is nobody talking
+        for _ in 0..50 {
+            assert_eq!(session.hear(&room), None);
+        }
+        let mut told = Vec::new();
+        for turn in 0..8 {
+            // a second and a half of the caller, then six tenths of a second of the room alone
+            for frame in 0..105 {
+                let heard = if frame < 75 {
+                    session.hear(&tone(160, 3_000))
+                } else {
+                    session.hear(&room)
+                };
+                told.extend(heard.map(|speaking| (turn, speaking)));
+            }
+        }
+        // every turn is told as one: started, and stopped
+        for turn in 0..8 {
+            let of_turn: Vec<bool> = told
+                .iter()
+                .filter(|(at, _)| *at == turn)
+                .map(|(_, speaking)| *speaking)
+                .collect();
+            assert_eq!(of_turn, [true, false], "turn {turn}");
+        }
+    }
+
     #[test]
     fn a_renegotiation_onto_the_same_rate_does_not_end_speech_early() {
         // hold, resume or a moved address is a `Changed` with the same codec; the caller is still

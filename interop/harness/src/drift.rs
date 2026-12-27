@@ -51,14 +51,17 @@
 //! that stopped. A call whose measured skew at the end is further than
 //! [`TOLERANCE`] from the one it was given, the controls included: a count
 //! that does not add up is a frame going somewhere nothing here can see. And
-//! a report in which the frames the earpiece played as silence and the
-//! frames the stack counted for it differ by more than the run of silence
-//! that can be in progress when a report falls: every frame the listener
-//! lost that way is one the application must be able to read. The stack
-//! counts it one of two ways -- an under-run (`Quality::underruns`, the C
-//! ABI's `frames_underrun`), the earpiece asking before the next packet
-//! arrived, or a packet lost on the way with nothing behind it to conceal
-//! it from (`Quality::silenced`), which only a lossy link gives.
+//! a report in which the earpiece played more frames as silence than the
+//! stack counted for it, past the run of silence that can be in progress
+//! when a report falls: every frame the listener lost that way is one the
+//! application must be able to read. The stack counts it one of two ways --
+//! an under-run (`Quality::underruns`, the C ABI's `frames_underrun`), the
+//! earpiece asking before the next packet arrived, or a packet lost on the
+//! way with nothing behind it to conceal it from (`Quality::silenced`),
+//! which only a lossy link gives. It counts the first frames of a buffer run
+//! dry as well, which the earpiece is given concealed and not as silence: a
+//! count past the silence heard fails only where it is past the frames
+//! heard concealed too.
 //!
 //! Up to [`ABSORBED_PPM`], a skew any device runs at with room over, the
 //! buffer has to absorb the drift where nobody hears it: a report in which a
@@ -163,6 +166,10 @@ const TOLERANCE: f64 = 0.25;
 
 /// A frame, at the pace every flow here sends at.
 const FRAME: Duration = Duration::from_millis(20);
+
+/// The frames of a buffer run dry that reach the earpiece concealed, before
+/// the silence: sixty milliseconds of them (`docs/05-media.md`).
+const DRY_CONCEALED: u64 = 3;
 
 /// The share of frames the tone sounds in: 1200 ms on, 600 off
 /// (`crate::audio`'s own cadence).
@@ -607,23 +614,36 @@ fn counted(first: &(Quality, Heard), now: &(Quality, Heard)) -> f64 {
 }
 
 /// The frames of silence the earpiece played from `first` to `now` that
-/// the stack did not count, or the other way about, past what a run of
+/// the stack did not count, or the frames the stack counted that the
+/// earpiece was given neither as silence nor concealed, past what a run of
 /// silence still going on when either was taken accounts for: the stack
-/// settles a run only once the packet after it is played. A frame of
-/// silence is counted one of two ways: an under-run
-/// ([`Quality::underruns`]), the buffer having nothing to play because the
-/// earpiece asked early, or a packet lost on the way with nothing behind it
-/// to conceal it from ([`Quality::silenced`]) -- a lossy link gives the
-/// second as well as the first, and a clean one only the first.
+/// settles a run only once the packet after it is played. A frame the
+/// buffer had nothing for is counted one of two ways: an under-run
+/// ([`Quality::underruns`]), the earpiece having asked early, or a packet
+/// lost on the way with nothing behind it to conceal it from
+/// ([`Quality::silenced`]) -- a lossy link gives the second as well as the
+/// first, and a clean one only the first. The first of such a run reach the
+/// earpiece concealed and the rest as silence, so the count may be past the
+/// silence heard by as many frames as were heard concealed, and by those of
+/// a run `first` fell into ([`DRY_CONCEALED`]), heard before it and counted
+/// after.
 fn uncounted(first: &(Quality, Heard), now: &(Quality, Heard)) -> Option<String> {
     let heard = u64::from(now.1.silent.saturating_sub(first.1.silent));
+    let concealed = u64::from(now.1.concealed.saturating_sub(first.1.concealed));
     let underruns = now.0.underruns.saturating_sub(first.0.underruns);
     let silenced = now.0.silenced.saturating_sub(first.0.silenced);
     let counted = underruns.saturating_add(silenced);
-    (heard.abs_diff(counted) > u64::from(now.1.longest_silence)).then(|| {
+    let slack = u64::from(now.1.longest_silence);
+    let unread = heard > counted.saturating_add(slack);
+    let unheard = counted.saturating_sub(heard)
+        > concealed
+            .saturating_add(slack)
+            .saturating_add(DRY_CONCEALED);
+    (unread || unheard).then(|| {
         format!(
-            "the earpiece played {heard} frames as silence and the stack counted {underruns} \
-             under-runs and {silenced} lost frames heard as silence"
+            "the earpiece played {heard} frames as silence and {concealed} concealed, and the \
+             stack counted {underruns} under-runs and {silenced} lost frames with nothing \
+             behind them"
         )
     })
 }
@@ -1041,8 +1061,7 @@ mod tests {
 
     /// Every frame the earpiece played as silence is one the stack counts as
     /// an under-run, give or take the run that may be going on when a report
-    /// falls; more than that either way is a frame the application cannot
-    /// read.
+    /// falls; more than that is a frame the application cannot read.
     #[test]
     fn silence_the_stack_did_not_count_fails() {
         let start = at(0, 0, FRAME, 0);
@@ -1057,6 +1076,49 @@ mod tests {
             why.contains("played 40") && why.contains("counted 30 under-runs"),
             "{why}"
         );
+    }
+
+    /// The first frames of a buffer run dry reach the earpiece concealed and
+    /// are counted as the rest of the run is: the stack's count may be past
+    /// the silence heard by the frames heard concealed, and a count past
+    /// those too is of frames the earpiece never missed.
+    #[test]
+    fn an_under_run_heard_concealed_is_counted_and_one_never_heard_fails() {
+        let start = at(0, 0, FRAME, 0);
+        let (mut quality, mut heard) = at(0, 0, FRAME, 9_000);
+        // ten runs of five frames: three of each concealed, two silence
+        heard.silent = 20;
+        heard.concealed = 30;
+        heard.longest_silence = 2;
+        quality.underruns = 50;
+        assert_eq!(uncounted(&start, &(quality, heard)), None);
+        quality.underruns = 60;
+        let why = uncounted(&start, &(quality, heard)).expect("eight frames nobody heard");
+        assert!(
+            why.contains("30 concealed") && why.contains("counted 60 under-runs"),
+            "{why}"
+        );
+    }
+
+    /// A first reading that falls inside a run, after the frames of it heard
+    /// concealed, has heard them and finds them counted only later: the call
+    /// is none the worse for when it was first looked at.
+    #[test]
+    fn a_run_the_first_reading_fell_into_is_not_frames_never_heard() {
+        let (quality, mut heard) = at(0, 0, FRAME, 0);
+        heard.concealed = 3;
+        let start = (quality, heard);
+        let (mut quality, mut heard) = at(0, 0, FRAME, 9_000);
+        heard.concealed = 3;
+        quality.underruns = 3;
+        assert_eq!(uncounted(&start, &(quality, heard)), None);
+        // and one that went on into silence
+        heard.silent = 2;
+        heard.longest_silence = 2;
+        quality.underruns = 5;
+        assert_eq!(uncounted(&start, &(quality, heard)), None);
+        quality.underruns = 12;
+        assert!(uncounted(&start, &(quality, heard)).is_some());
     }
 
     /// Over a lossy link part of the silence is packets lost on the way

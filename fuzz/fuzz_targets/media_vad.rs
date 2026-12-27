@@ -7,8 +7,9 @@
 //! What can go wrong here is not a panic in the arithmetic -- there is no
 //! division or table lookup that a frame's content can drive out of range --
 //! but the adaptive noise floor walking somewhere its own rules forbid, so
-//! every call checks the floor stays at or above the minimum the module
-//! documents once it has seen one frame.
+//! every call checks the floor against what the module documents: zero while
+//! nothing but digital silence has been heard, set by the first frame with
+//! sound in it, and at or above the minimum from then on.
 
 #![no_main]
 
@@ -37,10 +38,13 @@ fuzz_target!(|data: &[u8]| {
             .collect();
         let _ = vad.process(&frame);
         if frame.len() >= 2 {
+            let floor = vad.noise_floor();
+            // a frame with no zero in it has an energy of at least one,
+            // which is what sets a floor that digital silence left unset
+            primed |= floor != 0 || frame.iter().all(|&sample| sample != 0);
             if primed {
-                assert!(vad.noise_floor() >= 25, "the floor fell under MIN_FLOOR");
+                assert!(floor >= 25, "the floor fell under MIN_FLOOR");
             }
-            primed = true;
         }
     }
 });

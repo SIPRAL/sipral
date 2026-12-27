@@ -49,6 +49,13 @@
 //! [`Vad`] leans toward speech, which here would let line hiss merge into one
 //! endless word, so a frame also has to clear [`Vad::noise_floor`] by a
 //! margin (6 dB by default).
+//!
+//! The floor is the line's own noise, which [`Vad`] learns from the first
+//! frame that carries any sound. What is played until a call's first packet
+//! arrives is digital silence: it counts as silence after answer and is not
+//! that frame, or the noise that follows it would be one endless word as
+//! well. A sound that goes on unbroken stays sound here, whatever its length:
+//! the detector runs without the search that would take it for a background.
 
 use crate::vad::{Activity, Vad};
 
@@ -174,7 +181,7 @@ impl AnsweringMachineDetector {
         let frame_len = rate.samples(FRAME_MS).max(2);
         Self {
             config,
-            vad: Vad::with_hangover_ms(rate.hz(), 0),
+            vad: Vad::with_hangover_ms(rate.hz(), 0).without_floor_search(),
             frame: Vec::with_capacity(frame_len),
             frame_len,
             frames: 0,
@@ -382,6 +389,51 @@ mod tests {
 
     fn ms(rate: SampleRate, samples: u64) -> f64 {
         f64::from(u32::try_from(samples).unwrap()) * 1_000.0 / f64::from(rate.hz())
+    }
+
+    /// What is played until a call's first packet arrives is digital silence,
+    /// and the line's own noise comes after it: it is the noise the words
+    /// are told from, as on a line heard from its first sample.
+    #[test]
+    fn a_line_with_nothing_on_it_until_its_first_packet_is_heard_the_same() {
+        for rate in RATES {
+            for seed in 1..=3 {
+                let mut detector = AnsweringMachineDetector::new(rate);
+                let mut pcm = vec![0; span(rate.hz(), 100.0)];
+                pcm.extend(line(rate, &[Quiet(500.0), Word(450.0)], seed));
+                let mut result = None;
+                for chunk in pcm.chunks(80) {
+                    result = detector.process(chunk);
+                }
+                let result = result.unwrap();
+                assert_eq!(
+                    (result.verdict, result.reason, result.words),
+                    (Verdict::Human, Reason::ShortGreeting, 1),
+                    "{rate:?}: {result:?}"
+                );
+                assert!(result.initial_silence_ms.abs_diff(600) <= 30, "{result:?}");
+            }
+        }
+    }
+
+    /// A greeting allowed three seconds, and a sound that goes on for four
+    /// without a break: it is a long greeting when its third second is over,
+    /// not a short one for having stopped being heard.
+    #[test]
+    fn unbroken_sound_is_a_long_greeting_however_long_one_may_be() {
+        let config = AmdConfig {
+            max_greeting_ms: 3_000,
+            ..AmdConfig::default()
+        };
+        for rate in RATES {
+            let results = decide_with(rate, config, &[Quiet(300.0), Word(4_000.0)]);
+            assert_all(
+                &results,
+                Verdict::Machine,
+                Reason::LongGreeting,
+                &format!("{rate:?}"),
+            );
+        }
     }
 
     #[test]

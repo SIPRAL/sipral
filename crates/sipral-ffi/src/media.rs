@@ -794,10 +794,11 @@ record! {
         /// RFC 3611 SS4.7.5's estimated conversational-quality MOS, in
         /// tenths.
         pub voip_mos_cq_x10: u32,
-        /// Frames played empty because the jitter buffer ran dry while the far
-        /// end was still sending. Not lost packets (`packets_lost`), so the
-        /// `voip_*` rates miss it (RFC 3611 SS4.7.1 counts packets);
-        /// `loss_rate`, `score` and `suffering` include it.
+        /// Frames the jitter buffer had nothing for because it ran dry while
+        /// the far end was still sending: the first of a run are concealed as
+        /// a loss is, the rest are silence. Not lost packets
+        /// (`packets_lost`), so the `voip_*` rates miss it (RFC 3611 SS4.7.1
+        /// counts packets); `loss_rate`, `score` and `suffering` include it.
         pub frames_underrun: u64,
         /// Whether the stream runs RTP/AVPF (RFC 4585). The counts below stay
         /// zero otherwise.
@@ -3672,8 +3673,10 @@ a=sendrecv\r\n";
         );
     }
 
-    /// Exactly the silent frames between the last packet played and the next
-    /// one on the far end's clock count as `frames_underrun`.
+    /// Exactly the frames with nothing to play between the last packet
+    /// played and the next one on the far end's clock count as
+    /// `frames_underrun`: the first of them concealed, as a loss is, and the
+    /// rest silence.
     #[test]
     fn frames_played_as_nothing_while_the_far_end_talked_are_counted_as_under_runs() {
         let mut observed = Observed::default();
@@ -3692,7 +3695,7 @@ a=sendrecv\r\n";
         for _ in 0..10 {
             match play_one(media) {
                 SipralPlayback::Packet => played += 1,
-                SipralPlayback::Silence if played > 0 => dry += 1,
+                SipralPlayback::Concealed | SipralPlayback::Silence if played > 0 => dry += 1,
                 _ => {}
             }
         }
@@ -3713,12 +3716,14 @@ a=sendrecv\r\n";
         loop {
             match play_one(media) {
                 SipralPlayback::Packet => break,
-                SipralPlayback::Silence if dry < 30 => dry += 1,
-                other => panic!("{other:?} after {dry} frames of silence"),
+                SipralPlayback::Concealed | SipralPlayback::Silence if dry < 30 => dry += 1,
+                other => panic!("{other:?} after {dry} frames of nothing"),
             }
         }
         let stats = statistics(media, due(110));
-        assert_eq!(stats.frames_underrun, dry);
+        // a frame made up to lengthen a pause is played as concealment too
+        assert_eq!(stats.frames_underrun + stats.frames_stretched, dry);
+        assert!(stats.frames_underrun > stats.frames_stretched);
         assert_eq!(stats.packets_lost, 0, "nothing was lost on the way");
         assert!(
             stats.loss_rate > 0.0 && stats.suffering == 1,

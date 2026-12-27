@@ -5369,10 +5369,11 @@ public struct SipralStreamStats
     /// </summary>
     public uint VoipMosCqX10;
     /// <summary>
-    /// Frames played empty because the jitter buffer ran dry while the far
-    /// end was still sending. Not lost packets (`packets_lost`), so the
-    /// `voip_*` rates miss it (RFC 3611 SS4.7.1 counts packets);
-    /// `loss_rate`, `score` and `suffering` include it.
+    /// Frames the jitter buffer had nothing for because it ran dry while
+    /// the far end was still sending: the first of a run are concealed as
+    /// a loss is, the rest are silence. Not lost packets
+    /// (`packets_lost`), so the `voip_*` rates miss it (RFC 3611 SS4.7.1
+    /// counts packets); `loss_rate`, `score` and `suffering` include it.
     /// </summary>
     public ulong FramesUnderrun;
     /// <summary>

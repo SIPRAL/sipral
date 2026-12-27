@@ -1783,10 +1783,11 @@ for the one that just arrived, and each drop is counted in
 
 **A buffer that ran dry is a count a C caller reads, not only a score that
 fell.** `sipral_stream_stats_t::frames_underrun`, appended at the tail at
-minor 28 (`MIN_SIZE` unmoved), is `Quality::underruns`: frames the earpiece
-played as nothing because the jitter buffer had run dry while the far end was
-still sending — an earpiece whose clock runs faster than the far end's, or
-audio held up on the way. `loss_rate`, `score` and `suffering` already fell
+minor 28 (`MIN_SIZE` unmoved), is `Quality::underruns`: frames the jitter
+buffer had nothing for because it had run dry while the far end was still
+sending — an earpiece whose clock runs faster than the far end's, or audio
+held up on the way. The first sixty milliseconds of such a run are concealed
+as a loss is and the rest is silence; all of them are counted. `loss_rate`, `score` and `suffering` already fell
 with them; none of the `voip_*` figures does, since RFC 3611 §4.7.1 counts
 packets lost or discarded and an under-run is neither (`docs/05-media.md`).
 The same struct reaches `SIPRAL_EVENT_KIND_MEDIA_STATISTICS`, so the count

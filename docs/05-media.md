@@ -402,12 +402,13 @@ it — and the codec/loss impairment
 share of packets that never reached the decoder: the loss rate and the
 discard rate together, since §4.7.1 keeps the two apart only to say where
 the damage was done — "Both have equal effect on the quality of the voice
-stream". Those rates are shares of packets, so a frame played as silence
-because its packet had not arrived yet has a count of its own, and an
+stream". Those rates are shares of packets, so a frame the buffer had
+nothing for because its packet had not arrived yet has a count of its own,
+and an
 application reads it beside the ratings: `Quality::underruns`, and
-`sipral_stream_stats_t::frames_underrun` in the C ABI. A frame of silence
-played for a
-packet lost on the way, with nothing behind it yet to conceal it from, is
+`sipral_stream_stats_t::frames_underrun` in the C ABI. A frame the buffer
+had nothing for when the packet due was
+lost on the way, with nothing behind it yet, is
 no under-run: `Quality::silenced` counts those, beside it, and the lost
 packet is in `Quality::lost` as well. `Quality::loss_rate` takes under-runs
 as it takes a concealed one, and `StreamStatistics::score` and
@@ -471,8 +472,11 @@ underrun rate below a threshold, with nothing to configure. It holds that
 through clocks that disagree, digits, pauses, sender restarts and backlogs:
 
 - **Target delay** is a high percentile of recent jitter, with fast growth on
-  a burst and slow shrink after it, so a single bad second does not cost a
-  minute of extra latency.
+  a burst and a measured shrink after it: every three seconds of packets the
+  target gives back half of what it holds over what the path now asks for,
+  and never less than a frame. One hold on the way, a third of a second in
+  which nothing arrives and then all of it at once, is given back within
+  seconds and does not cost a minute of extra latency.
 - **Adjustment happens in silence.** Time scaling during talk spurts is audible;
   stretching or dropping a pause is not. Silence detection drives the
   adjustment schedule.
@@ -541,7 +545,9 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   above that floor, as it is above any target, so a pull that lands either
   side of an arrival from one frame to the next is not answered with a
   stretch and then a shrink; a clean path's queue therefore sits at two or
-  three packets. That frame of delay is bought in a pause, where it is
+  three packets. The third is not kept for good: a frame held over the floor
+  on every pull for three seconds is one no pull has needed, and the next
+  pause gives it back. That frame of delay is bought in a pause, where it is
   inaudible. `scripts/lab.sh drift` holds calls with each earpiece's clock
   set off by a known skew and checks it (`docs/19-numbers.md`).
 - **An earpiece that takes two frames at once keeps its frame in hand on
@@ -599,8 +605,42 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   for overflow, which RFC 3611's discard rate, the ratings and the score
   all see. The delay a path's jitter calls for is another matter, bounded
   by the buffer's longest delay alone.
+- **A pause is found in a room as well as in silence.** The detector
+  measures a frame against a noise floor, and the floor is seeded on the
+  first frame that carries any sound. The digital silence a call plays
+  before its first packet is not that frame: a far end's room is louder than
+  it for the rest of the call, and nothing would be a pause again. The first
+  sound after such silence seeds the floor no higher than a line's noise
+  goes (-50 dBm0), so a room is the floor from its first frame and a word
+  that opens the call is not taken for one. A room louder than that, or one
+  that comes back after the far end's mute has let the floor fall, clears
+  the floor with every frame, and a floor moves only on frames under it. So
+  the detector also keeps the quietest ten milliseconds of the last two
+  seconds, and when not one frame of those two seconds came under the bar it
+  raises the floor to twice that stretch, from where the floor follows the
+  room as it does any background. Ten milliseconds whatever the length of
+  the frames it is given: in a frame of sixty a stop closure is a third of
+  the frame, and no frame of fluent speech is quiet. Without the two, a
+  headless agent on a call with a microphone at the far end is never told
+  that the caller has stopped talking.
+- **The buffer moves its delay only where there is nothing to hear.** The
+  facade calls a frame a pause for the buffer when the detector does and the
+  frame is digital silence as well. A frame the buffer drops or adds does
+  not go through the decoder: in a room's noise the decoder's next frame
+  starts from the wrong place, and on links that hold packets up, where the
+  buffer moves often, the lab's score of the call fell by more than the
+  shorter delay was worth.
+- **An Opus far end that stops in its pauses is heard to go on.** Such a
+  sender describes the room's noise in one frame every 400 ms and sends
+  nothing between (RFC 7587 §3.1.3), and no signalling says it will. Its
+  packets do, by a sequence number that follows on and a timestamp that does
+  not, and from the first such packet on the decoder's own noise fills the
+  frames between: `Playback::ComfortNoise`. It stops 800 ms after the last
+  packet, so one description lost leaves no hole and a far end that has gone
+  is silence. The first sixty milliseconds after a packet are concealed as
+  any dry buffer is.
 - **The detector's hangover is a pause the buffer cannot stretch.** The
-  verdict the buffer moves on comes from the facade's detector of speech
+  verdict the buffer moves on starts from the facade's detector of speech
   on decoded audio (`sipral_media::vad`), which holds speech for 200 ms
   after the last frame that scored as speech, so a word's closures are not
   called pauses. The first ten frames of every pause are called speech,
@@ -609,15 +649,29 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   stretched, the start of each pause ran dry instead: the lab counted 122
   frames run dry in two minutes, all in the far end's own quiet, heard by
   nobody, and counted.
-- **A buffer that runs dry in a spurt starts again at once.** The caller's
-  verdict after a frame the buffer had nothing for is on that frame of
-  silence, not on the far end. While the first packet held carries on from
-  the last one played on the far end's clock, it is no pause: playout
-  starts again at the target and nothing is stretched, since every frame
-  waited on top of the one already lost is another cut out of the far end's
-  words. The frames in hand are made up in the next real pause.
-- **Every frame played as nothing is counted.** A frame of silence played
-  because the buffer ran dry while the far end was still sending is an
+- **A buffer that runs dry in a spurt is concealed, and starts again at
+  once.** With nothing held, the buffer cannot tell a packet that is late
+  from one lost together with the packet behind it, or from a far end gone
+  quiet. The first two are the middle of a word, so the first sixty
+  milliseconds of a buffer run dry on the far end's audio are concealed as a
+  loss is — the waveform concealer's own bound — and a stream that has
+  stopped is silence after them. The caller's verdict after such a frame is
+  on a frame the far end did not send. While the first packet held carries
+  on from the last one played on the far end's clock, it is no pause:
+  playout starts again at the target and nothing is stretched, since every
+  frame waited on top of the one already lost is another cut out of the far
+  end's words. The frames in hand are made up in the next real pause.
+- **Packets lost in a row do not move the packet behind them.** When
+  playout starts again after such a gap, the frames of it that have not yet
+  been played are still due: each is concealed in its own frame, and the
+  packet behind them is played where the far end's clock puts it. Passed
+  over with the rest, it would be played that many frames early, and those
+  frames are the delay the buffer holds: given up in the middle of a word,
+  the next loss finds no packet behind it, and that packet is the one Opus's
+  in-band copy of the lost frame arrives in.
+- **Every frame the buffer had nothing for is counted.** A frame played,
+  concealed or as silence, because the buffer ran dry while the far end was
+  still sending is an
   under-run: `Quality::underruns` counts it, and `Quality::loss_rate` — the
   share of the last ten seconds or so that the listener did not get from
   the far end — takes it as it takes a concealed frame. What tells an
@@ -809,7 +863,12 @@ carrying a `CallProgress`:
   to play an intercept.
 - `AnsweredBy`, the verdict — `Human`, `Machine` or `NotSure` — with the rule
   that decided and what it was decided from. The deciding starts at the 2xx:
-  the engine tells the session when a call it placed is answered.
+  the engine tells the session when a call it placed is answered. Words are
+  told from the line's own noise, which is learned from the first frame that
+  carries any sound: what is played until the first packet arrives is
+  digital silence, counted as silence after answer and not as the line.
+  A sound that goes on without a break stays a greeting however long one
+  may be.
 - `Beep`, after a verdict of `Machine`, with its frequency, its length and
   when it ended after answer — when the machine starts recording, which is
   when a message should start.
