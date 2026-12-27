@@ -236,6 +236,11 @@ impl HeadlessSession {
     /// the session's silence suppression. Skipping silent ticks would freeze the timestamp, strand
     /// digits from a silent agent, and make the far end think the call died.
     ///
+    /// While the call cannot send, waiting for its path ([`MediaSession::is_awaiting_path`]) or its
+    /// keys ([`MediaSession::is_awaiting_keys`]), the agent's audio stays queued: the caller hears
+    /// a greeting from its first word, and [`sipral_headless::Session::push_playback`] says when
+    /// the queue is full.
+    ///
     /// Otherwise as [`MediaSession::capture`]: `Ok(None)` for a frame deliberately not sent. For
     /// driving `media` by hand, use `fill_outbound` and `media.capture` separately
     /// (`docs/07-headless.md#real-media`).
@@ -251,9 +256,20 @@ impl HeadlessSession {
     ) -> Result<Option<Datagram<'m>>, MediaError> {
         let frame = media.frame_samples();
         let mut room = vec![0_i16; frame];
-        self.fill_outbound(&mut room);
+        if !cannot_send_yet(media) {
+            self.fill_outbound(&mut room);
+        }
         media.capture(&room, now)
     }
+}
+
+/// Whether audio handed to `media` now would go nowhere.
+fn cannot_send_yet(media: &MediaSession) -> bool {
+    #[cfg(feature = "ice")]
+    if media.is_awaiting_path() {
+        return true;
+    }
+    media.is_awaiting_keys()
 }
 
 /// Resample `input` and append the result to `scratch`.

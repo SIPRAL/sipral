@@ -138,6 +138,18 @@ public final class UDPSocket: @unchecked Sendable {
         EAGAIN, EWOULDBLOCK, EINTR, ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, EHOSTDOWN, EMSGSIZE, ENOBUFS,
     ]
 
+    /// Wait until something arrives or `nanoseconds` pass. A socket beyond use
+    /// (`failed`) only waits.
+    func wait(nanoseconds: UInt64) {
+        let milliseconds = Int32(clamping: nanoseconds / 1_000_000)
+        guard !failed, milliseconds > 0 else {
+            usleep(useconds_t(clamping: nanoseconds / 1_000))
+            return
+        }
+        var readable = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        _ = poll(&readable, 1, milliseconds)
+    }
+
     /// Say the socket is beyond use when `poll` reports its descriptor
     /// invalid (`POLLNVAL`), which it does at once on every call.
     func markFailed() {

@@ -168,6 +168,49 @@ public sealed class SecurityTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Five flights cross before the keys are out. A loop that reads its port
+    /// once a frame spends a frame on each exchange, so the caller has had two
+    /// frames at least by then; one that waits on the port has had its first.
+    /// Counted in frames, not in time: every frame played is one captured, and
+    /// one captured with the keys is one packet. A machine too busy to turn
+    /// either loop for a whole frame gets another call.
+    /// </summary>
+    [Fact]
+    public async Task AHandshakeIsAnsweredBetweenTwoFrames()
+    {
+        var placing = _caller.AddAccount(
+            "sip:alice@sipral.invalid", registrarAddress: _callee.BindAddress,
+            security: new AccountSecurity(SipralSrtp.DtlsRequired));
+        _callee.AddAccount(
+            "sip:bob@sipral.invalid", registrarAddress: _caller.BindAddress,
+            security: new AccountSecurity(SipralSrtp.DtlsRequired));
+        var unkeyed = new List<long>();
+        while (!unkeyed.Contains(1) && unkeyed.Count < 5)
+        {
+            var call = _caller.PlaceCall(placing, $"sip:bob@{_callee.BindAddress}");
+            var incoming = await FirstMatchingAsync(_callee.Events, e => e.Kind == SipralEventKind.IncomingCall, Timeout);
+            var answered = _callee.AnswerCall(incoming);
+            await FirstMatchingAsync(_caller.Events, e => e.Kind == SipralEventKind.MediaSecured, Timeout);
+            using var cts = new CancellationTokenSource(Timeout);
+            var media = await call.WaitForMediaAsync(cts.Token);
+            Assert.NotNull(media);
+            // stops after a whole frame, before the call is hung up
+            media!.Dispose();
+            long played = 0;
+            await foreach (var _ in media.Frames.WithCancellation(cts.Token))
+            {
+                played++;
+            }
+            call.Hangup();
+            await FirstMatchingAsync(_caller.Events, e => e.Kind == SipralEventKind.MediaStatistics, Timeout);
+            unkeyed.Add(played - (long)Assert.IsType<SipralStreamStatistics>(call.FinalStatistics).PacketsSent);
+            call.Close();
+            answered.Close();
+        }
+        Assert.Contains(1, unkeyed);
+    }
+
     // a moment inside every certificate of the provider chain below
     private const ulong Within = 1_790_000_000;
 

@@ -140,7 +140,8 @@ final class SipralMedia {
       }
     });
     _due = call.stack.nowMs();
-    _schedule();
+    // the first frame now, once whoever is told of this media has heard of it
+    _clock = Timer(Duration.zero, _tick);
   }
 
   /// The call it carries.
@@ -253,6 +254,14 @@ final class SipralMedia {
         call.stack.nowMs(),
         _arrival,
       );
+      if (_arrival.value != SipralArrival.queued) {
+        // an ICE check or a DTLS flight is answered at once: held for the next
+        // frame, each would hold the first word back by as much
+        _drain(
+          (packet) =>
+              sipral.mediaPollTransmit(handle, call.stack.nowMs(), packet),
+        );
+      }
     }
   }
 

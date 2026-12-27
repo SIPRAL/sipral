@@ -117,7 +117,9 @@ resumes, sends DTMF, moves to a new network and hangs up, with a reason or
 without; `Call.media` mints a `Media` once `SipralEventKind.mediaStarted`
 says the session is up. `Media` runs on a thread of its own, paced at the
 call's own frame rate (`docs/08-ffi.md`, "A call's media has a handle of its
-own"), and carries the call's packets. Who carries its audio is the stack's
+own"), and carries the call's packets: it waits on the port between two frames,
+so a packet is read as it comes and an ICE check or a DTLS flight answered at
+once (`docs/05-media.md`, "Where a call's delay comes from"). Who carries its audio is the stack's
 `AudioMode`: the library, opening the devices itself (`.device`, the default
 wherever the library has an engine for the platform), or the application
 (`.application`), for which `sendAudio([Int16])` queues 16-bit mono PCM out

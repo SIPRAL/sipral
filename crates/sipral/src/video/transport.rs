@@ -15,7 +15,7 @@ use sipral_rtp::srtp::Rekeyed;
 
 use super::{VideoDatagram, VideoStream};
 #[cfg(feature = "dtls")]
-use crate::dtls::Outcome;
+use crate::dtls::{Origin, Outcome};
 #[cfg(feature = "ice")]
 use crate::error::MediaError;
 #[cfg(feature = "ice")]
@@ -32,15 +32,21 @@ impl VideoStream {
     ) -> bool {
         // the far end may shake hands on any pair that proved itself, not only the signalled host,
         // and a record from anywhere else has been dropped already (`Ice::handle_datagram`)
+        let origin = if from.ip() == self.session.destination().ip() {
+            Origin::Signalled
+        } else {
+            Origin::Unknown
+        };
         #[cfg(feature = "ice")]
-        let anywhere = self.ice.is_some();
-        #[cfg(not(feature = "ice"))]
-        let anywhere = false;
-        let possible = anywhere || from.ip() == self.session.destination().ip();
+        let origin = if self.ice.is_some() {
+            Origin::Proved
+        } else {
+            origin
+        };
         let taken = self
             .dtls
             .as_mut()
-            .is_some_and(|dtls| dtls.receive(datagram, from, possible, now));
+            .is_some_and(|dtls| dtls.receive(datagram, (from, origin), now));
         if taken {
             self.settle_handshake(now);
         }

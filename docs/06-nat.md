@@ -206,7 +206,9 @@ DTLS-SRTP call that crosses NATs or an untrusted network.** Without it, a far
 end behind a NAT that hides its address cannot be keyed by handshake, and an
 attacker who can send from the far end's own address can win the latch and
 delay or deny the handshake; the candidate exchange closes both
-(`docs/20-security-model.md`).
+(`docs/20-security-model.md`). ICE also saves the handshake a round trip: the
+DTLS cookie proves that the client receives at the address it sends from, a
+signed check has proved that already, and only then is the cookie left out.
 
 ## The address this end advertises
 

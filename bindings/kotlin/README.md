@@ -207,6 +207,10 @@ the codec's) has the library convert both ways, and `sampleRate` and
 `frameSamples` say the rate and the frame's length from then on
 (`docs/08-ffi.md`, "What ABI 1.1 added").
 
+The call's thread waits on its port between two frames, so a packet is read as
+it comes and an ICE check or a DTLS flight is answered at once
+(`docs/05-media.md`, "Where a call's delay comes from").
+
 On Android the engine's streams are AAudio's (voice communication, the
 platform's echo canceller in the input preset, a ringtone stream for the
 ringer), and its devices and routes are `AudioManager`'s:

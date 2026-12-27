@@ -21,6 +21,12 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Changed
 
+- **An encrypted call, or one over ICE, is heard sooner after the answer.** Under ICE and DTLS-SRTP the first audio waits for the path and the keys, and each step of both used to wait for the next frame's turn of the media loop. The Swift, Kotlin, .NET, Python, Node.js and Dart layers and the example agents now wait on the socket between frames, answer a check or a handshake message as it arrives, and send the first frame as soon as the call can. From Rust, `MediaSession::is_awaiting_path` joins `is_awaiting_keys` to say when to look more often (`docs/05-media.md`, "Where a call's delay comes from").
+
+- **DTLS over a path ICE has chosen starts without a cookie.** The checks have already proved the far end's address, which is what a `HelloVerifyRequest` asks for (RFC 6347 §4.2.1), so a call this end placed is keyed one round trip sooner. Without ICE the cookie stays.
+
+- **A voice agent's first words are not lost while a call sets up.** `HeadlessSession::speak` leaves the agent's audio queued until the call has its path and its keys, so the caller hears the greeting from its first word.
+
 - **A backup STUN server that is not there no longer holds a description back for five seconds.** `IceAgent::gather` waited for every STUN server it was given, or for `gathering_timeout`: with two servers named and one of them dead, an offer and then its answer each left five seconds late. A server that lets its first request go unanswered is now not waited for once another has given the same host candidate a server-reflexive address, so gathering is over half a second in, with the same candidates. A server that is only slow answers within that half second and is heard as before, and when no server answers the timeout stands (`docs/06-nat.md`, "Gathering").
 
 - **A dead first STUN server costs a call half a second, not five and a half.** A media socket waiting for its public address, and the signalling socket before its first answer, now ask the next server in `stun_fallbacks` as well once the first has left its first request unanswered for 0.5 s, and take whichever answers first. The first server goes on being asked, so one lost packet does not change the server the other sockets use. A server that is only slow keeps its place, and a refresh, which has an address to go on with, still asks one server at a time (`docs/06-nat.md`, "More than one server").

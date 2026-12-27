@@ -178,6 +178,10 @@ application's, which is what a voice agent, a recorder or a server wants:
 
 A `numpy` array of 16-bit samples goes in as `samples.tobytes()`.
 
+The call's thread waits on its port between two frames, so a packet is read as
+it comes and an ICE check or a DTLS flight is answered at once
+(`docs/05-media.md`, "Where a call's delay comes from").
+
 The frames are at the codec's rate unless the application asks for its own:
 `call.media.set_app_rate(24000)` (8000, 16000, 24000 or 48000; 0 is the
 codec's) has the library convert both ways, and `sample_rate` and

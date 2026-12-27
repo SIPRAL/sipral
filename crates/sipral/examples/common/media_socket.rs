@@ -27,6 +27,21 @@ pub(crate) const MAX_SAMPLES: usize = 960;
 /// Frame interval, matching [`sipral::CodecCatalog`]'s default 20 ms.
 pub(crate) const PACE: Duration = Duration::from_millis(20);
 
+/// How long a call that cannot send yet is given the closer look of [`MediaSocket::is_setting_up`]:
+/// far longer than a path and a handshake take, and short enough that a call which never gets
+/// either goes back to a look per frame.
+const SETUP_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Whether `session` cannot send yet: it still looks for its path (ICE) or shakes hands for its
+/// keys (DTLS-SRTP).
+fn cannot_send_yet(session: &MediaSession) -> bool {
+    #[cfg(feature = "ice")]
+    if session.is_awaiting_path() {
+        return true;
+    }
+    session.is_awaiting_keys()
+}
+
 /// Ports to try before giving up on an RTP/RTCP pair: about half are odd, and some have their next
 /// port taken.
 const PAIR_ATTEMPTS: usize = 64;
@@ -44,7 +59,8 @@ pub(crate) struct MediaSocket {
     /// Whether binding it failed, so it is not retried every frame.
     rtcp_refused: bool,
     running: bool,
-    started: Instant,
+    /// When this call's socket was first read.
+    looked: Option<Instant>,
     /// When the next frame is captured and sent.
     next: Instant,
     /// When the next frame is taken for the earpiece.
@@ -64,7 +80,7 @@ impl MediaSocket {
             reserved: Some(reserved),
             rtcp_refused: false,
             running: false,
-            started: now,
+            looked: None,
             next: now,
             next_play: now,
             inbox: [0; 2_048],
@@ -131,6 +147,7 @@ impl MediaSocket {
     /// Feed the session whatever arrived on this call's sockets, without capturing or playing. Used
     /// for calls in a local conference, whose tick does the capture and playback.
     pub(crate) fn receive(&mut self, session: &mut MediaSession, now: Instant) {
+        self.looked.get_or_insert(now);
         self.follow_rtcp_plan(session);
         loop {
             match self.socket.recv_from(&mut self.inbox) {
@@ -155,8 +172,50 @@ impl MediaSocket {
         }
     }
 
+    /// Whether this call is worth a look between frames: it cannot send yet, and what it waits for
+    /// (an ICE check's answer, a handshake flight) is answered when the loop next turns. The far
+    /// end answers each within a millisecond; a look every ten made every one of them wait.
+    pub(crate) fn is_setting_up(&self, session: &MediaSession, now: Instant) -> bool {
+        cannot_send_yet(session)
+            && self
+                .looked
+                .is_none_or(|first| now.saturating_duration_since(first) < SETUP_PATIENCE)
+    }
+
+    /// Whether this call is looked at in a turn between two frames: it has not had its first
+    /// turn, which sends the frame due now, or it [is setting up](Self::is_setting_up).
+    pub(crate) fn wants_a_look(&self, session: &MediaSession, now: Instant) -> bool {
+        !self.running || self.is_setting_up(session, now)
+    }
+
+    /// Capture and send every frame due by `now`.
+    fn send_due(
+        &mut self,
+        session: &mut MediaSession,
+        now: Instant,
+        source: &mut impl FnMut(&mut [i16]),
+    ) {
+        let frame = session.frame_samples().min(MAX_SAMPLES);
+        let mut samples = [0_i16; MAX_SAMPLES];
+        while now >= self.next {
+            let Some(room) = samples.get_mut(..frame) else {
+                break;
+            };
+            source(room);
+            if let Ok(Some(datagram)) = session.capture(room, now) {
+                let _ = self.socket.send_to(datagram.payload, datagram.destination);
+            }
+            self.next += PACE;
+        }
+    }
+
     /// Run one tick: capture a frame from `source` and send it, read what arrived, and pass every
     /// due frame to `sink`.
+    ///
+    /// A call that cannot send yet spends no slot and takes nothing from `source`: its first
+    /// frame leaves in the turn that brings its path or its keys, and the pace runs from there.
+    /// Slots counted from the call's first turn made that frame wait for the next one, ten
+    /// milliseconds on average.
     ///
     /// `source` fills `session.frame_samples()` samples per call, at the pace above. `sink`
     /// receives every due frame, whatever [`MediaSession::playback`] filled it with (decoded,
@@ -174,26 +233,23 @@ impl MediaSocket {
         // frame due now, not a burst of everything since the bind
         if !self.running {
             self.running = true;
-            self.started = now;
             self.next = now;
             self.next_play = now;
         }
         self.follow_rtcp_plan(session);
         let frame = session.frame_samples().min(MAX_SAMPLES);
-        let mut samples = [0_i16; MAX_SAMPLES];
 
-        while now >= self.next {
-            let Some(room) = samples.get_mut(..frame) else {
-                break;
-            };
-            source(room);
-            if let Ok(Some(datagram)) = session.capture(room, now) {
-                let _ = self.socket.send_to(datagram.payload, datagram.destination);
-            }
-            self.next += PACE;
+        let held = cannot_send_yet(session);
+        if held {
+            self.next = now;
+        } else {
+            self.send_due(session, now, &mut source);
         }
 
         self.receive(session, now);
+        if held && !cannot_send_yet(session) {
+            self.send_due(session, now, &mut source);
+        }
 
         let mut played = [0_i16; MAX_SAMPLES];
         while now >= self.next_play {

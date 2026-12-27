@@ -963,7 +963,9 @@ other's against the fingerprints its signalling carried — those under the
 most preferred hash offered, as RFC 8122 §5.1 has it — and against nothing
 else. A server exchanges a stateless HelloVerifyRequest cookie before doing
 any work, and until the cookie comes back reads nothing but a whole
-ClientHello and answers nothing that does not parse. `use_srtp` is required in
+ClientHello and answers nothing that does not parse; the facade leaves the
+cookie out where ICE has already proved the address
+(`Connection::set_cookie_exchange`, below). `use_srtp` is required in
 both hellos; the server chooses, in its own order of preference, from the
 client's list, and no MKI is ever agreed. Flights go out again on RFC 6347
 §4.2.4.1's timer — one second, doubled, capped at sixty, six attempts — and a
@@ -1535,6 +1537,41 @@ addresses, giving their type and port alone.
 A WebRTC line carries one audio stream, which is what a SIP call with a
 browser is. Trickled candidates are taken and sent as `docs/06-nat.md`,
 "Trickle ICE", says.
+
+## Where a call's delay comes from
+
+What an application can do about the time to the first sound, and about the
+delay once it flows. The six bindings and the headless agent do all of it; a
+loop written over `MediaSession` or the C ABI has to.
+
+- **Wait on the media port; do not read it on a clock.** A loop that sleeps
+  until its next frame and then empties the port hands every packet over up to
+  a frame late. The jitter buffer counts that as jitter, since it is told the
+  time the packet was handed in, and keeps more audio queued for the whole
+  call: 8 to 13 ms more on a network that jitters. Block on the socket with
+  the next frame's time as the timeout, and pass `receive` the time the packet
+  came.
+- **Send what an arrival produced at once.** An ICE check is answered through
+  `poll_transmit`, and so is a flight of the DTLS handshake. Drained once per
+  frame, each of the three or four steps that set a call up waits ten
+  milliseconds on average on top of the network. Drain `poll_transmit` after
+  every datagram that was not audio.
+- **Send the first frame when it can go, not on the next slot.** Until a call
+  has its path (`MediaSession::is_awaiting_path`) and its keys
+  (`MediaSession::is_awaiting_keys`), a captured frame goes nowhere. Hold the
+  cadence there and start it in the turn that brings them. `HeadlessSession`
+  also keeps what an agent has said until then, so a greeting is heard from
+  its first word.
+- **DTLS-SRTP costs round trips, and ICE saves one.** The end that offered the
+  call is usually the DTLS server. Without ICE it first asks the client for a
+  cookie, one round trip, so that a ClientHello from a forged address costs
+  nothing (RFC 6347 §4.2.1). With ICE the address has passed a signed check
+  and the cookie is left out. SDES-SRTP keys the call in the signalling and
+  has no handshake.
+- **Media before the answer hides the setup.** When the far end answers early
+  (a 183 with a description) or this end rings with media, the path and the
+  keys are agreed while it rings. Reliable provisional responses (`100rel`,
+  RFC 3262) are offered on every call, and a PBX may require them.
 
 ## Ringing with media
 

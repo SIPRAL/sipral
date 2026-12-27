@@ -572,7 +572,9 @@ this end directly rather than through the line's own proxy.
   who could then keep the call from keying. ICE closes it (`docs/06-nat.md`):
   a record is taken only from an address where the far end signed a check
   or answered one, before a pair is chosen as after, and once one is the latch
-  follows the pair.
+  follows the pair. That check is also why such a handshake skips the DTLS
+  cookie (RFC 6347 §4.2.1), which asks the same question. Any other keeps it,
+  and so does a second handshake on a running call.
 
   Until a pair is selected, RTP's own latch follows the far end, because the
   far end may send on any pair it has proved (RFC 8445 §12.1). A packet moves it only once the

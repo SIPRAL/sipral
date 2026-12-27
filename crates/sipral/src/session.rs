@@ -573,6 +573,15 @@ impl MediaSession {
         self.rtp.awaiting_keys()
     }
 
+    /// Whether a call with ICE has nowhere to send: it has not found its path yet, or lost the one
+    /// it had ([`MediaError::IcePathLost`]). No audio is sent meanwhile; it ends with
+    /// [`MediaEvent::PathChosen`]. Always `false` on a call without ICE.
+    #[cfg(feature = "ice")]
+    #[must_use]
+    pub fn is_awaiting_path(&self) -> bool {
+        !self.has_path()
+    }
+
     /// Sample rate of the frames passed in and out: the codec's, not the RTP clock's.
     #[must_use]
     pub fn sample_rate(&self) -> u32 {
@@ -1168,12 +1177,12 @@ impl MediaSession {
     /// into a call that never keys must still be reported. The handshake has its own timeout.
     #[cfg(feature = "dtls")]
     fn receive_handshake(&mut self, datagram: &[u8], from: SocketAddr, now: Instant) -> Arrival {
-        let possible = self.handshake_source_possible(from);
+        let origin = self.handshake_origin(from);
         let Some(dtls) = self.dtls.as_mut() else {
             // already keyed or failed: a late retransmission, or nobody's
             return Arrival::Dropped(Discard::ForeignAddress);
         };
-        if !dtls.receive(datagram, from, possible, now) {
+        if !dtls.receive(datagram, (from, origin), now) {
             return Arrival::Dropped(Discard::ForeignAddress);
         }
         self.settle_handshake();
@@ -1190,16 +1199,19 @@ impl MediaSession {
         }
     }
 
-    /// Whether a handshake record from `from` may close the DTLS latch
-    /// ([`crate::dtls::Association::receive`]). With ICE, one that is not from an address the far
-    /// end proved has been dropped already (`Ice::handle_datagram`).
+    /// What is known of the address a handshake record came from. With ICE, one that is not from
+    /// an address the far end proved has been dropped already (`Ice::handle_datagram`).
     #[cfg(feature = "dtls")]
-    fn handshake_source_possible(&self, from: SocketAddr) -> bool {
+    fn handshake_origin(&self, from: SocketAddr) -> crate::dtls::Origin {
         #[cfg(feature = "ice")]
         if self.ice.is_some() {
-            return true;
+            return crate::dtls::Origin::Proved;
         }
-        from.ip() == self.rtp.destination().ip()
+        if from.ip() == self.rtp.destination().ip() {
+            crate::dtls::Origin::Signalled
+        } else {
+            crate::dtls::Origin::Unknown
+        }
     }
 
     /// Install the handshake's keys, or report why there are none. Done in one place so keys are

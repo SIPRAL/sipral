@@ -202,6 +202,10 @@ await foreach (var frame in media.Frames)
 }
 ```
 
+The call's thread waits on its port between two frames, so a packet is read as
+it comes and an ICE check or a DTLS flight is answered at once
+(`docs/05-media.md`, "Where a call's delay comes from").
+
 The frames are at the codec's rate unless the application asks for its own:
 `media.SetAppRate(24_000)` (8000, 16000, 24000 or 48000; 0 is the codec's)
 has the library convert both ways, and `media.SampleRate` and

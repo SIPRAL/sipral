@@ -877,6 +877,17 @@ impl Connection {
         self.core.writer.application_data(data)
     }
 
+    /// For a server: whether a ClientHello from now on is answered with a
+    /// HelloVerifyRequest first, in place of [`Config::cookie_exchange`]. The
+    /// exchange proves that the client reads where it says it is and that the
+    /// server's flight is not aimed at somebody else; a caller that has the
+    /// proof already, from a signed connectivity check, saves the round trip
+    /// (RFC 6347 §4.2.1 leaves it to the server). Nothing changes for a
+    /// ClientHello already accepted.
+    pub const fn set_cookie_exchange(&mut self, on: bool) {
+        self.core.settings.cookie_exchange = on;
+    }
+
     /// Close: send `close_notify` and stop. Nothing is sent or received after.
     pub fn close(&mut self) {
         if !self.core.is_open() {

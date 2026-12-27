@@ -168,6 +168,10 @@ CLIENTS = {
     "pjsua-ice": "",
     "baresip-ice": "module ice.so",
     "baresip-dtls": "module ice.so;module srtp.so;module dtls_srtp.so",
+    # the same call placed by the client instead of taken: the far end then
+    # answers the offer, and the client is the server of the handshake
+    "sipral-ice-placed": "",
+    "sipral-dtls-placed": "",
 }
 
 # What the account of a client configured by a file is given beside its
@@ -182,11 +186,15 @@ def variant(client):
     return client.partition("@")[0]
 
 
+def places(client):
+    return variant(client).endswith("-placed")
+
+
 def line(client, codec):
     """The line of interop/voice/asterisk/pjsip.conf a client registers as."""
     if program(client) == "chrome":
         return f"voice-web-{codec}"
-    way = variant(client).partition("-")[2]
+    way = variant(client).removesuffix("-placed").partition("-")[2]
     if way not in ("ice", "dtls"):
         return f"voice-{codec}"
     # Fedora's baresip sends nothing on a line that offers RTCP on the port
@@ -433,13 +441,14 @@ class Cell:
     def stop(self, name):
         self.pod(f"kill -TERM $(cat /out/{name}.pid)")
 
-    def start_client(self, client, codec):
+    def start_client(self, client, codec, extension):
         """Start a client, or one of its variants (`pjsua-loop`): the part
         before the dash says which program, the whole name how it is run."""
         user = line(client, codec)
         rate = CODECS[codec]
         word = client.partition("@")[2]
-        client, which = variant(client), program(client)
+        call = f"--call sip:{extension}@asterisk " if places(client) else ""
+        client, which = variant(client).removesuffix("-placed"), program(client)
         head = ["run", "-d", "--name", f"{self.name}-client",
                 "--network", f"container:{self.name}-pod",
                 "-v", f"{speech_folder()}:/voice:ro", "-v", f"{self.folder}:/out"]
@@ -464,7 +473,7 @@ class Cell:
                 "mkfifo /tmp/in; sleep 2147483647 >/tmp/in & "
                 f"exec /sipral/{agent.name} --register {user}@asterisk "
                 f"--registrar {self.asterisk_ip}:5060 --pass {PASSWORD} "
-                f"{say}--hear /out/heard.wav </tmp/in")
+                f"{call}{say}--hear /out/heard.wav </tmp/in")
         elif which == "pjsua":
             say = ("--auto-loop " if client == "pjsua-loop"
                    else "--play-file=/voice/mic16000.wav --auto-play ")
@@ -553,6 +562,7 @@ class Cell:
         """One call. What it left is moved to `keep`."""
         client, codec, link, seed = job["client"], job["codec"], job["link"], job["seed"]
         sample = seed % len(SAMPLES)
+        extension = f"97{sample:02d}"
         for stale in self.folder.iterdir():
             stale.unlink()
         self.docker("rm", "-f", f"{self.name}-client", check=False)
@@ -573,15 +583,15 @@ class Cell:
                 "sample": sample, "spec": spec, "cell": self.index, "before": before,
                 "again": bool(job.get("again")), "waited_s": waited}
         try:
-            self.start_client(client, codec)
+            self.start_client(client, codec, extension)
             if not self.registered(user):
                 note["failed"] = "never registered"
             else:
                 self.after_registering(client)
-                time.sleep(0.5)
-                note["originated_ns"] = time.monotonic_ns()
-                self.asterisk(f"channel originate PJSIP/{user} extension "
-                              f"97{sample:02d}@voice")
+                if not places(client):
+                    time.sleep(0.5)
+                    note["originated_ns"] = time.monotonic_ns()
+                    self.asterisk(f"channel originate PJSIP/{user} extension {extension}@voice")
                 time.sleep(1.0)
                 if self.channels() == 0:
                     note["failed"] = "the call was not taken"

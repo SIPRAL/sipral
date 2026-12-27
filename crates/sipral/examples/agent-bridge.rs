@@ -87,6 +87,10 @@ use udp_endpoint::Endpoint;
 /// The longest the loop waits for SIP before it looks at everything else.
 const LOOK: Duration = Duration::from_millis(5);
 
+/// The same while a call cannot send yet: the far end answers an ICE check or a handshake flight
+/// within a millisecond, and each answer would wait for the next look.
+const SETUP_LOOK: Duration = Duration::from_millis(1);
+
 /// The transport number the TLS connection to the agent is bound at; the
 /// UDP socket is the endpoint's own, 1.
 const AGENT_STREAM: TransportId = TransportId(2);
@@ -425,7 +429,12 @@ fn serve(
         agent_link.carry(&mut endpoint, now);
         bridge.run_media(&mut endpoint, now);
         endpoint.timers(now);
-        let look = Instant::now() + LOOK;
+        let look = if endpoint.is_setting_up(now) {
+            SETUP_LOOK
+        } else {
+            LOOK
+        };
+        let look = Instant::now() + look;
         let until = bridge.next_tick().map_or(look, |tick| tick.min(look));
         endpoint.wait_sip(Some(until));
         endpoint.read_sip(Instant::now());

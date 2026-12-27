@@ -220,13 +220,19 @@ while the agent has nothing queued: that call is where the RTP timestamp
 moves on, where a digit the agent asked for with `DtmfSend` goes out, and
 where the session's own silence suppression, if configured, decides whether
 the frame is sent — skipping it would stop the clock, strand the digit, and
-leave a listening agent's far end with no RTP at all.
+leave a listening agent's far end with no RTP at all. While the call still
+waits for its path or its keys, what the agent has queued stays queued, so a
+greeting starts with its first word.
 
 The media tick keeps its own cadence rather than catching up: a loop that
 finds itself more than a tick behind — the first tick of a call answered
 long after the loop began is always one — starts again from now, since
 running every missed tick back to back sends RTP several times faster than
-real time. And nothing on the media side waits on the agent's socket. A
+real time. A call that cannot send yet, looking for its path or shaking hands
+for its keys, spends no tick, and the loop looks at it every millisecond
+instead of every five: its first frame leaves with the path or the keys
+(`docs/05-media.md`, "Where a call's delay comes from"). And nothing on the
+media side waits on the agent's socket. A
 write that blocks there, behind an agent that stopped reading, stalls every
 call's SIP and RTP with it; the application writes from somewhere that
 cannot block the loop, and what the socket has no room for yet it holds in

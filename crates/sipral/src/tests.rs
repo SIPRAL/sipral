@@ -1969,6 +1969,40 @@ fn the_offer_a_dtls_call_writes_names_a_fingerprint_and_asks_to_multiplex() {
     );
 }
 
+/// An agent talks as soon as the call is answered, and the call has no keys yet: what it said is
+/// the first thing sent once it has, not lost.
+#[cfg(all(feature = "dtls", feature = "headless"))]
+#[test]
+fn an_agents_first_words_wait_for_the_keys() {
+    let (mut pair, call, remote) = dtls_call();
+    let mut agent = crate::HeadlessSession::open(
+        "call-1".to_owned(),
+        sipral_headless::AudioConfig::new(sipral_headless::SampleRate::Hz8000),
+        8_000,
+        8,
+        8,
+    )
+    .expect("the same rate");
+    let mut words = Vec::new();
+    sipral_headless::write_samples(&[12_000; 160], &mut words);
+    agent
+        .protocol_mut()
+        .push_playback(words)
+        .expect("one frame");
+
+    let now = Instant::now();
+    for _ in 0..5 {
+        let mut session = pair.caller.engine.session(call).expect("media");
+        assert!(agent.speak(&mut session, now).expect("no error").is_none());
+    }
+    assert_eq!(agent.protocol().playback_depth(), 1, "still to be said");
+
+    pair.shake_hands(call, remote);
+    let mut session = pair.caller.engine.session(call).expect("media");
+    assert!(agent.speak(&mut session, now).expect("no error").is_some());
+    assert_eq!(agent.protocol().playback_depth(), 0);
+}
+
 #[cfg(feature = "dtls")]
 #[test]
 fn a_call_that_agreed_dtls_srtp_sends_nothing_until_the_handshake_has_keyed_it() {
@@ -2493,6 +2527,31 @@ fn an_offer_whose_candidates_are_all_names_runs_ice() {
         [],
         "(policy, the offer trickles, the answer describes ICE, ICE ran)"
     );
+}
+
+/// What a driver asks to know that a call has nothing to send yet.
+#[cfg(feature = "ice")]
+#[test]
+fn a_call_awaits_its_path_until_one_is_chosen_and_never_without_ice() {
+    let awaits = |pair: &mut Pair, call, remote| {
+        let ends = [(&mut pair.caller, call), (&mut pair.callee, remote)];
+        ends.map(|(end, call)| {
+            let session = end.engine.session(call).expect("media");
+            session.is_awaiting_path()
+        })
+    };
+    let plain = CodecCatalog::with_order(&["PCMU"]).expect("an order");
+    let mut pair = Pair::new(plain.clone().with_ice(crate::IcePolicy::Offered));
+    let call = pair.connect();
+    let remote = pair.callee.call().expect("the callee's side of the call");
+    assert_eq!(awaits(&mut pair, call, remote), [true; 2]);
+    pair.check_paths(call, remote);
+    assert_eq!(awaits(&mut pair, call, remote), [false; 2]);
+
+    let mut pair = Pair::new(plain);
+    let call = pair.connect();
+    let remote = pair.callee.call().expect("the callee's side of the call");
+    assert_eq!(awaits(&mut pair, call, remote), [false; 2]);
 }
 
 /// The far end checks, is answered and shakes hands at once: its check is what this end has of it

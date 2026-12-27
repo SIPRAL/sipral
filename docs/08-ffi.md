@@ -1546,7 +1546,12 @@ rather than placing the unencrypted call the policy was chosen to prevent.
 **A DTLS-SRTP call needs one more call in the loop**, and its audio starts only
 with it: `sipral_media_poll_transmit` must be drained to empty, after every
 `sipral_media_receive` that answered `SIPRAL_ARRIVAL_HANDSHAKE` and at every
-deadline `sipral_stack_poll` names. It is the fifth media call, beside
+deadline `sipral_stack_poll` names. "After every" means at once: a loop that
+sleeps until its next frame, then reads and drains, adds ten milliseconds on
+average to each flight and to each ICE check, and its late reads make the
+jitter buffer hold more for the whole call. Block on the socket until the next
+frame is due instead (`docs/05-media.md`, "Where a call's delay comes from");
+the six bindings do. It is the fifth media call, beside
 receive, capture, playback and `poll_rtcp`, and it exists because the key
 exchange runs on the media socket rather than in the signalling: a record that
 never leaves is a ClientHello that never goes out, and DTLS takes two minutes

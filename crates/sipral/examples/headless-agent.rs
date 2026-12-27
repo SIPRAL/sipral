@@ -134,6 +134,13 @@ const QUIT_GRACE: Duration = Duration::from_secs(5);
 /// nearly as fine-grained for a third of the cost.
 const MEDIA_LOOK: Duration = Duration::from_millis(10);
 
+/// While a call cannot send yet (it looks for its path or shakes hands for its keys), the loop
+/// turns this often and looks at that call alone ([`media_socket::MediaSocket::wants_a_look`]).
+/// The far end answers an ICE check or a handshake flight within a millisecond, and every answer
+/// waited for the next [`MEDIA_LOOK`]: measured in the voice lab, 9 ms of the 14 between the
+/// server's flight and ours.
+const SETUP_LOOK: Duration = Duration::from_millis(1);
+
 /// The longest a stdin command waits while nothing else turns the loop: the reader thread cannot
 /// wake a loop waiting for SIP, so the loop checks.
 const COMMAND_LOOK: Duration = Duration::from_millis(50);
@@ -679,6 +686,12 @@ struct Agent {
     hearing: Option<Hearing>,
     /// When the calls' audio moves.
     grid: Grid,
+    /// The grid instant the last turn moved audio at: a turn that reaches no later one looks only
+    /// at calls that cannot send yet.
+    moved: Option<Instant>,
+    /// Some call could not send yet when the last turn ended, so the next comes [`SETUP_LOOK`]
+    /// later.
+    setting_up: bool,
     /// Set by `quit`: when the process exits regardless of pending answers.
     leaving: Option<Instant>,
     /// `quit` gave the registration up and the registrar has not answered.
@@ -769,6 +782,7 @@ impl Agent {
     fn next_turn(&self, now: Instant, listening: bool) -> Option<Instant> {
         [
             (!self.endpoint.media.is_empty()).then(|| self.grid.after(now)),
+            self.setting_up.then(|| now + SETUP_LOOK),
             listening.then(|| now + COMMAND_LOOK),
             self.route.as_ref().map(|route| route.next_check),
             self.leaving,
@@ -876,7 +890,15 @@ fn tick(agent: &mut Agent, now: Instant) -> bool {
     // at the grid instant left reports due between instants overdue, so the loop spun until the
     // next instant and a hundred calls cost twice the CPU
     let beat = agent.grid.at_or_before(now);
+    // between two grid instants only a call that has just come up or cannot send yet is looked
+    // at: the others have no frame due and their sockets are read at the next instant, as before
+    let between = agent.moved == Some(beat);
+    agent.moved = Some(beat);
+    let mut setting_up = false;
     agent.endpoint.run_media(now, |call, media, session, _| {
+        if between && !media.wants_a_look(session, now) {
+            return;
+        }
         // one closure reads last frame's audio, the other stores this frame's: two `Vec`s, since
         // both closures exist at once
         let heard_before = echoes.remove(&call).unwrap_or_default();
@@ -917,7 +939,9 @@ fn tick(agent: &mut Agent, now: Instant) -> bool {
             heard_before
         };
         echoes.insert(call, kept);
+        setting_up |= media.is_setting_up(session, now);
     });
+    agent.setting_up = setting_up;
     settle(agent, now);
     arrived
 }
@@ -1118,6 +1142,8 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         saying,
         hearing: args.hear.map(Hearing::new),
         grid: Grid { epoch: now },
+        moved: None,
+        setting_up: false,
         leaving: None,
         unregistering: false,
     };
@@ -1316,24 +1342,26 @@ mod tests {
         frame.iter().any(|sample| sample.abs() > 1_000)
     }
 
-    /// The agent, and a second endpoint with a call placed to it.
+    /// G.711, not the default catalogue: it encodes sample by sample, so a steady tone survives the
+    /// round trip recognisably.
+    fn g711() -> CodecCatalog {
+        CodecCatalog::with_order(&["PCMU", "PCMA"]).unwrap()
+    }
+
+    /// The agent, and a second endpoint with a call placed to it, both with `catalog`.
     fn two_ends(
-        rtcp_mux: bool,
+        catalog: &CodecCatalog,
         saying: Option<Saying>,
         hearing: Option<Hearing>,
         now: Instant,
     ) -> (Agent, Endpoint, CallHandle) {
         let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
-        // G.711, not the default catalogue: it encodes sample by sample, so a steady tone survives
-        // the round trip recognisably
-        let codecs = || CodecCatalog::with_order(&["PCMU", "PCMA"]).unwrap();
-
         let mut agent_endpoint = Endpoint::bind(
             loopback,
             UserAgent::new(EndpointConfig::default(), [0x11; 32]).unwrap(),
             MediaEngine::new(
-                codecs().with_rtcp_mux(rtcp_mux),
+                catalog.clone(),
                 MediaConfig::default(),
                 WallClock::from_unix(now, 0, 0),
                 [0x12; 32],
@@ -1361,6 +1389,8 @@ mod tests {
             saying,
             hearing,
             grid: Grid { epoch: now },
+            moved: None,
+            setting_up: false,
             leaving: None,
             unregistering: false,
         };
@@ -1369,7 +1399,7 @@ mod tests {
             loopback,
             UserAgent::new(EndpointConfig::default(), [0x21; 32]).unwrap(),
             MediaEngine::new(
-                codecs().with_rtcp_mux(rtcp_mux),
+                catalog.clone(),
                 MediaConfig::default(),
                 WallClock::from_unix(now, 0, 0),
                 [0x22; 32],
@@ -1393,6 +1423,84 @@ mod tests {
         (agent, caller_endpoint, call)
     }
 
+    /// The agent and a caller whose call is up and waits for the keys of a DTLS handshake, before
+    /// either end's media has had a turn. The stacks' time stands at `now`.
+    #[cfg(feature = "dtls")]
+    fn a_call_awaiting_its_keys(now: Instant) -> (Agent, Endpoint) {
+        let catalog = g711().with_srtp(sipral::SrtpPolicy::DtlsRequired);
+        let (mut agent, mut caller, call) = two_ends(&catalog, None, None, now);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "the call never came up");
+            let up = caller.pump(now).iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Signalling(sipral::UaEvent::CallConfirmed { call: this, .. })
+                        if *this == call
+                )
+            });
+            agent.endpoint.read_sip(now);
+            settle(&mut agent, now);
+            if up {
+                break;
+            }
+            caller.wait_sip(Some(Instant::now() + SETUP_LOOK));
+            caller.read_sip(now);
+        }
+        (agent, caller)
+    }
+
+    /// The far end answers a handshake flight within a millisecond, and the first frame goes with
+    /// the keys: no slot is spent, and nothing taken from the source, while nothing can be sent.
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn a_call_awaiting_its_keys_sends_its_first_frame_in_the_turn_that_brings_them() {
+        let (mut agent, mut caller) = a_call_awaiting_its_keys(Instant::now());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut asked = 0;
+        let mut keyed = None;
+        while keyed.is_none() {
+            let now = Instant::now();
+            assert!(now < deadline, "the handshake never ended");
+            caller.timers(now);
+            caller.run_media(now, |_, media, session, now| {
+                media.turn(session, now, |_| asked += 1, |_| ());
+                if session.is_awaiting_keys() {
+                    assert_eq!(asked, 0, "a frame was taken that could not be sent");
+                } else {
+                    keyed = Some((asked, session.statistics(now).packets_sent));
+                }
+            });
+            tick(&mut agent, now);
+        }
+        assert_eq!(keyed, Some((1, 1)), "(frames taken, packets sent)");
+    }
+
+    /// While a call cannot send, the loop turns every millisecond for it, but not for ever: one
+    /// that gets no keys goes back to the grid.
+    #[cfg(feature = "dtls")]
+    #[test]
+    fn a_call_awaiting_its_keys_is_looked_at_every_millisecond_for_a_while() {
+        let start = Instant::now();
+        let (mut agent, _silent) = a_call_awaiting_its_keys(start);
+        agent.grid.epoch = start;
+        let awaits = |agent: &mut Agent| {
+            let call = agent.endpoint.engine.active().next().unwrap();
+            let session = agent.endpoint.engine.session(call).unwrap();
+            session.is_awaiting_keys()
+        };
+
+        let now = start + MEDIA_LOOK / 2;
+        tick(&mut agent, now);
+        assert!(awaits(&mut agent));
+        assert_eq!(agent.next_turn(now, false), Some(now + SETUP_LOOK));
+
+        let later = now + Duration::from_secs(6);
+        tick(&mut agent, later);
+        assert!(awaits(&mut agent));
+        assert_eq!(agent.next_turn(later, false), Some(agent.grid.after(later)));
+    }
+
     /// `rtcp_mux`: whether both ends ask for RTCP on the RTP port. `saying` and `hearing` are the
     /// agent's `--say` and `--hear`. Returns what the caller heard.
     fn one_call(
@@ -1406,8 +1514,12 @@ mod tests {
         const FRAME: usize = 160;
         const LISTENED: usize = 25;
 
-        let (mut agent, mut caller_endpoint, call) =
-            two_ends(rtcp_mux, saying, hearing, Instant::now());
+        let (mut agent, mut caller_endpoint, call) = two_ends(
+            &g711().with_rtcp_mux(rtcp_mux),
+            saying,
+            hearing,
+            Instant::now(),
+        );
 
         // What the caller says once the call is up, and what it hears back. A few silent frames go
         // first, because RFC 3550 appendix A.1 source validation drops the first packets of a new
@@ -1712,6 +1824,8 @@ mod tests {
             saying: None,
             hearing: None,
             grid: Grid { epoch: now },
+            moved: None,
+            setting_up: false,
             leaving: None,
             unregistering: false,
         }

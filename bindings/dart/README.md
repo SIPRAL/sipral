@@ -110,6 +110,11 @@ codec's) has the library convert both ways, and `sampleRate` and
 and `answerCall(event, codecs: 'PCMA,PCMU')` give one call its own codecs in
 place of the stack's; an answer keeps the offer's order (RFC 3264 §6.1), so
 answering it chooses which codecs rather than which comes first.
+
+A datagram on a call's port is read when it arrives, and what it asks for (the
+answer to an ICE check, the next flight of a DTLS handshake) leaves at once
+rather than with the next frame (`docs/05-media.md`, "Where a call's delay
+comes from").
 `ringCall(event)` sends 180 Ringing for an incoming call shown to the user
 and not yet answered, so the caller hears ringback; `rejectCall(event)`
 refuses it.

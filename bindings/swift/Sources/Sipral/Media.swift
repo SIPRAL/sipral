@@ -72,6 +72,7 @@ public final class Media: @unchecked Sendable {
     public var frameSamples: Int { frameQueue.sync { _frameSamples } }
     private var _sampleRate: Int
     private var _frameSamples: Int
+    private var _framesPlayed = 0
     /// Held per frame and while `setAppRate(_:)` changes the frame length.
     private let frameQueue = DispatchQueue(label: "org.sipral.media.frame")
     private let frameSeconds: Double
@@ -371,17 +372,60 @@ public final class Media: @unchecked Sendable {
         ioQueue.sync { socketClosed ? nil : socket.receive(capacity: 2048) }
     }
 
-    private func drainReceive() {
+    /// Take datagrams as they arrive until `due`.
+    ///
+    /// One that waited for the next frame would reach the jitter buffer up to
+    /// a frame late and look like jitter of the network's; an ICE check or a
+    /// DTLS flight would hold the first word back by as much. What the library
+    /// has to say to one goes out at once.
+    private func receive(until due: DispatchTime) {
+        while !isClosed {
+            let now = DispatchTime.now()
+            guard due > now else { return }
+            let remaining = due.uptimeNanoseconds - now.uptimeNanoseconds
+            // not under the queue: `replaceSocket` may change it meanwhile
+            let current = ioQueue.sync { socket }
+            current.wait(nanoseconds: remaining)
+            if drainReceive() == 0, DispatchTime.now() < due {
+                // an error taken off the socket, or one just replaced; one that
+                // stays readable and gives nothing must not spin
+                usleep(useconds_t(min(remaining / 1_000, 1_000)))
+            }
+        }
+    }
+
+    /// End the thread's wait for a datagram, with an empty one to itself.
+    private func wake() {
+        let (host, port) = UDPSocket.parse(localAddress)
+        let here = host == "0.0.0.0" || host == Nat64.hostAddress ? "127.0.0.1" : host
+        sendDatagram([], to: "\(here):\(port)")
+    }
+
+    /// Take every datagram waiting; returns how many.
+    @discardableResult
+    private func drainReceive() -> Int {
+        var taken = 0
         while let (receivedData, from) = receiveOne() {
+            taken += 1
             stateQueue.sync { _remoteAddress = from }
             var mutableData = receivedData
             do {
-                _ = try Sipral.mediaReceive(media: handle, data: &mutableData, from: from, nowMs: stack.nowMs())
+                let arrival = try Sipral.mediaReceive(media: handle, data: &mutableData, from: from, nowMs: stack.nowMs())
+                if arrival != SipralArrival.queued.rawValue {
+                    drainTransmit()
+                }
             } catch let ended as SipralError where ended.status == .wrongState {
                 stack.receiveAfterCall(receivedData, from: from, to: localAddress)
             } catch {
                 // refused, one datagram's worth
             }
+        }
+        return taken
+    }
+
+    private func drainTransmit() {
+        drainPacket { packet in
+            try Sipral.mediaPollTransmit(media: self.handle, nowMs: self.stack.nowMs(), packet: &packet)
         }
     }
 
@@ -516,9 +560,7 @@ public final class Media: @unchecked Sendable {
                 drainPacket { packet in
                     try Sipral.mediaPollRtcp(media: self.handle, nowMs: self.stack.nowMs(), packet: &packet)
                 }
-                drainPacket { packet in
-                    try Sipral.mediaPollTransmit(media: self.handle, nowMs: self.stack.nowMs(), packet: &packet)
-                }
+                drainTransmit()
                 pumpText()
                 pumpRecording()
             } else if active {
@@ -527,6 +569,7 @@ public final class Media: @unchecked Sendable {
                     do {
                         let (written, _) = try Sipral.mediaPlayback(media: handle, samples: &samples)
                         if written > 0 {
+                            _framesPlayed += 1
                             frameBroadcast.send(Array(samples.prefix(written)))
                         }
                     } catch let error as SipralError where error.status != .busy {
@@ -543,9 +586,7 @@ public final class Media: @unchecked Sendable {
                 drainPacket { packet in
                     try Sipral.mediaPollRtcp(media: self.handle, nowMs: self.stack.nowMs(), packet: &packet)
                 }
-                drainPacket { packet in
-                    try Sipral.mediaPollTransmit(media: self.handle, nowMs: self.stack.nowMs(), packet: &packet)
-                }
+                drainTransmit()
                 pumpText()
                 pumpRecording()
             }
@@ -555,7 +596,7 @@ public final class Media: @unchecked Sendable {
             next = next + .nanoseconds(Int(frameSeconds * 1_000_000_000))
             let now = DispatchTime.now()
             if next > now {
-                usleep(useconds_t((next.uptimeNanoseconds - now.uptimeNanoseconds) / 1000))
+                receive(until: next)
             } else {
                 next = now
             }
@@ -573,6 +614,7 @@ public final class Media: @unchecked Sendable {
             return closed
         }
         guard !wasClosed else { return }
+        wake()
         _ = closedSemaphore.wait(timeout: .now() + 5)
         try? Sipral.mediaRelease(media: handle)
         let copies = ioQueue.sync { () -> (thisEnd: UDPSocket, farEnd: UDPSocket)? in
@@ -586,6 +628,9 @@ public final class Media: @unchecked Sendable {
         copies?.farEnd.close()
         frameBroadcast.finish()
     }
+
+    /// Frames played so far; for tests.
+    var debugFramesPlayed: Int { frameQueue.sync { _framesPlayed } }
 
     /// Readers still fed; for tests.
     var debugFrameReaders: Int { frameBroadcast.readerCount }

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import pathlib
 import unittest
+import unittest.mock
 
 from sipral import Stack
 from sipral._sipral_cffi import lib
@@ -28,6 +29,7 @@ from sipral.enums import (
     VerificationOutcome,
     VerificationStage,
 )
+from sipral.media import Media
 from tests.test_nat import _routable_address
 
 #: Short, with one codec: a signed INVITE must stay under RFC 3261 Section
@@ -203,6 +205,40 @@ class EachAccountHoldsItsCallsToItsOwnPolicy(_TwoStacks):
         self.assertEqual(report[0].key_exchange, KeyExchange.DTLS)
         self.assertTrue(report[0].encrypted)
         self.assertTrue(report[0].authenticated, "the certificate matched the fingerprint")
+
+    async def test_a_handshake_is_answered_between_two_frames(self) -> None:
+        # Five flights cross before the keys are out. A loop that reads its
+        # port once a frame spends a frame on each exchange, so the caller has
+        # had two frames at least by then; one that waits on the port has had
+        # its first. Counted in frames, not in time; a machine too busy to
+        # turn either loop for a whole frame gets another call.
+        required = int(lib.SIPRAL_SRTP_DTLS_REQUIRED)
+        calling = self.caller.add_account(
+            "sip:alice@sipral.invalid", registrar_address=self.callee.bind_address, srtp=required
+        )
+        self.callee.add_account(
+            "sip:bob@sipral.invalid", registrar_address=self.caller.bind_address, srtp=required
+        )
+        spent = []
+        while 1 not in spent and len(spent) < 5:
+            unkeyed = []
+            put = Media._put_frame
+
+            def counting(media: Media, pcm: bytes) -> None:
+                if media.stack is self.caller and media.encryption()[0].awaiting_keys:
+                    unkeyed.append(pcm)
+                put(media, pcm)
+
+            with unittest.mock.patch.object(Media, "_put_frame", counting):
+                call = self.caller.place_call(calling, f"sip:bob@{self.callee.bind_address}")
+                answered = self.callee.answer_call(
+                    await self.next_event(self.callee, EventKind.INCOMING_CALL)
+                )
+                await self.next_event(self.caller, EventKind.MEDIA_SECURED)
+                await asyncio.to_thread(call.close)
+                await asyncio.to_thread(answered.close)
+            spent.append(len(unkeyed))
+        self.assertIn(1, spent, "frames the caller had before its keys, call by call")
 
     async def test_a_suite_no_srtp_names_is_refused_where_it_is_given(self) -> None:
         from sipral import SipralError

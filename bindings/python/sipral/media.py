@@ -449,6 +449,7 @@ class Media:
         if self._closed.is_set():
             return
         self._closed.set()
+        self._wake()
         if threading.current_thread() is not self._thread:
             self._thread.join(timeout=5.0)
         lib.sipral_media_release(self.handle)
@@ -469,17 +470,47 @@ class Media:
         else:
             self.frames.put_nowait(pcm)
 
-    def _drain_receive(self) -> None:
+    def _wake(self) -> None:
+        """End the thread's wait for a datagram, with an empty one to itself."""
+        host, port = self._socket.getsockname()[:2]
+        try:
+            self._socket.sendto(b"", ("127.0.0.1" if host == "0.0.0.0" else host, port))
+        except OSError:
+            pass
+
+    def _receive_until(self, due: float) -> None:
+        """Take datagrams as they arrive until ``due``.
+
+        A packet that waited for the next frame would reach the jitter buffer
+        up to a frame late and look like jitter of the network's; an ICE check
+        or a DTLS flight would hold the first word back by as much. What the
+        library has to say to one goes out at once.
+        """
+        while not self._closed.is_set():
+            remaining = due - time.monotonic()
+            if remaining <= 0:
+                return
+            # not under the lock: `rebind` may change the socket meanwhile
+            if not self._selector.select(remaining):
+                return
+            if self._drain_receive() == 0:
+                # an error taken off the socket, or a socket just replaced;
+                # one that stays readable and gives nothing must not spin
+                self._closed.wait(min(remaining, 0.001))
+
+    def _drain_receive(self) -> int:
+        """Take every datagram waiting; returns how many."""
         out_arrival = ffi.new("uint32_t *")
+        taken = 0
         while True:
             with self._socket_lock:
-                events = self._selector.select(0)
-                if not events:
-                    return
                 try:
                     data, from_address = self._socket.recvfrom(2048)
                 except (BlockingIOError, OSError):
-                    return
+                    return taken
+            taken += 1
+            if not data:
+                continue  # `_wake`
             self.remote_address = _format_address(*from_address)
             from_text = self.remote_address.encode("utf-8")
             status = lib.sipral_media_receive(
@@ -506,6 +537,11 @@ class Media:
                     len(to_text),
                     self.stack.now_ms(),
                 )
+            elif out_arrival[0] != lib.SIPRAL_ARRIVAL_QUEUED:
+                self._drain_packets(self._poll_transmit)
+
+    def _poll_transmit(self, packet) -> int:
+        return lib.sipral_media_poll_transmit(self.handle, self.stack.now_ms(), packet)
 
     def _drain_packets(self, poll, sock: socket_module.socket | None = None) -> None:
         packet = ffi.new("sipral_media_packet_t *")
@@ -593,11 +629,7 @@ class Media:
                         self.handle, self.stack.now_ms(), packet
                     )
                 )
-                self._drain_packets(
-                    lambda packet: lib.sipral_media_poll_transmit(
-                        self.handle, self.stack.now_ms(), packet
-                    )
-                )
+                self._drain_packets(self._poll_transmit)
                 self._carry_text()
                 self._carry_recording()
                 if status not in (lib.SIPRAL_STATUS_OK, lib.SIPRAL_STATUS_BUSY):
@@ -606,8 +638,7 @@ class Media:
             # A fixed schedule, not a sleep per frame: oversleeping would
             # send fewer frames than the far end expects.
             due += self._frame_seconds
-            remaining = due - time.monotonic()
-            if remaining > 0:
-                self._closed.wait(remaining)
+            if due > time.monotonic():
+                self._receive_until(due)
             else:
                 due = time.monotonic()

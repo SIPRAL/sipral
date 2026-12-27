@@ -677,6 +677,28 @@ fn an_sdes_call_that_runs_ice_moves_under_a_new_key() {
     net.assert_heard();
 }
 
+/// The checks have proved where the far end is, which is what a HelloVerifyRequest would ask for, so
+/// a server under ICE answers the first ClientHello with its own flight (RFC 6347 §4.2.1).
+#[cfg(feature = "dtls")]
+#[test]
+fn a_handshake_under_ice_asks_for_no_cookie() {
+    const CLIENT_HELLO: u8 = 1;
+    const HELLO_VERIFY_REQUEST: u8 = 3;
+    let both = catalog().with_srtp(SrtpPolicy::DtlsRequired);
+    let mut net = Net::connected(&both, &both, [false; 2]);
+    let mut written = Vec::new();
+    for _ in 0..50 {
+        net.carry(Duration::from_millis(20));
+        let records = net.sent.iter().filter(|(_, _, data)| is_record(data));
+        // the type of a plaintext record's first handshake message
+        let handshake = records.filter(|(_, _, data)| data[0] == 22 && data[3..5] == [0, 0]);
+        written.extend(handshake.map(|(_, _, data)| data[13]));
+    }
+    net.assert_heard();
+    written.retain(|kind| [CLIENT_HELLO, HELLO_VERIFY_REQUEST].contains(kind));
+    assert_eq!(written, [CLIENT_HELLO]);
+}
+
 /// RFC 8842 §3.2: the association outlives the path it was made over.
 #[cfg(feature = "dtls")]
 #[test]

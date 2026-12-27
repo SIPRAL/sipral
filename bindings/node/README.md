@@ -59,6 +59,10 @@ call.on('digit', (digit) => console.log('pressed', digit));
 call.on('ended', () => stack.close());
 ```
 
+A datagram on a call's port is read when it arrives, and the answer to an ICE
+check or a DTLS flight leaves at once rather than with the next frame
+(`docs/05-media.md`, "Where a call's delay comes from").
+
 An incoming call is an event; `answerCall`, `ringCall` (a 180, or with
 `media: true` a 183 with early media), `rejectCall` and `redirectCall` decide
 what becomes of it:
