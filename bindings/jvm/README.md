@@ -113,7 +113,11 @@ UDP socket, and `unsolicitedMwi` takes the mailbox state a PBX sends from the
 registrar's address with no subscription, rather than refusing it 481 as RFC
 6665 §4.1.3 asks (off by default), and `subscriptionRetryMaxSeconds` caps how
 long a failed subscription waits before trying again (zero keeps RFC 5626's
-1800); `client.settings()` is a plain method. `SipralJava.placeCall`
+1800), `registrationRetryMaxSeconds` a failed registration;
+`SipralJava.farEndOf(media.statistics())` is how this end's audio arrives at
+the far end, as its last RTCP report has it, null until there is one and on
+a call whose RTCP has a port of its own (`docs/05-media.md`);
+`client.settings()` is a plain method. `SipralJava.placeCall`
 and `SipralJava.answerCall` take a call's own codecs, `"PCMA,PCMU"`, after
 the media host, in place of the client's; an answer keeps the offer's order
 (RFC 3264 §6.1), so answering it chooses which codecs rather than which

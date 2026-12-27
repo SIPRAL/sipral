@@ -14,6 +14,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.lang.reflect.Constructor;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
@@ -23,8 +25,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.Test;
@@ -36,12 +41,14 @@ import org.sipral.SipralEventKind;
 import org.sipral.SipralException;
 import org.sipral.SipralHeader;
 import org.sipral.SipralStatus;
+import org.sipral.SipralStreamStats;
 import org.sipral.SipralTransport;
 import org.sipral.idiomatic.SipralAccount;
 import org.sipral.idiomatic.SipralAudioDevices;
 import org.sipral.idiomatic.SipralAudioMode;
 import org.sipral.idiomatic.SipralCall;
 import org.sipral.idiomatic.SipralClient;
+import org.sipral.idiomatic.SipralFarEnd;
 import org.sipral.idiomatic.SipralMedia;
 
 class LoopbackCallJavaIT {
@@ -73,6 +80,8 @@ class LoopbackCallJavaIT {
                 until(() -> mediaB.statistics().getPacketsReceived() > 0 ? Boolean.TRUE : null);
                 assertTrue(mediaA.statistics().getPacketsSent() > 0, "alice sent no RTP");
                 assertTrue(mediaB.statistics().getPacketsSent() > 0, "bob sent no RTP");
+                assertNull(SipralJava.farEndOf(record(0)), "no report yet is not a report of nothing lost");
+                assertEquals(new SipralFarEnd(50 / 256.0, 51, 52, 53), SipralJava.farEndOf(record(1)));
 
                 List<Character> digits = new ArrayList<>();
                 try (AutoCloseable listening = SipralJava.subscribe(callB.getDigits(), event -> {
@@ -157,25 +166,63 @@ class LoopbackCallJavaIT {
 
     /** An account added from Java with its {@code +sip.instance} and a header
      * field of its own: both are on the REGISTER a registrar on loopback
-     * receives. */
+     * receives. Refused with a 503 twice, it waits within the 30 seconds its
+     * registration was limited to, where RFC 5626 §4.5's second wait is 60
+     * to 120. */
     @Test
     void anAccountsInstanceAndHeadersReachItsRegister() throws Exception {
         try (DatagramSocket registrar = new DatagramSocket(0, InetAddress.getLoopbackAddress());
              SipralClient client = SipralJava.open("127.0.0.1")) {
-            registrar.setSoTimeout((int) WAIT_MS);
             String instance = "urn:uuid:0f9e8d7c-6b5a-4c3d-8e2f-1a0b9c8d7e6f";
             SipralAccount account = SipralJava.addAccount(
                 client, "sip:alice@example.invalid", "127.0.0.1:" + registrar.getLocalPort(), "sip:example.invalid",
                 null, null, null, null, List.of(), null, null, false, instance,
-                List.of(new SipralHeader("X-Device-Class", "server")));
-            account.register();
-            byte[] buffer = new byte[65536];
-            DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
-            registrar.receive(packet);
-            String message = new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8);
+                List.of(new SipralHeader("X-Device-Class", "server")), false, 0L, 30L);
+            List<String> registers = new CopyOnWriteArrayList<>();
+            CompletableFuture.runAsync(() -> refuse(registrar, registers));
+            BlockingQueue<Long> waits = new LinkedBlockingQueue<>();
+            try (AutoCloseable listening = SipralJava.subscribe(client.getEvents(), event -> {
+                long wait = event.getPayload().getRegistration().getRetryInMs();
+                if (wait > 0) {
+                    waits.add(wait);
+                }
+            })) {
+                account.register();
+                assertTrue(waits.poll(WAIT_MS, TimeUnit.MILLISECONDS) != null, "the first refusal was not told");
+                account.register();
+                Long second = waits.poll(WAIT_MS, TimeUnit.MILLISECONDS);
+                assertTrue(second != null && second >= 15_000 && second <= 30_000, "the second wait is " + second + " ms");
+            }
+            String message = registers.get(0);
             assertTrue(message.startsWith("REGISTER "), message);
             assertTrue(message.contains(";+sip.instance=\"<" + instance + ">\""), message);
             assertTrue(message.contains("\r\nX-Device-Class: server\r\n"), message);
+        }
+    }
+
+    /** Answers 503 to every REGISTER {@code registrar} receives, keeping it
+     * in {@code registers}, until the socket is closed. */
+    private static void refuse(DatagramSocket registrar, List<String> registers) {
+        byte[] buffer = new byte[65536];
+        while (!registrar.isClosed()) {
+            try {
+                DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+                registrar.receive(packet);
+                String register = new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8);
+                registers.add(register);
+                StringBuilder answer = new StringBuilder("SIP/2.0 503 Service Unavailable\r\n");
+                for (String line : register.split("\r\n")) {
+                    if (line.matches("(Via|From|Call-ID|CSeq): .*")) {
+                        answer.append(line).append("\r\n");
+                    } else if (line.startsWith("To: ")) {
+                        answer.append(line).append(";tag=registrar\r\n");
+                    }
+                }
+                byte[] bytes = answer.append("Content-Length: 0\r\n\r\n").toString().getBytes(StandardCharsets.UTF_8);
+                registrar.send(new DatagramPacket(bytes, bytes.length, packet.getSocketAddress()));
+            } catch (IOException closed) {
+                return;
+            }
         }
     }
 
@@ -286,6 +333,23 @@ class LoopbackCallJavaIT {
 
     private interface Probe<T> {
         T get() throws Exception;
+    }
+
+    /** A record of a call whose every member is its own position, but the one
+     * that says whether the far end has {@code reported}. */
+    private static SipralStreamStats record(long reported) throws Exception {
+        for (Constructor<?> constructor : SipralStreamStats.class.getConstructors()) {
+            Class<?>[] types = constructor.getParameterTypes();
+            if (types.length == 54) {
+                Object[] members = new Object[types.length];
+                for (int slot = 0; slot < members.length; slot++) {
+                    long value = slot == 49 ? reported : slot;
+                    members[slot] = types[slot] == float.class ? (Object) (float) value : (Object) value;
+                }
+                return (SipralStreamStats) constructor.newInstance(members);
+            }
+        }
+        throw new AssertionError("no constructor takes the record's 54 members");
     }
 
     /** What {@code probe} answers once it answers anything, polled until then. */

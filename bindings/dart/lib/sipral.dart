@@ -15,6 +15,7 @@ export 'src/idiomatic.dart'
         SipralClientCertificate,
         SipralException,
         SipralDns,
+        SipralFarEnd,
         SipralLookup,
         SipralMedia,
         SipralMediaStatistics,

@@ -147,6 +147,7 @@ public sealed class Account
         AccountSecurity? security,
         bool unsolicitedMwi,
         uint subscriptionRetryMaxSeconds,
+        uint registrationRetryMaxSeconds,
         AccountLocation location)
     {
         security ??= new AccountSecurity();
@@ -294,6 +295,7 @@ public sealed class Account
             config.Webrtc = security.Webrtc ? (uint)SipralToggle.On : 0;
             config.UnsolicitedMwi = unsolicitedMwi ? (uint)SipralToggle.On : 0;
             config.SubscriptionRetryMaxSeconds = subscriptionRetryMaxSeconds;
+            config.RegistrationRetryMaxSeconds = registrationRetryMaxSeconds;
             if (instanceBytes is not null)
             {
                 config.InstanceId = instancePin.Pointer;

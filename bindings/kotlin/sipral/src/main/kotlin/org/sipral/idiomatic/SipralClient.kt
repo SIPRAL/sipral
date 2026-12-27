@@ -1124,6 +1124,13 @@ class SipralClient private constructor(
      * busy-lamp panel that wants its lamps back within minutes. Zero keeps
      * RFC 5626 §4.5's 1800, under 30 is taken as 30, and a `Retry-After`
      * from the notifier is still honoured above it; 0 to 4 294 967 295.
+     *
+     * [registrationRetryMaxSeconds] is the same for the account's
+     * registration, so that a phone is reachable again soon after a long
+     * outage of its registrar. The lower it is, the more a registrar that has
+     * just come back is asked at once. Zero keeps RFC 5626 §4.5's 1800, under
+     * 30 is taken as 30, and a `Retry-After` from the registrar is still
+     * honoured above it; 0 to 4 294 967 295.
      */
     fun addAccount(
         aor: String,
@@ -1152,12 +1159,16 @@ class SipralClient private constructor(
         headers: List<SipralHeader> = emptyList(),
         unsolicitedMwi: Boolean = false,
         subscriptionRetryMaxSeconds: Long = 0,
+        registrationRetryMaxSeconds: Long = 0,
     ): SipralAccount {
         require((registrarAddress == null) != (serverUri == null)) {
             "an account names its server by registrarAddress or by serverUri, one of the two"
         }
         require(subscriptionRetryMaxSeconds in 0..0xFFFF_FFFFL) {
             "subscriptionRetryMaxSeconds is 0 to 4294967295"
+        }
+        require(registrationRetryMaxSeconds in 0..0xFFFF_FFFFL) {
+            "registrationRetryMaxSeconds is 0 to 4294967295"
         }
         require(streamProtocol == null || (streamProtocol in STREAMS && link == null)) {
             "streamProtocol is TCP, TLS, WS or WSS, on a client that signals over UDP"
@@ -1190,6 +1201,7 @@ class SipralClient private constructor(
             headers = headers,
             unsolicitedMwi = unsolicitedMwi,
             subscriptionRetryMaxSeconds = subscriptionRetryMaxSeconds,
+            registrationRetryMaxSeconds = registrationRetryMaxSeconds,
         )
         synchronized(movingLock) { accounts[account.handle] = account }
         return account

@@ -251,7 +251,28 @@ answers whether the call is in trouble right now. None of this arrives as an
 event on its own: it is polled, cheaply, at whatever rate the application
 wants, except at the end of a call, where `MediaEvent::Ended` carries one
 final `StreamStatistics` snapshot so the record of how a call sounded outlives
-the session. The one thing that does arrive as news mid-call is
+the session.
+
+`StreamStatistics::far_end` is the other direction: how this end's audio
+arrives at the far end, which only the far end can measure, and what to read
+when the person called says the voice breaks up. It is the far end's last
+report block about this session's SSRC (RFC 3550 §6.4.1,
+`RtpSession::far_report`): the share of packets lost over that report's
+interval (`FarEnd::loss_rate`, 0 to 1), the packets lost since the media
+began, the interarrival jitter there, and how long ago the report arrived.
+It is `None` until the first report, and always with a far end that sends no
+RTCP: unknown, not zero. The report has to reach the session, too. Where both
+ends agreed `a=rtcp-mux` (RFC 5761) it comes on the audio's own socket; WebRTC,
+ICE, DTLS-SRTP and STUN calls ask for it, and so does a stack with
+`offer_rtcp_mux`. Otherwise RTCP goes to the port above, which the application
+reads itself and hands to the session (`sipral_media_receive` in C). The
+language layers and the networking component open one socket per call and do
+not read that port yet, so there a plain call without `a=rtcp-mux` has neither
+this nor a round trip. An age well past the six seconds between reports says
+they have stopped coming. In C it is `has_far_report` and the `far_*`
+members of `sipral_stream_stats_t` (`docs/08-ffi.md`, "What ABI 1.18 added").
+
+The one thing that does arrive as news mid-call is
 `Arrival::Goodbye` above, and — correlated with RTCP's silence but not derived
 from it — `MediaEvent::Stalled` when audio itself stops arriving.
 

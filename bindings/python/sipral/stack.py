@@ -873,6 +873,7 @@ class Stack:
         subscription_retry_max_seconds: int = 0,
         instance_id: str | None = None,
         headers=None,
+        registration_retry_max_seconds: int = 0,
     ) -> Account:
         """`sipral_account_add`. See :class:`sipral.account.Account`.
 
@@ -919,6 +920,12 @@ class Stack:
         for a busy-lamp panel that wants its lamps back within minutes.
         ``0`` keeps RFC 5626 Section 4.5's 1800, under 30 is taken as 30, and
         a `Retry-After` from the notifier is still honoured above it.
+        ``registration_retry_max_seconds`` is the same for the account's
+        registration, so that a phone is reachable again soon after a long
+        outage of its registrar. The lower it is, the more a registrar that
+        has just come back is asked at once. ``0`` keeps RFC 5626 Section
+        4.5's 1800, under 30 is taken as 30, and a `Retry-After` from the
+        registrar is still honoured above it.
 
         ``session_timer`` (:class:`sipral.enums.SessionTimer`): ``0`` default,
         ``OFF``, or ``INTERVAL`` with ``session_interval_seconds`` (90+,
@@ -1020,6 +1027,7 @@ class Stack:
             subscription_retry_max_seconds=subscription_retry_max_seconds,
             instance_id=instance_id,
             headers=headers,
+            registration_retry_max_seconds=registration_retry_max_seconds,
         )
         account.tls_client_certificate = tls_client_certificate
         with self._lock:

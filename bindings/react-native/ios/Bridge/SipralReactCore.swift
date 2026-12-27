@@ -117,6 +117,8 @@ public struct SipralAccountOptions {
     /// The longest, in seconds, a failed subscription of the account waits
     /// before trying again; zero for RFC 5626's 1800.
     public var subscriptionRetryMaxSeconds: UInt32 = 0
+    /// The same for the account's registration.
+    public var registrationRetryMaxSeconds: UInt32 = 0
 
     public init(aor: String, registrarAddress: String? = nil, serverUri: String? = nil) {
         self.aor = aor
@@ -145,8 +147,13 @@ public struct SipralAccountOptions {
         instanceId = options["instanceId"] as? String
         headers = options["headers"] as? String
         unsolicitedMwi = (options["unsolicitedMwi"] as? NSNumber)?.boolValue ?? false
-        let retry = (options["subscriptionRetryMaxSeconds"] as? NSNumber)?.doubleValue ?? 0
-        subscriptionRetryMaxSeconds = UInt32(min(Double(UInt32.max), max(0, retry)))
+        subscriptionRetryMaxSeconds = Self.seconds(options["subscriptionRetryMaxSeconds"])
+        registrationRetryMaxSeconds = Self.seconds(options["registrationRetryMaxSeconds"])
+    }
+
+    /// A count of seconds as JavaScript's number carries it, zero when left out.
+    private static func seconds(_ given: Any?) -> UInt32 {
+        UInt32(min(Double(UInt32.max), max(0, (given as? NSNumber)?.doubleValue ?? 0)))
     }
 
     /// The header fields, split at each line and at the first colon of each.
@@ -357,7 +364,8 @@ public final class SipralReactCore: @unchecked Sendable {
                 realms: options.realms.map { $0.split(separator: "\n").map(String.init) } ?? [],
                 security: AccountSecurity(webrtc: options.webrtc),
                 unsolicitedMwi: options.unsolicitedMwi,
-                subscriptionRetryMaxSeconds: options.subscriptionRetryMaxSeconds
+                subscriptionRetryMaxSeconds: options.subscriptionRetryMaxSeconds,
+                registrationRetryMaxSeconds: options.registrationRetryMaxSeconds
             )
             let id = String(account.handle)
             locked { accounts[id] = account }

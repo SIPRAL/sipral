@@ -17,7 +17,7 @@ export {
   type LocalConferenceMember,
   type LocalConferenceOptions,
 } from './conference.js';
-export { type EventFields, type MediaStatistics, StackEvent } from './events.js';
+export { type EventFields, type FarEnd, type MediaStatistics, StackEvent } from './events.js';
 export { SipralError } from './internal.js';
 export {
   type Capabilities,

@@ -187,7 +187,9 @@ final class SipralStackEvent {
                 mapped: _nonEmpty(text(tested.mapped, tested.mappedLen)),
               ),
       statistics:
-          record == ffi.nullptr ? null : SipralMediaStatistics._(record.ref),
+          record == ffi.nullptr
+              ? null
+              : SipralMediaStatistics.fromRecord(record.ref),
       messageSummary:
           summary == null
               ? null

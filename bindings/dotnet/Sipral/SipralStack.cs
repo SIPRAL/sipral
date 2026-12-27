@@ -932,7 +932,15 @@ public sealed partial class SipralStack : IDisposable
     /// lamps back within minutes. Zero keeps RFC 5626 §4.5's 1800; under 30
     /// is taken as 30, and a <c>Retry-After</c> from the notifier is still
     /// honoured above it
-    /// (<c>sipral_account_config_t::subscription_retry_max_seconds</c>).</summary>
+    /// (<c>sipral_account_config_t::subscription_retry_max_seconds</c>).
+    ///
+    /// <paramref name="registrationRetryMaxSeconds"/> is the same for the
+    /// account's registration, so that a phone is reachable again soon after
+    /// a long outage of its registrar. The lower it is, the more a registrar
+    /// that has just come back is asked at once. Zero keeps RFC 5626 §4.5's
+    /// 1800; under 30 is taken as 30, and a <c>Retry-After</c> from the
+    /// registrar is still honoured above it
+    /// (<c>sipral_account_config_t::registration_retry_max_seconds</c>).</summary>
     public Account AddAccount(
         string aor,
         string? registrarAddress = null,
@@ -959,7 +967,8 @@ public sealed partial class SipralStack : IDisposable
         string? instanceId = null,
         IEnumerable<(string Name, string Value)>? headers = null,
         bool unsolicitedMwi = false,
-        uint subscriptionRetryMaxSeconds = 0)
+        uint subscriptionRetryMaxSeconds = 0,
+        uint registrationRetryMaxSeconds = 0)
     {
         if ((registrarAddress is null) == (serverUri is null))
         {
@@ -978,7 +987,7 @@ public sealed partial class SipralStack : IDisposable
         var account = Account.Add(
             this, aor, registrarAddress, registrar, contact, displayName, authUser, authPassword, expiresSeconds,
             sessionTimer, sessionIntervalSeconds, privacy, trustedPeers, security, unsolicitedMwi,
-            subscriptionRetryMaxSeconds,
+            subscriptionRetryMaxSeconds, registrationRetryMaxSeconds,
             new AccountLocation(serverUri, serverNaptr, keepaliveMs, tlsPin, advertised, streamProtocol, realms,
                 websocketHost, websocketResource, tlsClientCertificate, instanceId, headers?.ToArray()));
         lock (_accounts)

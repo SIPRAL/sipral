@@ -110,6 +110,11 @@ codec's) has the library convert both ways, and `sampleRate` and
 and `answerCall(event, codecs: 'PCMA,PCMU')` give one call its own codecs in
 place of the stack's; an answer keeps the offer's order (RFC 3264 §6.1), so
 answering it chooses which codecs rather than which comes first.
+`media.statistics().farEnd` is how this end's audio arrives at the far end, as
+its last RTCP report has it (`lossRate`, `packetsLost`, `jitterUs`, `ageMs`),
+null until there is one; `SipralCall.finalStatistics` has it after the call.
+It needs RTCP on the audio's port (`a=rtcp-mux`), as
+WebRTC, ICE and DTLS-SRTP calls have it (`docs/05-media.md`).
 
 A datagram on a call's port is read when it arrives, and what it asks for (the
 answer to an ICE check, the next flight of a DTLS handshake) leaves at once
@@ -234,6 +239,8 @@ for a PBX that notifies voicemail unasked; off by default, when it is refused
 `addAccount(..., subscriptionRetryMaxSeconds: 120)` caps how long a failed
 subscription of the account waits before trying again (from 30 seconds; zero
 keeps RFC 5626's 1800), for busy lamps back within minutes.
+`registrationRetryMaxSeconds` is the same for its registration, for a phone
+reachable again soon after a long outage of its registrar.
 
 `SipralStack.open()` with no `bindHost` listens on every interface and
 advertises the address of the operating system's route toward the server of

@@ -30,6 +30,39 @@ public struct RtcpFeedback: Sendable, Equatable {
     public let reducedSize: Bool
 }
 
+/// How this end's audio arrives at the far end, as its last RTCP report has it
+/// (RFC 3550 §6.4.1): the direction only the far end can measure
+/// (`sipral_stream_stats_t.farEnd`).
+public struct FarEnd: Sendable, Equatable {
+    /// The share of packets lost on the way there over the interval of that
+    /// report, from 0 to 1.
+    public let lossRate: Double
+    /// Packets lost on the way there since the call's media began.
+    public let packetsLost: UInt64
+    /// The interarrival jitter there, in microseconds.
+    public let jitterUs: UInt64
+    /// How long ago the report arrived, in milliseconds. One comes about
+    /// every five seconds.
+    public let ageMs: UInt64
+}
+
+extension sipral_stream_stats_t {
+    /// What the far end last reported of this end's audio; `nil` until its
+    /// first report. It stays `nil` with a far end that sends no RTCP, and on
+    /// a call whose RTCP has a port of its own rather than the audio's (RFC
+    /// 5761). On what
+    /// `Media.statistics()` returns and on the end-of-call record.
+    public var farEnd: FarEnd? {
+        guard has_far_report != 0 else { return nil }
+        return FarEnd(
+            lossRate: Double(far_loss_rate_256) / 256,
+            packetsLost: far_packets_lost,
+            jitterUs: far_jitter_us,
+            ageMs: far_report_age_ms
+        )
+    }
+}
+
 /// One path a call's ICE agent tried, and what became of it: a
 /// `sipral_path_candidate_t` with its two addresses read out.
 public struct PathCandidate: Sendable, Equatable {
@@ -159,7 +192,8 @@ public final class Media: @unchecked Sendable {
     }
 
     /// `sipral_media_statistics`. After the call ends, returns the
-    /// end-of-call record instead of `.wrongState`.
+    /// end-of-call record instead of `.wrongState`. Its `farEnd` is what the
+    /// far end hears.
     public func statistics() throws -> sipral_stream_stats_t {
         do {
             return try Sipral.mediaStatistics(media: handle, nowMs: stack.nowMs())

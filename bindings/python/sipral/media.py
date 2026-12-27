@@ -189,7 +189,14 @@ class Media:
         ``frames_underrun`` counts frames played empty because the jitter
         buffer ran dry while the far end still sent; ``loss_rate``, ``score``
         and ``suffering`` include them. ``feedback`` holds RTP/AVPF (RFC
-        4585, RFC 5506) counters, or ``None`` when not in use.
+        4585, RFC 5506) counters, or ``None`` when not in use. ``far_end`` is
+        how this end's audio arrives at the far end, as its last RTCP report
+        has it (RFC 3550 Section 6.4.1): ``loss_rate`` over that report's
+        interval (0 to 1), ``packets_lost`` since the media began,
+        ``jitter_us``, and ``age_ms`` since the report arrived; ``None``
+        until the first one. It stays ``None`` with a far end that sends no
+        RTCP, and on a call whose RTCP has a port of its own rather than the
+        audio's (RFC 5761).
 
         After the call ends this returns the end-of-call record
         (:attr:`sipral.call.Call.final_statistics`, no ``feedback``) instead
@@ -220,6 +227,7 @@ class Media:
             "score": float(out.score),
             "suffering": bool(out.suffering),
             "frames_underrun": int(out.frames_underrun),
+            "far_end": _events._far_end(out),
             "feedback": {
                 "trr_interval_ms": int(out.trr_interval_ms),
                 "nacks_sent": int(out.nacks_sent),

@@ -337,6 +337,35 @@ public sealed class TwoStacksTalkDirectlyTests : IDisposable
         }
     }
 
+    /// <summary>The far end's last report crosses member by member, in the
+    /// event's record as in the one read during the call, and is null until
+    /// there is one.</summary>
+    [Fact]
+    public void TheFarEndsReportCrossesIntoTheEventsRecord()
+    {
+        var native = SipralStreamStats.Sized();
+        native.FeedbackSuppressed = 3;
+        native.FarLossRate256 = 64;
+        native.FarPacketsLost = 7;
+        native.FarJitterUs = 1_500;
+        native.FarReportAgeMs = 900;
+        var pointer = Marshal.AllocHGlobal(Marshal.SizeOf<SipralStreamStats>());
+        try
+        {
+            Marshal.StructureToPtr(native, pointer, false);
+            Assert.Null(SipralEventArgs.ReadStatistics(pointer)!.FarEnd);
+            native.HasFarReport = 1;
+            Marshal.StructureToPtr(native, pointer, false);
+            Assert.Equal(
+                new SipralFarEnd(LossRate: 0.25, PacketsLost: 7, JitterUs: 1_500, AgeMs: 900),
+                SipralEventArgs.ReadStatistics(pointer)!.FarEnd);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(pointer);
+        }
+    }
+
     [Fact]
     public async Task HoldAndResumeAreObservedAtTheFarEnd()
     {

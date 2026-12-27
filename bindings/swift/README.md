@@ -124,7 +124,11 @@ once (`docs/05-media.md`, "Where a call's delay comes from"). Who carries its au
 wherever the library has an engine for the platform), or the application
 (`.application`), for which `sendAudio([Int16])` queues 16-bit mono PCM out
 and `media.frames()` is an `AsyncStream<[Int16]>` of what came back.
-`media.statistics()` is `sipral_stream_stats_t` either way.
+`media.statistics()` is `sipral_stream_stats_t` either way, and its `farEnd`
+is how this end's audio arrives at the far end, as its last RTCP report has it
+(`lossRate`, `packetsLost`, `jitterUs`, `ageMs`), `nil` until there is one.
+It needs RTCP on the audio's port (`a=rtcp-mux`), as
+WebRTC, ICE and DTLS-SRTP calls have it (`docs/05-media.md`).
 
 `CallKitBridge` and `PushKitBridge` run `docs/15-mobile.md`'s "C2" sequence —
 push, report to CallKit, announce, refresh the binding, match the INVITE,
@@ -582,6 +586,8 @@ RFC 6665 §4.1.3 has such a NOTIFY answered 481.
 `addAccount(subscriptionRetryMaxSeconds: 120)` caps how long a failed
 subscription of the account waits before trying again (from 30 seconds;
 zero keeps RFC 5626's 1800), for busy lamps back within minutes.
+`registrationRetryMaxSeconds:` is the same for its registration, for a phone
+reachable again soon after a long outage of its registrar.
 
 ### STIR/SHAKEN, SRTP per account and the encryption report
 

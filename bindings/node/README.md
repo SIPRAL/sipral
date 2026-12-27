@@ -220,6 +220,8 @@ application's thread.
   `subscriptionRetryMaxSeconds: 120` caps how long a failed subscription of
   the account waits before trying again (from 30 seconds; zero keeps RFC
   5626's 1800), for busy lamps back within minutes.
+  `registrationRetryMaxSeconds` is the same for its registration, for a phone
+  reachable again soon after a long outage of its registrar.
 - **Calls:** `hold`, `resume`, `transfer`, `transferTo`, `join` (a three-way
   call mixed here), `hangupFor` (a `Reason`), `setHeaders`, `sendText` (RFC
   4103), `setFocus`, `conferenceUri`, `subscribeConference`, `recordTo` (RFC
@@ -227,7 +229,11 @@ application's thread.
   `setConsentTone`, `identity`. `followRedirects` sends a call on to the
   target a 3xx names.
 - **Media:** `record`, `encryption`, `pathCandidates`, `codecCandidates`,
-  `statistics`, `setAppRate`, `attachProcessor`.
+  `statistics`, `setAppRate`, `attachProcessor`. `statistics().farEnd` is how
+  this end's audio arrives at the far end, as its last RTCP report has it
+  (`lossRate`, `packetsLost`, `jitterUs`, `ageMs`), null until there is one.
+  It needs RTCP on the audio's port (`a=rtcp-mux`), as
+  WebRTC, ICE and DTLS-SRTP calls have it (`docs/05-media.md`).
 - **Stack:** `createConference` (a local conference), `networkTest`,
   `moveTo`, `setStunServers` (with `nat: SipralNat.Stun`, every media socket
   is mapped before its call is described; a TURN server over UDP, TCP or TLS

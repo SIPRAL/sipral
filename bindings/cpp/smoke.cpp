@@ -8,12 +8,15 @@
  * and has its exception come out of the next poll(), a handler that throws
  * on one call still hears the next, an account that is a
  * WebRTC line offers DTLS-SRTP on UDP/TLS/RTP/SAVPF, one that takes a
- * PBX's unasked mailbox state reads it, and a call that came in is rung with
- * 180 Ringing.
+ * PBX's unasked mailbox state reads it, one that limits its registration's
+ * retries waits no longer, the far end's report is read out of its own
+ * members, and a call that came in is rung with 180 Ringing.
  *
  * Exits 0 when every check holds; prints each one that did not.
  */
+#include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -71,6 +74,21 @@ std::string with_header(std::string_view message, std::string_view line)
         out.insert(end + 2, std::string(line) + "\r\n");
     }
     return out;
+}
+
+/** A 503 to `request`, its dialog's fields copied. */
+std::string refused_503(const std::string &request)
+{
+    std::string out = "SIP/2.0 503 Service Unavailable\r\n";
+    for (std::size_t at = 0, end; (end = request.find("\r\n", at)) != std::string::npos; at = end + 2) {
+        const std::string line = request.substr(at, end - at);
+        for (const char *name : {"Via: ", "From: ", "To: ", "Call-ID: ", "CSeq: "}) {
+            if (line.rfind(name, 0) == 0) {
+                out += line + "\r\n";
+            }
+        }
+    }
+    return out + "Content-Length: 0\r\n\r\n";
 }
 
 } // namespace
@@ -202,6 +220,51 @@ int main()
     expect(answered, "an account with unsolicited_mwi did not answer the unasked NOTIFY 200");
     expect(waiting.size() == 1 && waiting[0].first == lamp.handle() && waiting[0].second == 4,
            "the unasked mailbox state did not reach the account with its four new messages");
+
+    // a registrar that refuses twice: the second wait, 60 to 120 seconds by RFC 5626 §4.5, stays within the 30
+    // the account asked for
+    std::vector<std::uint64_t> waits;
+    sipral::StackOptions refusing;
+    refusing.bind_address = "127.0.0.1:5994";
+    refusing.on_event = [&waits](const sipral::Event &event) {
+        if (event.kind() == SIPRAL_EVENT_KIND_REGISTRATION_CHANGED &&
+            event.raw().payload.registration.retry_in_ms > 0) {
+            waits.push_back(event.raw().payload.registration.retry_in_ms);
+        }
+    };
+    sipral::Stack limited(std::move(refusing));
+    sipral::AccountOptions patient = alice();
+    patient.registration_retry_max_seconds = 30;
+    sipral::Account registering = limited.add_account(patient);
+    const std::string to_limited = "127.0.0.1:5994";
+    for (int refusal = 0; refusal < 2; ++refusal) {
+        registering.start_registration();
+        for (const auto &message : sent(limited.handle())) {
+            const std::string answer = refused_503(message);
+            expect(sipral_stack_receive_datagram(limited.handle(), SIPRAL_TRANSPORT_MAIN,
+                                                 reinterpret_cast<const std::uint8_t *>(answer.data()), answer.size(),
+                                                 pbx.data(), pbx.size(), to_limited.data(), to_limited.size(),
+                                                 sipral::now_ms()) == SIPRAL_STATUS_OK,
+                   "the 503 was not taken in");
+        }
+        limited.poll();
+    }
+    expect(waits.size() == 2 && waits.back() >= 15000 && waits.back() <= 30000,
+           "registration_retry_max_seconds did not cap the wait after a second refusal");
+
+    // the far end's report: nothing until there is one, then its own members
+    sipral_stream_stats_t heard_there{};
+    heard_there.feedback_suppressed = 3;
+    heard_there.far_loss_rate_256 = 64;
+    heard_there.far_packets_lost = 7;
+    heard_there.far_jitter_us = 1500;
+    heard_there.far_report_age_ms = 900;
+    expect(!sipral::far_end(heard_there), "a report was read before there was one");
+    heard_there.has_far_report = 1;
+    const std::optional<sipral::FarEnd> there = sipral::far_end(heard_there);
+    expect(there && there->loss_rate == 0.25 && there->packets_lost == 7 && there->jitter_us == 1500 &&
+               there->age_ms == 900,
+           "the far end's report was not read out of its own members");
 
     // a call that came in, rung: 180 Ringing goes back to the caller
     sipral::Handle arrived = SIPRAL_HANDLE_NONE;

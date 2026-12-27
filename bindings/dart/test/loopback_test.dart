@@ -10,8 +10,10 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart';
 import 'package:sipral/sipral.dart';
-import 'package:sipral/sipral_abi.dart' show Sipral, SipralCodec, SipralEvent;
+import 'package:sipral/sipral_abi.dart'
+    show Sipral, SipralCodec, SipralEvent, SipralStreamStats;
 import 'package:test/test.dart';
 
 /// Poll [probe] every 20 ms until it holds, or fail after [within].
@@ -122,6 +124,25 @@ void main() {
     callA.close();
     callB.close();
     expect(callA.media, isNull);
+  });
+
+  test("the far end's report is read out of its own members, and is null "
+      'until there is one', () {
+    final record = calloc<SipralStreamStats>();
+    addTearDown(() => calloc.free(record));
+    record.ref
+      ..feedbackSuppressed = 3
+      ..farLossRate256 = 64
+      ..farPacketsLost = 7
+      ..farJitterUs = 1500
+      ..farReportAgeMs = 900;
+    expect(SipralMediaStatistics.fromRecord(record.ref).farEnd, isNull);
+    record.ref.hasFarReport = 1;
+    final heard = SipralMediaStatistics.fromRecord(record.ref).farEnd!;
+    expect(heard.lossRate, 0.25);
+    expect(heard.packetsLost, 7);
+    expect(heard.jitterUs, 1500);
+    expect(heard.ageMs, 900);
   });
 
   test('a handshake is answered between two frames', () async {

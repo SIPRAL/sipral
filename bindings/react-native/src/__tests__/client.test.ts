@@ -513,14 +513,14 @@ describe('a mailbox', () => {
     expect((native.calls[2].args[0] as {unsolicitedMwi?: boolean}).unsolicitedMwi).toBeUndefined();
   });
 
-  it('crosses subscriptionRetryMaxSeconds, and refuses one that is not a whole number of 32 bits before crossing', async () => {
+  it.each(['subscriptionRetryMaxSeconds', 'registrationRetryMaxSeconds'] as const)('crosses %s, and refuses one that is not a whole number of 32 bits before crossing', async (name) => {
     const {client, native} = await opened();
-    await client.addAccount({...line, subscriptionRetryMaxSeconds: 120});
-    expect(native.calls[1].args[0]).toMatchObject({subscriptionRetryMaxSeconds: 120});
+    await client.addAccount({...line, [name]: 120});
+    expect(native.calls[1].args[0]).toMatchObject({[name]: 120});
     await client.addAccount(line);
-    expect((native.calls[2].args[0] as {subscriptionRetryMaxSeconds?: number}).subscriptionRetryMaxSeconds).toBeUndefined();
+    expect((native.calls[2].args[0] as Record<string, unknown>)[name]).toBeUndefined();
     for (const wrong of [-1, 1.5, 0x100000000]) {
-      expect((await refusal(client.addAccount({...line, subscriptionRetryMaxSeconds: wrong}))).code).toBe('invalidArgument');
+      expect((await refusal(client.addAccount({...line, [name]: wrong}))).code).toBe('invalidArgument');
     }
     expect(native.calls).toHaveLength(3);
   });

@@ -287,6 +287,15 @@ export interface AccountOptions {
    * honoured above it. A whole number from 0 to 4 294 967 295.
    */
   subscriptionRetryMaxSeconds?: number;
+  /**
+   * The same for the account's registration, so that a phone is reachable
+   * again soon after a long outage of its registrar. The lower it is, the
+   * more a registrar that has just come back is asked at once. Left out or
+   * zero, RFC 5626 §4.5's 1800; under 30 is taken as 30, and a `Retry-After`
+   * from the registrar is still honoured above it. A whole number from 0 to
+   * 4 294 967 295.
+   */
+  registrationRetryMaxSeconds?: number;
 }
 
 export interface SubscribeMailboxOptions {

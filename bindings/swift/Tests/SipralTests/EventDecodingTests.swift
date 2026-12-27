@@ -121,6 +121,30 @@ final class EventDecodingTests: XCTestCase {
         XCTAssertEqual(told.realms, ["sbc.example", "callee, inc."])
     }
 
+    /// The far end's last report comes out of its own members, in the record
+    /// an event carries as in the one read during the call, and is `nil`
+    /// until there is one.
+    func testTheFarEndsReportCrossesInTheEndOfCallRecord() throws {
+        var record = sipral_stream_stats_t.sized()
+        record.feedback_suppressed = 3
+        record.far_loss_rate_256 = 64
+        record.far_packets_lost = 7
+        record.far_jitter_us = 1_500
+        record.far_report_age_ms = 900
+        func told(_ record: sipral_stream_stats_t) throws -> sipral_stream_stats_t {
+            try withUnsafePointer(to: record) { pointer in
+                var event = raw(.mediaStatistics)
+                event.payload.media.statistics = pointer
+                return try XCTUnwrap(SipralEventDecoder.decode(event).mediaData?.statistics)
+            }
+        }
+        XCTAssertNil(try told(record).farEnd, "no report yet is not a report of nothing lost")
+        record.has_far_report = 1
+        XCTAssertEqual(
+            try told(record).farEnd, FarEnd(lossRate: 0.25, packetsLost: 7, jitterUs: 1_500, ageMs: 900)
+        )
+    }
+
     /// A network test's event carries every part and the verdict.
     func testANetworkTestCarriesItsPartsAndItsVerdict() throws {
         let local = "192.0.2.10:40000"

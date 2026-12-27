@@ -232,7 +232,7 @@ final class CallLoopbackTests: XCTestCase {
             try XCTUnwrap(Self.offset(of: \.feedback, in: stats))
         )
         XCTAssertEqual(
-            Self.offset(of: \.feedback_suppressed, in: stats),
+            Self.offset(of: \.far_report_age_ms, in: stats),
             MemoryLayout.size(ofValue: stats) - MemoryLayout<UInt64>.size,
             "appended at the tail, where a caller built before it never reads"
         )

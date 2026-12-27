@@ -59,6 +59,32 @@ internal fun parseAddress(text: String): InetSocketAddress {
 }
 
 /**
+ * How this end's audio arrives at the far end, as its last RTCP report has it
+ * (RFC 3550 §6.4.1): the direction only the far end can measure ([farEnd]).
+ */
+data class SipralFarEnd(
+    /** The share of packets lost on the way there over the interval of that
+     * report, from 0 to 1. */
+    val lossRate: Double,
+    /** Packets lost on the way there since the call's media began. */
+    val packetsLost: Long,
+    /** The interarrival jitter there, in microseconds. */
+    val jitterUs: Long,
+    /** How long ago the report arrived, in milliseconds. One comes about
+     * every five seconds. */
+    val ageMs: Long,
+)
+
+/**
+ * What the far end last reported of this end's audio, on what
+ * [SipralMedia.statistics] returns and on the end-of-call record; null until
+ * its first report. It stays null with a far end that sends no RTCP, and on a
+ * call whose RTCP has a port of its own rather than the audio's (RFC 5761).
+ */
+val SipralStreamStats.farEnd: SipralFarEnd?
+    get() = if (hasFarReport == 0L) null else SipralFarEnd(farLossRate256 / 256.0, farPacketsLost, farJitterUs, farReportAgeMs)
+
+/**
  * One call's audio: the `sipral_call_media` handle and the calls that carry
  * its packets (`docs/08-ffi.md`), paced at the negotiated frame rate, on a
  * UDP socket this class owns.
@@ -214,7 +240,8 @@ class SipralMedia internal constructor(
     /**
      * `sipral_media_statistics`. After the call ends the library answers
      * `WRONG_STATE`; once the end-of-call record has arrived this returns it
-     * ([SipralCall.finalStatistics]) instead.
+     * ([SipralCall.finalStatistics]) instead. Its [farEnd] is what the far
+     * end hears.
      */
     fun statistics(): SipralStreamStats =
         try {

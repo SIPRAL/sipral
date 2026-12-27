@@ -233,6 +233,8 @@ NOTIFY is answered 481 as RFC 6665 §4.1.3 asks.
 `subscriptionRetryMaxSeconds: 120` on the account caps how long a failed
 subscription waits before trying again (from 30 seconds; zero keeps RFC
 5626's 1800), for busy lamps back within minutes.
+`registrationRetryMaxSeconds` is the same for the account's registration, for
+a phone reachable again soon after a long outage of its registrar.
 
 ### A message hook
 

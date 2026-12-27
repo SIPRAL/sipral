@@ -194,7 +194,12 @@ with it: read `SIPRAL_EVENT_KIND_INCOMING_CALL` off `stack.events` and
 call `stack.answer_call(event)`, `stack.reject_call(event)` or
 `stack.redirect_call(event, targets)`. `call.dtmf` is an `asyncio.Queue` of
 the digits the far end sent; `call.media.statistics()` is
-`sipral_media_statistics`, as a `dict`. `examples/softphone.py` is a
+`sipral_media_statistics`, as a `dict`, whose `"far_end"` is how this end's
+audio arrives at the far end, as its last RTCP report has it (`loss_rate`,
+`packets_lost`, `jitter_us`, `age_ms`), or `None` until there is one.
+It needs RTCP on the audio's port (`a=rtcp-mux`), as
+WebRTC, ICE and DTLS-SRTP calls have it (`docs/05-media.md`).
+`examples/softphone.py` is a
 terminal softphone in device mode, with no audio code; `examples/agent.py`
 a voice agent in application mode that answers, talks and hears DTMF.
 
@@ -281,7 +286,9 @@ without a subscription, as `EventKind.MESSAGES_WAITING` with no subscription;
 off by default, when it is refused 481 as RFC 6665 §4.1.3 asks.
 `subscription_retry_max_seconds=120` caps how long a failed subscription of
 the account waits before trying again (from 30 seconds; `0` keeps RFC 5626's
-1800), for busy lamps back within minutes.
+1800), for busy lamps back within minutes. `registration_retry_max_seconds`
+is the same for its registration, for a phone reachable again soon after a
+long outage of its registrar.
 
 ## STIR/SHAKEN, SRTP per account and the encryption report
 

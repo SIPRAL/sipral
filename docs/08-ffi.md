@@ -29,7 +29,7 @@ What stands behind that:
 - **A crash-safe boundary.** Every entry point catches unwinding, checks every
   handle for its stack, its kind and its age, and answers with a status.
 
-The C ABI is at 1.17, in release 1.4.2. How to read this page: "The shape" and
+The C ABI is at 1.18; release 1.4.2 carries 1.17. How to read this page: "The shape" and
 "Handles" are the rules every caller follows, the sections after them take the
 surface by subject, then come the languages, the versioning rules, and what
 each minor added. Codes such as B7, D5 or D6 are requirements in
@@ -4470,3 +4470,79 @@ networking component (`sipral_network_media_close`, and an ended call's
 socket). In Rust it is
 `MediaEngine::poll_releasing_relay`, `Relays::see_off` and `Relays::holds`
 (`06-nat.md`).
+
+## What ABI 1.18 added
+
+### What the far end hears of a call
+
+Five members appended to `sipral_stream_stats_t` and two to
+`sipral_account_config_t`, no entry point, no event kind and no status code.
+The pins stay where 1.0 put them, at `feedback_suppressed` and
+`recording_in_clear`.
+
+| Struct | Member | Offset: 64-bit, i386, ARM and Windows x86 | Length: 64-bit, i386, ARM and Windows x86 |
+|---|---|---|---|
+| `sipral_stream_stats_t` | `has_far_report` | 328, 312, 328 | 360, 344, 360 (328, 312, 328 at 1.17) |
+| | `far_loss_rate_256` | 332, 316, 332 | |
+| | `far_packets_lost` | 336, 320, 336 | |
+| | `far_jitter_us` | 344, 328, 344 | |
+| | `far_report_age_ms` | 352, 336, 352 | |
+| `sipral_account_config_t` | `registration_retry_max_seconds` | 536, 304, 312 | 544, 312, 320 (536, 304, 312 at 1.17) |
+| | `reserved_1_18` | 540, 308, 316 | |
+
+A binding printed at 1.17 loads against a 1.18 library and works as it did:
+its shorter structs are filled and read as far as it declared them, and its
+registrations wait as long as before. One printed at 1.18 is refused by a
+1.17 library, with both versions named.
+
+Every other member of `sipral_stream_stats_t` is what this end hears, or
+sent. These are how what it sent arrives, which only the far end can measure
+and says in its RTCP reports (RFC 3550 §6.4.1; `05-media.md`). They come with
+`sipral_media_statistics` during the call and in the record
+`SIPRAL_EVENT_KIND_MEDIA_STATISTICS` carries after it:
+
+- `has_far_report`: 1 once the far end has reported, zero until its first
+  report and always with a far end that sends no RTCP. It stays zero as well
+  where RTCP has a port of its own (`sipral_media_info_t::rtcp` is
+  `SIPRAL_RTCP_SEPARATE_PORT`) and nobody reads it; `offer_rtcp_mux` asks for
+  one port for both, and `sipral_media_receive` takes the datagrams of either.
+  The other four mean nothing while it is zero; show them as unknown, not as
+  a call that loses nothing.
+- `far_loss_rate_256`: the share of this end's packets lost over the interval
+  of the last report, in 256ths as the report has it.
+- `far_packets_lost`: how many were lost since the far end began to hear this
+  end, zero where it counted more duplicates than losses.
+- `far_jitter_us`: the interarrival jitter there, in microseconds.
+- `far_report_age_ms`: how long ago the report arrived. One comes about every
+  five seconds, so an older one says the reports have stopped.
+
+### How long a failed registration waits at most
+
+- `sipral_account_config_t::registration_retry_max_seconds`: the longest the
+  account's registration waits before trying again after failing, as
+  `subscription_retry_max_seconds` is for its subscriptions. The first wait is
+  between 30 and 60 seconds and its bound doubles with each failure in a row,
+  up to RFC 5626 §4.5's 1800 seconds, which zero keeps; anything under 30 is
+  taken as 30, and a `Retry-After` the registrar sent still wins over it
+  (`04-ua.md`). Lower it so that a phone is reachable again soon after a long
+  outage of its registrar. The lower it is, the more a registrar that has
+  just come back is asked at once.
+- `sipral_account_config_t::reserved_1_18`: zero.
+
+**In the layers.** The far end's report is one value, absent until there is
+one, with the loss as a fraction from 0 to 1, the packets lost, the jitter in
+microseconds and the age in milliseconds: `farEnd` in Swift (`FarEnd?`, on
+`sipral_stream_stats_t`), Kotlin (`SipralFarEnd?`, on `SipralStreamStats`),
+Dart (`SipralFarEnd?`) and Node (`FarEnd | null`), `SipralJava.farEndOf` in
+the JVM jar, `SipralStreamStatistics.FarEnd` in .NET, `"far_end"` in Python's
+two dicts, and `sipral::far_end()` in C++, a `std::optional`. In Rust it is
+`StreamStatistics::far_end`. React Native reports no call statistics. The
+layers open one socket per call, so the value is there on calls that agreed
+`a=rtcp-mux` (WebRTC, ICE, DTLS-SRTP and STUN calls ask for it) and absent on
+those whose RTCP has a port of its own (`05-media.md`).
+
+The limit is on the account in whole seconds, zero when left out:
+`registrationRetryMaxSeconds` in Swift, Kotlin, the JVM jar, .NET, Dart, Node
+and React Native, `registration_retry_max_seconds` in Python and C++, and
+`Account::registration_retry_max` in Rust. Kotlin, Dart and React Native
+refuse a value outside 0 to 4294967295 rather than cut it to 32 bits.

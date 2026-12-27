@@ -24,6 +24,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -284,6 +285,31 @@ inline bool playback(Handle media, std::int16_t *samples, std::size_t count)
     return source == SIPRAL_PLAYBACK_PACKET;
 }
 
+/** How this end's audio arrives at the far end, as its last RTCP report has it (RFC 3550 §6.4.1): the
+ * direction only the far end can measure. */
+struct FarEnd {
+    /** The share of packets lost on the way there over the interval of that report, from 0 to 1. */
+    double loss_rate;
+    /** Packets lost on the way there since the call's media began. */
+    std::uint64_t packets_lost;
+    /** The interarrival jitter there, in microseconds. */
+    std::uint64_t jitter_us;
+    /** How long ago the report arrived, in milliseconds; one comes about every five seconds. */
+    std::uint64_t age_ms;
+};
+
+/** What the far end last reported of this end's audio, out of what sipral_media_statistics filled in or
+ * SIPRAL_EVENT_KIND_MEDIA_STATISTICS carries; nothing until its first report,
+ * and none on a call whose RTCP has a port of its own that the application does not read (RFC 5761). */
+inline std::optional<FarEnd> far_end(const sipral_stream_stats_t &stats) noexcept
+{
+    if (stats.has_far_report == 0) {
+        return std::nullopt;
+    }
+    return FarEnd{stats.far_loss_rate_256 / 256.0, stats.far_packets_lost, stats.far_jitter_us,
+                  stats.far_report_age_ms};
+}
+
 /** What a stack is made with (sipral_stack_config_t, the members most programs set). */
 struct StackOptions {
     /** Where its main transport listens, `host:port`. */
@@ -328,6 +354,9 @@ struct AccountOptions {
     std::uint32_t subscription_retry_max_seconds = 0;
     std::string auth_user;
     std::string auth_password;
+    /** The same for this account's registration, so that a phone is reachable again soon after a long outage of
+     * its registrar; the lower it is, the more a registrar that has just come back is asked at once. */
+    std::uint32_t registration_retry_max_seconds = 0;
 };
 
 class Stack;
@@ -577,6 +606,7 @@ public:
         config.webrtc = options.webrtc ? SIPRAL_TOGGLE_ON : SIPRAL_TOGGLE_DEFAULT;
         config.unsolicited_mwi = options.unsolicited_mwi ? SIPRAL_TOGGLE_ON : SIPRAL_TOGGLE_DEFAULT;
         config.subscription_retry_max_seconds = options.subscription_retry_max_seconds;
+        config.registration_retry_max_seconds = options.registration_retry_max_seconds;
         config.auth_user = text(options.auth_user);
         config.auth_user_len = options.auth_user.size();
         config.auth_password = text(options.auth_password);

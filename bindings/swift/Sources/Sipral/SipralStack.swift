@@ -1387,6 +1387,14 @@ public final class SipralStack: @unchecked Sendable {
     /// `Retry-After` from the notifier is still honoured above it
     /// (`sipral_account_config_t::subscription_retry_max_seconds`).
     ///
+    /// `registrationRetryMaxSeconds` is the same for the account's
+    /// registration, so that a phone is reachable again soon after a long
+    /// outage of its registrar. The lower it is, the more a registrar that
+    /// has just come back is asked at once. Zero keeps RFC 5626 §4.5's 1800;
+    /// under 30 is taken as 30, and a `Retry-After` from the registrar is
+    /// still honoured above it
+    /// (`sipral_account_config_t::registration_retry_max_seconds`).
+    ///
     /// `instanceId` is the `+sip.instance` URN of RFC 5626 §4.1
     /// (`urn:uuid:...`, angle brackets optional), on the `Contact` of every
     /// REGISTER, de-registration included: kept across launches, it lets the
@@ -1425,7 +1433,8 @@ public final class SipralStack: @unchecked Sendable {
         security: AccountSecurity = AccountSecurity(),
         push: SipralPush? = nil,
         unsolicitedMwi: Bool = false,
-        subscriptionRetryMaxSeconds: UInt32 = 0
+        subscriptionRetryMaxSeconds: UInt32 = 0,
+        registrationRetryMaxSeconds: UInt32 = 0
     ) throws -> Account {
         guard (registrarAddress == nil) != (serverUri == nil) else {
             throw SipralError(
@@ -1473,7 +1482,8 @@ public final class SipralStack: @unchecked Sendable {
             security: security,
             push: push,
             unsolicitedMwi: unsolicitedMwi,
-            subscriptionRetryMaxSeconds: subscriptionRetryMaxSeconds
+            subscriptionRetryMaxSeconds: subscriptionRetryMaxSeconds,
+            registrationRetryMaxSeconds: registrationRetryMaxSeconds
         )
         movingQueue.sync { accounts[account.handle] = account }
         return account

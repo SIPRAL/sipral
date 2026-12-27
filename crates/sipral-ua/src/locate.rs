@@ -1424,6 +1424,29 @@ mod tests {
         )));
     }
 
+    /// The lookup and the REGISTER behind it wait no longer than the account said.
+    #[test]
+    fn a_name_that_stays_away_is_asked_for_within_the_accounts_own_maximum() {
+        let t0 = Instant::now();
+        let limit = Duration::from_mins(2);
+        let mut agent = agent(t0);
+        let id =
+            agent.add_account(located("sip:nowhere.example.com").registration_retry_max(limit));
+        agent.register(id, t0).unwrap();
+        let end = t0 + Duration::from_hours(1);
+        let seen = run(&mut agent, id, &Dns::default(), t0, end);
+        let mut waits = Vec::new();
+        for event in &seen.events {
+            match event {
+                UaEvent::LocateFailed { retry_in, .. } => waits.push(*retry_in),
+                UaEvent::RegistrationFailed { retry_in, .. } => waits.extend(*retry_in),
+                _ => {}
+            }
+        }
+        assert!(waits.len() > 50, "{waits:?}");
+        assert!(waits.iter().all(|wait| *wait <= limit), "{waits:?}");
+    }
+
     #[test]
     fn a_numeric_registrar_is_registered_with_at_once_and_only_once() {
         let t0 = Instant::now();

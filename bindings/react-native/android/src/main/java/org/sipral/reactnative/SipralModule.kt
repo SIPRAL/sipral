@@ -78,6 +78,7 @@ class SipralModule(context: ReactApplicationContext) : NativeSipralSpec(context)
                 headers = options.text("headers"),
                 unsolicitedMwi = options.flag("unsolicitedMwi") ?: false,
                 subscriptionRetryMaxSeconds = options.number("subscriptionRetryMaxSeconds")?.toLong() ?: 0,
+                registrationRetryMaxSeconds = options.number("registrationRetryMaxSeconds")?.toLong() ?: 0,
             ),
         )
     }

@@ -398,6 +398,13 @@ final class SipralStack {
   /// RFC 5626 §4.5's 1800, under 30 is taken as 30, and a `Retry-After` from
   /// the notifier is still honoured above it; 0 to 4294967295.
   ///
+  /// [registrationRetryMaxSeconds] is the same for the account's
+  /// registration, so that a phone is reachable again soon after a long
+  /// outage of its registrar. The lower it is, the more a registrar that has
+  /// just come back is asked at once. Zero keeps RFC 5626 §4.5's 1800, under
+  /// 30 is taken as 30, and a `Retry-After` from the registrar is still
+  /// honoured above it; 0 to 4294967295.
+  ///
   /// [clientCertificate] is what its TLS or WSS connection presents when the
   /// server asks for one; the stack's `clientCertificate` when null.
   /// Accounts given different [SipralClientCertificate] objects never share
@@ -432,6 +439,7 @@ final class SipralStack {
     SipralClientCertificate? clientCertificate,
     String? instanceId,
     List<(String, String)> headers = const [],
+    int registrationRetryMaxSeconds = 0,
   }) {
     _ensureOpen();
     if ((registrarAddress == null) == (serverUri == null)) {
@@ -445,6 +453,14 @@ final class SipralStack {
       throw ArgumentError.value(
         subscriptionRetryMaxSeconds,
         'subscriptionRetryMaxSeconds',
+        'is 0 to 4294967295',
+      );
+    }
+    if (registrationRetryMaxSeconds < 0 ||
+        registrationRetryMaxSeconds > 0xFFFFFFFF) {
+      throw ArgumentError.value(
+        registrationRetryMaxSeconds,
+        'registrationRetryMaxSeconds',
         'is 0 to 4294967295',
       );
     }
@@ -542,6 +558,7 @@ final class SipralStack {
         ..webrtc = webrtc ? SipralToggle.on : 0
         ..unsolicitedMwi = unsolicitedMwi ? SipralToggle.on : 0
         ..subscriptionRetryMaxSeconds = subscriptionRetryMaxSeconds
+        ..registrationRetryMaxSeconds = registrationRetryMaxSeconds
         ..instanceId = instanceText.$1
         ..instanceIdLen = instanceText.$2
         ..headers = headers.isEmpty ? ffi.nullptr : fields

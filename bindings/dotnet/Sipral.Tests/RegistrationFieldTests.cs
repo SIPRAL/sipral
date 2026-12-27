@@ -9,6 +9,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Sipral;
 using Xunit;
@@ -22,7 +23,7 @@ namespace Sipral.Tests;
 /// whose <c>Contact</c> has no <c>+sip.instance</c>. A loopback registrar
 /// challenges the first REGISTER, grants the answer for a few seconds so the
 /// refresh comes soon, and writes down every REGISTER once, a retransmission
-/// answered as the request it repeats.
+/// answered as the request it repeats; made refusing, it answers every one 503.
 /// </summary>
 public sealed class RegistrationFieldTests
 {
@@ -39,10 +40,12 @@ public sealed class RegistrationFieldTests
         private readonly UdpClient _udp = new(new IPEndPoint(IPAddress.Loopback, 0));
         private readonly Thread _thread;
         private readonly HashSet<string> _seen = new();
+        private readonly bool _refusing;
         private volatile bool _stopped;
 
-        public Registrar()
+        public Registrar(bool refusing = false)
         {
+            _refusing = refusing;
             _udp.Client.ReceiveTimeout = 50;
             Address = $"127.0.0.1:{((IPEndPoint)_udp.Client.LocalEndPoint!).Port}";
             _thread = new Thread(Serve) { IsBackground = true };
@@ -92,7 +95,11 @@ public sealed class RegistrationFieldTests
                     lines.Add($"{name}: {value}");
                 }
                 string status;
-                if (Header("Authorization", message) is null && Registers.Count == 1)
+                if (_refusing)
+                {
+                    status = "503 Service Unavailable";
+                }
+                else if (Header("Authorization", message) is null && Registers.Count == 1)
                 {
                     status = "401 Unauthorized";
                     lines.Add("WWW-Authenticate: Digest realm=\"example.com\", nonce=\"n1\", qop=\"auth\"");
@@ -149,6 +156,49 @@ public sealed class RegistrationFieldTests
         {
             Assert.Equal("k-17", Header("X-Push-Key", register));
             Assert.Contains($"+sip.instance=\"<{Urn}>\"", Header("Contact", register) ?? string.Empty);
+        }
+    }
+
+    /// <summary><c>registrationRetryMaxSeconds</c> caps the back-off of a
+    /// registrar that refuses: the second wait in a row, 60 to 120 seconds by
+    /// RFC 5626 §4.5, stays within the 30 asked for.</summary>
+    [Fact]
+    public async Task ARegistrationRetryLimitCapsTheWaitAfterARefusal()
+    {
+        using var registrar = new Registrar(refusing: true);
+        using var stack = new SipralStack(audio: SipralAudio.Application);
+        var capped = stack.AddAccount(
+            "sip:alice@example.com", registrar.Address, registrar: "sip:example.com",
+            registrationRetryMaxSeconds: 30);
+        var usual = stack.AddAccount(
+            "sip:bob@example.com", registrar.Address, registrar: "sip:example.com",
+            subscriptionRetryMaxSeconds: 30);
+        Assert.InRange(await SecondWaitAsync(stack, capped), 15_000UL, 30_000UL);
+        Assert.InRange(await SecondWaitAsync(stack, usual), 60_000UL, 120_000UL);
+    }
+
+    private static async Task<ulong> SecondWaitAsync(SipralStack stack, Account account)
+    {
+        var waits = Channel.CreateUnbounded<ulong>();
+        void Listen(object? sender, SipralEventArgs e)
+        {
+            if (e.Account == account.Handle && e.Registration is { RetryInMs: > 0 } refused)
+            {
+                waits.Writer.TryWrite(refused.RetryInMs);
+            }
+        }
+        stack.EventReceived += Listen;
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            account.Register();
+            await waits.Reader.ReadAsync(deadline.Token);
+            account.Register();
+            return await waits.Reader.ReadAsync(deadline.Token);
+        }
+        finally
+        {
+            stack.EventReceived -= Listen;
         }
     }
 

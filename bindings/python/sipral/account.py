@@ -151,6 +151,7 @@ class Account:
         subscription_retry_max_seconds: int = 0,
         instance_id: str | None = None,
         headers=None,
+        registration_retry_max_seconds: int = 0,
     ) -> "Account":
         aor_bytes = aor.encode("utf-8")
         registrar_address_bytes = (registrar_address or "").encode("utf-8")
@@ -261,6 +262,7 @@ class Account:
         config.webrtc = 1 if webrtc else 0
         config.unsolicited_mwi = lib.SIPRAL_TOGGLE_ON if unsolicited_mwi else 0
         config.subscription_retry_max_seconds = subscription_retry_max_seconds
+        config.registration_retry_max_seconds = registration_retry_max_seconds
         realms_bytes = "\n".join(realms or ()).encode("utf-8")
         realms_buf = ffi.new("char[]", realms_bytes) if realms_bytes else None
         if realms_buf is not None:

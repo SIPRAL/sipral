@@ -402,6 +402,8 @@ off by default: RFC 6665 §4.1.3 has such a NOTIFY answered 481
 `addAccount(..., subscriptionRetryMaxSeconds = 120)` (ABI 1.13) caps how long
 a failed subscription of the account waits before trying again (from 30
 seconds; zero keeps RFC 5626's 1800), for busy lamps back within minutes.
+`registrationRetryMaxSeconds` (ABI 1.18) is the same for its registration, for
+a phone reachable again soon after a long outage of its registrar.
 
 `SipralClient.events` and `SipralCall.events` (and `SipralCall.digits`,
 derived from it) are a `kotlinx.coroutines.flow.SharedFlow` with `replay =
@@ -783,6 +785,13 @@ profile whatever this end says, and `answerCall(event, feedback = true)`
 adds the NACKs and reduced size. `media.rtcpFeedback()` says what was
 agreed, and `statistics()` counts the NACKs, the early and reduced-size
 packets.
+
+`statistics().farEnd` is how this end's audio arrives at the far end, as its
+last RTCP report has it (RFC 3550 §6.4.1): `lossRate`, `packetsLost`,
+`jitterUs` and `ageMs`, or null until there is one. The end-of-call record
+(`SipralCall.finalStatistics`) has it as well.
+It needs RTCP on the audio's port (`a=rtcp-mux`), as
+WebRTC, ICE and DTLS-SRTP calls have it (`docs/05-media.md`).
 
 `codecs` on `placeCall` and `answerCall` orders one call's codecs:
 `"L16/16000"` or `"L16/8000"` offers linear audio, which no default offer

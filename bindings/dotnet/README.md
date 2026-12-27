@@ -410,6 +410,8 @@ it is refused 481 as RFC 6665 §4.1.3 asks.
 `AddAccount(..., subscriptionRetryMaxSeconds: 120)` caps how long a failed
 subscription of the account waits before trying again (from 30 seconds; zero
 keeps RFC 5626's 1800), for busy lamps back within minutes.
+`registrationRetryMaxSeconds` is the same for its registration, for a phone
+reachable again soon after a long outage of its registrar.
 
 `new SipralStack()` with no `bindHost` listens on every interface and
 advertises the address of the operating system's route toward the server of
@@ -589,7 +591,12 @@ with `SipralStatus.NotNegotiated`. Text travels in the clear, so it is offered
 on plain RTP calls and left out of one keyed by SRTP or gathering ICE. `Feedback: true` offers RTP/AVPF with Generic NACKs and
 reduced-size RTCP (RFC 4585, RFC 5506): `Media.Info()` says `Feedback`,
 `GenericNack` and `ReducedSize`, and `Media.Statistics().Feedback` counts the
-NACKs and early packets, `null` on a call that runs none. `Focus: true`
+NACKs and early packets, `null` on a call that runs none; its `FarEnd` is how
+this end's audio arrives at the far end, as its last RTCP report has it
+(`LossRate`, `PacketsLost`, `JitterUs`, `AgeMs`), `null` until there is one.
+It needs RTCP on the audio's port (`a=rtcp-mux`), as
+WebRTC, ICE and DTLS-SRTP calls have it (`docs/05-media.md`).
+`Focus: true`
 answers (or places) as a conference focus (RFC 4579), and `call.SetFocus(...)`
 says so later; on the other end `call.ConferenceUri` names the conference,
 `null` when the far end is no focus, and `call.SubscribeConference()` watches

@@ -64,6 +64,19 @@ def _text(pointer, length: int) -> str | None:
     return None if raw is None else raw.decode("utf-8", "replace")
 
 
+def _far_end(stats) -> dict[str, object] | None:
+    """What the far end last reported of this end's audio (RFC 3550 Section
+    6.4.1), or ``None`` until it has."""
+    if not stats.has_far_report:
+        return None
+    return {
+        "loss_rate": int(stats.far_loss_rate_256) / 256,
+        "packets_lost": int(stats.far_packets_lost),
+        "jitter_us": int(stats.far_jitter_us),
+        "age_ms": int(stats.far_report_age_ms),
+    }
+
+
 def _statistics(pointer) -> dict[str, object] | None:
     """`sipral_stream_stats_t*`, copied field by field, or ``None``."""
     if pointer == ffi.NULL:
@@ -88,6 +101,7 @@ def _statistics(pointer) -> dict[str, object] | None:
         "suffering": bool(stats.suffering),
         "silent_for_ms": int(stats.silent_for_ms),
         "frames_underrun": int(stats.frames_underrun),
+        "far_end": _far_end(stats),
     }
 
 
