@@ -5565,12 +5565,12 @@ fn an_opus_far_end_that_stops_in_its_pauses_leaves_its_room_behind_it_unbroken()
     );
 }
 
-/// The jitter buffer drops or adds a frame only where nothing is heard. In a
-/// room's noise the frame would be missed by the decoder behind it, and
-/// heard; the detector still calls that noise a pause for the listeners that
-/// ask it. A-law has no zero, and its silence is silence all the same.
+/// A pause has a room in it, and is one to the jitter buffer all the same: a
+/// buffer that waited for digital silence kept for the rest of the call what
+/// one hold on the way had made it take. A-law has no zero, and its silence
+/// is silence too.
 #[test]
-fn the_jitter_buffer_is_told_of_a_pause_only_where_there_is_nothing_to_hear() {
+fn the_jitter_buffer_is_told_of_a_pause_with_a_room_in_it() {
     let line = |port: u16, law: &str| {
         format!(
             "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
@@ -5611,7 +5611,7 @@ fn the_jitter_buffer_is_told_of_a_pause_only_where_there_is_nothing_to_hear() {
             }
             at += TICK;
         }
-        assert_eq!(paused, [false, true], "law {law}: the room, then silence");
+        assert_eq!(paused, [true, true], "law {law}: the room, then silence");
     }
 }
 

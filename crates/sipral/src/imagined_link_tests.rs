@@ -986,6 +986,21 @@ fn a_decoder_that_remembers_is_not_disturbed_by_a_move_of_the_delay() {
     }
 }
 
+/// One hold of 300 ms, in a room and in ordinary speech, does not leave its
+/// delay to the rest of the call.
+#[test]
+fn the_delay_one_hold_cost_is_given_back_within_half_a_minute() {
+    for codec in CODECS {
+        for seed in 1..=4 {
+            let back = call(&HICCUP, codec, seed).back_after_the_hiccup();
+            assert!(
+                back.is_some_and(|seconds| seconds < 30),
+                "{codec}, seed {seed}: {back:?} s"
+            );
+        }
+    }
+}
+
 /// The verdict the buffer moves on is on the frame before the one it gives
 /// up, and a word opens in one frame. The frame due is heard before it goes,
 /// and a word is played.

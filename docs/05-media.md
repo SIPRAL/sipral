@@ -645,9 +645,12 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   the frame, and no frame of fluent speech is quiet. Without the two, a
   headless agent on a call with a microphone at the far end is never told
   that the caller has stopped talking.
-- **The buffer moves its delay only where there is nothing to hear.** The
-  facade calls a frame a pause for the buffer when the detector does and the
-  frame is digital silence as well.
+- **The buffer moves its delay in every pause the detector finds.** A room
+  is as good a pause as digital silence, and most calls have no other. After
+  one hold of 300 ms on the way a buffer that waits for digital silence
+  keeps that delay for the rest of the call; in a room's pauses it is given
+  back within some fifteen seconds of ordinary speech. The three points
+  below are what let it move there without being heard.
 - **A move of the delay does not disturb the decoder.** G.722, G.729 and
   Opus decode each frame from where the one before it left them. The frame
   the buffer gives up is therefore decoded like any other before it goes

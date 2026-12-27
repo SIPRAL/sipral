@@ -86,10 +86,6 @@ const DRY_CONCEALED_MS: u32 = 60;
 /// sender describes the noise again (RFC 7587 §3.1.3), so that one of them lost leaves no hole.
 const DTX_NOISE_MS: u32 = 800;
 
-/// The loudest sample of digital silence: A-law has no zero, and its silence decodes to eight
-/// (Recommendation G.711, table 1a).
-const UNHEARD: u16 = 8;
-
 /// A datagram to send on the media socket. Borrowed from the session's buffer to avoid allocating
 /// 50 times a second.
 #[derive(Clone, Copy, Debug)]
@@ -1410,13 +1406,13 @@ impl MediaSession {
         // detectors listen to the far end before anything of ours is mixed in
         self.signals.heard(room, &mut self.events);
         // the jitter buffer moves its delay only in the far end's pauses, judged on this decoded
-        // frame, and only in a pause with nothing in it
-        let paused = self.inbound_voice.process(room) == vad::Activity::Silence;
-        self.activity = if paused && room.iter().all(|said| said.unsigned_abs() <= UNHEARD) {
-            self.splice.keep(room);
-            Activity::Silence
-        } else {
-            Activity::Speech
+        // frame
+        self.activity = match self.inbound_voice.process(room) {
+            vad::Activity::Speech => Activity::Speech,
+            vad::Activity::Silence => {
+                self.splice.keep(room);
+                Activity::Silence
+            }
         };
         if let Some(error) = self
             .recorder
