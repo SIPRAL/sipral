@@ -51,6 +51,14 @@ packet of its stream, taken as one packet every twenty milliseconds for the
 events that are written in time. What is not RTP -- RTCP, STUN, DTLS -- is
 never lost and waits the mean delay.
 
+A stream of video has no such place: a picture is as many packets as it
+takes, and one that went missing goes again under its own number. With
+`--video PT[,PT...]` the packets of those payload types are walked over the
+link one by one as they come (`Walk`), at the time they come: the same
+outages, stalls and bursts as the audio beside them, and losses and delays of
+their own, so the audio's list is the same with a picture beside it or
+without. A seed then names the odds of a picture and not each packet of it.
+
 `run` writes one line per packet to its log when it ends: direction, kind,
 SSRC, sequence number, timestamp, place, arrival, the instant it was let go
 (-1 for a packet lost) and how late past that the verdict left, a checksum of
@@ -256,45 +264,45 @@ def _events(rng, shape, span_ms):
         at += length
 
 
-def draw(spec, seed, direction, count):
-    """The fate of the first `count` packets of a stream: a list of
-    `(lost, delay_ms)`.
+class Walk:
+    """A stream on its way over the link: the fate of each packet in turn, at
+    the milliseconds into the call it is handed.
 
-    Outages, stalls and bursts belong to the link, so both directions of a
-    call draw the same ones; the loss and the delay of each packet are drawn
-    apart for each direction.
+    Outages, stalls and bursts belong to the link, so every stream of a call
+    meets the same ones; the loss and the delay of each packet are drawn
+    apart for each direction and for each `stream`.
     """
-    if spec["turns"] is not None:
-        return _draw_turns(spec, seed, direction, count)
-    link = random.Random(f"{seed}/link")
-    span = count * PACKET_MS
-    stalls = _events(link, spec["stalls"], span) + spec["holds"]
-    bursts = _events(link, spec["bursts"], span)
-    silences = sorted(spec["outages"] + bursts)
 
-    rng = random.Random(f"{seed}/{direction}")
-    normal = statistics.NormalDist()
-    in_bad = False
-    jumped = False
-    fates = []
-    for place in range(count):
-        when = place * PACKET_MS
+    def __init__(self, spec, seed, direction, span_ms, stream=""):
+        link = random.Random(f"{seed}/link")
+        self.spec = spec
+        self.stalls = _events(link, spec["stalls"], span_ms) + spec["holds"]
+        bursts = _events(link, spec["bursts"], span_ms)
+        self.silences = sorted(spec["outages"] + bursts)
+        self.rng = random.Random(f"{seed}/{direction}{stream}")
+        self.normal = statistics.NormalDist()
+        self.in_bad = False
+        self.jumped = False
+
+    def step(self, when):
+        """`(lost, delay_ms)` of the next packet, sent at `when`."""
+        spec, rng = self.spec, self.rng
         lost = False
         loss = spec["loss"]
         if loss is not None and loss[0] == "independent":
             lost = rng.random() < loss[1]
         elif loss is not None:
             _, enter, leave, bad, good = loss
-            lost = rng.random() < (bad if in_bad else good)
+            lost = rng.random() < (bad if self.in_bad else good)
             moved = rng.random()
-            in_bad = (moved >= leave) if in_bad else (moved < enter)
+            self.in_bad = (moved >= leave) if self.in_bad else (moved < enter)
 
         delay = spec["delay"]
         if spec["jitter"] > 0.0:
             uniform = rng.random()
             if spec["normal"]:
                 # the open interval the inverse wants
-                delay += spec["jitter"] * normal.inv_cdf(min(max(uniform, 1e-12), 1 - 1e-12))
+                delay += spec["jitter"] * self.normal.inv_cdf(min(max(uniform, 1e-12), 1 - 1e-12))
             else:
                 delay += spec["jitter"] * (2.0 * uniform - 1.0)
         if spec["reorder"] is not None:
@@ -305,19 +313,27 @@ def draw(spec, seed, direction, count):
             # clumps
             again = rng.random() < correlation
             fresh = rng.random() < share
-            jumped = jumped if again else fresh
-            if jumped:
+            self.jumped = self.jumped if again else fresh
+            if self.jumped:
                 delay = 0.0
         delay = max(delay, 0.0)
 
-        for start, length in stalls:
+        for start, length in self.stalls:
             if start <= when < start + length:
                 delay += start + length - when
-        for start, length in silences:
+        for start, length in self.silences:
             if start <= when < start + length:
                 lost = True
-        fates.append((lost, delay))
-    return fates
+        return lost, delay
+
+
+def draw(spec, seed, direction, count):
+    """The fate of the first `count` packets of a stream of audio: a list of
+    `(lost, delay_ms)`."""
+    if spec["turns"] is not None:
+        return _draw_turns(spec, seed, direction, count)
+    walk = Walk(spec, seed, direction, count * PACKET_MS)
+    return [walk.step(place * PACKET_MS) for place in range(count)]
 
 
 def _attribute(kind, data):
@@ -421,15 +437,17 @@ def udp_payload(packet):
     return packet[header + 8:]
 
 
-def classify(payload):
-    """`("rtp", ssrc, sequence, timestamp)` for an RTP packet, and the kind
+def classify(payload, video=frozenset()):
+    """`("rtp", ssrc, sequence, timestamp)` for an RTP packet, `"video"` in
+    place of `"rtp"` for one of those payload types, and the kind
     alone for what shares its port (RFC 7983's first octet, RFC 5761's
     payload types)."""
     if len(payload) >= 12 and payload[0] >> 6 == 2:
         if 72 <= (payload[1] & 0x7F) <= 76:
             return ("rtcp",)
         sequence, timestamp, ssrc = struct.unpack_from("!HII", payload, 2)
-        return ("rtp", ssrc, sequence, timestamp)
+        kind = "video" if payload[1] & 0x7F in video else "rtp"
+        return (kind, ssrc, sequence, timestamp)
     if payload and payload[0] < 4:
         return ("stun",)
     if payload and 20 <= payload[0] < 64:
@@ -441,19 +459,36 @@ class Link:
     """The fates of one call, both directions, and what was done with every
     packet."""
 
-    def __init__(self, spec, seed, count):
+    def __init__(self, spec, seed, count, video=()):
+        if video and spec["turns"] is not None:
+            raise SpecError("a picture is not carried from link to link")
         self.spec = spec
+        self.video = frozenset(video)
+        self.walks = {name: Walk(spec, seed, name, count * PACKET_MS, "/video")
+                      for name in ("in", "out")} if video else {}
+        self.started = {}
         self.fates = {name: draw(spec, seed, name, count) for name in ("in", "out")}
         self.first = {}
         self.rows = []
         self.late_ns = 0
         self.first_in_line = False
         self.counts = {name: {"rtp": 0, "lost": 0, "other": 0} for name in ("in", "out")}
+        if video:
+            for counts in self.counts.values():
+                counts.update({"video": 0, "video_lost": 0})
 
-    def fate(self, direction, payload):
-        """`(lost, delay_ns, row)` for one datagram."""
-        kind = classify(payload)
+    def fate(self, direction, payload, arrived=0):
+        """`(lost, delay_ns, row)` for one datagram that came at `arrived`."""
+        kind = classify(payload, self.video)
         counts = self.counts[direction]
+        if kind[0] in ("rtp", "video"):
+            self.started.setdefault(direction, arrived)
+        if kind[0] == "video":
+            lost, delay = self.walks[direction].step((arrived - self.started[direction]) / 1e6)
+            row = [direction, *kind, counts["video"]]
+            counts["video"] += 1
+            counts["video_lost"] += lost
+            return lost, int(delay * 1e6), row
         if kind[0] != "rtp":
             counts["other"] += 1
             return False, int(self.spec["delay"] * 1e6), [direction, kind[0], 0, 0, 0, -1]
@@ -471,7 +506,7 @@ class Link:
 
 def run(arguments):
     spec = parse(arguments.spec)
-    link = Link(spec, arguments.seed, arguments.count)
+    link = Link(spec, arguments.seed, arguments.count, arguments.video)
     queues = Queues([arguments.queue_in, arguments.queue_out])
     directions = {arguments.queue_in: "in", arguments.queue_out: "out"}
     stopping = []
@@ -512,7 +547,7 @@ def run(arguments):
                 if payload is None:
                     queues.verdict(queue, packet, True)
                     continue
-                lost, delay, row = link.fate(directions[queue], payload)
+                lost, delay, row = link.fate(directions[queue], payload, arrived)
                 row += [arrived, -1, 0, len(payload), zlib.crc32(payload[12:])]
                 link.rows.append(row)
                 if arguments.payloads and row[1] == "rtp":
@@ -571,6 +606,9 @@ def main(argv):
     commands.choices["run"].add_argument("--queue-in", type=int, required=True)
     commands.choices["run"].add_argument("--queue-out", type=int, required=True)
     commands.choices["run"].add_argument("--log", required=True)
+    commands.choices["run"].add_argument(
+        "--video", type=lambda text: [int(each) for each in text.split(",")], default=[],
+        metavar="PT[,PT...]", help="the payload types that are pictures")
     commands.choices["run"].add_argument(
         "--payloads", help="also keep what every RTP packet carried, in this file")
     commands.choices["list"].add_argument("--direction", choices=("in", "out"), default="in")

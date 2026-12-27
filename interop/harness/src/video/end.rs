@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use sipral::{
     Account, AccountId, CallHandle, CallMedia, CallVideo, CodecCatalog, Direction, EndpointConfig,
-    Event, MediaConfig, MediaEvent, Rate, Relays, UaEvent, VideoEvent,
+    Event, MediaConfig, MediaEvent, Rate, Relays, UaEvent, VideoEvent, VideoFormat,
 };
 
 use super::ledger::{Ledger, Reel, Sent};
@@ -204,6 +204,9 @@ pub(super) struct End {
     pub(super) account: AccountId,
     pub(super) catalog: CodecCatalog,
     pub(super) reel: Rc<Reel>,
+    /// What its calls' video may be: the film's own format unless a probe
+    /// says otherwise.
+    pub(super) formats: Vec<VideoFormat>,
     ip: IpAddr,
     /// Whether the calls this end answers are given video.
     pub(super) with_video: bool,
@@ -262,6 +265,7 @@ impl End {
             endpoint,
             account,
             catalog,
+            formats: vec![reel.kind().format()],
             reel,
             ip: terms.ip,
             with_video: true,
@@ -274,7 +278,7 @@ impl End {
     }
 
     fn video_at(&self, at: SocketAddr) -> CallVideo {
-        CallVideo::new(at, vec![self.reel.kind().format()])
+        CallVideo::new(at, self.formats.clone())
     }
 
     /// Place or answer a call with sockets of its own, its audio's beside its

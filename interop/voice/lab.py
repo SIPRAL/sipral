@@ -48,7 +48,10 @@ Everything is kept under SIPRAL_VOICE_WORK (/dev/shm/sipral-voice unless
 set): recordings and logs are written to memory, since a client that waits
 for a disk to take its log is a client measured late. SIPRAL_VOICE_AGENT
 names the headless agent (a Linux build), SIPRAL_VOICE_VISQOL the folder
-that holds ViSQOL's `visqol` binary and its `model/`.
+that holds ViSQOL's `visqol` binary and its `model/`, and
+SIPRAL_VOICE_HARNESS the interop harness built with `--features video`, for
+the two clients that are one program with a picture beside the sound and
+without: `--clients harness-sound,harness-film`.
 
 The speech is from Mini LibriSpeech (dev-clean-2, www.openslr.org/31),
 which is CC BY 4.0: "LibriSpeech: an ASR corpus based on public domain audio
@@ -96,6 +99,8 @@ IMAGES = {
     "baresip": "FROM fedora:44\nRUN dnf -y -q install baresip baresip-opus baresip-g722 && dnf clean all\n",
     "linphone": "FROM debian:trixie-slim\nRUN apt-get update && apt-get install -y --no-install-recommends "
                 "linphone-cli && rm -rf /var/lib/apt/lists/*\n",
+    "film": "FROM debian:trixie-slim\nRUN apt-get update && apt-get install -y --no-install-recommends "
+            "ffmpeg && rm -rf /var/lib/apt/lists/*\n",
     "score": "FROM python:3.13-slim\nRUN pip install --no-cache-dir numpy scipy\n",
 }
 
@@ -138,6 +143,7 @@ BROWSER_IMAGE = "sipral-lab-browser"
 QUIET_PATIENCE_S = 1800.0
 PRESSURE_MOST = 10.0
 LATE_MOST_MS = 5.0
+FILM_PAYLOAD = 99
 
 # The clients, and the variants of each a run may name: the program is the
 # part before the dash. What a variant adds to its program's configuration
@@ -173,6 +179,13 @@ CLIENTS = {
     # answers the offer, and the client is the server of the handshake
     "sipral-ice-placed": "",
     "sipral-dtls-placed": "",
+    # the interop harness (interop/harness/src/video/voice.rs), called on a
+    # line with video: it turns the video down, or takes it and sends a film
+    # at 1.5 Mbit/s for as long as the call lasts. The link gives the sound
+    # the same fates either way. Asterisk sends no picture back: the one it
+    # recorded of a call, it played at a third of its pace
+    "harness-sound": "",
+    "harness-film": "",
 }
 
 # What the account of a client configured by a file is given beside its
@@ -195,6 +208,8 @@ def line(client, codec):
     """The line of interop/voice/asterisk/pjsip.conf a client registers as."""
     if program(client) == "chrome":
         return f"voice-web-{codec}"
+    if program(client) == "harness":
+        return f"voice-video-{codec}"
     way = variant(client).removesuffix("-placed").partition("-")[2]
     if way not in ("ice", "dtls"):
         return f"voice-{codec}"
@@ -299,6 +314,32 @@ def prepare_speech(arguments):
     for path in sorted(out.glob("s??.wb.wav")):
         with wave.open(str(path)) as audio:
             print(f"{path.name}: {audio.getnframes() / audio.getframerate():.2f} s")
+
+
+def harness():
+    return pathlib.Path(os.environ.get(
+        "SIPRAL_VOICE_HARNESS", str(ROOT / "target" / "release" / "sipral-interop")))
+
+
+def film_folder():
+    return speech_folder() / "film"
+
+
+def prepare_film():
+    """The picture `harness-film` sends: slices that fit a packet, the only
+    way of H.264 a client may send that was offered it with no parameters."""
+    folder = film_folder()
+    if (folder / "film.h264").exists():
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    sh("docker", "run", "--rm", "-v", f"{folder}:/film", image("film"),
+       "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+       "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25", "-frames:v", "250",
+       "-pix_fmt", "yuv420p", "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1",
+       "-preset", "veryfast", "-tune", "zerolatency", "-b:v", "1500k", "-maxrate", "1500k",
+       "-bufsize", "750k", "-g", "50",
+       "-x264-params", "aud=1:repeat-headers=1:slice-max-size=1100",
+       "-f", "h264", "/film/film.h264")
 
 
 def pressure():
@@ -478,6 +519,16 @@ class Cell:
                 f"exec /sipral/{agent.name} --register {user}@asterisk "
                 f"--registrar {self.asterisk_ip}:5060 --pass {PASSWORD} "
                 f"{call}{say}--hear /out/heard.wav </tmp/in")
+        elif which == "harness":
+            build = harness()
+            other = build.with_name(f"{build.name}@{word}")
+            if word and other.exists():
+                build = other
+            self.docker(
+                *head, "-v", f"{build}:/harness:ro", "-e", "SIPRAL_VIDEO_DIR=/voice/film",
+                "-e", f"SIPRAL_CODEC={codec}",
+                "debian:trixie-slim", "/harness", "--video-voice", user,
+                f"{self.asterisk_ip}:5060", "/out/heard.wav", client.partition("-")[2])
         elif which == "pjsua":
             say = ("--auto-loop " if client == "pjsua-loop"
                    else "--play-file=/voice/mic16000.wav --auto-play ")
@@ -543,7 +594,8 @@ class Cell:
 
     def quit_client(self, client):
         client = program(client)
-        if client == "chrome":
+        alone = client in ("chrome", "harness")
+        if alone:
             pass  # it ends by itself once its call is over and written down
         elif client == "baresip":
             self.docker("exec", f"{self.name}-client", "bash", "-c",
@@ -551,12 +603,27 @@ class Cell:
         else:
             word = {"sipral": "quit", "pjsua": "q", "linphone": "quit"}[client]
             self.client(f"printf '{word}\\n' >/tmp/in")
-        for _ in range(80 if client == "chrome" else 40):
+        for _ in range(80 if alone else 40):
             running = self.docker("inspect", "-f", "{{.State.Running}}",
                                   f"{self.name}-client", check=False).strip()
             if running != "true":
                 break
             time.sleep(0.1)
+
+    def ring(self, user, extension, codec):
+        """Have Asterisk call the client. `channel originate` offers sound
+        and nothing else; with a `codec` the call is one of its call files
+        instead, which may name the picture's format too."""
+        if codec is None:
+            self.asterisk(f"channel originate PJSIP/{user} extension {extension}@voice")
+            return
+        sound = {"g711": "ulaw", "g722": "g722"}[codec]
+        wanted = (f"Channel: PJSIP/{user}\nContext: voice\nExtension: {extension}\n"
+                  f"Priority: 1\nCodecs: {sound},h264\n")
+        # moved there whole: Asterisk reads a file as soon as it sees one
+        self.docker("exec", "-i", f"{self.name}-asterisk", "sh", "-c",
+                    "cat >/tmp/ring.call && mv /tmp/ring.call /var/spool/asterisk/outgoing/",
+                    stdin=wanted)
 
     def channels(self):
         found = re.search(r"(\d+) active channel", self.asterisk("core show channels count"))
@@ -566,6 +633,7 @@ class Cell:
         """One call. What it left is moved to `keep`."""
         client, codec, link, seed = job["client"], job["codec"], job["link"], job["seed"]
         sample = seed % len(SAMPLES)
+        filmed = program(client) == "harness"
         extension = f"97{sample:02d}"
         for stale in self.folder.iterdir():
             stale.unlink()
@@ -577,6 +645,8 @@ class Cell:
         before = pressure()
         spec = link_spec(link)
         payloads = " --payloads /out/payloads.log" if job.get("payloads") else ""
+        # what Asterisk numbers H.264 in the offer of its call
+        payloads += f" --video {FILM_PAYLOAD}" if filmed else ""
         # a fate for every packet of the sample, and for a minute at least
         count = max(3000, int(sample_seconds(sample) * 50) + 500)
         self.background("shaper", f"python3 /lab/shaper.py run --spec '{spec}' --seed {seed} "
@@ -595,7 +665,7 @@ class Cell:
                 if not places(client):
                     time.sleep(0.5)
                     note["originated_ns"] = time.monotonic_ns()
-                    self.asterisk(f"channel originate PJSIP/{user} extension {extension}@voice")
+                    self.ring(user, extension, codec if filmed else None)
                 time.sleep(1.0)
                 if self.channels() == 0:
                     note["failed"] = "the call was not taken"
@@ -664,8 +734,15 @@ def run(arguments):
             raise SystemExit(f"no such client: {each} ({', '.join(sorted(CLIENTS))})")
     if any(program(each) == "sipral" for each in clients) and not os.access(agent, os.X_OK):
         raise SystemExit(f"no headless agent at {agent}; set SIPRAL_VOICE_AGENT")
+    filmed = any(program(each) == "harness" for each in clients)
+    if filmed and not os.access(harness(), os.X_OK):
+        raise SystemExit(f"no interop harness at {harness()}; set SIPRAL_VOICE_HARNESS")
+    if filmed and "opus" in arguments.codecs.split(","):
+        raise SystemExit("the interop harness has no Opus: --codecs g711,g722")
     if not (speech_folder() / "s00.wb.wav").exists():
         raise SystemExit("no speech samples: run `lab.py speech` first")
+    if filmed:
+        prepare_film()
     # the queue the link reads from; loading it needs the host's root
     sh("modprobe", "-a", "nfnetlink_queue", "nft_queue", check=False)
     jobs = queue.Queue()

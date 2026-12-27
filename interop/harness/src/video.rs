@@ -55,6 +55,7 @@ mod moving;
 mod partner;
 mod relayed;
 mod sync;
+mod voice;
 
 /// `interop/asterisk/extensions.conf`'s echo.
 const ASTERISK_ECHO: &str = "9008";
@@ -533,6 +534,7 @@ pub(crate) fn probe(flag: &str, args: &[String]) -> Option<ExitCode> {
         "--video-move" => moving::run,
         "--video-partner" => partner::run,
         "--video-relay" => relayed::run,
+        "--video-voice" => voice::run,
         "--video-first" => first::run,
         "--video-many" => many::run,
         "--video-many-one" => many::run_one,
