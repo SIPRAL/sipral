@@ -363,16 +363,15 @@ public final class SipralAppLifecycle: @unchecked Sendable {
     }
 
     /// `account` frozen and handed to the writer. With no binding to freeze,
-    /// what is written goes only when the registration is over: in the
-    /// background, and from a resume to the registrar's answer, the stack
-    /// counts none as bound and the record is still the one to keep.
+    /// what is written goes unless a REGISTER is still to bring one: the
+    /// account never asked in this process, or its registration is over.
     private func write(key: String, account: Account, now: UInt64) {
         let snapshot: [UInt8]
         do {
             snapshot = try account.freeze()
         } catch let refused as SipralError where refused.status == .wrongState {
             switch try? account.registrationState {
-            case .failed, .unregistered:
+            case .idle, .failed, .unregistered:
                 hand(nil, for: Self.storeKey(key))
             default:
                 break

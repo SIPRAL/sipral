@@ -920,7 +920,10 @@ impl UserAgent {
     /// Write an account's registration down, so a later start can continue it.
     ///
     /// `None` when there is no binding: never registered, never will, or
-    /// failed.
+    /// failed. A binding granted and not lapsed is written down with a
+    /// REGISTER for it on its way too, unanswered: the sequence number that
+    /// one used is used, and a process that went on from the one before it
+    /// would be refused for it.
     ///
     /// The bytes are opaque and versioned. Storing and protecting them is the
     /// application's: not a secret, but they name who uses this device.
@@ -928,7 +931,14 @@ impl UserAgent {
     pub fn freeze_registration(&self, account: AccountId, now: Instant) -> Option<Vec<u8>> {
         let config = self.accounts.get(&account)?;
         let reg = self.registrations.get(&account)?;
-        if !reg.is_bound() && reg.state != RegistrationState::Restored {
+        let asked_again = matches!(
+            reg.state,
+            RegistrationState::Unverified
+                | RegistrationState::Registering
+                | RegistrationState::Retrying
+        ) && !reg.unregistering
+            && reg.lapses_at.is_some_and(|at| now < at);
+        if !reg.is_bound() && reg.state != RegistrationState::Restored && !asked_again {
             return None;
         }
         Some(freeze(reg, &config.aor, now))

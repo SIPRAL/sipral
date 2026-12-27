@@ -227,6 +227,14 @@ internal suspend fun lateAcceptanceChecks(): String {
                 assertNotNull(lifecycle.enteredBackground())
                 assertTrue(lifecycle.awaitWritten(10_000), "the writer did not finish")
                 assertNotNull(store.records[storeKey], "a look at the screen removed the registration")
+                // an account that asked for nothing in this process has nothing to go on from
+                val erin = client.addAccount("sip:erin@example.com", registrar.address, registrar = "sip:example.com")
+                store.write("sipral.registration.erin", byteArrayOf(1))
+                lifecycle.keep(erin, "erin")
+                lifecycle.enteredForeground()
+                assertNotNull(lifecycle.enteredBackground())
+                assertTrue(lifecycle.awaitWritten(10_000), "the writer did not finish")
+                assertNull(store.records["sipral.registration.erin"], "an account that never registered kept a record")
                 return "an acceptance read only in the background leaves the record written on the way there"
             } finally {
                 client.close()

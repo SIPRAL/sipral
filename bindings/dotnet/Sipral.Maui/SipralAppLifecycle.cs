@@ -281,10 +281,9 @@ public sealed class SipralAppLifecycle
         }
     }
 
-    // With no binding to freeze, what is written goes only when the
-    // registration is over: in the background, and from a resume to the
-    // registrar's answer, the stack counts none as bound and the record is
-    // still the one to keep. Frozen is raised only into the background.
+    // With no binding to freeze, what is written goes unless a REGISTER is
+    // still to bring one: the account never asked in this process, or its
+    // registration is over. Frozen is raised only into the background.
     private void Write(string key, Account account, long nowMs, bool intoBackground = true)
     {
         byte[] snapshot;
@@ -320,7 +319,9 @@ public sealed class SipralAppLifecycle
         try
         {
             return account.RegistrationState()
-                is SipralRegistrationState.Failed or SipralRegistrationState.Unregistered;
+                is SipralRegistrationState.Idle
+                or SipralRegistrationState.Failed
+                or SipralRegistrationState.Unregistered;
         }
         catch (SipralException)
         {

@@ -339,7 +339,11 @@ for `TelecomBridge` against fakes, and over loopback the caller reads the
 
 `freeze_registration` writes an account's registration down;
 `thaw_registration` reads it back into an account that has been added and has
-not registered. One layout, version 1, every number big-endian:
+not registered. A binding the registrar granted and that has not lapsed is
+written down also while a REGISTER for it is on its way, unanswered, with the
+sequence number that one used: a phone looked at for a second and put away
+again does not leave its next process a number its registrar has already
+seen. One layout, version 1, every number big-endian:
 
 | bytes | what |
 |---|---|

@@ -622,6 +622,47 @@ fn restored(t0: Instant) -> (UserAgent, AccountId, Vec<u8>) {
     (agent, id, request)
 }
 
+/// Back in the foreground for a moment and away again, the REGISTER that
+/// proves the binding sent and not answered: what is written down goes on
+/// from that one, not from the one the registrar answered last.
+#[test]
+fn a_registration_written_down_while_its_register_is_unanswered_goes_on_from_it() {
+    let t0 = Instant::now();
+    let (mut agent, id) = over(TransportProtocol::Tcp, t0);
+    let _ = written(&mut agent);
+    agent.suspending(t0 + MOMENT);
+    assert!(agent.freeze_registration(id, t0 + MOMENT).is_some());
+    agent.resumed(t0 + MOMENT * 2);
+    let (_, unanswered) = written(&mut agent).pop().expect("the binding is asked for");
+    agent.suspending(t0 + MOMENT * 3);
+    let snapshot = agent
+        .freeze_registration(id, t0 + MOMENT * 3)
+        .expect("the registrar still holds the binding");
+
+    let mut next = UserAgent::new(EndpointConfig::default(), [31; 32]).expect("an agent");
+    bind(&mut next, FIRST, TransportProtocol::Tcp, pbx(), t0);
+    let id = next.add_account(account("alice", FIRST, pbx()));
+    next.thaw_registration(id, &snapshot, MOMENT, t0 + MOMENT * 4)
+        .expect("the same account");
+    next.register(id, t0 + MOMENT * 4).expect("a REGISTER");
+    let (_, request) = written(&mut next).pop().expect("the REGISTER");
+    assert!(cseq(&request) > cseq(&unanswered), "a number of its own");
+}
+
+/// Given up, or lapsed, there is nothing to go on from.
+#[test]
+fn a_registration_that_is_over_is_not_written_down() {
+    let t0 = Instant::now();
+    let (mut agent, id) = over(TransportProtocol::Tcp, t0);
+    let _ = written(&mut agent);
+    agent.suspending(t0);
+    agent.resumed(t0);
+    let lapsed = t0 + Duration::from_hours(2);
+    assert_eq!(agent.freeze_registration(id, lapsed), None);
+    agent.unregister(id, t0).expect("a farewell");
+    assert_eq!(agent.freeze_registration(id, t0), None);
+}
+
 #[test]
 fn a_registrar_ahead_of_the_snapshot_gets_a_registration_of_its_own() {
     for status in ["400 Invalid CSeq", "500 Server Internal Error"] {
