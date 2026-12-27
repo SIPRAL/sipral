@@ -539,7 +539,7 @@ fn catalog() -> CodecCatalog {
 /// This process's processor time and resident memory, from `/proc`: user
 /// and system seconds, and the resident and peak resident set in kilobytes.
 /// Zero where there is no `/proc` to read.
-fn usage() -> (f64, f64, u64, u64) {
+pub(crate) fn usage() -> (f64, f64, u64, u64) {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     // the fields after the command name, which is the one field that may
     // hold a space and is closed by the last parenthesis
