@@ -408,6 +408,18 @@ impl Endpoint {
         self.events.pop_front()
     }
 
+    /// The next [`Event::TransportWanted`], ahead of anything queued before it. The call it refuses
+    /// returns an error, so a layer above that moves events up after a call that succeeded finds
+    /// it here.
+    #[must_use]
+    pub fn poll_transport_wanted(&mut self) -> Option<Event> {
+        let at = self
+            .events
+            .iter()
+            .position(|event| matches!(event, Event::TransportWanted { .. }))?;
+        self.events.remove(at)
+    }
+
     /// When to call [`Endpoint::handle_timeout`], if nothing arrives first.
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Instant> {

@@ -43,6 +43,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
+- **The connection a large request needs is asked for at once.** A request over the 1300 bytes RFC 3261 §18.1.1 lets a datagram carry is refused where it is made, and `UaEvent::TransportWanted` says what to open; the event waited for the next datagram or timer, so a quiet application that sleeps on `poll_timeout` heard it late or not at all. `poll_event` gives it right after the refusal.
+
 - **The Swift package builds on Linux again.** `UDPSocket` passed glibc's `IPPROTO_IPV6` where `setsockopt` takes an `Int32`, so the package compiled on Apple's platforms alone.
 
 - **A phone looked at for a second keeps its registration.** `SipralLifecycle` in Kotlin and `SipralAppLifecycle` in Swift and .NET MAUI write each registration down on the way into the background, and removed the record of one they found unconfirmed. An application opened and left again before the registrar had answered was one, so the next push started a process that registered from the beginning, beside the binding its registrar still held. A binding that has not lapsed is now written down while the REGISTER that proves it is unanswered too, with the sequence number that one used (`UserAgent::freeze_registration`, `sipral_account_freeze`), so the next process does not send that number a second time. The record goes when the registration failed or was given up, or the account asked for none.

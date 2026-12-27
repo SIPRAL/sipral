@@ -456,7 +456,26 @@ impl UserAgent {
     /// Something the application has to know. Drain to empty.
     #[must_use]
     pub fn poll_event(&mut self) -> Option<UaEvent> {
-        self.events.pop_front()
+        if let Some(event) = self.events.pop_front() {
+            return Some(event);
+        }
+        // a request too large for a datagram is refused before its call drains the endpoint, and
+        // no timer would bring this up later
+        let wanted = self.endpoint.poll_transport_wanted()?;
+        self.note_oversize(&wanted);
+        Some(UaEvent::from_core(wanted))
+    }
+
+    /// Remember the sizes of a request that wants a stream.
+    const fn note_oversize(&mut self, event: &Event) {
+        if let Event::TransportWanted {
+            request_bytes,
+            limit_bytes,
+            ..
+        } = event
+        {
+            self.oversize = Some((*request_bytes, *limit_bytes));
+        }
     }
 
     /// When to call [`UserAgent::handle_timeout`], if nothing arrives first.
@@ -990,14 +1009,7 @@ impl UserAgent {
     /// Turn everything the endpoint has to say into what the application does.
     pub(crate) fn drain(&mut self, now: Instant) {
         while let Some(event) = self.endpoint.poll_event() {
-            if let Event::TransportWanted {
-                request_bytes,
-                limit_bytes,
-                ..
-            } = event
-            {
-                self.oversize = Some((request_bytes, limit_bytes));
-            }
+            self.note_oversize(&event);
             if let Some(event) = self.on_core_event(event, now) {
                 self.events.push_back(UaEvent::from_core(event));
             }

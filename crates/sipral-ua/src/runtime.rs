@@ -588,10 +588,7 @@ mod tests {
             "1400 bytes of Subject does not go in a datagram"
         );
 
-        // the endpoint was called directly: move its events up first
         let now = Instant::now();
-        runtime.agent().handle_timeout(now);
-
         let mut recorder = Recorder::default();
         runtime.turn(&mut recorder, now).expect("a turn");
         let sizes = recorder.seen.iter().find_map(|event| match *event {
