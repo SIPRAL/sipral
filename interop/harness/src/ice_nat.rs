@@ -121,7 +121,8 @@ fn failover_expected() -> bool {
 /// # Errors
 /// When no server answers, or one answers with the socket's own address — a
 /// call from there would prove nothing about a NAT — or when the run
-/// expected the first server to fail and it did not.
+/// expected the first server to fail and it did not. The next server's
+/// answer comes before the first one is given up, and is waited past then.
 fn map(
     media: &mut Media,
     server: SocketAddr,
@@ -136,7 +137,8 @@ fn map(
         + Duration::from_millis(5_500)
             .saturating_mul(u32::try_from(fallbacks.len()).unwrap_or(u32::MAX));
     let mut mappings = Mappings::new(server, seed).fallbacks(fallbacks);
-    let mut moved = false;
+    let mut moved = !failover_expected();
+    let mut mapped = None;
     mappings.map(local, Keep::Once, started);
     loop {
         let now = Instant::now();
@@ -152,12 +154,10 @@ fn map(
                          there is no NAT in the way"
                     ));
                 }
-                MappingEvent::Learned { .. } if failover_expected() && !moved => {
-                    return Err(format!(
-                        "{server} was to be dead and answered: the failover was never exercised"
-                    ));
+                MappingEvent::Learned { public, .. } => {
+                    println!("  stun  mapped after {} ms", started.elapsed().as_millis());
+                    mapped = Some(public);
                 }
-                MappingEvent::Learned { public, .. } => return Ok(public),
                 MappingEvent::ServerChanged { previous, server } => {
                     println!("  stun  {previous} did not answer; asking {server}");
                     moved = true;
@@ -174,8 +174,17 @@ fn map(
                 _ => {}
             }
         }
-        if now > started + patience {
-            return Err(format!("{server} never answered for the media socket"));
+        match mapped {
+            Some(public) if moved => return Ok(public),
+            Some(_) if now > started + patience => {
+                return Err(format!(
+                    "{server} was to be dead and answered: the failover was never exercised"
+                ));
+            }
+            None if now > started + patience => {
+                return Err(format!("{server} never answered for the media socket"));
+            }
+            _ => {}
         }
         if mappings.poll_timeout().is_some_and(|due| due <= now) {
             mappings.handle_timeout(now);

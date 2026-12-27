@@ -1430,9 +1430,10 @@ mod tests {
         let catalog = g711().with_srtp(sipral::SrtpPolicy::DtlsRequired);
         let (mut agent, mut caller, call) = two_ends(&catalog, None, None, now);
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut up = false;
         loop {
             assert!(Instant::now() < deadline, "the call never came up");
-            let up = caller.pump(now).iter().any(|event| {
+            up |= caller.pump(now).iter().any(|event| {
                 matches!(
                     event,
                     Event::Signalling(sipral::UaEvent::CallConfirmed { call: this, .. })
@@ -1441,7 +1442,8 @@ mod tests {
             });
             agent.endpoint.read_sip(now);
             settle(&mut agent, now);
-            if up {
+            // the caller is up before its ACK has reached the agent
+            if up && agent.endpoint.engine.active().next().is_some() {
                 break;
             }
             caller.wait_sip(Some(Instant::now() + SETUP_LOOK));

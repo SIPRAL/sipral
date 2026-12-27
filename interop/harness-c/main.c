@@ -3674,6 +3674,11 @@ static int media_ready(const struct endpoint *end)
     return end->seen.media_mapped && (turn_for_this_flow == NULL || end->seen.relay_seen);
 }
 
+static int stun_moved(const struct endpoint *end)
+{
+    return end->seen.stun_changed;
+}
+
 /* A relay asked for on a socket of its own, bound now beside the call's, with
  * the stack's credential as it stands: the media socket the call spent is
  * closed, the new one takes its place, and what the TURN server said is in
@@ -3845,10 +3850,11 @@ static int flow_ice_nat(struct endpoint *end, const char *server, const char *ex
     {
         /* the `robust` step's first server is dead on purpose: a mapping
          * that came back without the server in use moving means the
-         * failover was never exercised */
+         * failover was never exercised. The next server's answer comes
+         * first, and the dead one is given up when its question ends */
         const char *expect = getenv("SIPRAL_STUN_EXPECT_FAILOVER");
         if (expect != NULL && strcmp(expect, "1") == 0) {
-            if (!end->seen.stun_changed) {
+            if (!wait_until(end, stun_moved, FLOW_PATIENCE_MS)) {
                 wrong_text("the first STUN server was to be dead, and the server in use never "
                            "moved");
                 return -1;

@@ -534,6 +534,8 @@ pub(crate) enum Origin {
 }
 
 impl Origin {
+    // only ICE proves one, and this build may not have it
+    #[cfg_attr(not(feature = "ice"), expect(clippy::unused_self))]
     const fn is_proved(self) -> bool {
         #[cfg(feature = "ice")]
         return matches!(self, Self::Proved);

@@ -4973,8 +4973,8 @@ robust_link_flow() {
 # harness calling, the Rust harness answering -- are told to ask the second
 # NAT's own outside address first, where nothing listens on 3478, and coturn
 # behind it (SIPRAL_STUN_FALLBACKS). With SIPRAL_STUN_EXPECT_FAILOVER=1 each
-# fails its step unless the server in use moved before the mapping came back,
-# so a first server that answered after all is a failure too. The rest is the
+# fails its step unless the server in use moves as well as the mapping coming
+# back, so a first server that answered after all is a failure too. The rest is the
 # ordinary call across the pair: ICE on what coturn said, and the tone both
 # ways.
 robust_stun_failover() {
