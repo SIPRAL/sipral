@@ -197,12 +197,13 @@ final class LifecycleTests: XCTestCase {
         XCTAssertTrue(registered, "the account never registered")
         XCTAssertNotNil(lifecycle.enteredBackground())
         XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
-        let inTheBackground = try XCTUnwrap(store.read("sipral.registration.alice")).dropFirst(8)
         // back for a moment and away again before the registrar has answered
         lifecycle.enteredForeground()
         XCTAssertNotNil(lifecycle.enteredBackground())
         XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
-        XCTAssertNotNil(try store.read("sipral.registration.alice"), "a look at the screen removed the registration")
+        let leftBehind = try XCTUnwrap(
+            store.read("sipral.registration.alice"), "a look at the screen removed the registration"
+        ).dropFirst(8)
         first.close()
 
         // woken by a push, and ended where it stood
@@ -213,7 +214,7 @@ final class LifecycleTests: XCTestCase {
         XCTAssertTrue(woken.restore(pushed, key: "alice"))
         try pushed.refreshBinding()
         let granted = try await until(10) {
-            try store.read("sipral.registration.alice").map { $0.dropFirst(8) != inTheBackground } ?? false
+            try store.read("sipral.registration.alice").map { $0.dropFirst(8) != leftBehind } ?? false
         }
         XCTAssertTrue(granted, "what the registrar granted the woken process was not written down")
         second.close()
