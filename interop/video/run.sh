@@ -13,7 +13,9 @@
 # At each server the probes of a call with video follow
 # (interop/harness/src/video/, a file each), the long call at the first server
 # alone and for SIPRAL_VIDEO_MINUTES, ten unless set. SIPRAL_VIDEO_ONLY names
-# the probes to run, "sync first", and leaves the films' own calls out.
+# the probes to run, "sync first", and leaves the films' own calls out. The one
+# called `relay` runs only when it is named, and the server is then a TURN
+# server, `coturn2` beside it the other (scripts/lab.sh's video_relay_flow).
 #
 # FFmpeg and its encoders are run and nothing of theirs is linked or kept.
 
@@ -66,6 +68,8 @@ probes() {
             many) probe --video-many "$server" ;;
             # the film over and over in one call
             long) [ "$server" != "$FIRST" ] || probe --video-long "$server" "$MINUTES" ;;
+            # a call moved from one TURN server to another and back
+            relay) probe --video-relay "$server" coturn2:3478 ;;
             *) said FAIL "$name is not a probe" ;;
         esac
     done

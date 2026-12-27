@@ -345,6 +345,8 @@ pub(crate) struct Media {
     intercept: Vec<SocketAddr>,
     /// What came from them, for [`Media::take_intercepted`].
     intercepted: Vec<(SocketAddr, Vec<u8>)>,
+    /// The only addresses this call reaches and hears ([`Media::confine`]).
+    through: Vec<SocketAddr>,
     /// The pitch of the far end's own tone, when it sends one rather than
     /// echoing this end's ([`Media::listen_for`]).
     pitch: Option<f64>,
@@ -392,6 +394,7 @@ impl Media {
             rewrite: None,
             intercept: Vec::new(),
             intercepted: Vec::new(),
+            through: Vec::new(),
             pitch: None,
         }
     }
@@ -406,11 +409,28 @@ impl Media {
     }
 
     /// Go on with this call on two other ports, everything counted so far
-    /// kept. The old ones are closed.
+    /// kept. The old ones come back, and are closed unless they are kept.
     #[cfg(feature = "video")]
-    pub(crate) fn move_to(&mut self, rtp: UdpSocket, control: UdpSocket) {
-        self.socket = rtp;
-        self.control = Some(control);
+    pub(crate) fn move_to(
+        &mut self,
+        rtp: UdpSocket,
+        control: UdpSocket,
+    ) -> (UdpSocket, Option<UdpSocket>) {
+        (
+            std::mem::replace(&mut self.socket, rtp),
+            self.control.replace(control),
+        )
+    }
+
+    /// Reach and hear `servers` alone from here on, as on a network that lets
+    /// nothing else through.
+    #[cfg(feature = "video")]
+    pub(crate) fn confine(&mut self, servers: &[SocketAddr]) {
+        self.through = servers.to_vec();
+    }
+
+    fn lets(&self, address: SocketAddr) -> bool {
+        self.through.is_empty() || self.through.contains(&address)
     }
 
     /// When the frame that carried the last mark armed was captured: `None`
@@ -444,6 +464,16 @@ impl Media {
     /// What the servers [`Media::intercept`] names sent since the last call.
     pub(crate) fn take_intercepted(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
         std::mem::take(&mut self.intercepted)
+    }
+
+    /// What came to this socket once its call has no session to read it.
+    #[cfg(feature = "video")]
+    pub(crate) fn take_late(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
+        let mut late = Vec::new();
+        while let Ok((length, from)) = self.socket.recv_from(&mut self.inbox) {
+            late.push((from, self.inbox.get(..length).unwrap_or_default().to_vec()));
+        }
+        late
     }
 
     /// Before the call on this socket, known to it as `local`, has a
@@ -607,6 +637,9 @@ impl Media {
     /// Send a datagram the engine handed back — a periodic report, or the
     /// goodbye — from this call's own socket.
     pub(crate) fn send(&self, destination: SocketAddr, payload: &[u8]) {
+        if !self.lets(destination) {
+            return;
+        }
         #[cfg(feature = "video")]
         if let Some(control) = self.control.as_ref()
             && is_report(payload)
@@ -745,6 +778,7 @@ impl Media {
             }
             if let Ok(Some(datagram)) =
                 session.capture(samples.get(..frame).unwrap_or_default(), now)
+                && self.lets(datagram.destination)
                 && self
                     .socket
                     .send_to(
@@ -763,6 +797,7 @@ impl Media {
 
         while self.reads {
             match self.socket.recv_from(&mut self.inbox) {
+                Ok((_, from)) if !self.lets(from) => {}
                 Ok((length, from)) => {
                     let datagram = self.inbox.get_mut(..length).unwrap_or_default();
                     if self.intercept.contains(&from) {

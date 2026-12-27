@@ -436,8 +436,8 @@ impl Meeting {
         )
     }
 
-    /// Hang every call up, and forget them once both ends have.
-    pub(super) fn hang_up(&mut self) -> Result<(), String> {
+    /// Hang every call up, and wait for both ends to have.
+    pub(super) fn end_calls(&mut self) -> Result<(), String> {
         self.ending = true;
         let now = Instant::now();
         let End { endpoint, legs, .. } = &mut self.near;
@@ -449,7 +449,12 @@ impl Meeting {
         }
         self.until("the end of the calls", PATIENCE, |this, _| {
             Ok(this.ends().all(|end| end.legs.iter().all(|leg| leg.ended)))
-        })?;
+        })
+    }
+
+    /// Hang every call up, and forget them once both ends have.
+    pub(super) fn hang_up(&mut self) -> Result<(), String> {
+        self.end_calls()?;
         // the goodbyes of their video go with the turn after
         self.carry(Duration::ZERO)?;
         self.ends_mut().for_each(End::sweep);

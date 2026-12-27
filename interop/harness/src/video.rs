@@ -52,6 +52,7 @@ mod long;
 mod many;
 mod meeting;
 mod moving;
+mod relayed;
 mod sync;
 
 /// `interop/asterisk/extensions.conf`'s echo.
@@ -286,6 +287,9 @@ struct Sockets {
     rtcp: UdpSocket,
     local: SocketAddr,
     inbox: Vec<u8>,
+    /// The only addresses this end reaches and hears, on a network that lets
+    /// nothing else through; empty for one that lets everything.
+    through: Vec<SocketAddr>,
 }
 
 impl Sockets {
@@ -303,18 +307,32 @@ impl Sockets {
             if local.port() % 2 == 0
                 && let Ok(rtcp) = bound(local.port() + 1)
             {
-                return Ok(Self {
-                    rtp,
-                    rtcp,
-                    local,
-                    inbox: vec![0; 65_535],
-                });
+                return Ok(Self::of(rtp, rtcp, local));
             }
         }
         Err("no two ports side by side for video".to_owned())
     }
 
+    fn of(rtp: UdpSocket, control: UdpSocket, local: SocketAddr) -> Self {
+        Self {
+            rtp,
+            rtcp: control,
+            local,
+            inbox: vec![0; 65_535],
+            through: Vec::new(),
+        }
+    }
+
+    /// Whether `address` is one of the two.
+    fn is_at(&self, address: SocketAddr) -> bool {
+        address.ip() == self.local.ip()
+            && (self.local.port()..=self.local.port() + 1).contains(&address.port())
+    }
+
     fn write(&self, from: SocketAddr, to: SocketAddr, datagram: &[u8]) {
+        if !self.through.is_empty() && !self.through.contains(&to) {
+            return;
+        }
         let socket = if from.port() == self.local.port() {
             &self.rtp
         } else {
@@ -337,6 +355,9 @@ impl Sockets {
         let control = SocketAddr::new(self.local.ip(), self.local.port() + 1);
         for (socket, local) in [(&self.rtp, self.local), (&self.rtcp, control)] {
             while let Ok((len, from)) = socket.recv_from(&mut self.inbox) {
+                if !self.through.is_empty() && !self.through.contains(&from) {
+                    continue;
+                }
                 each(local, from, self.inbox.get(..len).unwrap_or_default());
             }
         }
@@ -491,6 +512,7 @@ pub(crate) fn probe(flag: &str, args: &[String]) -> Option<ExitCode> {
         "--video-bridge" => bridge::run,
         "--video-changes" => changes::run,
         "--video-move" => moving::run,
+        "--video-relay" => relayed::run,
         "--video-first" => first::run,
         "--video-many" => many::run,
         "--video-many-one" => many::run_one,
