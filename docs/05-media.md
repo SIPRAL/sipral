@@ -659,6 +659,10 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   decoded after a move is sample for sample what a decoder that met no move
   makes of the same packets. Two frames are never added one after the
   other, which would be heard as a repeat.
+- **A frame is given up only once it has been heard to be a pause.** The
+  verdict a pull is told is on the frame before the one it gives up, and a
+  word can open between the two. The frame decoded ahead is shown to a copy
+  of the detector, and one that is not a pause is played.
 - **An Opus far end that stops in its pauses is heard to go on.** Such a
   sender describes the room's noise in one frame every 400 ms and sends
   nothing between (RFC 7587 §3.1.3), and no signalling says it will. Its

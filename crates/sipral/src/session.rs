@@ -1464,7 +1464,15 @@ impl MediaSession {
             match self.rtp.following() {
                 None => given_up = GivenUp::Lost,
                 Some(due) if decoding.is_audio(&due) => {
-                    decoding.play(&due, self.splice.ahead());
+                    let played = decoding.play(&due, self.splice.ahead());
+                    // the verdict was on the frame before it: this one may open a word. A copy
+                    // of the detector is asked, which hears the frame again if it is played
+                    let mut detector = self.inbound_voice;
+                    if detector.process(self.splice.ahead()) == vad::Activity::Speech {
+                        let _ = self.rtp.pull(Activity::Speech);
+                        self.splice.whole(room);
+                        return played;
+                    }
                     given_up = GivenUp::Decoded;
                 }
                 Some(_) => {}

@@ -64,6 +64,13 @@ impl Splice {
         }
     }
 
+    /// Play the frame decoded ahead after all, whole.
+    pub(crate) fn whole(&self, room: &mut [i16]) {
+        for (slot, &said) in room.iter_mut().zip(&self.ahead) {
+            *slot = said;
+        }
+    }
+
     /// Keep `room`, played in a pause, for [`Splice::again`].
     pub(crate) fn keep(&mut self, room: &[i16]) {
         for (slot, &played) in self.last.iter_mut().zip(room) {

@@ -81,6 +81,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 - **A move of the jitter buffer's delay no longer disturbs the decoder.** The buffer gives up or adds a frame in a pause. On G.722, G.729 and Opus the decoder was never shown the frame given up, and was asked to conceal the one added, so the frames after either were decoded from the wrong place. The frame given up is now decoded and faded into the next, and the one added is made of the last audio played, without the decoder; what follows is what it would have been with no move (`JitterBuffer::gives_up`, `RtpSession::gives_up`).
 
+- **The jitter buffer no longer gives up the first frame of a word.** It shortened its delay on the detector's verdict about the frame before the one it dropped, so a word that opened right after a pause could lose its first 20 ms. The frame is now heard before it goes, and played when it is not a pause.
+
 - **Delay taken for one hold on the way is given back in seconds.** After a hold of a third of a second the jitter buffer's target came down one frame every three seconds, most of a minute in all, and a last frame stayed for the rest of the call. The target now gives back half of what it holds over what the path asks for at each step, and a frame no pull has needed for three seconds goes in the next pause.
 
 - **The examples' own tests run with the rest.** `cargo test --workspace` built `headless-agent` and `tls` without the tests they hold, and one of them had stopped compiling; both are now test targets.

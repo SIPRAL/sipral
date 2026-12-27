@@ -767,6 +767,18 @@ impl Call {
         (moves, in_words, 100.0 * torn / each, steps / each)
     }
 
+    /// How many of the frames given up held a sound well over the room's.
+    fn words_given_up(&self) -> usize {
+        let given_up = self.heard.iter().filter(|frame| frame.dropped > 0);
+        given_up
+            .filter_map(|frame| self.undisturbed.get(frame.place?.checked_sub(1)?))
+            .filter(|said| {
+                let power: f64 = said.iter().map(|&each| f64::from(each).powi(2)).sum();
+                (power / float(said.len())).sqrt() > 3.0 * ROOM
+            })
+            .count()
+    }
+
     /// The frames of silence once the call was heard, and how many times one
     /// of them cut a word off.
     fn silences(&self) -> (f64, f64) {
@@ -972,6 +984,23 @@ fn a_decoder_that_remembers_is_not_disturbed_by_a_move_of_the_delay() {
         assert!(report.torn < 0.5, "{codec}: {report:?}");
         assert_eq!(call.allocated, 0, "{codec}: a frame is played in place");
     }
+}
+
+/// The verdict the buffer moves on is on the frame before the one it gives
+/// up, and a word opens in one frame. The frame due is heard before it goes,
+/// and a word is played.
+#[test]
+fn no_frame_of_a_word_is_given_up_to_shorten_the_delay() {
+    let mut given_up = 0;
+    for skew in [None, Some(0.0)] {
+        let link = Link { skew, ..WIFI };
+        for seed in 1..=4 {
+            let call = call(&link, Codec::Pcmu, seed);
+            given_up += call.quality.shrunk;
+            assert_eq!(call.words_given_up(), 0, "skew {skew:?}, seed {seed}");
+        }
+    }
+    assert!(given_up > 50, "only {given_up} frames given up");
 }
 
 /// Prints what every link costs a call, for one buffer to be laid beside
