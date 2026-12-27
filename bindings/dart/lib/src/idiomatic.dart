@@ -30,6 +30,7 @@ part 'locate.dart';
 part 'media.dart';
 part 'settings.dart';
 part 'stack.dart';
+part 'video.dart';
 
 /// The largest datagram a socket here reads or a packet here is written into.
 const int _packetBytes = 65536;

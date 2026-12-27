@@ -540,6 +540,19 @@ void main() {
     expect(given.settings().diagnosticTrace, isFalse);
   });
 
+  test('a call too large for a datagram goes over TCP', () async {
+    final server = await StreamRegistrar.open();
+    addTearDown(server.close);
+    final plain = await stack();
+    final line = plain.addAccount(
+      'sip:line@sipral.invalid',
+      registrarAddress: server.address,
+    );
+    await plain.placeCall(line, 'sip:${'9' * 1400}@${server.address}');
+    await reach.until(() => server.requests.isNotEmpty);
+    expect(server.requests.first.$2, startsWith('INVITE sip:999'));
+  });
+
   test(
     'the echo cancellation switch is refused where the application runs the audio',
     () async {

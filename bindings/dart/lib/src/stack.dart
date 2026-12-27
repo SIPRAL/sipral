@@ -160,6 +160,9 @@ final class SipralStack {
   final Set<_StreamTarget> _streamsOpening = {};
   int _nextStream = _firstStream;
 
+  /// The attempts under way, each done once the stack was told how it went.
+  final Set<Future<void>> _openings = {};
+
   /// The stack's handle.
   int get handle => _handle;
   int _handle = 0;
@@ -182,6 +185,7 @@ final class SipralStack {
   final ffi.Pointer<ffi.Uint8> _transmitTo = calloc<ffi.Uint8>(_addressBytes);
   final ffi.Pointer<SipralHandle> _farewellCall = calloc<SipralHandle>();
   final _MediaPacket _farewell = _MediaPacket();
+  late final _StackVideos _videos = _StackVideos(this);
 
   /// Every event this stack raises, in order, as it raises them. A call's
   /// own are also on [SipralCall.events].
@@ -898,6 +902,23 @@ final class SipralStack {
     });
   }
 
+  /// [entryPoint], and once more when its request was too large for a
+  /// datagram: the stack refuses it with nothing sent and asks for a
+  /// connection, so it is asked again once that is open or known not to be.
+  Future<void> _asking(String operation, int Function() entryPoint) async {
+    final status = retryingClockBehind(entryPoint);
+    if (status != SipralStatus.notSent) {
+      _check(_sipral, operation, status);
+      return;
+    }
+    // the connection is asked for in one poll and attempted right after it
+    _poll();
+    await Future<void>(() {});
+    await Future.wait(_openings.toList());
+    _ensureOpen();
+    _checkNow(_sipral, operation, entryPoint);
+  }
+
   /// Answers `SipralEventKind.transportWanted`, one connection for each
   /// identity asked for at a destination, said with [_sayOpening] and
   /// checked against it; WS/WSS go over TCP/TLS. A failed connection is
@@ -1220,6 +1241,9 @@ final class SipralStack {
   /// `From` alone. [privacy] is this call's `Sipral.privacy*` bits in place of
   /// the account's: `Sipral.privacyId` withholds the number, `0` shows it
   /// from an account that withholds it, null keeps the account's.
+  ///
+  /// [video] offers video beside the audio, on a pair of sockets of its own;
+  /// what becomes of it is on [SipralCall.videoChanges].
   Future<SipralCall> placeCall(
     SipralAccount account,
     String target, {
@@ -1229,16 +1253,16 @@ final class SipralStack {
     bool followRedirects = false,
     String? caller,
     int? privacy,
+    SipralVideoOptions? video,
   }) async {
     _ensureOpen();
-    final media = await RawDatagramSocket.bind(
-      _mediaHost(mediaHost, account, destination),
-      0,
-    );
+    final host = _mediaHost(mediaHost, account, destination);
+    final media = await RawDatagramSocket.bind(host, 0);
     final mediaAddress = _formatAddress(media.address, media.port);
+    final sockets = await _videoBeside(media, video, host);
     final int handle;
     try {
-      handle = using((arena) {
+      handle = await using((arena) async {
         final config = arena<SipralCallConfig>();
         final targetText = _text(arena, target);
         final mediaText = _text(arena, mediaAddress);
@@ -1261,8 +1285,22 @@ final class SipralStack {
           // zero is the account's to the library; a call shown says so
           ..privacy = privacy == 0 ? Sipral.privacyNone : (privacy ?? 0);
         final out = arena<SipralHandle>();
-        _checkNow(
-          _sipral,
+        if (video != null && sockets != null) {
+          final filmed = video._config(arena, sockets.address);
+          await _asking(
+            'sipral_call_place_with_video',
+            () => _sipral.callPlaceWithVideo(
+              _handle,
+              account.handle,
+              config,
+              filmed,
+              out,
+              nowMs(),
+            ),
+          );
+          return out.value;
+        }
+        await _asking(
           'sipral_call_place',
           () =>
               _sipral.callPlace(_handle, account.handle, config, out, nowMs()),
@@ -1271,6 +1309,9 @@ final class SipralStack {
       });
     } catch (_) {
       media.close();
+      if (sockets != null) {
+        _videos.drop(sockets);
+      }
       rethrow;
     }
     final call = SipralCall._(
@@ -1279,20 +1320,55 @@ final class SipralStack {
       media,
       mediaAddress,
       incoming: false,
+      videoSockets: sockets,
     );
     _calls[handle] = call;
     _poll();
     return call;
   }
 
+  /// The sockets [video] asks for, opened beside a call's audio.
+  Future<_VideoSockets?> _videoBeside(
+    RawDatagramSocket media,
+    SipralVideoOptions? video,
+    String host,
+  ) async {
+    if (video == null) {
+      return null;
+    }
+    try {
+      return await _videos.open(video.host ?? host, video.port);
+    } catch (_) {
+      media.close();
+      rethrow;
+    }
+  }
+
+  /// `sipral_call_offers_video`: whether the `SipralEventKind.incomingCall`
+  /// [incoming] offers video, before it is answered.
+  bool offersVideo(SipralStackEvent incoming) => _offersVideo(incoming.call);
+
+  bool _offersVideo(int call) => using((arena) {
+    final offers = arena<ffi.Uint32>();
+    _checkNow(
+      _sipral,
+      'sipral_call_offers_video',
+      () => _sipral.callOffersVideo(_handle, call, offers),
+    );
+    return offers.value != 0;
+  });
+
   /// Answer the `SipralEventKind.incomingCall` [incoming], with a media
   /// socket bound on [mediaHost] (by default the route toward the account's
   /// server). [codecs] (`'PCMA,PCMU'`) chooses which codecs the call takes,
   /// not their order: an answer keeps the offer's order (RFC 3264 §6.1).
+  /// [video] takes the video the call offers ([offersVideo]), which is refused
+  /// without it.
   Future<SipralCall> answerCall(
     SipralStackEvent incoming, {
     String? mediaHost,
     String? codecs,
+    SipralVideoOptions? video,
   }) async {
     _ensureOpen();
     if (incoming.kind != SipralEventKind.incomingCall) {
@@ -1302,23 +1378,23 @@ final class SipralStack {
         'is not an incoming call',
       );
     }
-    final media = await RawDatagramSocket.bind(
-      _mediaHost(mediaHost, _accounts[incoming.account], null),
-      0,
-    );
+    final host = _mediaHost(mediaHost, _accounts[incoming.account], null);
+    final media = await RawDatagramSocket.bind(host, 0);
     final mediaAddress = _formatAddress(media.address, media.port);
+    final sockets = await _videoBeside(media, video, host);
     final call = SipralCall._(
       this,
       incoming.call,
       media,
       mediaAddress,
       incoming: true,
+      videoSockets: sockets,
     );
     _calls[incoming.call] = call;
     try {
-      using((arena) {
+      await using((arena) async {
         final text = _text(arena, mediaAddress);
-        if (codecs != null) {
+        if (codecs != null || video != null) {
           final codecsText = _text(arena, codecs);
           final config = arena<SipralCallConfig>();
           config.ref
@@ -1327,16 +1403,28 @@ final class SipralStack {
             ..mediaAddressLen = text.$2
             ..codecs = codecsText.$1
             ..codecsLen = codecsText.$2;
-          _checkNow(
-            _sipral,
+          if (video != null && sockets != null) {
+            final filmed = video._config(arena, sockets.address);
+            await _asking(
+              'sipral_call_answer_with_video',
+              () => _sipral.callAnswerWithVideo(
+                _handle,
+                incoming.call,
+                config,
+                filmed,
+                nowMs(),
+              ),
+            );
+            return;
+          }
+          await _asking(
             'sipral_call_answer_with',
             () =>
                 _sipral.callAnswerWith(_handle, incoming.call, config, nowMs()),
           );
           return;
         }
-        _checkNow(
-          _sipral,
+        await _asking(
           'sipral_call_answer_media',
           () => _sipral.callAnswerMedia(
             _handle,
@@ -1350,6 +1438,9 @@ final class SipralStack {
     } catch (_) {
       _calls.remove(incoming.call);
       media.close();
+      if (sockets != null) {
+        _videos.drop(sockets);
+      }
       rethrow;
     }
     _poll();
@@ -1441,6 +1532,7 @@ final class SipralStack {
       ..free(_transmitTo)
       ..free(_farewellCall);
     _farewell.free();
+    _videos.release();
   }
 
   void _ensureOpen() {
@@ -1480,12 +1572,14 @@ final class SipralStack {
     if (_closed) {
       return;
     }
+    _videos.beforePoll();
     _result.ref.size = ffi.sizeOf<SipralPollResult>();
     if (_sipral.stackPoll(_handle, nowMs(), _result) != SipralStatus.ok) {
       return;
     }
     _drainTransmit();
     _drainFarewells();
+    _videos.afterPoll();
   }
 
   void _drainTransmit() {
@@ -1570,11 +1664,9 @@ final class SipralStack {
             wanted.destination == ffi.nullptr
                 ? null
                 : _decode(wanted.destination.cast(), wanted.destinationLen);
-        // only per-account connections, one for each identity asked for;
-        // this layer opens no stream for a request that outgrew a datagram
-        if (destination != null &&
-            wanted.requestBytes == 0 &&
-            wanted.limitBytes == 0) {
+        // one connection for each identity asked for: an account's own, or
+        // that of a request that outgrew a datagram
+        if (destination != null) {
           final protocol = wanted.protocol;
           final _StreamTarget target = (
             destination: destination,
@@ -1585,7 +1677,14 @@ final class SipralStack {
               wanted.tlsClientTagLen,
             ),
           );
-          Timer.run(() => unawaited(_openStream(target, protocol)));
+          Timer.run(() {
+            late final Future<void> opening;
+            opening = _openStream(
+              target,
+              protocol,
+            ).whenComplete(() => _openings.remove(opening));
+            _openings.add(opening);
+          });
         }
       }
       final targets = event.locatedTargets;

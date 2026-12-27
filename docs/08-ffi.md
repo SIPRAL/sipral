@@ -2677,10 +2677,10 @@ printed `SipralEvent`, while it is still the library's, for any payload arm
 the typed copy does not carry. The application carries each call's audio,
 as in application mode everywhere. Signalling is the stack's UDP socket,
 with an account's own TCP or TLS connection beside it when the account asks
-for one (`streamProtocol`, `bindings/dart/README.md`). Give an account whose
-INVITEs outgrow a datagram a `streamProtocol`, so that its requests have a
-stream from the start; on the UDP socket such a request waits ten seconds for a
-stream and is then settled as the section on transports above describes.
+for one (`streamProtocol`, `bindings/dart/README.md`), and a TCP connection
+to the same server for a request that outgrows a datagram; when the server
+takes none, the request is settled as the section on transports above
+describes.
 `bindings/dart/test/loopback_test.dart`
 places a call between two stacks on loopback, and `scripts/check.sh`'s `the
 dart bindings` step runs every test file under `bindings/dart/test` against
