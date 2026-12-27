@@ -24,6 +24,7 @@ import {
   SipralNat,
   SipralSrtp,
   SipralStatus,
+  SipralTransport,
   SipralVideoChange,
   SipralVideoCodec,
   Stack,
@@ -337,6 +338,34 @@ describe('video in a call', () => {
       await callA.removeVideo();
       await until(() => released(second));
       await until(() => a.videos.places.size === 0);
+    } finally {
+      turn.close();
+    }
+  });
+
+  test('reaches a relay over TCP on a connection of its own', async () => {
+    const host = await reachableHost();
+    assert.ok(host !== null, 'no address on this machine for ICE to gather a host candidate from');
+    const turn = await TurnServer.open(host, 'alice-turn', 'turn-secret-48');
+    try {
+      const secured = { bindHost: host, ice: SipralIce.Required };
+      const a = await open({
+        ...secured,
+        nat: SipralNat.Stun,
+        stunServer: turn.address,
+        turnServer: turn.streamAddress,
+        turnUsername: 'alice-turn',
+        turnPassword: 'turn-secret-48',
+        turnTransport: SipralTransport.Tcp,
+        datagramWithoutStreamBytes: 8000,
+      });
+      const [callA] = await filmed({}, {}, a, await open(secured));
+      await callA.videoStarted();
+      const relayed = (method: number): number =>
+        new Set(turn.requests.filter((request) => request.method === method).map((request) => request.from)).size;
+      assert.equal(relayed(3), 2);
+      // its path is checked through the relay too, as the audio's is
+      await until(() => relayed(8) === 2);
     } finally {
       turn.close();
     }

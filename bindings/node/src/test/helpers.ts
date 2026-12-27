@@ -704,14 +704,14 @@ export async function reachableHost(): Promise<string | null> {
 
 /** One request {@link TurnServer} took. */
 export interface TurnRequest {
-  /** 1 a Binding, 3 an Allocate, 4 a Refresh. */
+  /** 1 a Binding, 3 an Allocate, 4 a Refresh, 8 a CreatePermission. */
   method: number;
   from: string;
   attributes: Map<number, Buffer>;
 }
 
 /**
- * STUN and TURN over UDP (RFC 8489, RFC 8656) for one user: every socket is
+ * STUN and TURN over UDP and TCP (RFC 8489, RFC 8656) for one user: every socket is
  * mapped to where it is and given a relay, and a Refresh under the nonce of
  * the Allocate gets a 438 that names {@link TurnServer.nextNonce}. It relays
  * nothing.
@@ -723,8 +723,12 @@ export class TurnServer {
 
   readonly requests: TurnRequest[] = [];
   address = '';
+  /** Where it takes TURN over TCP. */
+  streamAddress = '';
 
   private readonly socket: DatagramSocket = createSocket('udp4');
+  private readonly listener = createServer((connection) => this.serve(connection));
+  private readonly connections = new Set<Socket>();
   private readonly key: Buffer;
   private relays = 0;
 
@@ -742,6 +746,8 @@ export class TurnServer {
         made.socket.send(reply, from.port, from.address);
       }
     });
+    await new Promise<void>((resolve) => made.listener.listen(0, host, resolve));
+    made.streamAddress = `${host}:${(made.listener.address() as { port: number }).port}`;
     return made;
   }
 
@@ -752,6 +758,27 @@ export class TurnServer {
 
   close(): void {
     this.socket.close();
+    this.listener.close();
+    for (const connection of this.connections) {
+      connection.destroy();
+    }
+  }
+
+  private serve(connection: Socket): void {
+    this.connections.add(connection);
+    let held = Buffer.alloc(0);
+    connection.on('error', () => connection.destroy());
+    connection.on('data', (more: Buffer) => {
+      held = Buffer.concat([held, more]);
+      while (held.length >= 20 && held.length >= 20 + held.readUInt16BE(2)) {
+        const length = 20 + held.readUInt16BE(2);
+        const reply = this.reply(held.subarray(0, length), connection.remoteAddress ?? '', connection.remotePort ?? 0);
+        held = held.subarray(length);
+        if (reply !== null) {
+          connection.write(reply);
+        }
+      }
+    });
   }
 
   private reply(data: Buffer, host: string, port: number): Buffer | null {
@@ -784,6 +811,8 @@ export class TurnServer {
           return stunMessage(0x0114, data, this.challenge(438, TurnServer.nextNonce));
         }
         return this.signed(0x0104, data, [[0x000d, attributes.get(0x000d) ?? Buffer.alloc(4)]]);
+      case 0x0008:
+        return this.signed(0x0108, data, []);
       default:
         return null;
     }
