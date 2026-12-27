@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use crate::codec::Codec;
 use crate::pipeline::Coder;
+use crate::realtime_tests::allocations;
 use crate::session::{Draws, MediaSession, Playback};
 use crate::tests::{TICK, plan_pair, session};
 
@@ -496,6 +497,7 @@ const CALL_SECONDS: usize = 40;
 struct Call {
     talk: Talk,
     heard: Vec<Heard>,
+    allocated: u64,
     undisturbed: Vec<Vec<i16>>,
     quality: sipral_rtp::Quality,
     recovered: u64,
@@ -569,13 +571,20 @@ struct NearEnd {
     last: i16,
     before: sipral_rtp::Quality,
     heard: Vec<Heard>,
+    /// Allocations made in playing them.
+    allocated: u64,
 }
 
 impl NearEnd {
     /// One callback of the earpiece, `at` into the call that began at `start`.
     fn listen(&mut self, start: Instant, at: Duration) {
         let due = self.session.next_sequence_for_test();
+        let made = allocations();
         let outcome = self.session.playback(&mut self.played);
+        // the first second is the buffers of the call growing to a frame
+        if at > Duration::from_secs(1) {
+            self.allocated += allocations() - made;
+        }
         let quality = self.session.statistics(start + at).quality;
         // sequence numbers start at one here, and the first is place zero
         let place = self
@@ -606,11 +615,15 @@ impl NearEnd {
     }
 }
 
-/// Carry `CALL_SECONDS` of talk over `link`, and the reports of both ends.
 fn call(link: &Link, codec: Codec, seed: u64) -> Call {
+    carry(link, codec, seed, CALL_SECONDS)
+}
+
+/// Carry `seconds` of talk over `link`, and the reports of both ends.
+fn carry(link: &Link, codec: Codec, seed: u64, seconds: usize) -> Call {
     let talk = match link.skew {
-        None => Talk::new(seed, codec.sample_rate(), CALL_SECONDS * 50),
-        Some(_) => Talk::tone(codec.sample_rate(), CALL_SECONDS * 50),
+        None => Talk::new(seed, codec.sample_rate(), seconds * 50),
+        Some(_) => Talk::tone(codec.sample_rate(), seconds * 50),
     };
     let period = TICK.div_f64(1.0 + link.skew.unwrap_or(0.0) / 1e6);
     let start = Instant::now();
@@ -626,6 +639,7 @@ fn call(link: &Link, codec: Codec, seed: u64) -> Call {
         last: 0,
         before: receiver.statistics(start).quality,
         heard: Vec::new(),
+        allocated: 0,
         session: receiver,
     };
     let fates = link.fates(seed, talk.words.len());
@@ -669,6 +683,7 @@ fn call(link: &Link, codec: Codec, seed: u64) -> Call {
     Call {
         undisturbed: far.undisturbed,
         heard: near.heard,
+        allocated: near.allocated,
         quality: near.before,
         recovered: near.session.statistics(start).fec_recovered,
         talk,
@@ -937,6 +952,26 @@ fn a_tone_over_a_lossy_link_is_cut_less_than_the_drift_probe_allows() {
     let drift = few(&DRIFT, Codec::Pcmu);
     assert!(drift.lost > 100.0, "{drift:?}");
     assert!(100.0 * drift.cut / drift.lost < 5.0, "{drift:?}");
+}
+
+/// A frame the buffer gives up goes through the decoder like any other and
+/// one it adds never does, so a decoder that remembers makes of every packet
+/// after a move what it would have made of it anyway. The pauses of a tone
+/// are digital silence, and the tone behind one is loud.
+#[test]
+fn a_decoder_that_remembers_is_not_disturbed_by_a_move_of_the_delay() {
+    const HELD_UP: Link = Link {
+        skew: Some(0.0),
+        ..WIFI
+    };
+    let codecs = [Codec::G722, Codec::G729];
+    for codec in codecs.into_iter().chain(CODECS) {
+        let call = carry(&HELD_UP, codec, 1, 20);
+        let report = call.report();
+        assert!(report.moves > 5.0, "{codec} was not tried: {report:?}");
+        assert!(report.torn < 0.5, "{codec}: {report:?}");
+        assert_eq!(call.allocated, 0, "{codec}: a frame is played in place");
+    }
 }
 
 /// Prints what every link costs a call, for one buffer to be laid beside

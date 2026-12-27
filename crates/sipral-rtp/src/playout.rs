@@ -1006,27 +1006,25 @@ impl JitterBuffer {
             activity
         };
 
-        if !self.playing && !self.start(activity) {
+        // a pull that starts playout moves nothing: what it finds held was
+        // not there for `gives_up` to announce
+        let started = !self.playing;
+        if started && !self.start(activity) {
             self.note_silence();
             return Pull::Empty;
         }
 
         // the dead band is two packets wide, plus one per extra frame a pull
         // takes, so pulls near an arrival edge do not flap
-        let floor = self.floor();
-        let top = floor.saturating_add(1).saturating_add(self.pace.extra());
+        let (floor, top) = self.band();
         let backlog = self.queued().saturating_sub(top);
         if backlog > self.excess() {
             // more than a pause is worth waiting for, in speech or not
             self.pass_over(backlog);
         }
         let queued = self.queued();
-        self.spare = if queued > floor {
-            self.spare.saturating_add(1)
-        } else {
-            0
-        };
-        if activity == Activity::Silence {
+        self.spare = self.spare_after(queued, floor);
+        if activity == Activity::Silence && !started {
             if queued > top || self.spare >= SHRINK_HOLD {
                 self.shorten();
                 self.spare = 0;
@@ -1084,6 +1082,46 @@ impl JitterBuffer {
             marker: slot.marker,
             payload: &slot.payload,
         })
+    }
+
+    /// The dead band: the fewest packets a pause leaves queued, and the most
+    /// it lets be.
+    fn band(&self) -> (u16, u16) {
+        let floor = self.floor();
+        (
+            floor,
+            floor.saturating_add(1).saturating_add(self.pace.extra()),
+        )
+    }
+
+    /// How many pulls in a row have found more queued than the floor of the
+    /// band, once this one has found `queued`.
+    const fn spare_after(&self, queued: u16, floor: u16) -> u32 {
+        if queued > floor {
+            self.spare.saturating_add(1)
+        } else {
+            0
+        }
+    }
+
+    /// Whether the next [`Self::pull`], told of a pause, gives up the frame
+    /// due and returns the one after it.
+    ///
+    /// The frame due is still held then, for [`Self::following`] to show. A
+    /// decoder that carries state from one frame to the next wants it before
+    /// the one after it, and a caller that finds it is no pause after all can
+    /// say [`Activity::Speech`] and be given it to play.
+    #[must_use]
+    pub fn gives_up(&self) -> bool {
+        if !self.playing {
+            return false;
+        }
+        let (floor, top) = self.band();
+        let queued = self.queued();
+        if queued.saturating_sub(top) > self.excess() {
+            return false;
+        }
+        queued > top || self.spare_after(queued, floor) >= SHRINK_HOLD
     }
 
     /// The packet the next [`Self::pull`] plays, when it is already held,
@@ -2223,16 +2261,17 @@ mod tests {
         }
         assert_eq!(buffer.target(), 1);
 
-        // each pull drops one frame until the queue is inside the dead band,
-        // so the sequence played skips every other packet on the way down
+        // the pull that starts playout plays what is due; each one after it
+        // drops one frame until the queue is inside the dead band, so the
+        // sequence played skips every other packet on the way down
         let mut played = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..5 {
             if let Pull::Packet(frame) = buffer.pull(Activity::Silence) {
                 played.push(frame.sequence);
             }
         }
-        assert_eq!(played, vec![1, 3, 5, 6]);
-        assert_eq!(buffer.quality().shrunk, 3);
+        assert_eq!(played, vec![0, 2, 4, 5, 6]);
+        assert_eq!(buffer.quality().shrunk, 2);
         assert_eq!(
             buffer.quality().lost,
             0,
@@ -2860,6 +2899,58 @@ mod tests {
             .expect("room");
         out.truncate(n);
         out
+    }
+
+    /// What `gives_up` says before a pull is what a pull told of a pause then
+    /// does, through scatter, losses and stalls. The frame it is about to
+    /// give up is the one `following` shows, and a caller that keeps it for a
+    /// frame of speech is given it whole.
+    #[test]
+    fn a_frame_is_given_up_when_it_was_said_to_be_and_not_otherwise() {
+        let mut buffer = buffer(100, 2);
+        // when each packet comes: scattered, some lost, and held twelve
+        // frames now and then
+        let arrival = |sequence: u32| {
+            let held = (12_u32.saturating_sub(sequence % 150)) * 20;
+            (sequence % 23 != 5).then_some(sequence * 20 + held.max(sequence * 7_919 % 47))
+        };
+        let (mut given_up, mut kept) = (0, 0);
+        for tick in 0..6_000_u32 {
+            for sequence in tick.saturating_sub(20)..=tick {
+                let due = |at: u32| at > tick.saturating_sub(1) * 20 && at <= tick * 20;
+                if let Some(at) = arrival(sequence).filter(|&at| due(at)) {
+                    let bytes = datagram(u16::try_from(sequence).expect("few"), false, SPAN);
+                    let packet = RtpPacket::parse(&bytes).expect("a packet");
+                    buffer.insert(&packet, Duration::from_millis(u64::from(at)));
+                }
+            }
+            let said = buffer.gives_up();
+            let due = buffer.following().map(|frame| frame.sequence);
+            let before = buffer.quality().shrunk;
+            // a caller that finds a word in the frame due plays it instead
+            let keep = said && due.is_some() && tick % 3 == 0;
+            let speaking = tick % 90 < 60 || keep;
+            let played = match buffer.pull(if speaking {
+                Activity::Speech
+            } else {
+                Activity::Silence
+            }) {
+                Pull::Packet(frame) => Some(frame.sequence),
+                _ => None,
+            };
+            // the place of a lost packet is given up too, and counted lost
+            let gone = buffer.quality().shrunk - before;
+            let gives = said && !speaking && due.is_some();
+            assert_eq!(gone, u64::from(gives), "tick {tick}");
+            given_up += gone;
+            if keep {
+                assert_eq!(played, due, "tick {tick}");
+                kept += 1;
+            } else if gone > 0 && due.is_some() && played.is_some() {
+                assert_eq!(played, due.map(|sequence| sequence + 1), "tick {tick}");
+            }
+        }
+        assert!(given_up > 50 && kept > 50, "{given_up} and {kept}");
     }
 
     #[test]

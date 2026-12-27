@@ -560,8 +560,8 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   empties the buffer in every one of them, and the next spurt, starting in
   what the earpiece still hears as a pause, waits for its second packet
   rather than starting on one and being stretched on the next pull: a
-  stretch there is a frame the codec conceals from the last audio it
-  decoded, the end of the spurt before, played just ahead of the new one.
+  stretch there is a frame made from the last pause played, just ahead of
+  the new spurt.
   The pause's dead band is two packets wide
   above that floor, as it is above any target, so a pull that lands either
   side of an arrival from one frame to the next is not answered with a
@@ -646,11 +646,19 @@ through clocks that disagree, digits, pauses, sender restarts and backlogs:
   that the caller has stopped talking.
 - **The buffer moves its delay only where there is nothing to hear.** The
   facade calls a frame a pause for the buffer when the detector does and the
-  frame is digital silence as well. A frame the buffer drops or adds does
-  not go through the decoder: in a room's noise the decoder's next frame
-  starts from the wrong place, and on links that hold packets up, where the
-  buffer moves often, the lab's score of the call fell by more than the
-  shorter delay was worth.
+  frame is digital silence as well.
+- **A move of the delay does not disturb the decoder.** G.722, G.729 and
+  Opus decode each frame from where the one before it left them. The frame
+  the buffer gives up is therefore decoded like any other before it goes
+  (`JitterBuffer::gives_up` says that the next pull will), and fades into
+  the frame after it over a quarter of a frame, five milliseconds of twenty;
+  one that was lost is concealed first, in its own place. The frame the
+  buffer adds never reaches the decoder: it is the last ten milliseconds
+  played, backwards and then forwards again, so it opens on the last sample
+  heard and closes on the sample the next frame carries on from. Everything
+  decoded after a move is sample for sample what a decoder that met no move
+  makes of the same packets. Two frames are never added one after the
+  other, which would be heard as a repeat.
 - **An Opus far end that stops in its pauses is heard to go on.** Such a
   sender describes the room's noise in one frame every 400 ms and sends
   nothing between (RFC 7587 §3.1.3), and no signalling says it will. Its
@@ -749,8 +757,8 @@ Mobile networks lose packets every day; every codec here has an answer to it:
   starts the history again, since a history joined across a hole can look
   periodic where the signal is not, and the next gap would repeat that
   false period with a click at its first sample. A frame the jitter buffer
-  plays to stretch a pause is no hole: nothing the far end sent is missing,
-  and the history goes on across it. What starts again is the audio, not
+  adds to a pause is no hole: nothing the far end sent is missing, the
+  concealer is not told of it, and the history goes on across it. What starts again is the audio, not
   the pitch: a 10 ms frame holds a single cycle of a voice at 100 Hz, too
   little to measure one, so a gap that opens that soon after another
   repeats the longest whole number of cycles of the pitch measured before

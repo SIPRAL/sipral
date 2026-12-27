@@ -175,6 +175,7 @@ mod route;
 mod session;
 mod share;
 mod siprec;
+mod splice;
 #[cfg(test)]
 mod srtp_policy_tests;
 #[cfg(feature = "redaction")]
