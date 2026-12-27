@@ -2295,7 +2295,9 @@ step_jvm() {
             fail "javac, over bindings/jvm/src/test/java:"
             sed 's/^/        /' "$AREA_WORK/jvm-javac"
         else
-            selected=(--select-class org.sipral.jvm.LoopbackCallJavaIT)
+            selected=(--select-class org.sipral.jvm.LoopbackCallJavaIT
+                --select-class org.sipral.jvm.VideoCallJavaIT
+                --select-class org.sipral.jvm.VideoEchoJavaCheck)
             for method in linuxOnX64SpellingsChooseLinuxX64 linuxOnArm64SpellingsChooseLinuxArm64 \
                 anythingElseChoosesNothing eachPlatformReadsItsOwnDirectory \
                 theElfMachineIsReadFromTheHeader eachStagedPairIsForItsOwnMachine; do
@@ -2315,14 +2317,14 @@ step_jvm() {
             skipped=$(printf '%s\n' "$ran" | sed -n 's/.*\[ *\([0-9]*\) tests aborted *\].*/\1/p' | tail -1)
             warned=$(printf '%s\n' "$ran" \
                 | grep -E 'WARNING in native method|WARNING: JNI|FATAL ERROR in native method' || true)
-            if [ "$exited" -ne 0 ] || [ "${succeeded:-0}" -ne 13 ] || [ "${skipped:-0}" -ne 1 ]; then
-                fail "bindings/jvm's tests, the loader's five and the Java caller's eight (${succeeded:-0} of 13 passed, ${skipped:-0} of 1 skipped by its assumption):"
+            if [ "$exited" -ne 0 ] || [ "${succeeded:-0}" -ne 16 ] || [ "${skipped:-0}" -ne 1 ]; then
+                fail "bindings/jvm's tests, the loader's five and the Java caller's eleven (${succeeded:-0} of 16 passed, ${skipped:-0} of 1 skipped by its assumption):"
                 printf '%s\n' "$ran" | grep -vE '^[[:space:]]+at ' | tail -40 | sed 's/^/        /'
             elif [ -n "$warned" ]; then
                 fail "-Xcheck:jni found something wrong under SipralJava:"
                 printf '%s\n' "$warned" | sed 's/^/        /'
             else
-                pass "bindings/jvm: the loader's platform and ELF checks, a Java loopback call, an account on a TCP connection of its own, an account's instance and REGISTER fields, its realms, the raised ceilings, the application's frame rate, the echo cancellation switch and the ABI check's 1.x rule through the Java layer (13 tests; the staged pairs' check skipped, as no natives are staged off Linux)"
+                pass "bindings/jvm: the loader's platform and ELF checks, Java loopback calls with and without video, the picture echo, an account on a TCP connection of its own, an account's instance and REGISTER fields, its realms, the raised ceilings, the application's frame rate, the echo cancellation switch and the ABI check's 1.x rule through the Java layer (16 tests; the staged pairs' check skipped, as no natives are staged off Linux)"
             fi
         fi
         rm -rf "$jvm_classes"

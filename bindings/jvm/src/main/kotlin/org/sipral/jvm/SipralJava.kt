@@ -8,6 +8,7 @@
 
 package org.sipral.jvm
 
+import java.nio.ByteBuffer
 import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeoutException
@@ -19,15 +20,23 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.future.future
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.sipral.SipralDirection
 import org.sipral.SipralEvent
 import org.sipral.SipralEventKind
+import org.sipral.SipralH264Input
 import org.sipral.SipralHeader
 import org.sipral.SipralHeldAudio
 import org.sipral.SipralStreamStats
 import org.sipral.SipralTransport
+import org.sipral.SipralVideoChange
+import org.sipral.idiomatic.CallVideo
 import org.sipral.idiomatic.SipralAccount
 import org.sipral.idiomatic.SipralAccountSecurity
 import org.sipral.idiomatic.SipralAudioMode
@@ -37,6 +46,9 @@ import org.sipral.idiomatic.SipralDeclinedChallenge
 import org.sipral.idiomatic.SipralFarEnd
 import org.sipral.idiomatic.SipralNetworkTest
 import org.sipral.idiomatic.SipralTokenRequired
+import org.sipral.idiomatic.VideoNews
+import org.sipral.idiomatic.VideoOptions
+import org.sipral.idiomatic.VideoSent
 import org.sipral.idiomatic.awaitNext
 import org.sipral.idiomatic.farEnd
 
@@ -207,7 +219,8 @@ object SipralJava {
     fun setAccessToken(account: SipralAccount, token: String?) = account.setAccessToken(token)
 
     /** [SipralClient.placeCall] to [target], media bound on [mediaHost];
-     * [codecs] (`"PCMA,PCMU"`) replaces the client's order. */
+     * [codecs] (`"PCMA,PCMU"`) replaces the client's order, and [video]
+     * offers video beside the audio ([videoOptions]). */
     @JvmStatic
     @JvmOverloads
     fun placeCall(
@@ -216,15 +229,45 @@ object SipralJava {
         target: String,
         mediaHost: String = "127.0.0.1",
         codecs: String? = null,
-    ): SipralCall = client.placeCall(account, target, mediaHost = mediaHost, codecs = codecs)
+        video: VideoOptions? = null,
+    ): SipralCall = client.placeCall(account, target, mediaHost = mediaHost, codecs = codecs, video = video)
 
     /** [SipralClient.answerCall] for an `INCOMING_CALL` [event], media bound
      * on [mediaHost]. An answer keeps the offer's order, so [codecs] chooses
-     * which codecs, not which comes first. */
+     * which codecs, not which comes first. [video] takes the video the far
+     * end offers ([SipralClient.offersVideo]), which is refused without it. */
     @JvmStatic
     @JvmOverloads
-    fun answerCall(client: SipralClient, event: SipralEvent, mediaHost: String = "127.0.0.1", codecs: String? = null): SipralCall =
-        client.answerCall(event, mediaHost = mediaHost, codecs = codecs)
+    fun answerCall(
+        client: SipralClient,
+        event: SipralEvent,
+        mediaHost: String = "127.0.0.1",
+        codecs: String? = null,
+        video: VideoOptions? = null,
+    ): SipralCall = client.answerCall(event, mediaHost = mediaHost, codecs = codecs, video = video)
+
+    /** What a call's video may be ([VideoOptions]): [codecs] (`"H264,VP8"`,
+     * null for both), which way pictures flow, and how the H.264 encoder
+     * writes a frame. [host] and [port] place its socket, beside the audio's
+     * by default. */
+    @JvmStatic
+    @JvmOverloads
+    fun videoOptions(
+        codecs: String? = null,
+        direction: SipralDirection = SipralDirection.SEND_RECV,
+        h264Input: SipralH264Input = SipralH264Input.ANNEX_B,
+        h264ProfileLevelId: Long = 0,
+        host: String? = null,
+        port: Int = 0,
+    ): VideoOptions = VideoOptions(codecs, h264ProfileLevelId, h264Input, direction, host, port)
+
+    /** [SipralCall.addVideo] with nothing asked of it. */
+    @JvmStatic
+    fun addVideo(call: SipralCall) = call.addVideo()
+
+    /** [CallVideo.sendFrame] for a frame captured now. */
+    @JvmStatic
+    fun sendFrame(video: CallVideo, frame: ByteBuffer): VideoSent = video.sendFrame(frame)
 
     /** [SipralCall.sendDtmf] the default way: RFC 4733, 100 ms a digit. */
     @JvmStatic
@@ -255,6 +298,14 @@ object SipralJava {
     @Throws(TimeoutException::class)
     fun waitEnded(call: SipralCall, timeoutMs: Long = 30_000) =
         blocking("the call's end") { call.waitEnded(timeoutMs) }
+
+    /** Block until [call] has video running ([SipralCall.video]), and answer
+     * with it. */
+    @JvmStatic
+    @JvmOverloads
+    @Throws(TimeoutException::class)
+    fun waitVideo(call: SipralCall, timeoutMs: Long = 30_000): CallVideo =
+        blocking("the call's video") { withTimeout(timeoutMs) { runningVideo(call) } }
 
     /** [SipralAccount.registerAndWait], completing once registered. */
     @JvmStatic
@@ -295,9 +346,16 @@ object SipralJava {
      * exception handler and delivery continues.
      */
     @JvmStatic
-    fun subscribe(events: Flow<SipralEvent>, listener: Consumer<SipralEvent>): AutoCloseable {
+    fun subscribe(events: Flow<SipralEvent>, listener: Consumer<SipralEvent>): AutoCloseable = listen(events, listener)
+
+    /** Hand what becomes of [call]'s video ([SipralCall.videoChanges]) to
+     * [listener], as [subscribe] does its events. */
+    @JvmStatic
+    fun subscribeVideo(call: SipralCall, listener: Consumer<VideoNews>): AutoCloseable = listen(call.videoChanges, listener)
+
+    private fun <T : Any> listen(told: Flow<T>, listener: Consumer<T>): AutoCloseable {
         val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            events.collect { event ->
+            told.collect { event ->
                 try {
                     listener.accept(event)
                 } catch (thrown: Exception) {
@@ -308,6 +366,12 @@ object SipralJava {
         }
         return AutoCloseable { job.cancel() }
     }
+
+    /** Subscribed before the first look, so that a start between is seen. */
+    private suspend fun runningVideo(call: SipralCall): CallVideo =
+        call.videoChanges.onSubscription { emit(VideoNews(SipralVideoChange.NONE)) }
+            .mapNotNull { call.video }
+            .first()
 
     private fun <T> blocking(what: String, body: suspend CoroutineScope.() -> T): T = try {
         runBlocking(block = body)
