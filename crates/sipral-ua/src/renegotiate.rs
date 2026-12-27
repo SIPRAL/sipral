@@ -78,7 +78,12 @@ const BACKOFF_STEP: u64 = 10;
 /// `Retry-After` within 0-10 s (RFC 3311 §5.2).
 const RETRY_AFTER_CEILING: u32 = 11;
 /// A 488 should carry a `Warning` (§14.2); 399 is miscellaneous (§20.43).
-pub(crate) const WHY_488: &[u8] = b"399 sipral \"the session description could not be read\"";
+const WHY_488: &[u8] = b"399 sipral \"the session description could not be read\"";
+
+/// 488 with [`WHY_488`], for a session description that does not parse.
+pub(crate) fn unreadable_description() -> OutgoingResponse {
+    OutgoingResponse::new(StatusCode::NOT_ACCEPTABLE_HERE).header(HeaderName::Warning, WHY_488)
+}
 
 impl UserAgent {
     /// Put a call on hold (RFC 3264 §8.4).
@@ -1195,9 +1200,8 @@ impl UserAgent {
         match arriving {
             Arriving::Nothing => self.offer_in_answer(call, transaction, now),
             Arriving::Unreadable => {
-                let refusal = OutgoingResponse::new(StatusCode::NOT_ACCEPTABLE_HERE)
-                    .header(HeaderName::Warning, WHY_488);
-                self.answer_with(call, transaction, &refusal, now).ok();
+                self.answer_with(call, transaction, &unreadable_description(), now)
+                    .ok();
             }
             Arriving::Offer(offer) => {
                 if !self.take_offer(call, transaction, &offer, now) {

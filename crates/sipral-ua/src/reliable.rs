@@ -28,7 +28,7 @@ use sipral_core::transaction::{
 use crate::account::Account;
 use crate::agent::UserAgent;
 use crate::call::CallHandle;
-use crate::renegotiate::{ALLOW, WHY_488};
+use crate::renegotiate::{ALLOW, unreadable_description};
 
 /// Option tags always honoured in `Require`; anything else gets a 420.
 ///
@@ -194,10 +194,8 @@ impl UserAgent {
         match parsed {
             // unparseable SDP: 488 (RFC 3261 §14.2, via RFC 3262 §5)
             Err(_) => {
-                let refusal = OutgoingResponse::new(StatusCode::NOT_ACCEPTABLE_HERE)
-                    .header(HeaderName::Warning, WHY_488);
                 self.endpoint
-                    .refuse_prack(transaction, provisional, &refusal, now)
+                    .refuse_prack(transaction, provisional, &unreadable_description(), now)
                     .ok();
             }
             // §5: the answer to our offer

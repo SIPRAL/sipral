@@ -5948,6 +5948,25 @@ fn a_description_that_cannot_be_read_is_refused_with_488_and_a_warning() {
 }
 
 #[test]
+fn an_invite_whose_description_cannot_be_read_is_refused_and_never_heard() {
+    // answered as an INVITE without an offer, it would get one the caller
+    // never asked for
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    agent.add_account(account());
+    let junk = incoming_invite("junk", Some(b"v=9\r\nnot sdp\r\n"));
+    deliver(&mut agent, &junk, t0);
+    let refusal = last(&mut agent);
+    assert!(refusal.starts_with(b"SIP/2.0 488 "));
+    assert!(header(&refusal, HeaderName::Warning).starts_with(b"399 "));
+    assert_eq!(ringing(&mut agent), 0);
+
+    // one with no description at all is a call
+    deliver(&mut agent, &incoming_invite("bare", None), t0);
+    assert_eq!(ringing(&mut agent), 1);
+}
+
+#[test]
 fn a_reinvite_with_no_offer_is_answered_with_one_and_the_answer_comes_in_the_ack() {
     // 14.1: a re-INVITE may carry no description, "in which case the first
     // reliable non-failure response will contain the offer"

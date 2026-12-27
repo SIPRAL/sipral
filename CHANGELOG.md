@@ -25,6 +25,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Changed
 
+- **An incoming call whose session description cannot be read is refused 488.** It was reported as a call without an offer and answered with one of this end's own, which the caller had not asked for and refused, so the call failed with no reason given. It now gets a 488 with a `Warning`, as such a re-INVITE already did, and the application hears nothing of it. An INVITE with no description is a call as before.
+
 - **An encrypted call, or one over ICE, is heard sooner after the answer.** Under ICE and DTLS-SRTP the first audio waits for the path and the keys, and each step of both used to wait for the next frame's turn of the media loop. The Swift, Kotlin, .NET, Python, Node.js and Dart layers and the example agents now wait on the socket between frames, answer a check or a handshake message as it arrives, and send the first frame as soon as the call can. From Rust, `MediaSession::is_awaiting_path` joins `is_awaiting_keys` to say when to look more often (`docs/05-media.md`, "Where a call's delay comes from").
 
 - **DTLS over a path ICE has chosen starts without a cookie.** The checks have already proved the far end's address, which is what a `HelloVerifyRequest` asks for (RFC 6347 §4.2.1), so a call this end placed is keyed one round trip sooner. Without ICE the cookie stays.
