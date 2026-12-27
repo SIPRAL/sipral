@@ -397,7 +397,7 @@ impl MediaEngine {
     pub(super) fn see_off(
         &mut self,
         left: Ice,
-        next: &[(SocketAddr, SocketAddr, crate::TurnTransport)],
+        next: &(SocketAddr, Vec<sipral_nat::ice::SharedRelay>),
         now: Instant,
     ) {
         let relays = left.leave(next, &mut self.keys, now);

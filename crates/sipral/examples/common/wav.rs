@@ -4,7 +4,7 @@
 //! The smallest WAV writer for what a call heard: mono 16-bit PCM at the call's rate. A RIFF header
 //! is nine fields, so no dependency is pulled in for it.
 //!
-//! [`write`] takes a whole call at once; [`Stream`] writes a call as it is played, a frame a write,
+//! [`write()`] takes a whole call at once; [`Stream`] writes a call as it is played, a frame a write,
 //! and [`read`] takes a file in to play one.
 //!
 //! Included into each example's binary, and no example uses all of it, so `dead_code` is allowed
@@ -14,7 +14,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-/// The length of the header [`write`] and [`Stream`] put before the samples.
+/// The length of the header [`write()`] and [`Stream`] put before the samples.
 const HEADER: u64 = 44;
 
 /// Write `samples` as a mono, sixteen-bit PCM WAV file at `sample_rate_hz`.

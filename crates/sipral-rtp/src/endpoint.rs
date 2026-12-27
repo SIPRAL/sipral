@@ -1630,15 +1630,18 @@ impl RtpSession {
         // it — only where RFC 5506 §5 says both ends agreed to it
         // (a compound one is read below like any other, and its feedback is
         // counted once its origin has been believed)
-        if let Some(policy) = self.feedback.as_ref().map(|state| *state.reduced_size())
-            && let Ok(received) = ReceivedRtcp::parse_unnamed(datagram, policy)
+        let feedback = self
+            .feedback
+            .as_ref()
+            .and_then(|state| ReceivedRtcp::parse_unnamed(datagram, *state.reduced_size()).ok());
+        if let Some(received) = &feedback
             && received.form() == RtcpForm::ReducedSize
         {
             if !self.rtcp_origin_accepted(from) {
                 return RtcpReceived::ForeignAddress;
             }
             self.timer.observe(wire);
-            self.take_feedback(&received);
+            self.take_feedback(received);
             return RtcpReceived::Feedback;
         }
         // §A.2's checks on what arrives do not ask for a CNAME, and a browser
@@ -1650,10 +1653,8 @@ impl RtpSession {
         if !self.rtcp_origin_accepted(from) {
             return RtcpReceived::ForeignAddress;
         }
-        if let Some(policy) = self.feedback.as_ref().map(|state| *state.reduced_size())
-            && let Ok(received) = ReceivedRtcp::parse_unnamed(datagram, policy)
-        {
-            self.take_feedback(&received);
+        if let Some(received) = &feedback {
+            self.take_feedback(received);
         }
         // §6.3.3 folds in the size of "each compound RTCP packet received",
         // which is this one and not a datagram that failed to be one:

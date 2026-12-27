@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use sipral_core::auth::KeySource;
 
-use super::{Ice, LocalIce, Running};
+use super::{Ice, LocalIce, Running, SharedRelay};
 use crate::error::MediaError;
 use crate::relay::Relay;
 
@@ -162,7 +162,7 @@ impl Ice {
     /// would take the deletion for the new allocation's (RFC 8656 §2.2).
     pub(crate) fn leave(
         self,
-        next: &[(SocketAddr, SocketAddr, crate::TurnTransport)],
+        next: &(SocketAddr, Vec<SharedRelay>),
         keys: &mut KeySource,
         now: Instant,
     ) -> Vec<Relay> {
@@ -170,11 +170,18 @@ impl Ice {
             return self.into_releasing();
         }
         let mut relays = self.into_relays();
-        relays.retain(|relay| !next.contains(&(relay.local(), relay.server(), relay.transport())));
-        for relay in &mut relays {
+        let (local, held) = next;
+        relays.retain_mut(|relay| {
+            let kept = relay.local() == *local
+                && held.iter().any(|next| {
+                    next.server() == relay.server() && next.transport() == relay.transport()
+                });
+            if kept {
+                return false;
+            }
             relay.ask_back(keys, now);
-        }
-        relays.retain(Relay::is_releasing);
+            relay.is_releasing()
+        });
         relays
     }
 }
