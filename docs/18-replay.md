@@ -5,10 +5,17 @@ Copyright (c) 2026 Sipral
 
 # 18 — Deterministic replay
 
-`docs/13-client-requirements.md` calls this D2. It lives in
-`crates/sipral-core/src/replay/`, and it is the second half of the pair whose
-first half is `docs/14-diagnostics.md`: the record says what the stack
-decided, and a recording is the session it decided it about.
+A call that failed at one customer, behind one NAT, comes back to you as a small
+text file, and you run it: the same messages, the same timers, the same
+decisions, to the nanosecond, on your own machine. The fix is proved against the
+session that broke, and the file stays in the tree as a test that it never
+breaks again.
+
+It is built in: `start_recording` and `stop_recording` on the user agent, two
+entry points in C. It is the companion of the diagnostic record
+(`docs/14-diagnostics.md`): the record says what the stack decided, and a
+recording is the session it decided it about. The code is in
+`crates/sipral-core/src/replay/`; `docs/13-client-requirements.md` calls it D2.
 
 ## The problem it replaces
 
@@ -18,21 +25,15 @@ a packet capture, shipping a guess, and waiting a week to hear whether the
 guess was right. The loop is long because the evidence is inert: a capture can
 be read, and it cannot be run.
 
-A recording can be run. The session that failed comes back as a file, the fix
-is proved against the conditions that produced the bug, and the file stays in
-the tree afterwards as a test that it does not come back. That last part is
-the standard the rest of this project already holds itself to — a fix has to
-be shown to bite by failing without it — extended to the failures that until
-now could not be reproduced at all.
+A recording can be run, so the loop closes on one desk. A fix
+here has to be shown to bite by failing without it, and a recording extends
+that standard to the failures only the field can produce.
 
-## Why this is nearly free here
+## Why Sipral can do this
 
-It is the sans-I/O design collecting a dividend, and it is the reason to build
-this here rather than wish for it in the application.
-
-Most of what enters the stack enters through `Endpoint::receive` and
+It is the sans-I/O design paying a dividend. Most of what enters the stack enters through `Endpoint::receive` and
 `Endpoint::handle_timeout`, and the time they work from is the caller's rather
-than the clock's — D9, which `scripts/check.sh` enforces as a build gate. So a
+than the clock's, which `scripts/check.sh` enforces as a build gate. So a
 session **is** the sequence of those calls (and, where a resolver answered
 one, `Endpoint::resolved`) and the offsets they were made at. A recording is
 that sequence written down, and a replay is making the calls again. There is
@@ -53,8 +54,7 @@ beside what arrived, in one pcapng (`docs/14-diagnostics.md`).
 the stack writes is derived from it — **and nothing else is.** Without it a
 replay writes different requests, and the recorded answers — which echo `Via`,
 `From`, `To`, `Call-ID` and `CSeq` — no longer belong to anything the replay
-sent. A recording that did not carry the seed would replay into a different
-call and would not say so.
+sent. With it, the replay is the same call.
 
 It is not the seed the stack was built with. Anyone holding that one could
 work out every `Call-ID`, tag, branch and SSRC the stack will ever draw, and
@@ -69,10 +69,10 @@ nothing drawn before or after it can be predicted from the file.
 The media keys are not in that list, and the format has no field for them.
 They come from a second seed the application supplies to `MediaEngine::new`,
 which is never written here. The two are separate for exactly this reason: a
-recording is meant to reproduce a session, not to decrypt one. A consequence
-worth expecting — replaying a secured session produces a *different*
-`a=crypto` from the one recorded, deliberately, because the key that made the
-original is not in the file and cannot be derived from what is.
+recording is meant to reproduce a session, not to decrypt one. Replaying a
+secured session therefore produces a *different* `a=crypto` from the one
+recorded: the key that made the original is not in the file and cannot be
+derived from what is.
 
 **The frames**, each with how far into the session it was, from the first
 frame rather than from a wall clock:
@@ -97,14 +97,13 @@ frame rather than from a wall clock:
 **A note**, one line of prose, because a recording arrives from somebody who
 cannot be asked a follow-up question.
 
-## What it cannot hold, and why that is structural
+## No audio in the file, by construction
 
-**It never contains audio.** Not by convention, and not because the writer
-declines to put it there:
+**A recording never contains audio**, so what was said on the call stays out of
+it. The format guarantees it:
 
 - Media never reaches this layer. RTP arrives at `sipral-rtp` on another
-  socket and is never an `Input`. The format does not omit a media frame; it
-  has none to define.
+  socket and is never an `Input`, and the format defines no media frame.
 - The transcript is text. A payload is written as `|` lines, one line of the
   message to a line of the file, with four escapes and no others — `\\`,
   `\r`, `\n` and `\t`. There is no `\x`, no `\u`, no base64 and no
@@ -119,15 +118,13 @@ declines to put it there:
   by a caller, so there is no third path that could reach the writer with
   something neither of them would have accepted.
 
-**The boundary that comes with it, stated rather than hidden:** a message with
-a binary body cannot be recorded either. A recorder handed one refuses, and
-the refusal spoils the whole recording rather than dropping the body — a
-recording holds every byte the stack was fed or it does not exist. In the
-traffic this exists for that costs nothing, because SIP and SDP are text; a
-build that has to record binary bodies needs a new version of the format (4
-or later), and `Recorder::finish` says so instead of guessing.
+**A recording is whole or it is refused.** It holds every byte the stack was
+fed, and SIP and SDP are text, so it holds them exactly. A message with a
+binary body has no spelling in the format: a recorder handed one refuses the
+recording, and `Recorder::finish` says so.
 
-It also holds no configuration. See the boundaries below.
+Put the configuration the stack ran with in the `note` when it differs from the
+defaults (below).
 
 ## The version rule
 
@@ -135,10 +132,8 @@ The first line is `sipral-recording 3`.
 
 A reader that meets a higher number **refuses the file and says so** —
 `ReadError::Version { found, supported }` — rather than reading the lines it
-recognises and ignoring the rest. A later version may have changed what one of
-those lines means, and a recording is fed into a state machine: a replay that
-quietly took a wrong turn would report a result that looks exactly like a
-real one. Every other line is read the same way. A line the reader does not
+recognises and ignoring the rest, so a result from a replay is always the
+session's own. Every other line is read the same way. A line the reader does not
 understand stops the read; it is never skipped. A version 1 file is still read
 without complaint, because it has no `resolved` lines. A version 2 file reads
 the same way unless it has a `resolved` line. That line is refused as
@@ -193,16 +188,16 @@ An offset is `+seconds.nanoseconds`, always nine digits, which is what an
 order and a reader refuses one stamped before the frame above it. A `-` in a
 `bound` line is a datagram socket, which has no single far end.
 
-The whole thing is readable without a tool, which is deliberate: it travels by
-mail and through ticket systems, and it is quoted in bug reports. A carriage
+The whole thing is readable without a tool: it travels by mail and through
+ticket systems, and it is quoted in bug reports. A carriage
 return that a mail gateway added at the end of a line is dropped on the way
 in; a carriage return inside a message is spelled `\r` and is never the last
 character of a line of the file.
 
-## What replay reproduces, and what it does not
+## What replay reproduces
 
-**Exactly**, and this is what the tests assert rather than assume — the two
-runs are compared byte for byte, event for event, and record for record:
+**Exactly**, with tests that compare two runs byte for byte, event for event,
+and record for record:
 
 - every byte the stack writes, and in what order;
 - every event the application is handed;
@@ -212,32 +207,26 @@ runs are compared byte for byte, event for event, and record for record:
 - the timing, to the nanosecond, relative to whatever instant the replay is
   started at.
 
-**Not, and each of these is a real limit:**
+**What to bring to a replay**, so that it is the same run:
 
-- **The far end.** A recording is a script, not a peer. The answers in it were
-  written for the requests the recorded build sent, and they echo that build's
-  branch, tags and `Call-ID`. Change what this end writes — a new header, a
-  different tag — and the recorded answers may match nothing and be discarded.
-  That is a loud failure rather than a quiet one, and it is the price of a
-  recording that is a fixed piece of evidence.
-- **The application.** What the application did on its own is named, not
-  captured. A replay that ignores its cues drives a stack that never sends
-  anything; there is a test that says exactly that.
-- **The configuration.** `EndpointConfig` is the application's and is not in
-  the file. A replay under different timers or a different parse mode is a
-  different run, and nothing here can tell. A recording made under the
-  defaults needs nothing said about it; one made under anything else says so
-  in its `note`.
-- **Anything that changes the stack from outside `receive`, `handle_timeout`
-  and `resolved`.** Those three are the whole of what a sans-I/O core lets in,
-  which is the reason this works at all — but a layer that grows a fourth way
-  in has to record it too or the recordings of it are incomplete, the way
-  `resolved` itself once was: two runs that called it differently produced the
-  identical recording text right up until version 2 gave it a frame of its
-  own.
-- **The wall clock.** Offsets are from the first frame. A session that
-  depended on the time of day would not be reproduced, and nothing in these
-  crates depends on it, because nothing in them reads it.
+- **The same requests.** The far end's answers in a recording echo the
+  recorded build's branch, tags and `Call-ID`. A change to what this end
+  writes — a new header, a different tag — can leave a recorded answer matching
+  nothing, and it is then discarded, which the replay shows at once. Prove a
+  fix with the messages kept as they were.
+- **The application's own actions.** A cue names what the application did and
+  when; the replay hands the name back at the same offset, and your loop does
+  the same thing there. Answer every cue, or the stack has nothing to send.
+- **The same configuration.** `EndpointConfig` is the application's: build the
+  agent with the timers and the parse mode the recorded one had. A recording
+  made under the defaults needs nothing said about it; one made under anything
+  else says so in its `note`.
+- **A frame for every way in, in a layer of your own.** `receive`,
+  `handle_timeout` and `resolved` are the whole of what a sans-I/O core lets
+  in, and each has its frame. A layer that adds another records it too.
+
+The time of day is not among them: offsets are from the first frame, and
+nothing in these crates reads the wall clock.
 
 ## Replaying one
 
@@ -262,9 +251,8 @@ The simplest way is built in. `UserAgent::start_recording(Some("note"))`
 starts one, and `UserAgent::stop_recording()` hands back the `Recording` (or
 the `RecordError`), or `None` when nothing was being recorded. From C, `sipral_stack_recording_start` and
 `sipral_stack_recording_stop` do the same and copy out the text. Both use a
-seed drawn for the recording, as above. They record arrivals and wakes only, with no
-cues and no `resolved` answers, so a replay of one has to repeat the
-application's own actions itself.
+seed drawn for the recording, as above. They record arrivals and wakes; the replay
+repeats the application's own actions, and any `resolved` answers, itself.
 
 The recorder can also be driven by hand, which is what a layer with cues or
 `resolved` answers of its own needs. It is passive: it is told about the
@@ -294,17 +282,17 @@ let text = recorder.finish()?.to_text(); // and this is the file
 
 `finish` is the only call that can refuse, and a refusal means the recording
 was never whole. A long-running driver reads `Recorder::spoiled()` and stops
-early rather than finding out at the end.
+early.
 
-The file carries no key of this end's and permits deriving none. What it does
-carry, beyond the seed, is what was on the wire — which is what a capture
-would have carried. It is not the diagnostic record of
-`docs/14-diagnostics.md`, which is safe to send without being read: **a
-recording holds messages, so it holds whatever the messages held.** A `To` and
+**Who may see the file.** It carries no key of this end's and permits deriving
+none. Beyond the seed it carries what was on the wire, as a capture would:
+**a recording holds messages, so it holds whatever the messages held.** A `To` and
 a `From` name the parties, an SDP names the addresses, an `Authorization`
 holds the digest response, and a recorded *inbound* SDP for a secured call
-holds the far end's `inline:` key exactly as it arrived. Anyone asking a user
-to send one should say so, and this is why the two artefacts are separate.
+holds the far end's `inline:` key exactly as it arrived. Say so when you ask a
+user to send one. `diag-export --redact` turns a recording into a pcapng with
+the people and the keys taken out, and the diagnostic record is safe to send
+unread (`docs/14-diagnostics.md`).
 
 ## The recording in the tree
 

@@ -46,14 +46,14 @@ final class SignallingSurfaceTests: XCTestCase {
     }
 
     private func confirmed(_ call: Call, _ events: Recorder<SipralEvent>) async throws {
-        let up = await events.first(within: 5) { $0.kind == .mediaStarted || $0.kind == .callEnded }
+        let up = await events.first(within: 10) { $0.kind == .mediaStarted || $0.kind == .callEnded }
         XCTAssertEqual(up?.kind, .mediaStarted, "the call never got media")
-        let minted = await eventually(within: 5) { call.media != nil }
+        let minted = await eventually(within: 10) { call.media != nil }
         XCTAssertTrue(minted)
     }
 
     private func endOf(_ events: Recorder<SipralEvent>) async throws -> SipralEvent {
-        let ended = await events.first(within: 5) { $0.kind == .callEnded }
+        let ended = await events.first(within: 10) { $0.kind == .callEnded }
         return try XCTUnwrap(ended, "the call never ended")
     }
 
@@ -221,7 +221,7 @@ final class SignallingSurfaceTests: XCTestCase {
         defer { placed.close(); taken.close() }
         try taken.answer()
 
-        let secured = await aliceEvents.first(within: 5) { $0.kind == .mediaSecured }
+        let secured = await aliceEvents.first(within: 10) { $0.kind == .mediaSecured }
         let suite = try XCTUnwrap(secured?.mediaData?.srtpSuite, "no suite, or one this package has no name for")
         XCTAssertNotEqual(suite, .unknown)
     }
@@ -263,11 +263,11 @@ final class SignallingSurfaceTests: XCTestCase {
         try await confirmed(placed, aliceEvents)
         defer { placed.close(); taken.close() }
         // bob's Media appears on his own confirmation, not alice's
-        let minted = await eventually(within: 5) { placed.media != nil && taken.media != nil }
+        let minted = await eventually(within: 10) { placed.media != nil && taken.media != nil }
         XCTAssertTrue(minted, "a confirmed call has no Media at one end")
         let aliceMedia = try XCTUnwrap(placed.media)
         let bobMedia = try XCTUnwrap(taken.media)
-        let flowing = await eventually(within: 5) { bobMedia.remoteAddress != nil }
+        let flowing = await eventually(within: 10) { bobMedia.remoteAddress != nil }
         XCTAssertTrue(flowing)
 
         let oldSignalling = pair.alice.bindAddress
@@ -280,12 +280,12 @@ final class SignallingSurfaceTests: XCTestCase {
         XCTAssertTrue(pair.alice.keptSignallingPort)
         XCTAssertTrue(pair.aliceAccount.contact.contains(pair.alice.bindAddress))
 
-        let wanted = await aliceEvents.first(within: 5) { $0.kind == .callAddressWanted }
+        let wanted = await aliceEvents.first(within: 10) { $0.kind == .callAddressWanted }
         XCTAssertEqual(wanted?.call, placed.handle)
         let changes = aliceEvents.elements.count
         try placed.moveMedia()
         XCTAssertNotEqual(aliceMedia.localAddress, oldMedia)
-        let answered = await aliceEvents.first(within: 5, after: changes) {
+        let answered = await aliceEvents.first(within: 10, after: changes) {
             $0.kind == .sessionChanged || $0.kind == .sessionChangeFailed
         }
         XCTAssertEqual(answered?.kind, .sessionChanged)

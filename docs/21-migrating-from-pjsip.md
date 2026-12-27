@@ -5,81 +5,77 @@ Copyright (c) 2026 Sipral
 
 # 21 — Migrating from PJSIP
 
-For a team that has a softphone or a voice service on PJSIP's `pjsua` C API
-or its `pjsua2` C++ layer and wants to move it onto Sipral. Each concept the
-two share is mapped to its Sipral equivalent, with a sample in C and one in
-Python, the idiomatic layer every sample here was run with; the Swift, .NET
-and Kotlin layers have the same shape (`docs/08-ffi.md`).
+Move a softphone or a voice service from PJSIP's `pjsua` C API or its
+`pjsua2` C++ layer to Sipral, and ship a memory-safe SIP stack with no
+third-party GPL code in it, less memory, less processor time per call and one library file to
+carry. Every concept you use today has its place in the table below, with a
+complete program in C and in Python; the Swift, Kotlin, .NET, Dart and
+Node.js layers have the same shape (`08-ffi.md`).
 
-**Where the PJSIP side comes from.** Only PJSIP's own public documentation
-as published on docs.pjsip.org, cited below by page title: the PJSUA2 guide
-("Introduction to PJSUA2", "General Concepts", and under "Using PJSUA2":
+## What you gain
+
+- **A product you can sell closed.** Sipral has no third-party GPL or LGPL
+  code and was written clean-room, with a record per component (`CLEANROOM_AUDIT.md`). It
+  comes under the AGPL-3.0 or a commercial licence, which covers closed apps
+  and the app stores at one price per company, with no royalties and no
+  per-seat or per-channel counting (`LICENSING.md`).
+- **Memory safety where the network comes in.** The parsers, the media path and
+  the DTLS handshake are Rust, and thirty fuzz targets over them ran about 61
+  billion executions without a crash (`11-testing.md`, "Fuzzing").
+- **A lighter client.** Measured side by side with `pjsua` 2.17: 6.0 MB of
+  resident memory idle against 12.7 (22 December 2026), 1.77 s of processor
+  time per three-minute call against 10.46 (8 October 2026), and one file of
+  6.39 MB to ship against 22 files and 11.38 MB (`23-compared-with-pjsip.md`).
+- **Calls with ICE that arrive.** With each client's default codecs,
+  Sipral's authenticated INVITE is 1235 bytes and crosses UDP in one datagram;
+  `pjsua`'s is 1868 bytes and leaves in IP fragments, which some NATs and
+  firewalls drop.
+- **Threads without a registry.** Any thread may call any entry point, with
+  nothing to register first. A handle whose object is gone answers
+  `SIPRAL_STATUS_STALE_HANDLE`.
+- **Audio the way your product needs it.** The library opens the microphone
+  and the loudspeaker itself on macOS, iOS, Windows and Android from API
+  level 28, or hands your code PCM frame by frame, or carries the audio to a
+  voice agent over a socket (`07-headless.md`). You choose per stack.
+- **An upgrade that is a file copy.** An application built on Sipral 1.0
+  runs with every later 1.x library, unchanged, and the gate checks it
+  (`08-ffi.md`, "Versioning"). Nine language packages come from the same
+  declaration.
+- **A field failure you can read.** Each call's decisions as JSON with a
+  reason code, a redacted log, and a recording that replays the session on
+  your desk (`14-diagnostics.md`, `18-replay.md`).
+
+## The port, step by step
+
+1. Install the package for your language, or link `libsipral_ffi` and include
+   `sipral.h`.
+2. Choose who runs the sockets. The language layers own the signalling socket
+   and one poll thread for you. A C or C++ program calls
+   `sipral_network_run` in a library built with the networking component,
+   which runs the sockets, the TLS and the NAPTR and SRV lookups
+   (`26-network.md`), or keeps its own event loop, as in the C program below.
+3. Choose who runs the audio: device mode or application mode ("Audio",
+   below).
+4. Replace the account and call functions with the table's third or fourth
+   column, and your callback struct with one event callback.
+5. Move buddies, messages, recording, logging and TLS with the sections that
+   follow.
+6. Raise `max_dialogs` in the configuration if the application holds more
+   than 128 calls at once.
+
+The PJSIP side of this guide is a paraphrase of PJSIP's public documentation
+on docs.pjsip.org, cited by page title: the PJSUA2 guide ("General Concepts",
 "The Endpoint", "Accounts", "Calls", "Working with Audio Media", "Presence
-and Instant Messaging"), the PJSUA-LIB API reference ("PJSUA API - High Level
-Softphone API", "PJSUA-API Basic API", "PJSUA-API Media Manipulation") and
-the TLS guide ("SSL/TLS"). No PJSIP source file or header was opened to write
-this, as `02-clean-room.md` requires. PJSIP's names appear only where a
-reader has to recognise the thing being replaced; nothing here reproduces
-their text, and every statement about PJSIP is a paraphrase of those pages
-that a reader should check against them.
-
-## What is different before anything else
-
-Four differences decide how a port is structured; the concept-by-concept
-mapping further down follows from them.
-
-1. **Sipral opens no socket, starts no thread and reads no clock.** PJSIP's
-   library creates transports that own sockets, runs worker threads that
-   poll them, and resolves names ("The Endpoint"; "General Concepts" on
-   worker threads). Sipral's core is sans-I/O (`01-architecture.md`, "Who
-   owns the sockets, the resolver and TLS"): the application reads a
-   socket and hands the bytes in (`sipral_stack_receive_datagram`,
-   `sipral_stack_receive_stream`), calls `sipral_stack_poll` with the time
-   now, and writes what `sipral_stack_poll_transmit` hands back — or, in a
-   library built with the networking component, calls `sipral_network_run`
-   and has the library run the sockets, the TLS and the NAPTR and SRV
-   lookups for it (`26-network.md`), the nearest thing to PJSIP's own
-   transports. The
-   idiomatic layers own the signalling socket — UDP, or one TCP or TLS
-   connection — and one poll thread for the
-   application, so the Python sample below has no loop in it; the C sample
-   shows the loop they hide.
-2. **There is no audio device in the core, unless the application asks for
-   device mode.** PJSIP's conference bridge has the sound device as its
-   port zero, and a "null" device for a machine that has none ("Working with
-   Audio Media"; `pjsua_set_null_snd_dev` in "PJSUA-API Media
-   Manipulation"). Sipral's default in C is application mode: the
-   application hands in microphone frames (`sipral_media_capture`) and
-   takes loudspeaker frames out (`sipral_media_playback`). Device mode
-   (`SIPRAL_AUDIO_DEVICE`) has the library open the platform's devices on
-   macOS, iOS and Windows; even then the encoded packets come back to the
-   application to send, because the media sockets are the application's
-   too.
-3. **One callback per stack, called only from inside `sipral_stack_poll`,
-   on the thread that polled.** PJSIP delivers callbacks from its worker
-   threads and asks every foreign thread to register itself before calling
-   in ("General Concepts"). Sipral has no thread registry: any thread may
-   call any entry point, one thread at a time per stack, and a second
-   thread that arrives while the first is inside is told
-   `SIPRAL_STATUS_BUSY` instead of blocking (`08-ffi.md`, "The shape").
-   Nothing is locked while the callback runs, so the callback may call
-   back in.
-4. **Handles, status codes and a last-error string, not objects and
-   exceptions.** A `pjsua2` application subclasses `Account`, `Call` and
-   `Buddy` and overrides their callbacks, and errors are exceptions
-   ("General Concepts"). Sipral hands out 64-bit handles
-   (`08-ffi.md`, "Handles") that name nothing once their object is gone —
-   a stale one is `SIPRAL_STATUS_STALE_HANDLE`, not a crash — and every
-   entry point returns a `sipral_status_t` with the reason in
-   `sipral_last_error_message`, per thread. The idiomatic layers turn both
-   into their language's objects and exceptions.
+and Instant Messaging"), the PJSUA-LIB API reference ("PJSUA-API Basic API",
+"PJSUA-API Media Manipulation") and the TLS guide ("SSL/TLS"). No PJSIP source
+file or header was opened to write it (`02-clean-room.md`).
 
 ## The map
 
 | Concept | PJSIP (`pjsua` / `pjsua2`) | Sipral C ABI | Sipral Python |
 |---|---|---|---|
 | Library lifetime | create, init with UA, log and media config, add transports, start, destroy ("The Endpoint"; "PJSUA-API Basic API") | `sipral_stack_create` with a `sipral_stack_config_t`, `sipral_stack_destroy` | `Stack(...)`, `with` or `close()` |
-| Transport | a transport per protocol and port, created by the library | the application's socket; `transport` and `bind_address` in the config, further ones with `sipral_stack_transport_bind` | one UDP socket per `Stack`, or one TCP or TLS connection (`signalling`) |
+| Transport | a transport per protocol and port, created by the library | `sipral_network_start` and `sipral_network_run` for sockets the library runs; or the application's socket, with `transport` and `bind_address` in the config and further ones with `sipral_stack_transport_bind` | the `Stack` opens it: UDP, TCP or TLS (`signalling`), and a connection of its own for an account that asks (`stream_protocol`) |
 | Event pump | worker threads, or the application polling the library's event handler | `sipral_stack_poll`, `sipral_stack_poll_transmit`, `sipral_stack_receive_*` | the `Stack`'s own poll thread |
 | Callbacks | a callback struct (`pjsua`), virtual methods (`pjsua2`) | `event_callback` in the config: one `sipral_event_t` with a kind and a payload | `stack.events`, `call.events` (asyncio queues) |
 | Account | account config with id URI, registrar and credentials; registration state callback ("Accounts") | `sipral_account_add`, `sipral_account_register`, `SIPRAL_EVENT_KIND_REGISTRATION_CHANGED` | `stack.add_account(...)`, `account.register()` |
@@ -88,20 +84,21 @@ mapping further down follows from them.
 | Call media | media state callback, then connect the call's audio port to the sound device ("Calls") | `SIPRAL_EVENT_KIND_MEDIA_STARTED`, `sipral_call_media` for the call's media handle | `call.media` (`frames`, `send_audio`) |
 | Sound device | port zero of the conference bridge; the null device for none | device mode, `sipral_audio_*` | `stack.audio` |
 | Conference bridge | connect any port to any port, mixed ("Working with Audio Media") | `sipral_call_join` and `sipral_media_mix` for two calls and this end; `sipral_local_conference_create` and its siblings for any number, each call on its own codec | `LocalConference` |
-| WAV player / recorder | file player and recorder ports | the application plays by handing PCM in; `sipral_media_record_start` records a call | `call.media.send_audio`; `call.media.record` |
-| Buddy / presence | buddy objects, subscribe, buddy state callback, publish own status ("Presence and Instant Messaging") | `sipral_account_subscribe` with the `presence` package, `SIPRAL_EVENT_KIND_NOTIFIED`; `sipral_account_publish_presence` | `account.watch_presence`, `account.publish_presence` |
-| Instant message | send and receive on an account or a buddy | `sipral_account_message`, `SIPRAL_EVENT_KIND_MESSAGE_SENT` / `_RECEIVED` | the raw layer |
-| Logging | log config: level, console level, file, callback ("The Endpoint") | no log stream: events, `sipral_last_error_message`, `sipral_stack_diagnostics_json`, `sipral_call_record_json` | `SipralError` carries the last error |
-| Threads | worker thread count, register external threads ("General Concepts") | none; any thread, one at a time per stack | one poll thread per `Stack`, and one per call's media |
-| DNS | the library's resolver | the procedure is the stack's, the lookups the application's: `server_uri` is located by RFC 3263, each query asked by `SIPRAL_EVENT_KIND_LOOKUP_WANTED` and answered with `sipral_account_looked_up`, or `registrar_address` names an address; `SIPRAL_EVENT_KIND_RESOLVE_NEEDED` asks about a dialog's next hop | `server_uri`, answered by the platform's resolver unless `resolver=` replaces it |
-| TLS | TLS settings on the transport: CA list, verify flags, backend choice ("SSL/TLS") | the application's TLS library; the stack is told `SIPRAL_TRANSPORT_TLS` | `signalling=Transport.TLS` with `tls_trust`, and TURN over TLS; `22-tls.md` |
+| WAV player | a file player port | `sipral_media_set_app_rate`, then the file's PCM into `sipral_media_capture` | `call.media.set_app_rate`, `call.media.send_audio` |
+| Recorder | a recorder port | `sipral_media_record_start_with`: WAV or Ogg Opus, mixed or stereo; `sipral_call_record_to` for a SIPREC server | `call.media.record`, `call.record_to` |
+| Buddy / presence | buddy objects, subscribe, buddy state callback, publish own status ("Presence and Instant Messaging") | `sipral_account_subscribe` with the `presence` package, `SIPRAL_EVENT_KIND_PRESENCE_CHANGED`; `sipral_account_publish_presence` | `account.watch_presence`, `event.presence`, `account.publish_presence` |
+| Instant message | send and receive on an account or a buddy | `sipral_account_message`, `SIPRAL_EVENT_KIND_MESSAGE_SENT` / `_RECEIVED` | `lib.sipral_account_message`, the events on `stack.events` |
+| Logging | log config: level, console level, file, callback ("The Endpoint") | `sipral_stack_log`: a level and a callback, every line redacted | `stack.log_to()`, into Python's `logging` |
+| Threads | worker thread count, register external threads ("General Concepts") | any thread, one at a time per stack, nothing to register | one poll thread per `Stack`, and one per call's media |
+| DNS | the library's resolver | `server_uri`, located by RFC 3263 in the stack: the networking component answers its lookups, or the application does, on `SIPRAL_EVENT_KIND_LOOKUP_WANTED` with `sipral_account_looked_up`; or `registrar_address` names an address | `server_uri`, answered by the platform's resolver unless `resolver=` replaces it |
+| TLS | TLS settings on the transport: CA list, verify flags, backend choice ("SSL/TLS") | the networking component's rustls (`sipral_network_config_t::trust`), or the application's TLS library with the stack told `SIPRAL_TRANSPORT_TLS` | `signalling=Transport.TLS` with `tls_trust`, and TURN over TLS; `22-tls.md` |
 
 ## Endpoint, transport, account and call, whole
 
 The smallest complete port: two stacks on loopback, one calling the other,
-the call confirmed at both ends and hung up. Every PJSIP concept of the
-first four rows of the map is in it — library lifetime, transport, event
-pump, callbacks, account, outgoing and incoming call — and nothing else.
+the call confirmed at both ends and hung up. It shows the library lifetime,
+the transport, the event pump, the callback, an account, and an outgoing and
+an incoming call.
 
 ```c
 /* Two stacks on loopback, one calling the other: endpoint, account and
@@ -367,28 +364,26 @@ bob: call ended
 
 What moved, from a PJSIP application's point of view:
 
-- **Library lifetime.** PJSIP's create, init and start collapse into one
-  `sipral_stack_create`; its configuration objects (UA, media, log) are one
-  `sipral_stack_config_t`, versioned by its `size` member, zeroed and then
-  filled. There is no separate start: the stack does nothing until it is
-  polled.
-- **Transport.** The two UDP sockets are the program's, and each stack is
-  told the address its socket answers at (`bind_address`), which goes in
+- **Library lifetime.** PJSIP's create, init and start become one
+  `sipral_stack_create`, and its configuration objects (UA, media, log) one
+  `sipral_stack_config_t`: zero it, set `size`, fill in what you need. The
+  stack starts working with the first poll.
+- **Transport.** Here the two UDP sockets are the program's, and each stack
+  is told the address its socket answers at (`bind_address`), which goes in
   every `Via`. A TCP or TLS transport is a connection the program opens and
   names with `sipral_stack_transport_bind` (`22-tls.md` has one, over
-  OpenSSL).
-- **Event pump.** `turn_once` is what PJSIP's worker thread did: read the
-  socket, hand the bytes in, poll, and write what the stack queued. A real
-  application waits on its sockets with the stack's own deadline,
-  `sipral_poll_result_t::next_poll_in_ms`, instead of sleeping five
-  milliseconds.
-- **Account.** An account that names no `registrar` never registers, which
-  is how two stacks call each other with nothing between them;
-  `registrar_address` is where its requests go either way. A registering
-  account names `registrar`, `auth_user` and `auth_password` and calls
-  `sipral_account_register`; its progress is
+  OpenSSL). With the networking component the library opens them all, and
+  `turn_once` below becomes one call to `sipral_network_run`.
+- **Event pump.** `turn_once` reads the socket, hands the bytes in, polls,
+  and writes what the stack queued. A real application waits on its sockets
+  until the stack's own deadline, `sipral_poll_result_t::next_poll_in_ms`.
+- **Callbacks.** Every event arrives at one function, on the thread that
+  polled, with nothing locked: the callback may call back into the stack.
+- **Account.** A registering account names `registrar`, `auth_user` and
+  `auth_password` and calls `sipral_account_register`; its progress is
   `SIPRAL_EVENT_KIND_REGISTRATION_CHANGED` with a `state` and a `failure`
-  (`04-ua.md`).
+  (`04-ua.md`). Leave `registrar` out, as here, and two stacks call each
+  other directly; `registrar_address` is where requests go either way.
 - **Call.** `media_address` is where this end will receive audio, a socket
   the application already holds. With it set the stack writes the offer and
   the answer itself (`sipral_call_answer_media` at the far end); without
@@ -453,24 +448,23 @@ alice: media started
 alice: call ended
 ```
 
-## Media ports, the conference bridge and the sound device
+## Audio: the sound device, files, recording and conferences
 
-PJSIP routes audio through a conference bridge: every source and sink is a
-port, the sound device is one of them, and connecting ports is how a call
-reaches the speaker or a WAV file ("Working with Audio Media"). Sipral has
-no bridge and no ports. A call's media is a handle, minted with
-`sipral_call_media` once `SIPRAL_EVENT_KIND_MEDIA_STARTED` says the session
-is up, and it is driven one frame at a time:
+In PJSIP audio goes through a conference bridge whose ports you connect
+("Working with Audio Media"). In Sipral a call is heard as soon as it is up:
+in device mode the library plays it and captures the microphone, and in
+application mode your code exchanges PCM frames with the call's media handle,
+taken with `sipral_call_media` once `SIPRAL_EVENT_KIND_MEDIA_STARTED`
+arrives.
 
-- **The application's own audio** (application mode, PJSIP's null device):
-  `sipral_media_capture` encodes the frame the application hands in and
-  fills a packet to send; `sipral_media_playback` hands the next frame to
-  play out of the jitter buffer. What PJSIP did with a file player port,
-  an application does by handing the file's PCM to `capture`; recording a
-  call is `sipral_media_record_start`.
-- **The platform's devices** (device mode): the library opens microphone
-  and loudspeaker and pumps every call through them. The packets still come
-  back to the application to send from the call's own socket:
+**Device mode**, for a softphone. The library opens the microphone and the
+loudspeaker and pumps every call through them, with the platform's echo
+cancellation as a switch and each call's own mute, gain and level meter. It
+runs on macOS, iOS, Windows and Android from API level 28;
+`SIPRAL_FEATURE_AUDIO_DEVICE` in `sipral_capabilities` says so at run time,
+and application mode serves every other platform. In C each encoded packet
+comes to your callback, to send from the call's own socket; the language
+layers send it for you:
 
 ```c
 #include <string.h>
@@ -513,7 +507,7 @@ from sipral.enums import AudioDirection, AudioMode, AudioRole, Feature
 async def main() -> None:
     loop = asyncio.get_running_loop()
     # device mode is the default where the build has an audio backend
-    # (macOS, iOS, Windows); AudioMode.APPLICATION is pjsua's null sound device
+    # (macOS, Windows); AudioMode.APPLICATION is pjsua's null sound device
     with Stack(loop=loop) as stack:
         if stack.audio_mode != AudioMode.DEVICE:
             print("no audio backend here:", Feature.AUDIO_DEVICE in features())
@@ -533,16 +527,44 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-On this machine the Python run listed the five devices macOS reported, chose
-a speaker and muted the microphone; `stack.audio.selection(...)` answered
-`(2, None)` — chosen, and not running, since device mode opens the devices
-when the first call is placed or answered (`AudioActivation.AUTOMATIC`).
+Device mode opens the devices when the first call is placed or answered
+(`AudioActivation.AUTOMATIC`), so a device chosen earlier reads as chosen and
+starts with the call.
 
-- **A local conference** is the one bridge-shaped thing: two calls joined,
-  so that each far end hears the other and this end's microphone, which is
-  what three `pjsua_conf_connect`-style connections made in PJSIP. It is
-  joined once and then mixed frame by frame from the audio thread, in
-  application mode:
+**Application mode**, for a voice service, a bot, or an application with an
+audio engine of its own. `sipral_media_capture` encodes the frame you hand in
+and fills a packet to send; `sipral_media_playback` hands you the next frame
+to play, out of the jitter buffer. `sipral_media_set_app_rate` lets your PCM
+be 8, 16, 24 or 48 kHz whatever codec the call runs, and the library
+resamples both ways.
+
+**Playing a file into a call.** Hand the file's PCM in and it leaves one frame
+at a time, on the call's clock:
+
+```python
+import wave
+
+
+def play(media, path: str) -> None:
+    """Send a 16-bit mono WAV at 8, 16, 24 or 48 kHz into a call."""
+    with wave.open(path, "rb") as file:
+        media.set_app_rate(file.getframerate())
+        media.send_audio(file.readframes(file.getnframes()))
+```
+
+`play(call.media, "greeting.wav")` is the whole of it on a stack made with
+`audio=AudioMode.APPLICATION`. In C, set the rate the same way and pass each
+`frame_samples` of the file to `sipral_media_capture`, 20 ms apart.
+
+**Recording a call.** `sipral_media_record_start_with`, or
+`call.media.record(path)` in Python, writes both directions to WAV, or to Ogg
+Opus in a build with Opus, mixed or with one party a side, and makes the file
+crash-safe every five seconds. `sipral_call_record_to` sends the call to a
+recording server instead (SIPREC, RFC 7866).
+
+**A conference of three.** Join two calls and each far end hears the other and
+this end's microphone. Join once, then mix frame by frame from the audio
+thread, in application mode:
 
 ```c
 #include <stddef.h>
@@ -570,33 +592,28 @@ sipral_status_t start_conference(sipral_handle_t stack, sipral_handle_t call_a,
 }
 ```
 
-Both calls must have media running and agree on a sample rate and a frame
-length, since nothing resamples (`08-ffi.md`, "Two calls can be joined into
-a local conference of three"). For more than two calls, or calls on
-different codecs and rates, `sipral_local_conference_create` mixes any
-number, each on its own codec, and the idiomatic layers carry it as a
-class of their own — Python's `LocalConference`, .NET's and Kotlin's
-`SipralLocalConference`, Swift's `LocalConference` — which takes a member's
-frames over from that call's own media thread while it is in the
-conference (`08-ffi.md`, "Any number of calls can be mixed in a local
-conference").
+Both calls need media running at one sample rate and one frame length
+(`08-ffi.md`, "Two calls can be joined into a local conference of three").
+
+**A conference of any size.** `sipral_local_conference_create` mixes any
+number of calls, each on its own codec and rate, with a mute and a gain per
+member, and records the mix. The language layers carry it as a class: Python's
+and Swift's `LocalConference`, .NET's and Kotlin's `SipralLocalConference`
+(`08-ffi.md`, "Any number of calls can be mixed in a local conference").
 
 ## Buddies, presence and messages
 
-A PJSIP buddy is an object that holds a subscription and reports the
-buddy's state ("Presence and Instant Messaging"). Sipral has the
-subscription and not the object: `sipral_account_subscribe` with the
-`presence` package keeps one SUBSCRIBE dialog alive, refreshing it and
-starting a new one after a recoverable failure under the same handle, and
-every NOTIFY arrives as `SIPRAL_EVENT_KIND_NOTIFIED` with the request in
-`event->message`; a watched address's presence also arrives as
-`SIPRAL_EVENT_KIND_PRESENCE_CHANGED`. The body is a PIDF document (RFC 3863),
-and reading it is the application's; this tree reads the bodies of the
-`dialog` package (a busy lamp field), of `message-summary` (message waiting,
-`SIPRAL_EVENT_KIND_MESSAGES_WAITING`) and of `conference`
-(`sipral_subscription_conference`). This end's own status is published with
-`sipral_account_publish_presence` (RFC 3903), which the stack then refreshes
-and modifies under the entity tag the compositor gave.
+Watch an address with `sipral_account_subscribe` and the `presence` package.
+The stack keeps the subscription alive, refreshes it, starts a new one after a
+recoverable failure under the same handle, and reads each presence document
+(PIDF, RFC 3863) for you: `SIPRAL_EVENT_KIND_PRESENCE_CHANGED` carries open or
+closed, the activity a phone shows ("on the phone", "away"), the note and the
+address. `event->message` in `SIPRAL_EVENT_KIND_NOTIFIED` has the NOTIFY
+itself. The stack reads three more packages the same way: `dialog` for a busy
+lamp field, `message-summary` for message waiting
+(`SIPRAL_EVENT_KIND_MESSAGES_WAITING`) and `conference`
+(`sipral_subscription_conference`). Publish this end's own status with
+`sipral_account_publish_presence` (RFC 3903); the stack refreshes it.
 
 ```c
 #include <string.h>
@@ -604,8 +621,8 @@ and modifies under the entity tag the compositor gave.
 #include "sipral.h"
 
 /* One SUBSCRIBE dialog per watched address. What it learns arrives as
- * SIPRAL_EVENT_KIND_NOTIFIED, whose event->message is the NOTIFY itself;
- * for `presence` the body is a PIDF document (RFC 3863) to read. */
+ * SIPRAL_EVENT_KIND_PRESENCE_CHANGED, already read, with this subscription's
+ * handle in event->payload.presence.subscription. */
 sipral_status_t watch_presence(sipral_handle_t stack, sipral_handle_t account, const char *uri,
                                uint64_t now_ms, sipral_handle_t *out_subscription)
 {
@@ -621,77 +638,38 @@ sipral_status_t watch_presence(sipral_handle_t stack, sipral_handle_t account, c
 }
 ```
 
-The Python layer does not wrap subscriptions yet, and the raw layer
-underneath it (`sipral._sipral_cffi`) takes the same call:
+**A buddy list** is a map from those handles to your contacts. In Python,
+with the account of any stack registered at a server that carries presence:
 
 ```python
-import asyncio
-
-from sipral import Stack
-from sipral._sipral_cffi import ffi, lib
-from sipral.enums import AudioMode
+from sipral.enums import Activity, Basic
 
 
-def subscribe(stack, account, target: str, package: str = "presence") -> int:
-    """`sipral_account_subscribe`, which the idiomatic layer does not wrap yet."""
-    target_buf = ffi.new("char[]", target.encode())
-    package_buf = ffi.new("char[]", package.encode())
-    config = ffi.new("sipral_subscribe_config_t *")
-    config.size = ffi.sizeof("sipral_subscribe_config_t")
-    config.target, config.target_len = target_buf, len(target.encode())
-    config.package, config.package_len = package_buf, len(package.encode())
-    out = ffi.new("sipral_handle_t *")
+async def buddy_list(stack, account, addresses: list[str]) -> None:
+    """Watch each address, publish this end's status, print what changes."""
+    buddies = {account.watch_presence(address).handle: address for address in addresses}
+    account.publish_presence(Basic.OPEN, Activity.ON_THE_PHONE, "back at three")
     while True:
-        status = lib.sipral_account_subscribe(stack.handle, account.handle, config, out, stack.now_ms())
-        if status != lib.SIPRAL_STATUS_BUSY:  # the poll thread held the stack for a moment
-            break
-    if status != lib.SIPRAL_STATUS_OK:
-        raise RuntimeError(ffi.string(lib.sipral_status_name(status)).decode())
-    return int(out[0])
-
-
-async def main() -> None:
-    loop = asyncio.get_running_loop()
-    with Stack(loop=loop, audio=AudioMode.APPLICATION) as alice, Stack(
-        loop=loop, audio=AudioMode.APPLICATION
-    ) as bob:
-        account = alice.add_account(
-            "sip:alice@127.0.0.1",
-            registrar_address=bob.bind_address,
-            contact=f"sip:alice@{alice.bind_address}",
-        )
-        watched = subscribe(alice, account, "sip:bob@127.0.0.1")
-        print("subscribed, handle", hex(watched))
-        try:
-            while True:
-                event = await asyncio.wait_for(alice.events.get(), timeout=5)
-                if event.kind == lib.SIPRAL_EVENT_KIND_NOTIFIED:
-                    # the NOTIFY itself; its body is the PIDF document (RFC 3863)
-                    print(event.message.split(b"\r\n\r\n", 1)[1].decode())
-                elif event.kind == lib.SIPRAL_EVENT_KIND_SUBSCRIPTION_CHANGED:
-                    state = ffi.new("uint32_t *")
-                    lib.sipral_subscription_state(alice.handle, watched, state)
-                    print("subscription state", state[0])
-        except asyncio.TimeoutError:
-            pass
-
-asyncio.run(main())
+        presence = (await stack.events.get()).presence
+        if presence is not None and presence.subscription in buddies:
+            print(
+                buddies[presence.subscription],
+                presence.basic.name,
+                presence.activity.name,
+                presence.note,
+            )
 ```
 
-Against a second Sipral stack, which is not a presence server, the run
-prints `subscription state 1` (requesting) and then finds the handle gone
-when the refusal ends it; against a presence server the NOTIFY bodies print
-instead.
-
-An instant message is `sipral_account_message` (a MESSAGE outside any
+**An instant message** is `sipral_account_message` (a MESSAGE outside any
 dialog, RFC 3428), answered by `SIPRAL_EVENT_KIND_MESSAGE_SENT`; one that
-arrives is `SIPRAL_EVENT_KIND_MESSAGE_RECEIVED`. Typing indications have no
-entry point.
+arrives is `SIPRAL_EVENT_KIND_MESSAGE_RECEIVED`.
 
 ## Logging, errors and what to put in a bug report
 
-PJSIP's log configuration sets a level, a console level, a file and a
-callback ("The Endpoint"). Sipral writes no log. What it has instead:
+`sipral_stack_log` takes a level and a callback, and every line that reaches
+it is already redacted: no user name, number, address or credential, so a
+customer can send you the file. In Python, `stack.log_to()` puts it in the
+standard `logging` module. Beside the log:
 
 - **Every failure answers.** A status code from the call that failed, and
   its reason in English in `sipral_last_error_message`, kept per thread
@@ -738,18 +716,17 @@ char *diagnostics_json(sipral_handle_t stack)
 
 ## Threads and handles
 
-PJSIP asks for worker threads to be configured and for every thread the
-library did not create to register itself before calling in; it also warns
-that a garbage-collected language must destroy its objects explicitly
-("General Concepts"). In Sipral:
+PJSIP asks every thread the library did not create to register itself before
+calling in ("General Concepts"). In Sipral that code goes away:
 
-- No thread belongs to the library in application mode; device mode adds
-  the audio engine's own, which calls the application only through
+- In application mode every thread is yours. Device mode adds the audio
+  engine's own, which calls the application through
   `audio_transmit_callback`, one encoded packet at a time.
 - Any thread may call any entry point. Signalling on one stack is one
-  thread at a time; the loser of a race is told `SIPRAL_STATUS_BUSY` and
-  retries. A call's media handle has a lock of its own, so the audio
-  thread never waits on signalling.
+  thread at a time: a second thread that arrives meanwhile is told
+  `SIPRAL_STATUS_BUSY` at once and calls again, as the language layers do for
+  you. A call's media handle has a lock of its own, so the audio thread never
+  waits on signalling.
 - The event callback runs on the thread that called `sipral_stack_poll`,
   with nothing held: calling back into the stack from inside it is
   allowed, and so is destroying the stack.
@@ -761,28 +738,31 @@ that a garbage-collected language must destroy its objects explicitly
 
 ## TLS and DNS
 
-PJSIP resolves names and runs TLS inside its transports, with a choice of
-TLS backend and verification flags ("SSL/TLS"). Sipral's core does neither.
 A registrar or a proxy is an address (`registrar_address`) or a URI
-(`server_uri`): for a URI the stack runs RFC 3263 — NAPTR when asked for,
-SRV, A or AAAA, the order kept for failover — and asks the application for
-each lookup, which every idiomatic layer answers with the platform's
-resolver. A dialog whose next hop turns out to be a name is
-`SIPRAL_EVENT_KIND_RESOLVE_NEEDED`, answered with `sipral_stack_resolved`
-or, legitimately, not at all. TLS is the application's, with the platform's
-own library — the Swift, Kotlin, .NET and Python layers run it, and the Dart
-layer on an account's own connection — and so is
-the certificate check: `22-tls.md` is the recipe, per platform, with what
-RFC 5922 asks beyond an ordinary HTTPS check and how to pin a PBX's own
-certificate.
+(`server_uri`). For a URI the stack runs RFC 3263 — NAPTR when asked for,
+SRV, A or AAAA — and keeps the order for failover to the next server. The
+language layers answer its lookups with the platform's resolver, and the
+networking component with its own; a C program that answers them itself does so
+on `SIPRAL_EVENT_KIND_LOOKUP_WANTED`, and names a dialog's next hop on
+`SIPRAL_EVENT_KIND_RESOLVE_NEEDED` with `sipral_stack_resolved`.
 
-## What has no equivalent here
+TLS runs where you want it. The Swift, Kotlin, .NET and Python layers, and the
+Dart layer on an account's own connection, use the platform's own TLS and its
+trust store; the networking component brings rustls, with TLS 1.2 and 1.3; and
+a C program with a TLS library of its own binds its connection as
+`SIPRAL_TRANSPORT_TLS`. Whoever opens the connection checks the certificate:
+`22-tls.md` is the recipe per platform, with what RFC 5922 asks beyond an
+ordinary HTTPS check, and how to trust a private authority or pin a PBX's own
+certificate by its fingerprint.
 
-- **Video.** Phase 6, after 1.0 (`10-roadmap.md`).
-- **A buddy list and a PIDF reader.** Watching and publishing presence are
-  here; the list around them and the document inside a notification are
-  the application's.
-- **A file player port.** Audio in is PCM the application hands over.
-- **Persisting configuration as JSON.** PJSUA2's configuration classes can
-  write themselves out ("General Concepts"); a Sipral configuration is a
-  struct the application fills from wherever it keeps its settings.
+## Saving a configuration
+
+A Sipral configuration is a plain struct, or keyword arguments in the language
+layers, so your settings stay in the format your application already uses:
+read them, fill the struct, create the stack. `sipral_stack_settings`
+(`stack.settings()` in Python) reads back what the stack runs with, every
+default filled in. To pick a registration up where it stood after a restart,
+keep the bytes `sipral_account_freeze` writes and hand them to
+`sipral_account_thaw` (`16-lifecycle.md`): the account comes up restored, and
+its next refresh confirms it. The bytes name the address of record, so store
+them as you store an account.

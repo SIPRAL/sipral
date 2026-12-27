@@ -132,6 +132,10 @@ pub(crate) struct Registration {
     /// so it is never retired. A removal of it, rewritten the same way, would
     /// name the binding the registrar does hold.
     pub(crate) unheld: Option<Box<[u8]>>,
+    /// The `Call-ID` and `CSeq` came from a snapshot and no 2xx has confirmed
+    /// them. A process stopped after its REGISTER and before its next snapshot
+    /// leaves a `CSeq` behind the registrar's, refused by §10.3 step 7.
+    pub(crate) restored: bool,
 }
 
 /// Cap on retired `Contact`s, so a NAT that moves on every refresh does not
@@ -161,6 +165,7 @@ impl Registration {
             withdrawing: false,
             relisted: false,
             unheld: None,
+            restored: false,
         }
     }
 
@@ -649,15 +654,10 @@ pub(crate) fn backoff_bound_within(failures: u32, max: Duration) -> Duration {
 }
 
 /// "a uniform random time between 50 and 100% of the upper-bound wait time",
-/// spread by `entropy`.
+/// spread by `entropy`, with `max` as max-time.
 ///
 /// `entropy` is a hex token; its first 32 bits are used. The modulo bias is
 /// negligible at these ranges.
-pub(crate) fn backoff_delay(failures: u32, entropy: &[u8]) -> Duration {
-    backoff_delay_within(failures, BACKOFF_LIMIT, entropy)
-}
-
-/// The same wait with `max` as max-time.
 pub(crate) fn backoff_delay_within(failures: u32, max: Duration, entropy: &[u8]) -> Duration {
     let bound = backoff_bound_within(failures, max).as_secs();
     let half = bound / 2;
@@ -915,7 +915,10 @@ impl UserAgent {
     /// Write an account's registration down, so a later start can continue it.
     ///
     /// `None` when there is no binding: never registered, never will, or
-    /// failed.
+    /// failed. A binding granted and not lapsed is written down with a
+    /// REGISTER for it on its way too, unanswered: the sequence number that
+    /// one used is used, and a process that went on from the one before it
+    /// would be refused for it.
     ///
     /// The bytes are opaque and versioned. Storing and protecting them is the
     /// application's: not a secret, but they name who uses this device.
@@ -923,7 +926,14 @@ impl UserAgent {
     pub fn freeze_registration(&self, account: AccountId, now: Instant) -> Option<Vec<u8>> {
         let config = self.accounts.get(&account)?;
         let reg = self.registrations.get(&account)?;
-        if !reg.is_bound() && reg.state != RegistrationState::Restored {
+        let asked_again = matches!(
+            reg.state,
+            RegistrationState::Unverified
+                | RegistrationState::Registering
+                | RegistrationState::Retrying
+        ) && !reg.unregistering
+            && reg.lapses_at.is_some_and(|at| now < at);
+        if !reg.is_bound() && reg.state != RegistrationState::Restored && !asked_again {
             return None;
         }
         Some(freeze(reg, &config.aor, now))
@@ -976,6 +986,7 @@ impl UserAgent {
         };
         reg.call_id = thawed.call_id;
         reg.cseq = thawed.cseq;
+        reg.restored = true;
         // the interval asked for is the account's as added now, not the one
         // written down: a changed setting would otherwise wait for an
         // unregistration to take effect
@@ -1074,8 +1085,8 @@ impl UserAgent {
 mod tests {
     use super::{
         BACKOFF_LIMIT, BACKOFF_MAX, MAGIC, Registration, SNAPSHOT_VERSION, SnapshotError,
-        backoff_bound_within, backoff_delay, backoff_delay_within, freeze, refresh_after,
-        refresh_within, spread, thaw,
+        backoff_bound_within, backoff_delay_within, freeze, refresh_after, refresh_within, spread,
+        thaw,
     };
     use crate::event::RegistrationState;
     use sipral_core::dialog::CallId;
@@ -1244,7 +1255,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for nonce in 0_u32..500 {
             let token = format!("{nonce:08x}{nonce:08x}").into_bytes();
-            let delay = backoff_delay(3, &token);
+            let delay = backoff_delay_within(3, BACKOFF_LIMIT, &token);
             assert!(delay >= Duration::from_secs(120), "{delay:?}");
             assert!(delay <= Duration::from_secs(240), "{delay:?}");
             seen.insert(delay);
@@ -1257,7 +1268,7 @@ mod tests {
         // RFC 5626 §4.5: first retry between 30 and 60 seconds
         for nonce in 0_u32..200 {
             let token = format!("{nonce:016x}").into_bytes();
-            let delay = backoff_delay(1, &token);
+            let delay = backoff_delay_within(1, BACKOFF_LIMIT, &token);
             assert!(delay >= Duration::from_secs(30), "{delay:?}");
             assert!(delay <= Duration::from_secs(60), "{delay:?}");
         }

@@ -14,9 +14,16 @@ namespace Sipral;
 
 /// <summary>
 /// Ties a stack to the application's own lifecycle on iOS and Android.
-/// Moving to the background calls <see cref="SipralStack.Suspending"/> and
-/// writes down every kept account's registration (<see cref="Account.Freeze"/>)
-/// in the platform's secure storage (the Keychain, the Android Keystore);
+/// A kept account's registration is written down (<see cref="Account.Freeze"/>)
+/// in the platform's secure storage (the Keychain, the Android Keystore)
+/// each time its registrar grants it, and removed when the registrar
+/// refuses it or the application gives it up: a process a push started is
+/// ended with no move to the background, and what it leaves must be the
+/// sequence number its registrar last saw, or the next process would send
+/// one the registrar already holds and be refused (RFC 3261 section 10.3).
+/// So an account is kept (<see cref="Keep"/>, <see cref="RestoreAsync"/>)
+/// before it registers. Moving to the background writes every kept account
+/// down again and calls <see cref="SipralStack.Suspending"/>;
 /// coming back calls <see cref="SipralStack.Resumed"/>. When the operating
 /// system ended the process meanwhile, <see cref="RestoreAsync"/> carries the
 /// registration into the new one with <see cref="Account.Thaw"/>, without a
@@ -69,12 +76,34 @@ public sealed class SipralAppLifecycle
     public SipralStack? Stack
     {
         get { lock (_gate) { return _stack; } }
-        set { lock (_gate) { _stack = value; } }
+        set
+        {
+            SipralStack? previous;
+            lock (_gate)
+            {
+                previous = _stack;
+                _stack = value;
+            }
+            if (ReferenceEquals(previous, value))
+            {
+                return;
+            }
+            if (previous is not null)
+            {
+                previous.EventReceived -= RegistrationChanged;
+            }
+            if (value is not null)
+            {
+                value.EventReceived += RegistrationChanged;
+            }
+        }
     }
 
     /// <summary>Writes <paramref name="account"/>'s registration down under
-    /// <paramref name="key"/> on every move to the background. The key names
-    /// the account across processes, so it must not change between runs.</summary>
+    /// <paramref name="key"/> each time its registrar grants it and on every
+    /// move to the background, and removes it when it fails or is given up.
+    /// The key names the account across processes, so it must not change
+    /// between runs.</summary>
     public void Keep(Account account, string key)
     {
         ArgumentNullException.ThrowIfNull(account);
@@ -188,6 +217,61 @@ public sealed class SipralAppLifecycle
         Suspended?.Invoke(stack.Suspending());
     }
 
+    // A kept account's registration changed: written down when its registrar
+    // granted it, removed when it failed or was given up. It is the account
+    // as it stands now that decides, and one found with no binding to write
+    // keeps what is written: a move to the background wrote it down and then
+    // it stopped counting as bound.
+    private void RegistrationChanged(object? sender, SipralEventArgs raised)
+    {
+        if (raised.Kind != SipralEventKind.RegistrationChanged)
+        {
+            return;
+        }
+        string? key = null;
+        Account? account = null;
+        lock (_gate)
+        {
+            if (!ReferenceEquals(sender, _stack))
+            {
+                return;
+            }
+            foreach (var (keptKey, kept) in _kept)
+            {
+                if (kept.Handle == raised.Account)
+                {
+                    key = keptKey;
+                    account = kept;
+                    break;
+                }
+            }
+        }
+        if (key is null || account is null)
+        {
+            return;
+        }
+        SipralRegistrationState state;
+        try
+        {
+            state = account.RegistrationState();
+        }
+        catch (SipralException)
+        {
+            // the account went with its stack
+            return;
+        }
+        switch (state)
+        {
+            case SipralRegistrationState.Registered:
+                Write(key, account, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), intoBackground: false);
+                break;
+            case SipralRegistrationState.Failed:
+            case SipralRegistrationState.Unregistered:
+                Hand(KeyPrefix + key, null);
+                break;
+        }
+    }
+
     internal void EnteredForeground()
     {
         if (Stack is { } stack)
@@ -197,7 +281,10 @@ public sealed class SipralAppLifecycle
         }
     }
 
-    private void Write(string key, Account account, long nowMs)
+    // With no binding to freeze, what is written goes unless a REGISTER is
+    // still to bring one: the account never asked in this process, or its
+    // registration is over. Frozen is raised only into the background.
+    private void Write(string key, Account account, long nowMs, bool intoBackground = true)
     {
         byte[] snapshot;
         try
@@ -206,7 +293,10 @@ public sealed class SipralAppLifecycle
         }
         catch (SipralException refused) when (refused.Status == SipralStatus.WrongState)
         {
-            Hand(KeyPrefix + key, null);
+            if (IsOver(account))
+            {
+                Hand(KeyPrefix + key, null);
+            }
             return;
         }
         catch (SipralException refused)
@@ -218,7 +308,26 @@ public sealed class SipralAppLifecycle
         // write it cuts short leaves the previous snapshot, which
         // RestoreAsync then reads as older
         Hand(KeyPrefix + key, SnapshotRecord.Write(nowMs, snapshot));
-        Frozen?.Invoke(key);
+        if (intoBackground)
+        {
+            Frozen?.Invoke(key);
+        }
+    }
+
+    private static bool IsOver(Account account)
+    {
+        try
+        {
+            return account.RegistrationState()
+                is SipralRegistrationState.Idle
+                or SipralRegistrationState.Failed
+                or SipralRegistrationState.Unregistered;
+        }
+        catch (SipralException)
+        {
+            // the account went with its stack
+            return false;
+        }
     }
 
     /// <summary><paramref name="record"/> (<see langword="null"/>: a removal)

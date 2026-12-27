@@ -3,8 +3,8 @@
 # Copyright (c) 2026 Sipral
 #
 # The Python artefact: a platform wheel that carries the C ABI's native
-# library beside bindings/python/sipral, closing the one thing
-# docs/08-ffi.md's Python section lists as not here yet.
+# library beside bindings/python/sipral, so that `pip install sipral` needs
+# no compiler (docs/08-ffi.md, the Python section).
 #
 #   scripts/package/wheels.sh --out DIR [--dry-run] [--publish]
 #       this host's own platform: builds sipral-ffi with cargo, for real --

@@ -1,6 +1,6 @@
 [package]
 name = "sipral-nat"
-description = "STUN client, TURN client and ICE."
+description = "NAT traversal for SIP calls, sans-I/O: STUN and TURN clients, full and lite ICE, trickle ICE, restarts and consent freshness."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["ice", "stun", "turn", "nat", "webrtc"]
 categories.workspace = true
 publish = true
 

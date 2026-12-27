@@ -3674,6 +3674,11 @@ static int media_ready(const struct endpoint *end)
     return end->seen.media_mapped && (turn_for_this_flow == NULL || end->seen.relay_seen);
 }
 
+static int stun_moved(const struct endpoint *end)
+{
+    return end->seen.stun_changed;
+}
+
 /* A relay asked for on a socket of its own, bound now beside the call's, with
  * the stack's credential as it stands: the media socket the call spent is
  * closed, the new one takes its place, and what the TURN server said is in
@@ -3845,10 +3850,11 @@ static int flow_ice_nat(struct endpoint *end, const char *server, const char *ex
     {
         /* the `robust` step's first server is dead on purpose: a mapping
          * that came back without the server in use moving means the
-         * failover was never exercised */
+         * failover was never exercised. The next server's answer comes
+         * first, and the dead one is given up when its question ends */
         const char *expect = getenv("SIPRAL_STUN_EXPECT_FAILOVER");
         if (expect != NULL && strcmp(expect, "1") == 0) {
-            if (!end->seen.stun_changed) {
+            if (!wait_until(end, stun_moved, FLOW_PATIENCE_MS)) {
                 wrong_text("the first STUN server was to be dead, and the server in use never "
                            "moved");
                 return -1;
@@ -6314,8 +6320,16 @@ static int run_push(const char *gateway, uint16_t port, const char *user, const 
  *              connection is up): the kernel retransmits for a quarter of
  *              an hour before it says anything, and the call still ends at
  *              Timer B.
+ *   wake       an account registered over TCP, whose connection dies without
+ *              a word while the process is suspended: SIPRAL_ROBUST_DARKEN_FLOW,
+ *              the start of a filter this end finishes with the connection's
+ *              own port, drops that connection's segments and nobody else's.
+ *              Woken, the account has to be registered again within five
+ *              seconds, over a connection opened because the stack said the
+ *              old one had failed (RFC 5626 section 4.4.1). A wake with the
+ *              path whole comes first, and stays on the connection it had.
  *
- * SIPRAL_ROBUST names which of the three run, all of them unless it is set.
+ * SIPRAL_ROBUST names which of the four run, all of them unless it is set.
  * Every line it prints starts `  robust`; a failure is `robust: <why>`. */
 
 #define ROBUST_MARKER 0x0B0057u
@@ -6333,6 +6347,10 @@ struct robust_seen {
     uint32_t wanted_limit;
     int ended;
     uint32_t end_reason;
+    uint32_t registration;
+    unsigned registered;
+    unsigned transport_failed;
+    uint32_t transport_error;
 };
 
 static void robust_on_event(const sipral_event_t *event, void *user_data)
@@ -6349,6 +6367,14 @@ static void robust_on_event(const sipral_event_t *event, void *user_data)
     } else if (event->kind == SIPRAL_EVENT_KIND_CALL_ENDED) {
         seen->ended = 1;
         seen->end_reason = event->payload.call.end_reason;
+    } else if (event->kind == SIPRAL_EVENT_KIND_REGISTRATION_CHANGED) {
+        seen->registration = event->payload.registration.state;
+        if (seen->registration == SIPRAL_REGISTRATION_STATE_REGISTERED) {
+            seen->registered++;
+        }
+    } else if (event->kind == SIPRAL_EVENT_KIND_TRANSPORT_FAILED) {
+        seen->transport_failed++;
+        seen->transport_error = event->payload.transport_failed.error;
     }
 }
 
@@ -6391,8 +6417,8 @@ static void robust_close(struct robust_end *end)
     }
 }
 
-/* A stack whose one account never registers and sends everything to `peer`,
- * the way a trunk knows its far end by address. */
+/* A stack whose one account sends everything to `peer`, the way a trunk knows
+ * its far end by address; only the wake run registers it. */
 static int robust_open(struct robust_end *end, const struct sockaddr_in *peer, unsigned which)
 {
     sipral_stack_config_t config;
@@ -6401,6 +6427,7 @@ static int robust_open(struct robust_end *end, const struct sockaddr_in *peer, u
     char host[INET_ADDRSTRLEN];
     char peer_text[SIPRAL_ADDRESS_BYTES];
     char aor[128];
+    char registrar[SIPRAL_ADDRESS_BYTES + 8];
     uint8_t signalling_seed[32];
     uint8_t media_seed[32];
     sipral_status_t status;
@@ -6456,12 +6483,15 @@ static int robust_open(struct robust_end *end, const struct sockaddr_in *peer, u
     }
 
     (void)snprintf(aor, sizeof aor, "sip:robust@%s", end->sip_address);
+    (void)snprintf(registrar, sizeof registrar, "sip:%s", peer_text);
     memset(&account, 0, sizeof account);
     account.size = sizeof account;
     account.aor = aor;
     account.aor_len = strlen(aor);
     account.contact = aor;
     account.contact_len = strlen(aor);
+    account.registrar = registrar;
+    account.registrar_len = strlen(registrar);
     account.registrar_address = peer_text;
     account.registrar_address_len = strlen(peer_text);
     status = sipral_account_add(end->stack, &account, &end->account);
@@ -6933,23 +6963,178 @@ static int robust_black_hole(const struct sockaddr_in *peer, const char *label,
     return 0;
 }
 
+/* The account's requests on the connection `end` has, and a contact there. */
+static int robust_rebind(struct robust_end *end, const struct sockaddr_in *peer)
+{
+    char remote[SIPRAL_ADDRESS_BYTES];
+    char contact[SIPRAL_ADDRESS_BYTES + 32];
+    sipral_status_t status;
+    if (address_text(peer, remote, sizeof remote) != 0) {
+        wrong_text("the peer's address is not readable");
+        return -1;
+    }
+    (void)snprintf(contact, sizeof contact, "sip:robust@%s;transport=tcp", end->tcp_local);
+    status = sipral_account_rebind(end->stack, end->account, 1u, remote, strlen(remote), contact,
+                                   strlen(contact), now_ms());
+    if (status != SIPRAL_STATUS_OK) {
+        wrong("sipral_account_rebind", status);
+        return -1;
+    }
+    return 0;
+}
+
+/* Pump until the account has registered more than `before` times, for up to
+ * `patience_ms`; a connection the stack says has failed is replaced, once, as
+ * an application does. How long it took, or -1. */
+static int robust_until_registered(struct robust_end *end, const struct sockaddr_in *peer,
+                                   unsigned before, unsigned patience_ms)
+{
+    uint64_t started = now_ms();
+    int replaced = 0;
+    while (now_ms() - started < patience_ms) {
+        robust_pump(end);
+        if (end->seen.registered > before) {
+            return (int)(now_ms() - started);
+        }
+        if (end->seen.transport_failed > 0 && !replaced) {
+            replaced = 1;
+            (void)close(end->tcp_fd);
+            end->tcp_fd = -1;
+            if (robust_connect(end, peer) != 0 || robust_rebind(end, peer) != 0) {
+                return -1;
+            }
+        }
+        sleep_ms(5);
+    }
+    (void)snprintf(trouble, sizeof trouble,
+                   "not registered within %u ms: the account reads %u, %u transport(s) failed",
+                   patience_ms, (unsigned)end->seen.registration, end->seen.transport_failed);
+    return -1;
+}
+
+/* The process suspended and woken, and the account registered again. */
+static int robust_sleep_and_wake(struct robust_end *end, const struct sockaddr_in *peer)
+{
+    sipral_suspending_t report;
+    sipral_status_t status;
+    unsigned before;
+    memset(&report, 0, sizeof report);
+    report.size = sizeof report;
+    status = sipral_stack_suspending(end->stack, now_ms(), &report);
+    if (status != SIPRAL_STATUS_OK) {
+        wrong("sipral_stack_suspending", status);
+        return -1;
+    }
+    before = end->seen.registered;
+    status = sipral_stack_resumed(end->stack, now_ms());
+    if (status != SIPRAL_STATUS_OK) {
+        wrong("sipral_stack_resumed", status);
+        return -1;
+    }
+    return robust_until_registered(end, peer, before, 5000u);
+}
+
+/* The wake run: see the comment above `ROBUST_MARKER`. */
+static int robust_wake(const struct sockaddr_in *peer, const char *darken_flow)
+{
+    struct robust_end end;
+    struct sockaddr_in local;
+    socklen_t length = sizeof local;
+    char command[512];
+    sipral_status_t status;
+    int took = -1;
+    if (robust_open(&end, peer, 92u) != 0) {
+        return -1;
+    }
+    if (robust_connect(&end, peer) != 0 || robust_rebind(&end, peer) != 0) {
+        robust_close(&end);
+        return -1;
+    }
+    status = sipral_account_register(end.stack, end.account, now_ms());
+    if (status != SIPRAL_STATUS_OK) {
+        wrong("sipral_account_register", status);
+        robust_close(&end);
+        return -1;
+    }
+    if (robust_until_registered(&end, peer, 0u, 5000u) < 0) {
+        robust_close(&end);
+        return -1;
+    }
+
+    took = robust_sleep_and_wake(&end, peer);
+    if (took < 0 || end.seen.transport_failed != 0) {
+        if (took >= 0) {
+            wrong_text("a connection that was whole was taken for failed on the wake");
+        }
+        robust_close(&end);
+        return -1;
+    }
+    printf("  robust  wake: registered again %d ms after the wake, on the connection it had\n",
+           took);
+
+    if (getsockname(end.tcp_fd, (struct sockaddr *)&local, &length) != 0) {
+        wrong_text("the connection's own port is not readable");
+        robust_close(&end);
+        return -1;
+    }
+    (void)snprintf(command, sizeof command, "%s match ip sport %u 0xffff flowid 1:3", darken_flow,
+                   (unsigned)ntohs(local.sin_port));
+    if (system(command) != 0) {
+        (void)snprintf(trouble, sizeof trouble, "could not darken the connection with: %.200s",
+                       command);
+        robust_close(&end);
+        return -1;
+    }
+    took = robust_sleep_and_wake(&end, peer);
+    if (took >= 0
+        && (end.seen.transport_failed != 1
+            || end.seen.transport_error != SIPRAL_TRANSPORT_ERROR_TIMED_OUT)) {
+        (void)snprintf(trouble, sizeof trouble,
+                       "registered again with %u transport(s) failed, error %u: the old "
+                       "connection was not dark, or was not said to have timed out",
+                       end.seen.transport_failed, (unsigned)end.seen.transport_error);
+        took = -1;
+    }
+    robust_close(&end);
+    if (took < 0) {
+        return -1;
+    }
+    printf("  robust  wake: the connection had died in silence, and the account was registered "
+           "again on a new one %d ms after the wake\n",
+           took);
+    return 0;
+}
+
 static int run_robust(const char *peer_name, uint16_t port)
 {
     struct sockaddr_in peer;
     const char *which = getenv("SIPRAL_ROBUST");
     const char *darken = getenv("SIPRAL_ROBUST_DARKEN");
+    const char *darken_flow = getenv("SIPRAL_ROBUST_DARKEN_FLOW");
     int failed = 0;
     if (resolve(peer_name, port, &peer) != 0) {
         printf("cannot resolve %s:%u\n", peer_name, (unsigned)port);
         return 1;
     }
     if (which == NULL || which[0] == '\0') {
-        which = "fragments,silent,dark";
+        which = "fragments,wake,silent,dark";
     }
     if (selected(which, "fragments")) {
         trouble[0] = '\0';
         if (robust_fragments(&peer) != 0) {
             printf("robust: fragments: %s\n", trouble);
+            failed = 1;
+        }
+    }
+    /* before `dark`, which darkens every connection there is after it */
+    if (selected(which, "wake")) {
+        trouble[0] = '\0';
+        if (darken_flow == NULL || darken_flow[0] == '\0') {
+            printf("robust: wake: SIPRAL_ROBUST_DARKEN_FLOW names no filter to darken one "
+                   "connection with\n");
+            failed = 1;
+        } else if (robust_wake(&peer, darken_flow) != 0) {
+            printf("robust: wake: %s\n", trouble);
             failed = 1;
         }
     }

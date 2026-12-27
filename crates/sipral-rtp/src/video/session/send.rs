@@ -32,6 +32,23 @@ const VP8_INTER_FRAME: u8 = 1;
 /// a coarse clock, Windows' being 15.6 ms.
 const PACER_SLACK: f64 = 0.02;
 
+/// How many packets that left are kept for a far end that reports one
+/// missing (RFC 4585 §6.2.1), and for how long: past either the picture has
+/// moved on, and a keyframe is the answer.
+const LEFT_KEPT: usize = 512;
+const LEFT_KEPT_FOR: Duration = Duration::from_secs(1);
+
+/// The most packets that wait to go again: a report that names everything
+/// does not put the picture itself behind a second of repeats.
+const AGAIN_WAITING: usize = 64;
+
+/// One packet goes again for this many that left, with as many saved up as
+/// a short break in the way loses, and a few to start with: a way that loses
+/// more than that is full, and repeats would only fill it further.
+const ONE_AGAIN_IN: u32 = 8;
+const AGAIN_SAVED: u32 = 32;
+const AGAIN_AT_FIRST: u32 = 4;
+
 /// The pacing rate for an encoder's: a frame is out well before the next one,
 /// and a keyframe still does not leave as one burst.
 const fn paced(bits_per_second: u32) -> u32 {
@@ -58,10 +75,21 @@ impl Sender {
 #[derive(Debug)]
 struct Queued {
     packet: Vec<u8>,
+    sequence: u16,
     /// Whether it is the first of its frame.
     opens: bool,
     /// Whether it is the last of a keyframe.
     ends_keyframe: bool,
+}
+
+/// A packet that left, as it left: protected, if the stream is.
+#[derive(Debug)]
+struct Left {
+    sequence: u16,
+    datagram: Vec<u8>,
+    at: Instant,
+    /// When it last went again.
+    again: Option<Instant>,
 }
 
 /// What a stream sends, and what waits to be sent.
@@ -81,6 +109,17 @@ pub(super) struct Outbound {
     pacer: Pacer,
     queue: VecDeque<Queued>,
     queued: usize,
+    /// The last packets that left, in the order of their numbers, where the
+    /// far end may report one missing.
+    left: VecDeque<Left>,
+    /// Those of them asked for again, which go before what has not left yet.
+    again: VecDeque<Vec<u8>>,
+    /// When each of the last sent again left, and how many did before them:
+    /// those the far end's reports have had the time to count.
+    again_left: VecDeque<Instant>,
+    again_counted: u64,
+    /// How many may go again, in [`ONE_AGAIN_IN`]ths of a packet.
+    again_allowed: u32,
     /// When the last packet of the last keyframe left.
     pub(super) keyframe_left: Option<Instant>,
 }
@@ -101,15 +140,105 @@ impl Outbound {
             pacer: Pacer::new(config.pacing_rate, config.max_packet, now),
             queue: VecDeque::new(),
             queued: 0,
+            left: VecDeque::new(),
+            again: VecDeque::new(),
+            again_left: VecDeque::new(),
+            again_counted: 0,
+            again_allowed: AGAIN_AT_FIRST * ONE_AGAIN_IN,
             keyframe_left: None,
         }
     }
 
     /// When the next packet waiting may go.
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.queue
+        let again = self.again.front().map(Vec::len);
+        again
+            .or_else(|| self.queue.front().map(|waiting| waiting.packet.len()))
+            .map(|len| self.pacer.ready_at(len))
+    }
+
+    /// Keep a packet that left at `now`, and let go of those too old to be
+    /// asked for.
+    fn keep(&mut self, sequence: u16, datagram: &[u8], now: Instant) {
+        while self.left.front().is_some_and(|oldest| {
+            self.left.len() >= LEFT_KEPT || now.saturating_duration_since(oldest.at) > LEFT_KEPT_FOR
+        }) {
+            self.left.pop_front();
+        }
+        self.again_allowed = (self.again_allowed + 1).min(AGAIN_SAVED * ONE_AGAIN_IN);
+        self.left.push_back(Left {
+            sequence,
+            datagram: datagram.to_vec(),
+            at: now,
+            again: None,
+        });
+    }
+
+    /// Have the packets `missing` names go again, ahead of what has not left:
+    /// those still kept, each once in `spacing`, since a report may come twice
+    /// before the first repeat has had the time to arrive.
+    pub(super) fn send_again(
+        &mut self,
+        missing: impl Iterator<Item = u16>,
+        spacing: Duration,
+        now: Instant,
+    ) {
+        let Some(oldest) = self.left.front().map(|left| left.sequence) else {
+            return;
+        };
+        for sequence in missing {
+            if self.again.len() >= AGAIN_WAITING || self.again_allowed < ONE_AGAIN_IN {
+                return;
+            }
+            // the numbers kept rise from the oldest
+            let after = |number: u16| number.wrapping_sub(oldest);
+            let Ok(index) = self
+                .left
+                .binary_search_by_key(&after(sequence), |left| after(left.sequence))
+            else {
+                continue;
+            };
+            let Some(left) = self.left.get_mut(index) else {
+                continue;
+            };
+            let since = |at: Instant| now.saturating_duration_since(at);
+            if since(left.at) > LEFT_KEPT_FOR || left.again.is_some_and(|at| since(at) < spacing) {
+                continue;
+            }
+            left.again = Some(now);
+            self.again.push_back(left.datagram.clone());
+            self.again_allowed -= ONE_AGAIN_IN;
+        }
+    }
+
+    /// A packet went again at `now`.
+    fn went_again(&mut self, now: Instant) {
+        if self.again_left.len() >= LEFT_KEPT {
+            self.again_left.pop_front();
+            self.again_counted = self.again_counted.saturating_add(1);
+        }
+        self.again_left.push_back(now);
+    }
+
+    /// How many packets went again early enough to be in a report read at
+    /// `now`, a round trip being `trip`.
+    pub(super) fn again_reported(&mut self, trip: Duration, now: Instant) -> u64 {
+        while self
+            .again_left
             .front()
-            .map(|waiting| self.pacer.ready_at(waiting.packet.len()))
+            .is_some_and(|&left| now.saturating_duration_since(left) >= trip)
+        {
+            self.again_left.pop_front();
+            self.again_counted = self.again_counted.saturating_add(1);
+        }
+        self.again_counted
+    }
+
+    /// Forget what left: a repeat of it would be under a key, or to a
+    /// decoder, that is no more.
+    pub(super) fn forget_left(&mut self) {
+        self.left.clear();
+        self.again.clear();
     }
 
     /// The most the queue holds at the present rate.
@@ -170,7 +299,9 @@ impl Outbound {
 
     /// Forget what waits. Its sequence numbers are used again, since none of
     /// it left, except one where a frame was cut in the middle: without a gap
-    /// there, the receiver would take the part that left for all of it.
+    /// there, the receiver would take the part that left for all of it. What
+    /// left is forgotten with it: a stream that stops sends nothing, and a
+    /// packet the far end asks for again is something.
     pub(super) fn drop_queued(&mut self) {
         if let Some(front) = self.queue.front()
             && let Ok(packet) = RtpPacket::parse(&front.packet)
@@ -184,6 +315,7 @@ impl Outbound {
         }
         self.queue.clear();
         self.queued = 0;
+        self.forget_left();
     }
 }
 
@@ -302,6 +434,7 @@ impl VideoSession {
             packet.truncate(written);
             packets.push(Queued {
                 packet,
+                sequence,
                 opens: index == 0,
                 ends_keyframe: keyframe && index + 1 == count,
             });
@@ -321,15 +454,34 @@ impl VideoSession {
         Ok(count)
     }
 
-    /// The next packet the pacer lets out at `now`, if one may go.
+    /// The next packet the pacer lets out at `now`, if one may go: one the
+    /// far end reported missing before one that has not left yet.
     pub fn poll_transmit(&mut self, now: Instant) -> Option<VideoTransmit> {
         self.out.pacer.fill(now);
+        if matches!(self.protection, Protection::Awaited(_)) {
+            return None;
+        }
+        if let Some(len) = self.out.again.front().map(Vec::len) {
+            if to_f64(len) > self.out.pacer.tokens {
+                return None;
+            }
+            let datagram = self.out.again.pop_front()?;
+            self.out.pacer.tokens -= to_f64(len);
+            self.counted.packets_resent = self.counted.packets_resent.saturating_add(1);
+            self.out.went_again(now);
+            self.left_at_last(len.saturating_sub(self.rtp_overhead()));
+            return Some(VideoTransmit {
+                datagram,
+                to: self.destination,
+            });
+        }
         let len = self.out.queue.front()?.packet.len();
         if to_f64(len) > self.out.pacer.tokens {
             return None;
         }
         let Queued {
             packet: plain,
+            sequence,
             ends_keyframe,
             ..
         } = self.out.queue.pop_front()?;
@@ -352,6 +504,19 @@ impl VideoSession {
         if ends_keyframe {
             self.out.keyframe_left = Some(now);
         }
+        if self.rtcp.feedback.nack {
+            self.out.keep(sequence, &datagram, now);
+        }
+        self.left_at_last(len);
+        Some(VideoTransmit {
+            datagram,
+            to: self.destination,
+        })
+    }
+
+    /// Count an RTP packet of `len` octets, SRTP's own left out, that the
+    /// pacer let out: for the reports, the encoder's rate and the caller.
+    fn left_at_last(&mut self, len: usize) {
         if let Some(rate) = &mut self.rate {
             rate.sent(len);
         }
@@ -359,10 +524,6 @@ impl VideoSession {
         let octets = u64::try_from(len).unwrap_or(u64::MAX);
         self.counted.packets_sent = self.counted.packets_sent.saturating_add(1);
         self.counted.octets_sent = self.counted.octets_sent.saturating_add(octets);
-        Some(VideoTransmit {
-            datagram,
-            to: self.destination,
-        })
     }
 }
 

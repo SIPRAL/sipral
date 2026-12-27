@@ -1,6 +1,6 @@
 [package]
 name = "sipral-rtp"
-description = "RTP and RTCP, adaptive jitter buffer, packet loss concealment, DTMF and SRTP."
+description = "RTP, RTCP and SRTP for SIP calls, sans-I/O: adaptive jitter buffer, DTMF events, real-time text, and MOS by RTCP-XR."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["rtp", "srtp", "rtcp", "jitter-buffer", "voip"]
 categories.workspace = true
 publish = true
 

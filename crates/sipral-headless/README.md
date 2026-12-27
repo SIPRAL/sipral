@@ -1,7 +1,7 @@
 # sipral-headless
 
-Part of [Sipral](https://sipral.org), the Session Initiation Protocol Rust Audio Layer: the headless agent's wire protocol: PCM in and out over a socket.
+What an AI voice agent answers a phone call through with [Sipral](https://sipral.org), the Session Initiation Protocol Rust Audio Layer: the call's PCM in and out over a socket, with its events, DTMF and barge-in, to an agent in a process of its own and with no media server in between. The first audio frame reaches the agent 31.5 ms after the INVITE ([measured](https://github.com/SIPRAL/sipral/blob/main/docs/19-numbers.md)).
 
-This crate is published because `sipral` depends on it, and is not meant to be named on its own. Its API makes no compatibility promise between releases: depend on [`sipral`](https://crates.io/crates/sipral), which names everything an application uses from here and keeps it the same across 1.x. Each release of `sipral` takes this crate at exactly its own version.
+Applications use it through [`sipral`](https://crates.io/crates/sipral), which names everything an application needs from here and keeps it the same across 1.x. This crate is one of `sipral`'s parts: its own API may change in any release, and each release of `sipral` takes it at exactly its own version.
 
 Dual-licensed AGPL-3.0 / commercial: <https://sipral.org/terms/>.

@@ -10,7 +10,10 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 
-import { type Call, type Media, SipralCallState, SipralEventKind, Stack } from '../index.js';
+import { statisticsOf } from '../events.js';
+import { type Call, type FarEnd, type Media, SipralCallState, SipralEventKind, Stack } from '../index.js';
+import { read, record } from '../internal.js';
+import type { SipralStreamStats } from '../sipral_abi.js';
 
 /** Poll `probe` every 20 ms until it holds, or fail after `withinMs`. */
 async function until(probe: () => boolean, withinMs = 15000): Promise<void> {
@@ -138,6 +141,27 @@ describe('two stacks on loopback', () => {
     callA.close();
     callB.close();
     assert.equal(callA.media, null);
+  });
+});
+
+describe("the far end's report", () => {
+  test('is read out of its own members, and is null until there is one', () => {
+    const members = {
+      feedback_suppressed: 3,
+      far_loss_rate_256: 64,
+      far_packets_lost: 7,
+      far_jitter_us: 1500,
+      far_report_age_ms: 900,
+    };
+    const told = (values: Record<string, number>): FarEnd | null =>
+      statisticsOf(read<SipralStreamStats>(record('sipral_stream_stats_t', values), 'sipral_stream_stats_t')).farEnd;
+    assert.equal(told(members), null);
+    assert.deepEqual(told({ ...members, has_far_report: 1 }), {
+      lossRate: 0.25,
+      packetsLost: 7,
+      jitterUs: 1500,
+      ageMs: 900,
+    });
   });
 });
 

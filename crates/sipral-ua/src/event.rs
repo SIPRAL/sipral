@@ -417,7 +417,9 @@ pub enum UaEvent {
     /// A change this end offered was refused, or will not be answered.
     ///
     /// The session stands as it was (§14.1). `retry_in` is set only for a
-    /// 491 (crossed offers): the change goes out again by itself after it.
+    /// 491 (crossed offers): the change goes out again by itself after it,
+    /// unless this end's answer to the far end's change makes it first
+    /// ([`UserAgent::crossed_change_made`](crate::UserAgent::crossed_change_made)).
     SessionChangeFailed {
         /// The call.
         call: CallHandle,
@@ -899,7 +901,9 @@ pub enum UaEvent {
     },
     /// A keep-alive went unanswered for ten seconds on a flow that had
     /// answered one before, so RFC 5626 §4.4.1 calls the flow dead and the
-    /// stack has taken it down.
+    /// stack has taken it down. So does a connection that answers nothing for
+    /// [`PROOF_OF_LIFE`](crate::PROOF_OF_LIFE) after
+    /// [`UserAgent::resumed`](crate::UserAgent::resumed) sent a REGISTER on it.
     ///
     /// Everything on it has failed and the transport is forgotten. The
     /// application closes the socket and, for a registration, binds a new

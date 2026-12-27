@@ -43,6 +43,13 @@ every start, so a new name is the only mount that survives.
     <param name="inbound-codec-negotiation" value="generous"/>
     <param name="disable-transcoding" value="true"/>
 
+    <!-- a provisional answer that carries SDP is sent reliably (RFC 3262) to
+         a caller that supports it, and so sent again until the PRACK for it
+         arrives. An ordinary 183 is sent once: with the hundred calls of
+         `scripts/lab.sh volume` on a link that loses packets, a call whose
+         only 183 was lost had no audio and no answer to tell it why -->
+    <param name="enable-100rel" value="true"/>
+
     <!-- on, so a message-summary SUBSCRIBE is answered and a mailbox's
          MESSAGE_WAITING goes out to it as a NOTIFY -->
     <param name="manage-presence" value="true"/>

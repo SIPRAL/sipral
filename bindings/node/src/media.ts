@@ -27,6 +27,7 @@ import {
   type Pointer,
   type SipralMediaPacket,
   type SipralProcessorFrame,
+  SipralArrival,
   SipralStatus,
   type SipralStreamStats,
   SipralTransport,
@@ -244,7 +245,8 @@ export class Media extends EventEmitter<{ frame: [Int16Array] }> {
     this.socket.on('message', this.onDatagram);
     this.textSocket?.on('message', this.onText);
     this.due = call.stack.nowMs();
-    this.schedule();
+    // the first frame now, once whoever is told of this media has heard of it
+    this.clock = setTimeout(() => this.tick(), 0);
   }
 
   /** The rate of the PCM in `frame` and {@link sendAudio}, in hertz. */
@@ -671,6 +673,11 @@ export class Media extends EventEmitter<{ frame: [Int16Array] }> {
       // the Refresh that gave its relay back, which the stack follows while
       // `sipral_stack_nat_held` says so
       this.call.stack.receiveAfterCall(data, this.remoteAddress, this.call.mediaAddress);
+    } else if (this.arrival[0] !== SipralArrival.Queued) {
+      // an ICE check or a DTLS flight is answered at once: held for the next
+      // frame, each would hold the first word back by as much
+      const sipral = this.call.stack.sipral;
+      this.drain((packet) => sipral.sipral_media_poll_transmit(this.handle, this.call.stack.nowMs(), packet));
     }
   }
 

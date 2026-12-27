@@ -439,6 +439,9 @@ public sealed class SipralEventArgs : EventArgs
                 ? new SipralFeedbackStatistics(
                     s.TrrIntervalMs, s.NacksSent, s.PacketsNacked, s.NacksReceived, s.PacketsAskedFor,
                     s.EarlyPackets, s.ReducedSizePackets, s.FeedbackSuppressed)
+                : null,
+            s.HasFarReport != 0
+                ? new SipralFarEnd(s.FarLossRate256 / 256.0, s.FarPacketsLost, s.FarJitterUs, s.FarReportAgeMs)
                 : null);
 
     private static byte[]? ReadBytes(IntPtr ptr, nuint len)

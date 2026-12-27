@@ -26,6 +26,7 @@ import org.sipral.SipralEvent
 import org.sipral.SipralEventKind
 import org.sipral.SipralHeader
 import org.sipral.SipralHeldAudio
+import org.sipral.SipralStreamStats
 import org.sipral.SipralTransport
 import org.sipral.idiomatic.SipralAccount
 import org.sipral.idiomatic.SipralAccountSecurity
@@ -33,9 +34,11 @@ import org.sipral.idiomatic.SipralAudioMode
 import org.sipral.idiomatic.SipralCall
 import org.sipral.idiomatic.SipralClient
 import org.sipral.idiomatic.SipralDeclinedChallenge
+import org.sipral.idiomatic.SipralFarEnd
 import org.sipral.idiomatic.SipralNetworkTest
 import org.sipral.idiomatic.SipralTokenRequired
 import org.sipral.idiomatic.awaitNext
+import org.sipral.idiomatic.farEnd
 
 /** What [SipralJava.awaitNext] hands back: what the action returned, and
  * the event it caused. */
@@ -118,7 +121,9 @@ object SipralJava {
      * purpose, and is off by default ([SipralClient.addAccount]).
      * [subscriptionRetryMaxSeconds] caps how long a failed subscription of
      * the account waits before trying again, from 30 seconds; zero keeps RFC
-     * 5626's 1800.
+     * 5626's 1800. [registrationRetryMaxSeconds] is the same for its
+     * registration, so that it is back soon after a long outage of its
+     * registrar.
      */
     @JvmStatic
     @JvmOverloads
@@ -139,6 +144,7 @@ object SipralJava {
         headers: List<SipralHeader> = emptyList(),
         unsolicitedMwi: Boolean = false,
         subscriptionRetryMaxSeconds: Long = 0,
+        registrationRetryMaxSeconds: Long = 0,
     ): SipralAccount = client.addAccount(
         aor = aor,
         registrarAddress = registrarAddress,
@@ -155,6 +161,7 @@ object SipralJava {
         headers = headers,
         unsolicitedMwi = unsolicitedMwi,
         subscriptionRetryMaxSeconds = subscriptionRetryMaxSeconds,
+        registrationRetryMaxSeconds = registrationRetryMaxSeconds,
     )
 
     /** The challenge a `CHALLENGE_DECLINED` [event] reports, or null for
@@ -174,6 +181,13 @@ object SipralJava {
     @JvmStatic
     fun networkTestOf(event: SipralEvent): SipralNetworkTest? =
         org.sipral.idiomatic.networkTestOf(event)
+
+    /** What the far end last reported of this end's audio, out of what
+     * `SipralMedia.statistics()` or `SipralCall.getFinalStatistics()`
+     * returned, or null until its first report, and on a call whose RTCP
+     * has a port of its own ([org.sipral.idiomatic.farEnd]). */
+    @JvmStatic
+    fun farEndOf(statistics: SipralStreamStats): SipralFarEnd? = statistics.farEnd
 
     /** [SipralClient.networkTest]: test [account]'s server and measure
      * [echoCall], then hang it up. Returns the test's number. */

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! User agent layer.
+//! The user agent: what a phone does, from its first registration to a call
+//! announced by a push while it sleeps.
 //!
 //! Registration and refresh, calls, hold, transfer, out-of-dialog REFER
 //! ([`referral`]), SUBSCRIBE/NOTIFY for message waiting and busy lamp field,
@@ -12,7 +13,7 @@
 //! by the same five calls as the endpoint. A year of refreshes is a test that
 //! runs in a millisecond.
 //!
-//! This layer holds what the core refuses to decide: passwords (answering a
+//! This layer holds what the core leaves to policy: passwords (answering a
 //! challenge twice locks an account), refresh intervals the RFC does not give,
 //! and randomised back-off so a thousand phones do not return in the same
 //! second.
@@ -99,6 +100,8 @@ mod renegotiate;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
+mod resume_tests;
+#[cfg(test)]
 mod rfc4475_tests;
 #[cfg(feature = "reference-loop")]
 mod runtime;
@@ -150,8 +153,8 @@ pub use identity::{
     CallerIdentity, Diversion, HistoryEntry, Party, Privacy, RemoteParty, Retarget, Verstat,
 };
 pub use lifecycle::{
-    Idle, LifecycleState, Link, Network, RECOVERY_SPACING, Recovery, RecoveryFailure, Rung,
-    Suspending,
+    Idle, LifecycleState, Link, Network, PROOF_OF_LIFE, RECOVERY_SPACING, Recovery,
+    RecoveryFailure, Rung, Suspending,
 };
 pub use message::{MAX_UNSAFE_BODY_BYTES, MessageHandle};
 pub use mwi::{MessageClass, MessageSummary, MessageSummaryError};

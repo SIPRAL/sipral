@@ -17,7 +17,10 @@
 #                                       linphonec taking calls side by side
 #                                       for HOURS (default 3), sampled to a
 #                                       CSV each (interop/compare/
-#                                       endurance.sh says how)
+#                                       endurance.sh says how); with
+#                                       SOAK_MOVE_S="LOW HIGH" every client
+#                                       is moved to another address every
+#                                       LOW to HIGH seconds as well
 #
 # The first two need the two binaries built for Linux, named the way
 # scripts/lab.sh names them:

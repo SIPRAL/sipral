@@ -21,7 +21,8 @@
 // ignore_for_file: constant_identifier_names, non_constant_identifier_names
 
 import 'dart:ffi' as ffi;
-import 'dart:io' show FileSystemEntity, Platform;
+import 'dart:io' show File, FileSystemEntity, Platform;
+import 'dart:isolate' show Isolate;
 
 /// An opaque reference to something this library owns.
 ///
@@ -992,8 +993,10 @@ abstract final class SipralEventKind {
   static const int callAddressWanted = 45;
 
   /// The STUN server in use changed, or all failed
-  /// (`payload.stun_server`). A server fails after 5.5 s and is skipped
-  /// for 30 s, doubling up to ten minutes. Sockets move on by themselves.
+  /// (`payload.stun_server`). A server fails after 5.5 s of silence, while
+  /// a socket with no address yet asks the next one too after 0.5 s; it is
+  /// skipped for 30 s, doubling up to ten minutes. Sockets move on by
+  /// themselves.
   /// `account`, `call`: none.
   static const int stunServer = 46;
 
@@ -1341,7 +1344,7 @@ abstract final class SipralNatRelay {
   /// The relay exists at `relayed`; later calls on the socket offer it as an ICE candidate.
   static const int allocated = 1;
 
-  /// No relay: refused (see `code`), no answer in 39.5 seconds, or allocation lost. Calls on
+  /// No relay: refused (see `code`), no answer in 5.5 seconds, or allocation lost. Calls on
   /// the socket go without one.
   static const int failed = 2;
 }
@@ -3712,6 +3715,20 @@ final class SipralAccountConfig extends ffi.Struct {
   /// Zero.
   @ffi.Uint32()
   external int reserved113;
+
+  /// The longest, in seconds, the account's registration waits before
+  /// trying again after failing: the wait starts under 30 seconds and
+  /// doubles with each failure in a row up to this, so that a phone is
+  /// reachable again soon after a long outage of its registrar. Zero
+  /// for RFC 5626 §4.5's 1800; under 30 is taken as 30. A
+  /// `Retry-After` the registrar sends is still honoured above it.
+  /// ABI 1.18.
+  @ffi.Uint32()
+  external int registrationRetryMaxSeconds;
+
+  /// Zero.
+  @ffi.Uint32()
+  external int reserved118;
 }
 
 /// What a call is placed with.
@@ -4301,10 +4318,11 @@ final class SipralStreamStats extends ffi.Struct {
   @ffi.Uint32()
   external int voipMosCqX10;
 
-  /// Frames played empty because the jitter buffer ran dry while the far
-  /// end was still sending. Not lost packets (`packets_lost`), so the
-  /// `voip_*` rates miss it (RFC 3611 SS4.7.1 counts packets);
-  /// `loss_rate`, `score` and `suffering` include it.
+  /// Frames the jitter buffer had nothing for because it ran dry while
+  /// the far end was still sending: the first of a run are concealed as
+  /// a loss is, the rest are silence. Not lost packets
+  /// (`packets_lost`), so the `voip_*` rates miss it (RFC 3611 SS4.7.1
+  /// counts packets); `loss_rate`, `score` and `suffering` include it.
   @ffi.Uint64()
   external int framesUnderrun;
 
@@ -4345,6 +4363,33 @@ final class SipralStreamStats extends ffi.Struct {
   /// Feedback held back for lack of RTCP bandwidth.
   @ffi.Uint64()
   external int feedbackSuppressed;
+
+  /// Whether the far end has reported on what this end sends it (RFC
+  /// 3550 SS6.4.1): zero until its first report, and always with a far
+  /// end that sends no RTCP. Every `far_*` member is meaningless while
+  /// this is zero. ABI 1.18, as they are.
+  @ffi.Uint32()
+  external int hasFarReport;
+
+  /// The share of this end's packets the far end lost over the interval
+  /// of its last report, as the report's own 256ths (multiply by 100
+  /// and divide by 256 for a percentage).
+  @ffi.Uint32()
+  external int farLossRate256;
+
+  /// The packets of this end's the far end has lost since it began to
+  /// hear it. Zero where it counted more duplicates than losses.
+  @ffi.Uint64()
+  external int farPacketsLost;
+
+  /// The interarrival jitter the far end measures.
+  @ffi.Uint64()
+  external int farJitterUs;
+
+  /// How long ago that report arrived. One comes about every five
+  /// seconds, so an older one says the far end's reports have stopped.
+  @ffi.Uint64()
+  external int farReportAgeMs;
 }
 
 /// One datagram on its way out, written into the caller's own buffers.
@@ -7452,7 +7497,8 @@ final class Sipral {
   /// or the directory holding it; without one, `SIPRAL_LIBRARY` does,
   /// and without that it is looked for by name where the platform
   /// looks for libraries, or found in the process itself on iOS, where
-  /// it is linked in.
+  /// it is linked in; then beside the program, and last the one this
+  /// package carries for the machine ([packagedLibrary]).
   static Sipral open({String? path}) {
     final sipral = Sipral._(_openLibrary(path));
     final status = sipral.abiCheck(abiVersionMajor, abiVersionMinor);
@@ -7473,24 +7519,57 @@ final class Sipral {
     return 'libsipral_ffi.so';
   }
 
+  /// The library this package carries for the machine, as a file: null
+  /// where it carries none, and in a compiled program, which has no
+  /// packages. `dart run sipral:library DIR` puts a copy beside one.
+  static String? packagedLibrary() {
+    final inPackage = 'native/${ffi.Abi.current()}/${libraryName()}';
+    try {
+      final uri = Isolate.resolvePackageUriSync(Uri.parse('package:sipral/$inPackage'));
+      if (uri == null || !uri.isScheme('file')) return null;
+      final file = uri.toFilePath();
+      return FileSystemEntity.isFileSync(file) ? file : null;
+    } on UnsupportedError {
+      return null;
+    }
+  }
+
   static ffi.DynamicLibrary _openLibrary(String? path) {
     final named = path ?? Platform.environment['SIPRAL_LIBRARY'];
-    try {
-      if (named != null && named.isNotEmpty) {
-        final file = FileSystemEntity.isDirectorySync(named)
-            ? '$named${Platform.pathSeparator}${libraryName()}'
-            : named;
-        return ffi.DynamicLibrary.open(file);
-      }
-      if (Platform.isIOS) return ffi.DynamicLibrary.process();
-      return ffi.DynamicLibrary.open(libraryName());
-    } on ArgumentError catch (refused) {
-      throw SipralLoadError(
-        'could not open ${named ?? libraryName()} (${refused.message}); build it '
-        'with `cargo build --release -p sipral-ffi`, or set SIPRAL_LIBRARY to '
-        'its path or its directory',
-      );
+    if (Platform.isIOS && (named == null || named.isEmpty)) {
+      return ffi.DynamicLibrary.process();
     }
+    final List<String> candidates;
+    if (named != null && named.isNotEmpty) {
+      candidates = [
+        FileSystemEntity.isDirectorySync(named)
+            ? '$named${Platform.pathSeparator}${libraryName()}'
+            : named,
+      ];
+    } else {
+      final program = File(Platform.resolvedExecutable).parent.path;
+      final beside = '$program${Platform.pathSeparator}${libraryName()}';
+      final packaged = packagedLibrary();
+      candidates = [
+        libraryName(),
+        if (FileSystemEntity.isFileSync(beside)) beside,
+        if (packaged != null) packaged,
+      ];
+    }
+    Object? refusal;
+    for (final candidate in candidates) {
+      try {
+        return ffi.DynamicLibrary.open(candidate);
+      } on ArgumentError catch (refused) {
+        refusal = refused.message;
+      }
+    }
+    throw SipralLoadError(
+      'could not open ${candidates.last} ($refusal); for a compiled program, '
+      '`dart run sipral:library DIR` puts the library in DIR; or build it with '
+      '`cargo build --release -p sipral-ffi`, and set SIPRAL_LIBRARY to its path '
+      'or its directory',
+    );
   }
 
   /// The library every entry point below is looked up in.
@@ -7507,7 +7586,7 @@ final class Sipral {
 
   /// The ABI's minor version, raised by anything the header gains. Rules:
   /// Versioning section of `docs/08-ffi.md`.
-  static const int abiVersionMinor = 17;
+  static const int abiVersionMinor = 18;
 
   /// The ABI's patch version, raised by a fix that changes no declaration.
   static const int abiVersionPatch = 0;
@@ -7792,13 +7871,13 @@ final class Sipral {
         'sipral_poll_result_t': [ffi.sizeOf<SipralPollResult>(), 48, 28, 32],
         'sipral_stack_settings_t': [ffi.sizeOf<SipralStackSettings>(), 136, 128, 136],
         'sipral_header_t': [ffi.sizeOf<SipralHeader>(), 32, 16, 16],
-        'sipral_account_config_t': [ffi.sizeOf<SipralAccountConfig>(), 536, 304, 312],
+        'sipral_account_config_t': [ffi.sizeOf<SipralAccountConfig>(), 544, 312, 320],
         'sipral_call_config_t': [ffi.sizeOf<SipralCallConfig>(), 192, 116, 116],
         'sipral_codec_info_t': [ffi.sizeOf<SipralCodecInfo>(), 32, 28, 28],
         'sipral_codec_candidate_t': [ffi.sizeOf<SipralCodecCandidate>(), 24, 20, 20],
         'sipral_path_candidate_t': [ffi.sizeOf<SipralPathCandidate>(), 88, 60, 64],
         'sipral_media_info_t': [ffi.sizeOf<SipralMediaInfo>(), 104, 92, 96],
-        'sipral_stream_stats_t': [ffi.sizeOf<SipralStreamStats>(), 328, 312, 328],
+        'sipral_stream_stats_t': [ffi.sizeOf<SipralStreamStats>(), 360, 344, 360],
         'sipral_media_packet_t': [ffi.sizeOf<SipralMediaPacket>(), 64, 36, 36],
         'sipral_processor_frame_t': [ffi.sizeOf<SipralProcessorFrame>(), 64, 32, 32],
         'sipral_transmit_t': [ffi.sizeOf<SipralTransmit>(), 88, 48, 48],
@@ -9981,6 +10060,9 @@ final class Sipral {
   /// **The bytes are opaque; parsing them is not part of this ABI.** They are
   /// versioned and a build reads only its known layouts. Storing and
   /// protecting them is the application's: they name an address of record.
+  ///
+  /// A binding granted and not lapsed is kept while a REGISTER for it is
+  /// unanswered too, with the sequence number that one used.
   ///
   /// `SIPRAL_STATUS_WRONG_STATE` when there is nothing to keep: never
   /// registered, never will, failed, or given up. The clock is read, not

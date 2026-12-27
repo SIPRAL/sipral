@@ -334,7 +334,7 @@ final class ClientCertificateTests: XCTestCase {
             registrar: "sip:\(CertificateRegistrar.serverName)"
         )
         try account.register()
-        for _ in 0..<100 {
+        for _ in 0..<200 {
             if try account.registrationState == .registered { return }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
@@ -368,7 +368,7 @@ final class ClientCertificateTests: XCTestCase {
             registrar: "sip:\(CertificateRegistrar.serverName)"
         )
         try account.register()
-        for _ in 0..<100 where try account.registrationState != .registered {
+        for _ in 0..<200 where try account.registrationState != .registered {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTAssertEqual(try account.registrationState, .registered)

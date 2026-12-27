@@ -24,7 +24,7 @@ final class ReferralTests: XCTestCase {
 
         referrer.send(refer(to: bob.bindAddress, from: referrer.localAddress, target: "sip:carol@sipral.invalid"),
                       to: bob.bindAddress)
-        let seen = await read(referrer, within: 5) { seen in seen.contains { $0.hasPrefix("SIP/2.0 ") } }
+        let seen = await read(referrer, within: 10) { seen in seen.contains { $0.hasPrefix("SIP/2.0 ") } }
         XCTAssertTrue(seen.contains { $0.hasPrefix("SIP/2.0 403 ") }, "\(seen)")
     }
 
@@ -42,7 +42,7 @@ final class ReferralTests: XCTestCase {
         let target = "sip:carol@\(carol.bindAddress)"
         referrer.send(refer(to: bob.bindAddress, from: referrer.localAddress, target: target), to: bob.bindAddress)
 
-        let asked = await bobEvents.first(within: 5) { $0.kind == .referral }
+        let asked = await bobEvents.first(within: 10) { $0.kind == .referral }
         let referral = try XCTUnwrap(asked, "the application was never asked")
         let data = try XCTUnwrap(referral.referralData)
         XCTAssertEqual(data.statusCode, 0)

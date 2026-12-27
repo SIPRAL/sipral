@@ -42,8 +42,8 @@ use crate::message::{MessageHandle, SentMessage};
 use crate::parked::Parked;
 use crate::referral::Referrals;
 use crate::registration::{
-    Registration, backoff_delay, echoed, granted_expiry, holds_as_sent, min_expires,
-    read_registrar_info, retry_after,
+    BACKOFF_LIMIT, Registration, backoff_delay_within, echoed, granted_expiry, holds_as_sent,
+    min_expires, read_registrar_info, retry_after,
 };
 use crate::renegotiate::ParkedOffer;
 use crate::screening::Guard;
@@ -69,7 +69,7 @@ pub struct UserAgent {
     pub(crate) registrations: HashMap<AccountId, Registration>,
     /// Which account a transaction belongs to. Moves when a challenge answer
     /// opens a new transaction.
-    owners: HashMap<AnyTransactionId, AccountId>,
+    pub(crate) owners: HashMap<AnyTransactionId, AccountId>,
     pub(crate) calls: HashMap<CallHandle, Call>,
     pub(crate) by_invite: HashMap<TransactionId<InviteClient>, CallHandle>,
     pub(crate) by_server: HashMap<TransactionId<InviteServer>, CallHandle>,
@@ -170,6 +170,8 @@ pub struct UserAgent {
     pub(crate) life: Machine,
     /// A recovery's REGISTERs and SUBSCRIBEs, let go one at a time.
     pub(crate) pacer: crate::lifecycle::Pacer,
+    /// The connections a resume sent a REGISTER on, until each has answered.
+    pub(crate) proofs: Vec<crate::lifecycle::Proof>,
     /// Push-announced calls whose INVITE has not arrived yet.
     pub(crate) announcements: Vec<Announcement>,
     /// Incoming calls as they arrived, so a push that lost the race to its
@@ -268,6 +270,7 @@ impl UserAgent {
             sdp_limits,
             life: Machine::default(),
             pacer: crate::lifecycle::Pacer::default(),
+            proofs: Vec::new(),
             announcements: Vec::new(),
             arrivals: HashMap::new(),
             announce_window: WINDOW,
@@ -340,9 +343,11 @@ impl UserAgent {
         };
         let outcome = self.endpoint.receive(input, now);
         if let Some(transport) = lost {
+            self.connection_gone(transport);
             self.flow_lost(transport);
         }
         if let Some(transport) = bound {
+            self.connection_new(transport, now);
             // a WebSocket this agent runs names itself before anything is
             // written on it (RFC 7118 Appendix B.1)
             if let Some(name) = self.websockets.name_of(transport) {
@@ -451,7 +456,26 @@ impl UserAgent {
     /// Something the application has to know. Drain to empty.
     #[must_use]
     pub fn poll_event(&mut self) -> Option<UaEvent> {
-        self.events.pop_front()
+        if let Some(event) = self.events.pop_front() {
+            return Some(event);
+        }
+        // a request too large for a datagram is refused before its call drains the endpoint, and
+        // no timer would bring this up later
+        let wanted = self.endpoint.poll_transport_wanted()?;
+        self.note_oversize(&wanted);
+        Some(UaEvent::from_core(wanted))
+    }
+
+    /// Remember the sizes of a request that wants a stream.
+    const fn note_oversize(&mut self, event: &Event) {
+        if let Event::TransportWanted {
+            request_bytes,
+            limit_bytes,
+            ..
+        } = event
+        {
+            self.oversize = Some((*request_bytes, *limit_bytes));
+        }
     }
 
     /// When to call [`UserAgent::handle_timeout`], if nothing arrives first.
@@ -985,14 +1009,7 @@ impl UserAgent {
     /// Turn everything the endpoint has to say into what the application does.
     pub(crate) fn drain(&mut self, now: Instant) {
         while let Some(event) = self.endpoint.poll_event() {
-            if let Event::TransportWanted {
-                request_bytes,
-                limit_bytes,
-                ..
-            } = event
-            {
-                self.oversize = Some((request_bytes, limit_bytes));
-            }
+            self.note_oversize(&event);
             if let Some(event) = self.on_core_event(event, now) {
                 self.events.push_back(UaEvent::from_core(event));
             }
@@ -1136,6 +1153,7 @@ impl UserAgent {
         response: &OwnedMessage,
         now: Instant,
     ) {
+        self.connection_answered(account);
         self.on_register_answer(account, status, response, now);
         if status.is_final() && !matches!(status.get(), 401 | 407) {
             self.release_held_subscriptions(account, now);
@@ -1172,8 +1190,12 @@ impl UserAgent {
             // the retired contacts were removed with it
             if let Some(reg) = self.registrations.get_mut(&account) {
                 reg.retired.clear();
+                reg.restored = false;
             }
             self.on_registered(account, response, now);
+            return;
+        }
+        if matches!(status.get(), 400 | 500) && self.register_afresh(account, now) {
             return;
         }
         match status.get() {
@@ -1207,6 +1229,34 @@ impl UserAgent {
                 Some(response.clone()),
             ),
         }
+    }
+
+    /// A refusal of a restored registration may be of what was restored: a
+    /// `CSeq` no higher than the registrar's for that `Call-ID` (§10.3 step
+    /// 7, which names no status; 400 and 500 are what registrars send). The
+    /// same REGISTER goes at once under a new `Call-ID`, once: a refusal of
+    /// that one is a refusal of the account. `false` when nothing restored
+    /// was refused.
+    fn register_afresh(&mut self, account: AccountId, now: Instant) -> bool {
+        if !self
+            .registrations
+            .get(&account)
+            .is_some_and(|reg| reg.restored)
+        {
+            return false;
+        }
+        let call_id = CallId::new(&self.endpoint.token());
+        let Some(reg) = self.registrations.get_mut(&account) else {
+            return false;
+        };
+        reg.restored = false;
+        reg.call_id = call_id;
+        reg.cseq = 0;
+        let unregistering = reg.unregistering;
+        if let Err(error) = self.send_register(account, unregistering, now) {
+            self.register_unsent(account, &error, now);
+        }
+        true
     }
 
     fn on_registered(&mut self, account: AccountId, response: &OwnedMessage, now: Instant) {
@@ -1569,6 +1619,16 @@ impl UserAgent {
         self.retry_later(account, None, None, None, now);
     }
 
+    /// The longest `account` waits to register again, or to look its
+    /// registrar up again: its [`Account::registration_retry_max`], or RFC
+    /// 5626 §4.5's default.
+    pub(crate) fn registration_retry(&self, account: AccountId) -> Duration {
+        self.accounts
+            .get(&account)
+            .and_then(Account::registration_retry_limit)
+            .unwrap_or(BACKOFF_LIMIT)
+    }
+
     /// Something recoverable: schedule the next attempt (RFC 5626 §4.5).
     pub(crate) fn retry_later(
         &mut self,
@@ -1579,6 +1639,7 @@ impl UserAgent {
         now: Instant,
     ) {
         let entropy = self.endpoint.token();
+        let limit = self.registration_retry(account);
         let Some(reg) = self.registrations.get_mut(&account) else {
             return;
         };
@@ -1588,7 +1649,8 @@ impl UserAgent {
             reg.refused();
         }
         // RFC 5626 §4.5: Retry-After may lengthen the wait
-        let wait = backoff_delay(reg.failures, &entropy).max(asked_for.unwrap_or(Duration::ZERO));
+        let wait = backoff_delay_within(reg.failures, limit, &entropy)
+            .max(asked_for.unwrap_or(Duration::ZERO));
         // a de-registration is retried as a de-registration
         if !reg.unregistering {
             reg.state = RegistrationState::Retrying;

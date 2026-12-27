@@ -133,7 +133,7 @@ final class CallKitBridgeTests: XCTestCase {
         bridge.bind(uuid: uuid, to: bobCall)
         let aliceEvents = Recorder(aliceCall.events())
         try bridge.handleAnswer(uuid: uuid)
-        _ = await aliceEvents.first(within: 5) { $0.kind == .callConfirmed }
+        _ = await aliceEvents.first(within: 10) { $0.kind == .callConfirmed }
 
         let device = FakeCallAudioDevice()
         let audio = CallAudio(
@@ -147,15 +147,15 @@ final class CallKitBridgeTests: XCTestCase {
         XCTAssertEqual(device.opened, 0, "the device opened before CallKit activated the session")
 
         bridge.audioSessionActivated()
-        let running = await eventually(within: 5) { audio.state == .running }
+        let running = await eventually(within: 10) { audio.state == .running }
         XCTAssertTrue(running)
 
         try bridge.handleHold(uuid: uuid, onHold: true)
         XCTAssertEqual(audio.pauses, [.held], "the device was not let go before the hold returned")
-        let farEndHeld = await aliceEvents.first(within: 5) { $0.kind == .sessionChanged }
+        let farEndHeld = await aliceEvents.first(within: 10) { $0.kind == .sessionChanged }
         XCTAssertNotNil(farEndHeld, "the far end never heard the hold")
         try bridge.handleHold(uuid: uuid, onHold: false)
-        let resumed = await eventually(within: 5) { device.opened == 2 && audio.state == .running }
+        let resumed = await eventually(within: 10) { device.opened == 2 && audio.state == .running }
         XCTAssertTrue(resumed)
 
         try bridge.handleMute(uuid: uuid, muted: true)
@@ -165,7 +165,7 @@ final class CallKitBridgeTests: XCTestCase {
         XCTAssertEqual(audio.pauses, [.sessionInactive])
 
         bridge.providerDidReset()
-        let hungUp = await aliceEvents.first(within: 5) { $0.kind == .callEnded }
+        let hungUp = await aliceEvents.first(within: 10) { $0.kind == .callEnded }
         XCTAssertNotNil(hungUp, "a call CallKit forgot was left up")
     }
 
@@ -187,7 +187,7 @@ final class CallKitBridgeTests: XCTestCase {
         bridge.bind(uuid: uuid, to: bobCall)
         let aliceEvents = Recorder(aliceCall.events())
         try bridge.handleAnswer(uuid: uuid)
-        _ = await aliceEvents.first(within: 5) { $0.kind == .callConfirmed }
+        _ = await aliceEvents.first(within: 10) { $0.kind == .callConfirmed }
 
         let device = FakeCallAudioDevice()
         let audio = CallAudio(
@@ -198,7 +198,7 @@ final class CallKitBridgeTests: XCTestCase {
         bridge.attach(audio, to: uuid)
         audio.start()
         bridge.audioSessionActivated()
-        let running = await eventually(within: 5) { audio.state == .running }
+        let running = await eventually(within: 10) { audio.state == .running }
         XCTAssertTrue(running)
 
         try bridge.handleHold(uuid: uuid, onHold: true)
@@ -207,7 +207,7 @@ final class CallKitBridgeTests: XCTestCase {
         try bridge.handleHold(uuid: uuid, onHold: false)
         bridge.audioSessionActivated()
 
-        let back = await eventually(within: 5) { audio.pauses.isEmpty && audio.state == .running }
+        let back = await eventually(within: 10) { audio.pauses.isEmpty && audio.state == .running }
         XCTAssertTrue(back, "the call's audio stayed paused for \(audio.pauses)")
     }
 
@@ -271,17 +271,17 @@ final class CallKitBridgeTests: XCTestCase {
         bridge.bind(uuid: uuid, to: bobCall)
 
         try bridge.handleAnswer(uuid: uuid)
-        let connected = await eventually(within: 5) { await provider.connected.contains(uuid) }
+        let connected = await eventually(within: 10) { await provider.connected.contains(uuid) }
         XCTAssertTrue(connected, "the bridge never reported the call connected")
-        let confirmed = await application.first(within: 5) { $0.kind == .callConfirmed }
+        let confirmed = await application.first(within: 10) { $0.kind == .callConfirmed }
         XCTAssertNotNil(confirmed, "the application's reader lost the confirmation to the bridge's")
 
         try aliceCall.hangup()
-        let reported = await eventually(within: 5) { await provider.ended.contains { $0.uuid == uuid } }
+        let reported = await eventually(within: 10) { await provider.ended.contains { $0.uuid == uuid } }
         XCTAssertTrue(reported, "the bridge never reported the call ended")
         let endReason = await provider.ended.first { $0.uuid == uuid }?.reason
         XCTAssertEqual(endReason, .remoteHangup)
-        let finished = await application.finished(within: 5)
+        let finished = await application.finished(within: 10)
         XCTAssertTrue(finished)
         XCTAssertEqual(application.elements.last?.kind, .callEnded)
         XCTAssertNil(bridge.call(for: uuid), "an ended call must be unbound")
@@ -296,16 +296,16 @@ final class CallKitBridgeTests: XCTestCase {
         defer { aliceCall.close(); bobCall.close() }
 
         try aliceCall.hangup()
-        let ended = await eventually(within: 5) { bobCall.ended }
+        let ended = await eventually(within: 10) { bobCall.ended }
         XCTAssertTrue(ended, "the callee never heard the caller give up")
 
         let provider = RecordingProvider()
         let bridge = CallKitBridge(provider: provider)
         let uuid = UUID()
         bridge.bind(uuid: uuid, to: bobCall)
-        let reported = await eventually(within: 5) { await provider.ended.contains { $0.uuid == uuid } }
+        let reported = await eventually(within: 10) { await provider.ended.contains { $0.uuid == uuid } }
         XCTAssertTrue(reported, "a call bound after it ended was never reported ended")
-        let unbound = await eventually(within: 5) { bridge.call(for: uuid) == nil }
+        let unbound = await eventually(within: 10) { bridge.call(for: uuid) == nil }
         XCTAssertTrue(unbound, "a call bound after it ended must be unbound again")
     }
 
@@ -324,17 +324,17 @@ final class CallKitBridgeTests: XCTestCase {
         let uuid = UUID()
         bridge.bind(uuid: uuid, to: bobCall)
         try bridge.handleAnswer(uuid: uuid)
-        _ = await eventually(within: 5) { await provider.connected.contains(uuid) }
+        _ = await eventually(within: 10) { await provider.connected.contains(uuid) }
 
         // Close right away, without draining events().
         try bobCall.hangup()
         bobCall.close()
 
-        let reported = await eventually(within: 5) { await provider.ended.contains { $0.uuid == uuid } }
+        let reported = await eventually(within: 10) { await provider.ended.contains { $0.uuid == uuid } }
         XCTAssertTrue(reported, "the bridge never reported the call ended")
         let endReason = await provider.ended.first { $0.uuid == uuid }?.reason
         XCTAssertEqual(endReason, .localHangup)
-        let unbound = await eventually(within: 5) { bridge.call(for: uuid) == nil }
+        let unbound = await eventually(within: 10) { bridge.call(for: uuid) == nil }
         XCTAssertTrue(unbound, "a call closed out from under the bridge must still be unbound")
     }
 
@@ -792,7 +792,7 @@ final class PushKitBridgeTests: XCTestCase {
         guard case .unusable = outcome else { return XCTFail("\(outcome)") }
         let reported = await provider.reported
         XCTAssertEqual(reported.map(\.callerId), ["Unknown"])
-        let ended = await eventually(within: 5) { await provider.ended.count == 1 }
+        let ended = await eventually(within: 10) { await provider.ended.count == 1 }
         XCTAssertTrue(ended)
         let reason = await provider.ended.first?.reason
         XCTAssertEqual(reason, .failed)

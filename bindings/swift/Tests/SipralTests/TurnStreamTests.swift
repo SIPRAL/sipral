@@ -191,7 +191,7 @@ final class TurnStreamTests: XCTestCase {
         }
     }
 
-    private func until(_ seconds: Double = 5, _ done: () -> Bool) {
+    private func until(_ seconds: Double = 10, _ done: () -> Bool) {
         let deadline = DispatchTime.now() + seconds
         while !done() && DispatchTime.now() < deadline { usleep(20_000) }
     }

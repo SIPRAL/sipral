@@ -5,13 +5,19 @@ Copyright (c) 2026 Sipral
 
 # The networking component
 
-The core opens no socket and links no TLS library (`01-architecture.md`, "Who
-owns the sockets, the resolver and TLS"). Every binding fills that gap with the
-platform's own APIs. A program that calls the C ABI or the Rust crates directly
-used to fill it itself: a socket per transport, a TLS library, a resolver that
-can ask NAPTR and SRV, and the loop that joins them to the stack. The
-networking component is that layer, written once, in Rust and behind the C ABI,
-and optional: an application that brings its own networking links none of it.
+A C, C++ or Rust program can register over TLS, find its server by NAPTR and
+SRV, and carry a call's audio, STUN and TURN included, without a line of
+networking code. The networking component does it in memory-safe Rust: UDP and
+TCP sockets, TLS 1.2 and 1.3 with rustls, certificate pinning, client
+certificates, a resolver, and post-quantum key exchange (X25519MLKEM768) when
+built with it. In the lab a C program with no socket of its own registers over
+TLS, calls and holds against Asterisk, and another carries its call through a
+coturn relay ("Proven", below).
+
+The component is optional. The core opens no socket and links no TLS library
+(`01-architecture.md`, "Who owns the sockets, the resolver and TLS"), every
+language binding uses the platform's own APIs, and an application that brings
+its own networking links none of this.
 
 It is two things:
 
@@ -22,7 +28,7 @@ It is two things:
   own `Locator` to the end; `Trust` and `ClientCertificate` are the TLS
   choices; `Failure` and `TlsFailure` say why a connection failed. A Rust
   application drives its `UserAgent` with it the way `crates/sipral-ua`'s
-  reference loop does, without that loop's limits.
+  reference loop does, with TLS, NAPTR and SRV included.
 - **`sipral_network_*`** in the C ABI (ABI 1.6), behind `sipral-ffi`'s
   `network` feature: the same crate running a stack's whole loop, so that a C
   or C++ program has no networking code at all.
@@ -38,15 +44,16 @@ It is two things:
 | What to ask, in what order, how to rank it | the core's `Locator` (RFC 3263 §4, RFC 2782) | ours |
 
 Every crate under these is inside the licence set `deny.toml` allows, and
-`cargo deny` checks it with every feature on. `rustls-platform-verifier`, the
-obvious way to reach the platform's verifier, is not used: its dependency graph
-carries `webpki-root-certs`, whose licence (CDLA-Permissive-2.0) is not in that
-set, on the one target it builds it for.
+`cargo deny` checks it with every feature on, so the component ships in a
+closed application under the same terms as the rest of the library.
 
 ### Post-quantum key exchange
 
-The cryptography under TLS comes from one of two providers, chosen when the
-library is built:
+Built with `aws-lc-rs`, the component offers X25519MLKEM768 first. With a
+server that supports it, signalling recorded today stays protected from a
+quantum computer later, the SRTP keys an SDES offer carries among it. The
+cryptography under TLS comes from one of two providers, chosen when the library
+is built:
 
 | | `ring`, the default | `aws-lc-rs` |
 |---|---|---|
@@ -54,13 +61,10 @@ library is built:
 | Key exchange offered first | a classical group | X25519MLKEM768, the hybrid of X25519 and ML-KEM-768 |
 | Builds with | a C compiler | a C compiler and CMake; NASM on Windows x86; bindgen and libclang on targets `aws-lc-sys` has no bindings for, iOS and Android among them |
 
-With both on, `aws-lc-rs` is the one used, and with neither the crate does not
-build. The post-quantum group protects what a recording of today's connection
-would otherwise give away to a quantum computer later, the SRTP keys an SDES
-offer carries among it. It is used only when the server supports it as well;
-with a server that does not, the handshake agrees on a classical group instead. rustls marks
-`ring`'s provider deprecated for lacking post-quantum key exchange, without
-saying when it will remove it; `ring` stays the default here because it builds
+Turn on at least one; with both on, `aws-lc-rs` is the one used. The
+post-quantum group is agreed with every server that supports it, and the
+handshake settles on a classical group with the others, so one build serves
+both. `ring` is the default because it builds with a C compiler alone,
 wherever the rest of Sipral does.
 
 ```bash
@@ -127,9 +131,10 @@ The callback runs inside `sipral_network_run`, as it does inside
 `sipral_stack_poll`, and may call any entry point but `sipral_network_run`
 itself, which answers `SIPRAL_STATUS_BUSY` there. `SIPRAL_FEATURE_NETWORK` says
 whether a library has the component; one built without it has every
-`sipral_network_*` entry point and answers `SIPRAL_STATUS_NOT_SUPPORTED`. The
-bindings' packages are built without it, because each binding opens its own
-connections with the platform's APIs.
+`sipral_network_*` entry point and answers `SIPRAL_STATUS_NOT_SUPPORTED`. Build
+`sipral-ffi` with the `network` feature to have it. The language packages stay
+smaller without it, since each binding opens its connections with the
+platform's APIs.
 
 ## What a TLS connection is checked against
 
@@ -207,10 +212,10 @@ A call's socket is the component's when the application asks for one
 `SIPRAL_EVENT_KIND_MEDIA_STARTED` has come and `sipral_call_media` has minted
 it. What arrives before that goes to `sipral_stack_receive_stun`, which keeps
 what the call will need — the STUN and TURN servers' answers, the far end's
-early checks — and refuses the rest, which is dropped. Capture and playback
-stay the application's — PCM in with `sipral_network_media_capture`, out with
-`sipral_media_playback` — or the built-in audio engine's in device mode, whose
-transmit callback the application still writes.
+early checks — and refuses the rest, which is dropped. Audio goes in with
+`sipral_network_media_capture` and comes out with `sipral_media_playback`; in
+device mode the built-in audio engine captures and plays, and the application's
+transmit callback sends its packets.
 
 ### STUN and TURN
 
@@ -254,11 +259,13 @@ The signalling socket needs nothing of the component: its requests and their
 answers go through the stack's own queue and receive call, as `06-nat.md`
 says.
 
-## Not yet
+## Two things to set up
 
-- **A main transport on TCP or TLS**, as above.
-- **`ResolveNeeded`** is left to the application: a dialog keeps the flow its
-  INVITE used, which is the one that survives a NAT.
+- **Create the stack on `SIPRAL_TRANSPORT_UDP`** and give each account that
+  goes over TCP, TLS, WS or WSS its `stream_protocol`, as above.
+- **Calls keep the flow their INVITE used**, which is the one that survives a
+  NAT. An application that wants a dialog's requests sent to another next hop
+  answers `SIPRAL_EVENT_KIND_RESOLVE_NEEDED` itself.
 
 ## Proven
 
@@ -293,9 +300,9 @@ resumes, hears it again, hangs up and unregisters.
 
 `scripts/lab.sh turn` runs `interop/network/relayed-call.c`, a C program with
 no networking code either, as one more caller across the NAT pair whose block
-leaves no path but a relay (`06-nat.md`, "Proven in the lab"): without TURN
-its call finds no path; with a relay at both ends over UDP the tone crosses
-coturn; and from behind a NAT that drops every datagram to coturn, its relay
+leaves no path but a relay (`06-nat.md`, "Proven in the lab"): with a relay at
+both ends over UDP the tone crosses coturn; and from behind a NAT that drops
+every datagram to coturn, its relay
 reached over TCP and then over TLS — coturn's certificate trusted from the
 run's own authority and checked against its name — carries the call, and
 coturn's log counts the relay given back.

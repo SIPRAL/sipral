@@ -119,6 +119,8 @@ data class SipralAccountOptions(
     /** The longest, in seconds, a failed subscription of the account waits
      * before trying again; zero for RFC 5626's 1800. */
     val subscriptionRetryMaxSeconds: Long = 0,
+    /** The same for the account's registration. */
+    val registrationRetryMaxSeconds: Long = 0,
 ) {
     /** The header fields, split at each line and at the first colon of each. */
     internal val headerFields: List<SipralHeader>
@@ -302,6 +304,7 @@ class SipralReactCore(
             security = SipralAccountSecurity(webrtc = options.webrtc),
             unsolicitedMwi = options.unsolicitedMwi,
             subscriptionRetryMaxSeconds = options.subscriptionRetryMaxSeconds,
+            registrationRetryMaxSeconds = options.registrationRetryMaxSeconds,
         )
         val id = account.handle.toString()
         accounts[id] = account

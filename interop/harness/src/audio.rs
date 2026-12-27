@@ -293,6 +293,11 @@ fn carries_sid(datagram: &[u8]) -> bool {
 /// One call's RTP socket, and what has crossed it.
 pub(crate) struct Media {
     socket: UdpSocket,
+    /// The port after it, for the far end's reports where the call does not
+    /// multiplex them ([`Media::beside`]): what ties the audio's clock to the
+    /// video's.
+    #[cfg(feature = "video")]
+    control: Option<UdpSocket>,
     /// Whether [`Media::turn`] reads the socket for its session. Not when
     /// the socket is shared by the branches of a forked call
     /// ([`Media::share`]): only the engine can say which branch a datagram
@@ -327,6 +332,10 @@ pub(crate) struct Media {
     pending_mark: Option<PendingMark>,
     /// Marks whose echo has come back since the last [`Media::take_marks`].
     marks: Vec<Mark>,
+    /// When each marker this end played was played, whoever armed it
+    /// ([`Media::take_marks_played`]).
+    #[cfg(feature = "video")]
+    marks_played: Vec<Instant>,
     /// A payload type written on the wire as another: `(sent, wire)`. What
     /// `Flow::Renumbered` stands between the stack and a far end that
     /// renumbered a dynamic type with (see [`Media::rewrite_payload`]).
@@ -359,6 +368,8 @@ impl Media {
     fn bind_on(socket: UdpSocket, now: Instant) -> Self {
         Self {
             socket,
+            #[cfg(feature = "video")]
+            control: None,
             reads: true,
             running: false,
             started: now,
@@ -376,11 +387,43 @@ impl Media {
                 .then(quality::Gate::new),
             pending_mark: None,
             marks: Vec::new(),
+            #[cfg(feature = "video")]
+            marks_played: Vec::new(),
             rewrite: None,
             intercept: Vec::new(),
             intercepted: Vec::new(),
             pitch: None,
         }
+    }
+
+    /// A call's media on two ports side by side, RTP's and RTCP's, both bound
+    /// already and non-blocking.
+    #[cfg(feature = "video")]
+    pub(crate) fn beside(rtp: UdpSocket, control: UdpSocket, now: Instant) -> Self {
+        let mut media = Self::bind_on(rtp, now);
+        media.control = Some(control);
+        media
+    }
+
+    /// Go on with this call on two other ports, everything counted so far
+    /// kept. The old ones are closed.
+    #[cfg(feature = "video")]
+    pub(crate) fn move_to(&mut self, rtp: UdpSocket, control: UdpSocket) {
+        self.socket = rtp;
+        self.control = Some(control);
+    }
+
+    /// When the frame that carried the last mark armed was captured: `None`
+    /// until one has, and once its echo is back.
+    #[cfg(feature = "video")]
+    pub(crate) fn mark_captured(&self) -> Option<Instant> {
+        self.pending_mark.and_then(|mark| mark.sent)
+    }
+
+    /// When the markers this end played since the last call were played.
+    #[cfg(feature = "video")]
+    pub(crate) fn take_marks_played(&mut self) -> Vec<Instant> {
+        std::mem::take(&mut self.marks_played)
     }
 
     /// Count the frames that hold the far end's own tone at `hz`
@@ -564,7 +607,26 @@ impl Media {
     /// Send a datagram the engine handed back — a periodic report, or the
     /// goodbye — from this call's own socket.
     pub(crate) fn send(&self, destination: SocketAddr, payload: &[u8]) {
+        #[cfg(feature = "video")]
+        if let Some(control) = self.control.as_ref()
+            && is_report(payload)
+        {
+            let _ = control.send_to(payload, destination);
+            return;
+        }
         let _ = self.socket.send_to(payload, destination);
+    }
+
+    /// Hand the session what came to the port after its own.
+    #[cfg(feature = "video")]
+    fn read_control(&mut self, session: &mut MediaSession, now: Instant) {
+        while let Some(Ok((length, from))) = self
+            .control
+            .as_ref()
+            .map(|control| control.recv_from(&mut self.inbox))
+        {
+            let _ = session.receive(self.inbox.get_mut(..length).unwrap_or_default(), from, now);
+        }
     }
 
     /// Hand whatever arrived on this socket, before any call is running on it,
@@ -727,6 +789,8 @@ impl Media {
                 Err(_) => break,
             }
         }
+        #[cfg(feature = "video")]
+        self.read_control(session, now);
 
         // one frame out per frame of time, like the capture above:
         // `MediaSession::playback` is one frame of the device's time per
@@ -775,6 +839,10 @@ impl Media {
         {
             self.heard.pitched = self.heard.pitched.saturating_add(1);
         }
+        #[cfg(feature = "video")]
+        if matches!(outcome, Playback::Packet) && is_marker(room) {
+            self.marks_played.push(now);
+        }
         if matches!(outcome, Playback::Packet)
             && is_marker(room)
             && let Some(PendingMark {
@@ -822,6 +890,13 @@ impl Media {
     pub(crate) fn quality_report(&self) -> Option<quality::Report> {
         self.quality.as_ref().map(quality::Gate::report)
     }
+}
+
+/// Whether a datagram is RTCP rather than RTP or a handshake's record (RFC
+/// 5761 §4).
+#[cfg(feature = "video")]
+fn is_report(datagram: &[u8]) -> bool {
+    matches!(datagram, [first, second, ..] if first >> 6 == 2 && (192..=223).contains(second))
 }
 
 /// `packet` with its payload type moved as `rewrite` says, `(from, to)`, when

@@ -480,7 +480,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         endpoint.timers(turn);
         if !endpoint.read_sip(turn) {
-            thread::sleep(Duration::from_millis(5));
+            // the far end answers an ICE check or a handshake flight within a millisecond
+            let setting_up = bridge.as_ref().is_some_and(|active| {
+                let session = endpoint.engine.session(active.call);
+                session.is_some_and(|session| active.media.is_setting_up(&session, turn))
+            });
+            thread::sleep(Duration::from_millis(if setting_up { 1 } else { 5 }));
         }
     }
 }
@@ -588,6 +593,11 @@ fn drive_bridge(
     // session datagrams (including ICE-lite check answers) go out on the RTP socket on every tick
     while let Some(datagram) = media.poll_transmit(turn) {
         active.media.send(datagram.destination, datagram.payload);
+    }
+    // no slot is spent on a call that cannot send yet: its first frame goes with its path or keys
+    if active.media.is_setting_up(media, turn) {
+        *next_tick = turn;
+        return;
     }
     if !agent_up || turn < *next_tick {
         return;

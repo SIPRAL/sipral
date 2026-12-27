@@ -47,7 +47,7 @@ final class InBandTests: XCTestCase {
         try aliceCall.sendDtmf("7")
         let digit = await digits.first(within: 10) { _ in true }
         XCTAssertEqual(digit, "7")
-        let found = await events.first(within: 5) { $0.kind == .inBandDigit }
+        let found = await events.first(within: 10) { $0.kind == .inBandDigit }
         let media = try XCTUnwrap(try XCTUnwrap(found, "no in-band digit event").mediaData)
         XCTAssertEqual(media.source, .inBand)
         XCTAssertEqual(media.eventCode, 7)

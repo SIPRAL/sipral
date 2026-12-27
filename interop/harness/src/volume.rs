@@ -92,6 +92,11 @@ struct Leg {
     silent: bool,
     ended: bool,
     failure: Option<String>,
+    /// The `Call-ID`, to find a failed leg by in a capture.
+    call_id: Option<String>,
+    /// The last provisional answer to the INVITE and how long after the
+    /// placing it came: what a leg that never started its media was last told.
+    told: Option<(StatusCode, Duration)>,
 }
 
 impl Leg {
@@ -105,6 +110,37 @@ impl Leg {
             silent: false,
             ended: false,
             failure: None,
+            call_id: None,
+            told: None,
+        }
+    }
+
+    /// Record a provisional answer to this leg's INVITE.
+    fn note_told(&mut self, status: StatusCode, now: Instant) {
+        let after = self.placed_at.map_or(Duration::ZERO, |placed| {
+            now.saturating_duration_since(placed)
+        });
+        self.told = Some((status, after));
+    }
+
+    /// What a failed leg is reported with beside its failure: how far its
+    /// INVITE got, and the `Call-ID` a capture has it under. "Never started
+    /// media" alone does not say whether the far end promised media and this
+    /// end missed it, or the far end never said anything at all.
+    fn last_told(&self) -> String {
+        let call_id = self.call_id.as_deref().unwrap_or("unknown");
+        let answered = if self.confirmed {
+            ", then answered"
+        } else {
+            ""
+        };
+        match self.told {
+            Some((status, after)) => format!(
+                "last provisional answer {} after {:.0} ms{answered}, Call-ID {call_id}",
+                status.get(),
+                after.as_secs_f64() * 1e3
+            ),
+            None => format!("no provisional answer reported{answered}, Call-ID {call_id}"),
         }
     }
 
@@ -214,6 +250,11 @@ pub(crate) fn run(
         for event in endpoint.pump(now) {
             match event {
                 Event::Signalling(UaEvent::Registered { .. }) => registered = true,
+                Event::Signalling(UaEvent::CallProgress { call, status, .. }) => {
+                    if let Some(leg) = legs.iter_mut().find(|leg| leg.call == Some(call)) {
+                        leg.note_told(status, now);
+                    }
+                }
                 Event::Signalling(UaEvent::CallConfirmed { call, .. }) => {
                     if let Some(leg) = legs.iter_mut().find(|leg| leg.call == Some(call)) {
                         leg.confirmed = true;
@@ -285,6 +326,10 @@ pub(crate) fn run(
                 Ok(handle) => {
                     leg.call = Some(handle);
                     leg.placed_at = Some(now);
+                    leg.call_id = endpoint
+                        .agent
+                        .call_identity(handle)
+                        .map(|identity| String::from_utf8_lossy(&identity.call_id).into_owned());
                 }
                 Err(why) => leg.failure = Some(format!("not placed: {why}")),
             }
@@ -347,6 +392,11 @@ pub(crate) fn run(
     }
 
     let _ = endpoint.agent.unregister(account, Instant::now());
+    for (index, leg) in legs.iter().enumerate() {
+        if let Some(why) = leg.why_failed() {
+            println!("  note  call {index}: {why}; {}", leg.last_told());
+        }
+    }
     verdict(&legs)
 }
 
@@ -458,6 +508,31 @@ mod tests {
         leg.placed_at = Some(now);
         leg.started = Some(now + Duration::from_millis(11));
         leg
+    }
+
+    #[test]
+    fn a_failed_leg_says_how_far_its_invite_got() {
+        let now = Instant::now();
+        let mut leg = Leg::new();
+        leg.placed_at = Some(now);
+        leg.call_id = Some("abc@lab".to_owned());
+        assert_eq!(
+            leg.last_told(),
+            "no provisional answer reported, Call-ID abc@lab"
+        );
+        leg.note_told(
+            StatusCode::SESSION_PROGRESS,
+            now + Duration::from_millis(212),
+        );
+        assert_eq!(
+            leg.last_told(),
+            "last provisional answer 183 after 212 ms, Call-ID abc@lab"
+        );
+        leg.confirmed = true;
+        assert_eq!(
+            leg.last_told(),
+            "last provisional answer 183 after 212 ms, then answered, Call-ID abc@lab"
+        );
     }
 
     #[test]

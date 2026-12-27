@@ -351,6 +351,7 @@ mod tests {
             codec: Codec::G722,
             quality,
             round_trip: None,
+            far_end: None,
             packets_sent: 0,
             octets_sent: 0,
             fec_recovered: 0,

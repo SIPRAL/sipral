@@ -143,6 +143,9 @@ static void put(NSMutableDictionary *into, NSString *key, id _Nullable value)
   if (options.subscriptionRetryMaxSeconds().has_value()) {
     put(given, @"subscriptionRetryMaxSeconds", @(options.subscriptionRetryMaxSeconds().value()));
   }
+  if (options.registrationRetryMaxSeconds().has_value()) {
+    put(given, @"registrationRetryMaxSeconds", @(options.registrationRetryMaxSeconds().value()));
+  }
   [_bridge addAccount:given resolve:resolve reject:reject];
 }
 

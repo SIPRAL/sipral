@@ -32,6 +32,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.runningFold
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.sipral.SipralActivity
@@ -810,6 +811,54 @@ private fun aSubscriptionRetryLimitIsTakenWithinThirtyTwoBits(): String =
         "a subscription retry limit of 120 s taken, past 32 bits refused"
     }
 
+/** The second wait in a row after a registrar's refusal is 60 to 120 seconds
+ * by RFC 5626 §4.5, and within the limit for an account that sets one. */
+private suspend fun aRegistrationRetryLimitCapsTheWaitAfterARefusal(): String {
+    val waits = FakePeer().use { pbx ->
+        SipralClient.open(audio = SipralAudioMode.Application, bindHost = "127.0.0.1").use { client ->
+            for (wrong in listOf(-1L, 0x1_0000_0000L)) {
+                assertFailsWith<IllegalArgumentException> {
+                    client.addAccount(
+                        aor = "sip:bob@example.invalid", registrarAddress = pbx.address,
+                        registrationRetryMaxSeconds = wrong,
+                    )
+                }
+            }
+            val accounts = listOf(
+                client.addAccount(
+                    aor = "sip:alice@example.invalid", registrarAddress = pbx.address,
+                    registrar = "sip:example.invalid", registrationRetryMaxSeconds = 30,
+                ),
+                client.addAccount(
+                    aor = "sip:carol@example.invalid", registrarAddress = pbx.address,
+                    registrar = "sip:example.invalid", subscriptionRetryMaxSeconds = 30,
+                ),
+            )
+            coroutineScope {
+                val refusing = launch {
+                    while (true) {
+                        val (register, from) = pbx.request("REGISTER", timeoutMs = 60_000)
+                        pbx.send(answerTo(register, "503 Service Unavailable"), from)
+                    }
+                }
+                val second = accounts.map { account ->
+                    (1..2).map {
+                        client.events.awaitNext(
+                            timeoutMs = 10_000,
+                            matches = { it.account == account.handle && it.payload.registration.retryInMs > 0 },
+                        ) { account.register() }.second.payload.registration.retryInMs
+                    }.last()
+                }
+                refusing.cancel()
+                second
+            }
+        }
+    }
+    assertTrue(waits[0] in 15_000..30_000, "limited to 30 s, the account waits ${waits[0]} ms")
+    assertTrue(waits[1] in 60_000..120_000, "with no limit of its own, the account waits ${waits[1]} ms")
+    return "a registration retry limit of 30 s keeps the second wait within it, past 32 bits refused"
+}
+
 suspend fun protocolsChecks(): String = listOf(
     realTimeTextIsTypedAndReadBothWays(),
     aFarEndThatTookNoTextLeavesNoneToSend(),
@@ -823,6 +872,7 @@ suspend fun protocolsChecks(): String = listOf(
     aWatchedPresentityIsToldWithItsActivityAndNote(),
     anUnaskedMessageSummaryIsTakenOnlyByAnAccountThatAllowsIt(),
     aSubscriptionRetryLimitIsTakenWithinThirtyTwoBits(),
+    aRegistrationRetryLimitCapsTheWaitAfterARefusal(),
     aCallIsRecordedToARecordingServerOverItsOwnConnection(),
     anEncryptedCallIsOfferedToItsRecorderAsSrtp(),
     anAccountThatAllowsItRecordsAnEncryptedCallInTheClear(),

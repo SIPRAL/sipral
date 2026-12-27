@@ -666,6 +666,32 @@ private fun anUnaskedMailboxReachesOnlyAnAccountThatAllowsIt(): String {
     return "an unasked mailbox reached only an account that allows it, refused 481 otherwise"
 }
 
+/** `registrationRetryMaxSeconds` reaches the library: the second wait in a
+ * row, 60 to 120 seconds by RFC 5626 §4.5, stays within the 30 given. */
+private fun aRegistrationRetryLimitCapsTheWaitAfterARefusal(): String {
+    Mailbox().use { server ->
+        val alice = Phone("alice")
+        try {
+            val line = alice.core.addAccount(
+                SipralAccountOptions(
+                    aor = alice.aor, registrarAddress = server.address, registrar = "sip:sipral.invalid",
+                    registrationRetryMaxSeconds = 30,
+                ),
+            )
+            val waits = (1..2).map {
+                val before = alice.seen()
+                alice.core.register(line)
+                server.answer(assertNotNull(server.next("REGISTER "), "no REGISTER"), "503 Service Unavailable")
+                alice.await("the refusal", after = before) { (it["retryInMs"] as? Double ?: 0.0) > 0 }["retryInMs"] as Double
+            }
+            assertTrue(waits.last() in 15_000.0..30_000.0, "the second wait is ${waits.last()} ms")
+        } finally {
+            alice.core.close()
+        }
+    }
+    return "a registration retry limit of 30 s kept the second wait within it"
+}
+
 /** Account realms and held audio reach the library through the core,
  * unknown values are refused first, and a declined challenge is flattened
  * with refusal, server and realms. */
@@ -927,7 +953,8 @@ fun main() {
             aCallPlacedPastMaxDialogsIsRefused() + "; " + theAbiCheckKeepsTheOneXRule() + "; " +
             theRateOfACallsFramesIsChosen() + "; " + theEchoCancellationIsSwitchedAndReadBack() + "; " +
             aCallsOwnCodecsReachTheLibrary() + "; " + aWebRtcLineReachesTheLibrary() + "; " +
-            aSubscribedMailboxReachesJavaScript() + "; " + anUnaskedMailboxReachesOnlyAnAccountThatAllowsIt()
+            aSubscribedMailboxReachesJavaScript() + "; " + anUnaskedMailboxReachesOnlyAnAccountThatAllowsIt() +
+            "; " + aRegistrationRetryLimitCapsTheWaitAfterARefusal()
     } catch (failure: Throwable) {
         failure.printStackTrace()
         exitProcess(1)

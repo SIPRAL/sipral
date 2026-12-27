@@ -2,19 +2,19 @@
 # Copyright (c) 2026 Sipral
 
 name: Commercial licence enquiry
-description: Ask about licensing Sipral for a closed source product
+description: One price per company, no royalties, no per-seat or per-channel counting. Ask about your closed-source product
 labels: [licensing]
 body:
   - type: markdown
     attributes:
       value: |
-        **This issue will be public.** If you would rather not say in the open
-        that your product is closed source, use the contact form at
-        <https://sipral.org> instead. It reaches the same place and nobody else
-        sees it.
+        **This issue will be public.** For a private enquiry, use the contact
+        form at <https://sipral.org/contact/>: it reaches the same place and
+        nobody else sees it.
 
-        Read [LICENSING.md](../blob/main/LICENSING.md) first: if you release
-        your application under the AGPL-3.0, you need no licence and no enquiry.
+        [LICENSING.md](../blob/main/LICENSING.md) says in one page which licence
+        you need. If you release your application under the AGPL-3.0, Sipral is
+        free and you can start today.
 
   - type: input
     id: company
@@ -27,14 +27,14 @@ body:
     id: product
     attributes:
       label: What you are building
-      description: Enough to tell which arm applies. No detail you would not put on your own website.
+      description: Enough to tell which licence applies. Write only what you would put on your own website.
     validations:
       required: true
 
   - type: checkboxes
     id: why
     attributes:
-      label: Why the free arm does not fit
+      label: Why you need the commercial licence
       options:
         - label: The application is closed source
         - label: It ships through an app store
@@ -45,6 +45,6 @@ body:
     id: reach
     attributes:
       label: How to reach you
-      description: We will contact you privately. Do not put an address here that you mind being scraped.
+      description: We will contact you privately. This field is public too, so prefer your website or a business phone number to an email address.
     validations:
       required: true

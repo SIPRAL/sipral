@@ -5,10 +5,20 @@ Copyright (c) 2026 Sipral
 
 # Sipral for Pipecat
 
-`sipral-pipecat` puts a [Pipecat](https://github.com/pipecat-ai/pipecat)
-pipeline on a SIP phone call: an AI voice agent answers a number on any SIP
-registrar, trunk or PBX, with Sipral doing the SIP, the RTP and the codecs
-and Pipecat the speech recognition, the model and the speech.
+Put your [Pipecat](https://github.com/pipecat-ai/pipecat) agent on a phone
+line. `sipral-pipecat` makes a SIP call a Pipecat transport, so an AI voice
+agent answers an extension or a number on any SIP registrar, trunk or PBX, and
+every speech and language service Pipecat supports can be behind it. Sipral
+does the SIP, the RTP and the codecs in the agent's own process: no media
+server to run in between.
+
+- **One call, one pipeline, many calls at once** from one process.
+- **Interruptions at once:** at most 40 ms of the agent's audio is
+  queued, and it is dropped the moment the caller speaks.
+- **The PBX you already have:** the agent registers like any phone
+  ([the interoperability matrix](https://github.com/SIPRAL/sipral/blob/main/docs/11-testing.md#interoperability-matrix)).
+
+## The pieces
 
 - `SipralTransport(call)` is one call whose media has started, as a Pipecat
   transport. `input()` turns the caller's audio into `InputAudioRawFrame` at
@@ -83,8 +93,8 @@ Two things in it are about rates. `audio_in_sample_rate` is the call's, so
 speech recognition and the VAD are told the rate the caller's frames carry;
 the output keeps Pipecat's default (24 kHz, what OpenAI speaks) and the
 transport's output resamples to the call. And the codecs offered decode to
-16 or 8 kHz, because Silero's VAD takes nothing else; a call on Opus runs at
-48 kHz.
+16 or 8 kHz, the two rates Silero's VAD takes; a call on Opus runs at 48 kHz,
+for a pipeline whose VAD takes that.
 
 [`examples/phone_agent.py`](examples/phone_agent.py) is the same agent with a
 greeting, a hang-up on "#" and the registration optional.
@@ -100,7 +110,7 @@ greeting, a hang-up on "#" and the registration optional.
 | `SIPRAL_PORT` | the port the example listens on, 5060 by default |
 | `DEEPGRAM_API_KEY` | Deepgram's key, for speech to text |
 | `OPENAI_API_KEY` | OpenAI's key, for the model and for text to speech |
-| `AGENT_PROMPT` | the example's system prompt, when the default will not do |
+| `AGENT_PROMPT` | the example's system prompt, in place of the default |
 | `SIPRAL_LIBRARY` | the native library, or the directory holding it, when it is not the wheel's |
 
 ## Tests

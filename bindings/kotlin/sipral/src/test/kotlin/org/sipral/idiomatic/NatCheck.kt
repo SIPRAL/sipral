@@ -336,8 +336,8 @@ private fun stunMappingReachesContactAndSdp(host: String): String {
     }
 }
 
-/** `stunFallbacks`: the first server never answers, and after 5.5 s the
- * next is asked, with `SIPRAL_EVENT_KIND_STUN_SERVER` reporting it. */
+/** `stunFallbacks`: the next server answers for a first one that never does,
+ * and after 5.5 s `SIPRAL_EVENT_KIND_STUN_SERVER` says it took over. */
 private fun aSilentFirstServerHandsOver(host: String): String {
     DatagramSocket(0, InetAddress.getByName(host)).use { silent ->
         val silentAddress = formatAddress(host, silent.localPort)

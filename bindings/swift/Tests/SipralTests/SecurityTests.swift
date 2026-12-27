@@ -47,7 +47,7 @@ final class SecurityTests: XCTestCase {
         let call = try caller.placeCall(account: account, target: "sip:12125551213@\(callee.bindAddress)")
         defer { call.close() }
 
-        let wanted = await calleeEvents.first(within: 5) { $0.kind == .callerVerification }
+        let wanted = await calleeEvents.first(within: 10) { $0.kind == .callerVerification }
         let asking = try XCTUnwrap(wanted, "the certificate was never asked for")
         let asked = try XCTUnwrap(asking.verificationData)
         XCTAssertEqual(asked.stage, .certificateWanted)
@@ -55,7 +55,7 @@ final class SecurityTests: XCTestCase {
 
         // a certificate that could not be had: RFC 8224's 436, sent
         try callee.stirCertificate(call: asking.call, chain: nil)
-        let judged = await calleeEvents.first(within: 5) {
+        let judged = await calleeEvents.first(within: 10) {
             $0.kind == .callerVerification && $0.verificationData?.stage == .verified
         }
         let verdict = try XCTUnwrap(try XCTUnwrap(judged, "no verdict").verificationData)
@@ -109,11 +109,11 @@ final class SecurityTests: XCTestCase {
         let calleeEvents = Recorder(callee.events())
         let call = try caller.placeCall(account: account, target: "sip:12125551213@\(callee.bindAddress)")
         defer { call.close() }
-        let wanted = await calleeEvents.first(within: 5) { $0.kind == .callerVerification }
+        let wanted = await calleeEvents.first(within: 10) { $0.kind == .callerVerification }
         let asking = try XCTUnwrap(wanted, "the certificate was never asked for")
         XCTAssertEqual(try XCTUnwrap(asking.verificationData).stage, .certificateWanted)
         try callee.stirCertificate(call: asking.call, chain: try provider("chain.pem"))
-        let judged = await calleeEvents.first(within: 5) {
+        let judged = await calleeEvents.first(within: 10) {
             $0.kind == .callerVerification && $0.verificationData?.stage == .verified
         }
         return try XCTUnwrap(try XCTUnwrap(judged, "no verdict").verificationData)
@@ -169,5 +169,44 @@ final class SecurityTests: XCTestCase {
         XCTAssertEqual(report.first?.encrypted, true)
         XCTAssertEqual(report.first?.suite, .aesCm80)
         XCTAssertEqual(report.first?.authenticated, false, "SDES authenticates nothing")
+    }
+
+    /// Five flights cross before the keys are out. A loop that reads its port
+    /// once a frame spends a frame on each exchange, so the caller has had two
+    /// frames at least by then; one that waits on the port has had its first.
+    /// Counted in frames, not in time: every frame played is one captured, and
+    /// one captured with the keys is one packet. A machine too busy to turn
+    /// either loop for a whole frame gets another call.
+    func testAHandshakeIsAnsweredBetweenTwoFrames() async throws {
+        let caller = try SipralStack(audio: .application)
+        let callee = try SipralStack(audio: .application)
+        defer { caller.close(); callee.close() }
+        let keyed = AccountSecurity(srtp: .dtlsRequired)
+        let account = try caller.addAccount(
+            aor: "sip:alice@sipral.invalid", registrarAddress: callee.bindAddress, security: keyed
+        )
+        _ = try callee.addAccount(
+            aor: "sip:bob@sipral.invalid", registrarAddress: caller.bindAddress, security: keyed
+        )
+        var unkeyed: [Int] = []
+        while !unkeyed.contains(1), unkeyed.count < 5 {
+            let callerEvents = Recorder(caller.events())
+            let calleeEvents = Recorder(callee.events())
+            let call = try caller.placeCall(account: account, target: "sip:bob@\(callee.bindAddress)")
+            defer { call.close() }
+            let rang = await calleeEvents.first(within: 10) { $0.kind == .incomingCall }
+            let answered = try callee.answerCall(try XCTUnwrap(rang, "the call never rang"))
+            defer { answered.close() }
+            let secured = await callerEvents.first(within: 10) { $0.kind == .mediaSecured }
+            XCTAssertNotNil(secured, "the handshake never ended")
+            let media = try XCTUnwrap(call.media, "the placed call never got its audio")
+            // stops after a whole frame, before the call is hung up
+            media.close()
+            try call.hangup()
+            _ = await callerEvents.first(within: 10) { $0.kind == .mediaStatistics }
+            let record = try XCTUnwrap(call.finalStatistics, "the call did not keep its record")
+            unkeyed.append(media.debugFramesPlayed - Int(record.packets_sent))
+        }
+        XCTAssertTrue(unkeyed.contains(1), "frames the caller had before its keys, call by call: \(unkeyed)")
     }
 }

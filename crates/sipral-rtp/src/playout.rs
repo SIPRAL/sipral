@@ -56,7 +56,10 @@ const DECAY_INTERVAL: u32 = 128;
 
 /// Packets that must arrive between one step of shrink and the next. Growth is
 /// immediate and shrink is this slow on purpose: being a frame too long is
-/// inaudible, being a frame too short is a gap.
+/// inaudible, being a frame too short is a gap. A step gives back half of
+/// what the target is over, and never less than a frame, so that what one
+/// hold on the way cost is given back in seconds whatever its length: a
+/// frame a step kept a third of a second of delay for most of a minute.
 const SHRINK_HOLD: u32 = 150;
 
 /// The most delay, in milliseconds, the buffer holds above the top of its
@@ -283,12 +286,13 @@ pub struct Quality {
     pub shrunk: u64,
     /// Frames the caller was asked to invent in a pause to push the delay up.
     pub stretched: u64,
-    /// Frames played as nothing because the buffer ran dry while the far end
-    /// was still sending (its clock ran on unbroken). Not in RFC 3611's
+    /// Frames the buffer had nothing for because it ran dry while the far
+    /// end was still sending (its clock ran on unbroken). Not in RFC 3611's
     /// figures; included in [`Quality::loss_rate`].
     pub underruns: u64,
-    /// Lost packets played as silence because nothing after them had arrived
-    /// to conceal from. A subset of [`Quality::lost`].
+    /// Lost packets that came due with nothing held: no packet after them
+    /// had arrived to tell them from a far end gone quiet. A subset of
+    /// [`Quality::lost`].
     pub silenced: u64,
     /// How far behind the newest packet received the playout point currently
     /// is: the delay the far end's voice is actually suffering.
@@ -807,6 +811,9 @@ pub struct JitterBuffer {
     /// Pulls since then that had nothing to play: an under-run, or the far
     /// end's pause, which only the next packet played can say.
     silent: u32,
+    /// Pulls in a row that found more queued than the floor of the dead
+    /// band: a frame held that long is one no pull has needed.
+    spare: u32,
     loss: LossWindow,
     counts: Counters,
     /// RFC 3611 §4.7.2's burst/gap classification, fed once per sequence
@@ -856,6 +863,7 @@ impl JitterBuffer {
             spurts: Spurts::default(),
             last_played: None,
             silent: 0,
+            spare: 0,
             loss: LossWindow::new(),
             counts: Counters::default(),
             gmin: GminTracker::new(RECOMMENDED_GMIN),
@@ -1013,9 +1021,15 @@ impl JitterBuffer {
             self.pass_over(backlog);
         }
         let queued = self.queued();
+        self.spare = if queued > floor {
+            self.spare.saturating_add(1)
+        } else {
+            0
+        };
         if activity == Activity::Silence {
-            if queued > top {
+            if queued > top || self.spare >= SHRINK_HOLD {
                 self.shorten();
+                self.spare = 0;
             } else if arrived > 0 && queued < floor {
                 self.counts.stretched = self.counts.stretched.saturating_add(1);
                 return Pull::Stretch;
@@ -1113,6 +1127,7 @@ impl JitterBuffer {
         // under-run can be read across to it, and nor can a spurt
         self.pace.restart();
         self.spurts.end();
+        self.spare = 0;
         self.last_played = None;
         self.silent = 0;
         // the next packet anchors the window afresh, and nothing behind it
@@ -1328,7 +1343,8 @@ impl JitterBuffer {
             self.target = wanted;
             self.timing.since_shrink = 0;
         } else if wanted < self.target && self.timing.since_shrink >= SHRINK_HOLD {
-            self.target = self.target.saturating_sub(1).max(self.min_delay);
+            let step = (self.target.saturating_sub(wanted) / 2).max(1);
+            self.target = self.target.saturating_sub(step).max(self.min_delay);
             self.timing.since_shrink = 0;
         }
     }
@@ -1337,7 +1353,11 @@ impl JitterBuffer {
     ///
     /// What is held counts from the first packet actually there, not from the
     /// playout point; otherwise a stream returning after unsent sequence
-    /// numbers would conceal the gap and keep it as delay.
+    /// numbers would conceal the gap and keep it as delay. Packets lost in
+    /// the middle of a spurt are not that: the far end's clock ran on through
+    /// them ([`continues`]), so the frames of theirs that have not yet been
+    /// played as silence are left to be concealed, and the packet behind
+    /// them keeps its own place.
     ///
     /// Packets stranded before a gap longer than the target are dropped
     /// rather than played ahead of a concealed gap. Contiguous packets are all
@@ -1359,8 +1379,19 @@ impl JitterBuffer {
         if self.queued().saturating_sub(gap) < wanted {
             return false;
         }
-        self.pass_over(gap);
-        let stranded = self.stranded();
+        // A gap the far end's clock ran on through is packets lost, and each
+        // had a frame of its own: the frames of silence already played stood
+        // for the first of them, and the rest are still due. Passed over
+        // with the others, the packet behind them would be played that many
+        // frames early, and the delay given up in the middle of a word is
+        // the frame in hand the next loss needs to find its neighbour by.
+        let due = if self.resumes() {
+            gap.saturating_sub(u16::try_from(self.silent).unwrap_or(u16::MAX))
+        } else {
+            0
+        };
+        self.pass_over(gap.saturating_sub(due));
+        let stranded = self.stranded(due);
         if stranded > 0 {
             self.pass_over(stranded);
             if self.queued() < wanted {
@@ -1474,11 +1505,11 @@ impl JitterBuffer {
     /// How far on from the playout point the packet after the last gap longer
     /// than the target is, or zero when there is no such gap. Everything
     /// before that packet is stranded behind it.
-    fn stranded(&self) -> u16 {
+    fn stranded(&self, from: u16) -> u16 {
         let span = self.queued();
         let mut cut = 0;
         let mut empty = 0_u16;
-        for offset in 0..span {
+        for offset in from..span {
             let filled = self
                 .slots
                 .get(self.index_of(self.next.wrapping_add(offset)))
@@ -1945,6 +1976,28 @@ mod tests {
         insert(&mut buffer, 9000);
         assert_eq!(buffer.next_sequence(), Some(9000));
         assert_eq!(pull(&mut buffer), Some(9000));
+    }
+
+    #[test]
+    fn a_frame_in_hand_before_a_restart_is_not_held_against_the_stream_after_it() {
+        let mut buffer = buffer(20, 1);
+        // a long spurt played with a frame more than it needs all the way
+        insert(&mut buffer, 0);
+        insert(&mut buffer, 1);
+        for sequence in 2..200 {
+            insert(&mut buffer, sequence);
+            assert!(pull(&mut buffer).is_some());
+        }
+        buffer.restart();
+        // the stream after it begins with as much, and in a pause
+        let shrunk = buffer.quality().shrunk;
+        for (sequence, at) in (9000..9003).zip(200..) {
+            insert_at(&mut buffer, sequence, FRAME * at);
+        }
+        assert!(
+            matches!(buffer.pull(Activity::Silence), Pull::Packet(frame) if frame.sequence == 9000)
+        );
+        assert_eq!(buffer.quality().shrunk, shrunk);
     }
 
     #[test]
@@ -2444,6 +2497,116 @@ mod tests {
             quality.discarded_overflow, 1,
             "and the one left behind is thrown out unplayed"
         );
+    }
+
+    #[test]
+    fn packets_lost_in_a_row_are_not_made_up_for_by_playing_early() {
+        // a steady stream with one packet in hand at every pull, two packets
+        // lost together and the one behind them not yet there when the first
+        // of them comes due: the buffer runs dry for one frame
+        let mut buffer = buffer(100, 1);
+        for sequence in 0..=5 {
+            insert(&mut buffer, sequence);
+            // the frame in hand is taken in the pause the stream opens with
+            buffer.pull(if sequence < 3 {
+                Activity::Silence
+            } else {
+                Activity::Speech
+            });
+        }
+        assert_eq!(pull(&mut buffer), Some(5), "the last before the hole");
+        assert!(matches!(buffer.pull(Activity::Speech), Pull::Empty));
+
+        // The packet behind the hole arrives. One frame of the two has been
+        // played as silence; the other is still due and is concealed, with
+        // the packet that can rebuild it there to be looked at, and that
+        // packet is played in its own frame with the next one in hand again.
+        insert(&mut buffer, 8);
+        assert!(matches!(buffer.pull(Activity::Speech), Pull::Conceal));
+        assert_eq!(buffer.following().map(|frame| frame.sequence), Some(8));
+        insert(&mut buffer, 9);
+        assert_eq!(pull(&mut buffer), Some(8));
+        assert_eq!(
+            buffer.following().map(|frame| frame.sequence),
+            Some(9),
+            "the frame in hand was kept through the hole"
+        );
+        let quality = buffer.quality();
+        assert_eq!(quality.lost, 2, "the two that never came");
+        assert_eq!(quality.underruns, 0, "and no frame asked for too soon");
+
+        // one lost alone, the next a moment late: the frame of silence was
+        // its frame, and the stream goes on where it is
+        insert(&mut buffer, 10);
+        assert_eq!(pull(&mut buffer), Some(9));
+        assert_eq!(pull(&mut buffer), Some(10));
+        assert!(matches!(buffer.pull(Activity::Speech), Pull::Empty));
+        insert(&mut buffer, 12);
+        assert_eq!(pull(&mut buffer), Some(12));
+    }
+
+    /// The delay at the end of each second of a call of forty-five: two
+    /// seconds of words and one of nothing said, over and over, on a way with
+    /// no delay variation but one hold of `held_ms` at eight seconds, where
+    /// everything sent meanwhile arrives together at its end.
+    fn after_a_hold(held_ms: i64) -> Vec<Duration> {
+        const FRAME_US: i64 = 20_000;
+        const HOLD_FROM: i64 = 8_000_000;
+        let arrives = |sequence: u16| {
+            let sent = i64::from(sequence) * FRAME_US;
+            let held_until = HOLD_FROM + held_ms * 1_000;
+            let let_go = if sent >= HOLD_FROM && sent < held_until {
+                held_until
+            } else {
+                sent
+            };
+            // half a frame out of step, so no arrival and pull ever coincide
+            let_go + FRAME_US / 2 + 1
+        };
+        let mut buffer = JitterBuffer::new(RATE, &BufferConfig::new(SPAN));
+        let mut sequence = 0_u16;
+        let mut talking = false;
+        let mut delays = Vec::new();
+        for pulled in 1..=50 * 45_i64 {
+            let tick = pulled * FRAME_US;
+            while arrives(sequence) < tick {
+                let at = Duration::from_micros(u64::try_from(arrives(sequence)).unwrap());
+                insert_at(&mut buffer, sequence, at);
+                sequence += 1;
+            }
+            let activity = if talking {
+                Activity::Speech
+            } else {
+                Activity::Silence
+            };
+            if let Pull::Packet(frame) = buffer.pull(activity) {
+                talking = frame.sequence % 150 < 100;
+            }
+            if pulled % 50 == 0 {
+                delays.push(buffer.quality().delay);
+            }
+        }
+        delays
+    }
+
+    /// One hold on the way -- a third of a second in which nothing arrives,
+    /// and then all of it at once -- is answered at once and given back in
+    /// seconds, all of it: half of what the target is over at each step, and
+    /// the last frame, which the dead band would keep, once no pull has
+    /// needed it for a whole step.
+    #[test]
+    fn a_single_hold_is_given_back_in_seconds_and_in_full() {
+        let delays = after_a_hold(300);
+        let before = delays[6];
+        assert_eq!(before, FRAME, "a way with no delay variation");
+        assert!(delays[8] >= FRAME * 14, "the hold: {:?}", delays[8]);
+        assert!(
+            delays[18] <= before + FRAME * 2,
+            "ten seconds on: {:?}",
+            delays[18]
+        );
+        assert_eq!(delays[28], before, "twenty seconds on");
+        assert_eq!(delays[44], before, "and it stays there");
     }
 
     #[test]

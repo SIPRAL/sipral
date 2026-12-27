@@ -37,7 +37,7 @@ fn vp8_bob(feedback: PictureFeedbackSupport) -> VideoStreamConfig {
 }
 
 /// A one-packet frame of `ssrc`, timed by its number.
-fn one(ssrc: u32, sequence: u16, payload: &[u8]) -> Vec<u8> {
+pub(super) fn one(ssrc: u32, sequence: u16, payload: &[u8]) -> Vec<u8> {
     let header = RtpHeader {
         marker: true,
         payload_type: 96,
@@ -71,7 +71,7 @@ fn reports(end: &mut VideoSession, start: Instant, at: Instant, most: usize) -> 
 }
 
 /// The sequence numbers the Generic NACKs of an RTCP datagram name.
-fn nacked(datagram: &[u8]) -> Vec<u16> {
+pub(super) fn nacked(datagram: &[u8]) -> Vec<u16> {
     let read = ReceivedRtcp::parse(datagram, &ReducedSize::new(false)).unwrap();
     read.feedback()
         .flat_map(|message| match message {
@@ -696,10 +696,12 @@ fn only_holes_still_open_are_reported_and_never_more_than_a_packet_holds() {
     for (sequence, after) in [(100, 0), (101, 0), (103, 10)] {
         bob_end.receive(&one(7, sequence, KEY), alice(), ms(after));
     }
-    let early = reports(&mut bob_end, start, ms(10), 5);
+    // a hole stands ten milliseconds, for a packet that only arrived late
+    assert!(reports(&mut bob_end, start, ms(19), 5).is_empty());
+    let early = reports(&mut bob_end, start, ms(20), 5);
     assert_eq!(early.len(), 1);
     assert_eq!(nacked(&early[0]), [102]);
-    for (sequence, after) in [(105, 20), (104, 30)] {
+    for (sequence, after) in [(105, 20), (104, 29)] {
         bob_end.receive(&one(7, sequence, KEY), alice(), ms(after));
     }
     let (report, _) = next_rtcp(&mut bob_end, start, ms(30));

@@ -78,6 +78,21 @@ const ARMS: ReadonlyMap<number, string> = new Map([
 /** Where the payload union starts inside `sipral_event_t`. */
 const PAYLOAD = koffi.offsetof('sipral_event_t', 'payload');
 
+/**
+ * How this end's audio arrives at the far end, as its last RTCP report has it
+ * (RFC 3550 §6.4.1): the direction only the far end can measure.
+ */
+export interface FarEnd {
+  /** The share of packets lost over the interval of that report, 0 to 1. */
+  readonly lossRate: number;
+  /** Packets lost on the way there since the call's media began. */
+  readonly packetsLost: number;
+  /** Interarrival jitter there, in microseconds. */
+  readonly jitterUs: number;
+  /** How long ago the report arrived, in milliseconds; one comes about every five seconds. */
+  readonly ageMs: number;
+}
+
 /** What a call's media has done, from `sipral_stream_stats_t`. */
 export interface MediaStatistics {
   /** The codec, a `SipralCodec` value. */
@@ -106,7 +121,7 @@ export interface MediaStatistics {
   readonly jitterUs: number;
   /** The round trip RTCP measured, in microseconds, or null before it has. */
   readonly roundTripUs: number | null;
-  /** Frames played as nothing, because nothing had arrived in time. */
+  /** Frames the jitter buffer had nothing for, because nothing had arrived in time. */
   readonly framesUnderrun: number;
   /** The fraction of packets lost. */
   readonly lossRate: number;
@@ -121,6 +136,12 @@ export interface MediaStatistics {
    * `trr-int` agreed, the Generic NACKs and the reduced-size RTCP.
    */
   readonly feedback: Readonly<Record<string, number>> | null;
+  /**
+   * What the far end last reported of this end's audio, or null until its
+   * first report. It stays null with a far end that sends no RTCP, and on a
+   * call whose RTCP has a port of its own rather than the audio's (RFC 5761).
+   */
+  readonly farEnd: FarEnd | null;
 }
 
 /** {@link MediaStatistics} out of the record the library filled in. */
@@ -138,6 +159,15 @@ export function statisticsOf(stats: SipralStreamStats): MediaStatistics {
           earlyPackets: number('early_packets'),
           reducedSizePackets: number('reduced_size_packets'),
           feedbackSuppressed: number('feedback_suppressed'),
+        })
+      : null;
+  const farEnd =
+    number('has_far_report') !== 0
+      ? Object.freeze({
+          lossRate: number('far_loss_rate_256') / 256,
+          packetsLost: number('far_packets_lost'),
+          jitterUs: number('far_jitter_us'),
+          ageMs: number('far_report_age_ms'),
         })
       : null;
   return {
@@ -160,6 +190,7 @@ export function statisticsOf(stats: SipralStreamStats): MediaStatistics {
     suffering: number('suffering') !== 0,
     silentForMs: number('silent_for_ms'),
     feedback,
+    farEnd,
   };
 }
 

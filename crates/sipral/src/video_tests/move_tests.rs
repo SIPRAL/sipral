@@ -4,6 +4,9 @@
 //! A video that runs ICE in a call that changes networks: a socket and an agent of its own, in the
 //! one re-INVITE that moves the call.
 
+use sipral_nat::stun::{Class, Message};
+use sipral_nat::turn::method;
+
 use super::relay_tests::{Turn, relay_for};
 use super::*;
 use crate::{IcePolicy, TurnTransport};
@@ -349,6 +352,68 @@ fn a_video_that_moves_names_the_relay_of_its_new_socket_and_leaves_its_old_one()
         relayed.is_some_and(|line| line.contains("rport")),
         "{relayed:?}"
     );
+}
+
+/// The relay of the socket a video is to move to is refreshed until the offer goes, however long
+/// that takes, and the offer names it.
+#[test]
+fn the_relay_a_video_is_to_move_to_is_kept_until_the_offer_goes() {
+    let server = at(crate::relay::tests::SERVER);
+    for (over, by_share) in [
+        (TurnTransport::Udp, false),
+        (TurnTransport::Udp, true),
+        (TurnTransport::Tcp, false),
+    ] {
+        let (mut call, ends) = on_its_paths(&offered());
+        let (audio, video) = moved_to();
+        let mut now = call.pair.now;
+        let relay = relay_for(&mut call.pair.caller, video, over, now);
+        let (engine, agent) = halves(&mut call.pair.caller);
+        if by_share {
+            engine.drive_video_by_share();
+        }
+        engine
+            .move_video_with_relay(ends.0, (video, None), relay)
+            .expect("video");
+        let end = now + Duration::from_secs(1300);
+        let (mut refreshed, mut kept) = (0, 0);
+        while let Some(next) = engine.poll_timeout().filter(|due| *due < end) {
+            now = now.max(next) + Duration::from_millis(1);
+            engine.handle_timeout(now);
+            while engine.poll_transmit(now).is_some() {}
+            let mut sent = Vec::new();
+            while let Some((_, datagram)) = engine.poll_video(now) {
+                sent.push((datagram.local, datagram.transport, datagram.payload));
+            }
+            while let Some((_, datagram)) = engine.poll_waiting_transmit() {
+                sent.push((datagram.local, datagram.transport, datagram.payload));
+            }
+            for (_, way, payload) in sent.into_iter().filter(|(local, ..)| *local == video) {
+                assert_eq!(way, over);
+                kept += 1;
+                let message = Message::parse(&payload).expect("STUN");
+                if message.class() == Class::Indication {
+                    continue;
+                }
+                assert_eq!(message.method(), method::REFRESH);
+                refreshed += 1;
+                let reply = crate::relay::tests::answer(&payload).expect("an answer");
+                if over.is_stream() {
+                    assert_eq!(engine.receive_stream(video, &reply, now), Ok(true));
+                } else if by_share {
+                    assert!(engine.receive_waiting(video, server, &reply, now));
+                } else {
+                    assert!(engine.receive_video(video, server, &reply, now));
+                }
+            }
+        }
+        assert_eq!(refreshed, 2, "{over:?}, by share: {by_share}");
+        assert!(kept > 40, "the NAT binding, every half a minute: {kept}");
+        engine
+            .readdress(agent, ends.0, audio, None, now)
+            .expect("the offer goes");
+        assert!(engine.poll_returned_relay().is_none(), "it went with it");
+    }
 }
 
 /// One that ends on its way gives back what it was to move with.

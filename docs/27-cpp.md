@@ -5,16 +5,21 @@ Copyright (c) 2026 Sipral
 
 # Sipral from C++
 
-`bindings/cpp/include/sipral.hpp` is the C ABI as C++17 classes, one header
-and nothing to build: include it beside `sipral.h` and link `libsipral_ffi`
-as a C program does.
+A C++17 program registers, calls, holds and hangs up with Sipral by including
+one header. `bindings/cpp/include/sipral.hpp` puts classes, exceptions and
+`std::function` handlers over the C ABI, with nothing to build: include it
+beside `sipral.h` and link `libsipral_ffi` as a C program does. The library
+under it is the one every other language package uses, so an application built
+against ABI 1.k runs with every later 1.x library (`08-ffi.md`, "ABI 1.0").
 
 ```sh
-c++ -std=c++17 -I bindings/c/include -I bindings/cpp/include app.cpp -lsipral_ffi
+cargo build --release -p sipral-ffi    # once, from the repository root
+c++ -std=c++17 -I bindings/c/include -I bindings/cpp/include app.cpp \
+    -L target/release -lsipral_ffi -Wl,-rpath,"$PWD/target/release"
 ```
 
-It adds what a C program writes by hand around every call, and nothing that
-would make it a second API to learn:
+It writes for you what a C program writes by hand around every call, under the
+names the C ABI already uses:
 
 - **Lifetimes.** `sipral::Stack` destroys its stack when it goes, after
   stopping the networking component if it was started and taking its message
@@ -40,9 +45,9 @@ would make it a second API to learn:
   `std::chrono::steady_clock`; a stack's two seeds come from
   `std::random_device`.
 
-What the classes do not cover is still there: each object's `handle()` is the
-C handle, and `Event::raw()` the whole `sipral_event_t`, payload included, so
-any `sipral_*` function can be called next to them.
+The whole C ABI stays within reach: each object's `handle()` is the C handle,
+and `Event::raw()` the whole `sipral_event_t`, payload included, so any
+`sipral_*` function can be called next to the classes.
 
 ## The classes
 
@@ -50,17 +55,18 @@ any `sipral_*` function can be called next to them.
 |---|---|
 | `Stack(StackOptions)` | `sipral_stack_create`: bind address, transport, the event handler, ICE, and a STUN and a TURN server with how the TURN server is reached. `poll()`, `set_message_hook()`, `add_account()`, `call(handle)` for a call an event names |
 | `Stack::start_network(NetworkOptions)`, `run(wait_ms)` | the networking component (`26-network.md`): trust, a client certificate, name servers, the name a SIP server is held to and how it is read, and the TURN server's own trust, name and client certificate; `run` is one turn of its loop. `open_media()`, `attach_media()`, `capture()` and `close_media()` carry a call's audio through it, with its STUN and TURN |
-| `Account` | `start_registration()`, `stop_registration()`, `place_call(target, media_address)`. `AccountOptions::webrtc` puts it on a PBX WebRTC line (DTLS-SRTP on `UDP/TLS/RTP/SAVPF`, ICE and BUNDLE, whatever `srtp` says), and `AccountOptions::unsolicited_mwi` takes the mailbox state a PBX sends with no subscription, as `SIPRAL_EVENT_KIND_MESSAGES_WAITING` with the account and no subscription, rather than refusing it 481 |
+| `Account` | `start_registration()`, `stop_registration()`, `place_call(target, media_address)`. `AccountOptions::webrtc` puts it on a PBX WebRTC line (DTLS-SRTP on `UDP/TLS/RTP/SAVPF`, ICE and BUNDLE, whatever `srtp` says), and `AccountOptions::unsolicited_mwi` takes the mailbox state a PBX sends with no subscription, as `SIPRAL_EVENT_KIND_MESSAGES_WAITING` with the account and no subscription, rather than refusing it 481. `AccountOptions::subscription_retry_max_seconds` and `registration_retry_max_seconds` cap how long a failed subscription, and the account's registration, waits before trying again |
 | `Call` | `ring()` (180 Ringing, for a call that came in and is shown to somebody), `answer()`, `reject(code)`, `hangup()`, `hold()`, `resume()`, `send_dtmf()`, `media()` |
 | `locate()`, `advertised_address()`, `has_network()` | where RFC 3263 finds a server, the local address toward it, and whether this library carries the networking component |
 | `frame_samples()`, `playback()` | a call's frame size, and the next frame to play with whether it came from the far end |
+| `far_end(stats)` | how this end's audio arrives at the far end, out of the `sipral_stream_stats_t` that `sipral_media_statistics` or `SIPRAL_EVENT_KIND_MEDIA_STATISTICS` gives: a `std::optional`, empty until the far end's first report, and on a call whose RTCP has a port of its own that nobody reads (`docs/05-media.md`) |
 
 `interop/network/register-and-hold.cpp` is a whole program with them: it finds
 Asterisk by NAPTR and SRV, registers over TLS, calls, hears the far end, holds,
 resumes and hangs up with no networking code and no handle freed by hand, and
 `scripts/lab.sh network` runs it after its C twin.
 
-## How it is held
+## Proven by the gate and the lab
 
 `bindings/cpp/smoke.cpp` is compiled by `scripts/check.sh`'s `abi` area with
 `-std=c++17 -Wall -Wextra -Wpedantic -Werror` and run against the release

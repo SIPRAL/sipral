@@ -356,6 +356,46 @@ else
     fail "no $PACKAGE_ID.<version>.nupkg landed in $OUT"
 fi
 
+# What a developer does: a new console application, the package added, run with
+# no runtime identifier. Outside the checkout, where the loader's search of
+# target/ would find a library the package does not carry.
+HOST_RID=""
+case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) HOST_RID=osx-arm64 ;;
+    Darwin-x86_64) HOST_RID=osx-x64 ;;
+    Linux-x86_64) HOST_RID=linux-x64 ;;
+    Linux-aarch64) HOST_RID=linux-arm64 ;;
+esac
+if [ -n "$NUPKG" ] && [ -n "$HOST_RID" ] && [ -f "$STAGING/$HOST_RID/$(native_name_of "$HOST_RID")" ]; then
+    step "installed and run, $HOST_RID"
+    APP="$(mktemp -d "${TMPDIR:-/tmp}/sipral-nuget-app.XXXXXX")"
+    APP_VERSION=$(basename "$NUPKG" .nupkg)
+    APP_VERSION="${APP_VERSION#"$PACKAGE_ID".}"
+    cat >"$APP/App.csproj" <<EOF
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RestoreSources>$OUT</RestoreSources>
+    <RestorePackagesPath>$APP/packages</RestorePackagesPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="$PACKAGE_ID" Version="$APP_VERSION" />
+  </ItemGroup>
+</Project>
+EOF
+    cat >"$APP/Program.cs" <<'EOF'
+System.Console.WriteLine(Sipral.SipralStack.Features() != 0 ? "loaded" : "no features");
+EOF
+    if (cd "$APP" && env -u SIPRAL_LIBRARY dotnet run) >"$APP/run.log" 2>&1 && found -x loaded <"$APP/run.log"; then
+        pass "dotnet run, with $PACKAGE_ID $APP_VERSION and no runtime identifier"
+    else
+        fail "an application with $PACKAGE_ID $APP_VERSION does not start:"
+        tail -15 "$APP/run.log" | sed 's/^/        /'
+    fi
+    rm -rf "$APP"
+fi
+
 # The SBOM sits beside the .nupkg, from sipral-ffi's own dependency graph at
 # the features this pack was staged with, across every RID a .nupkg carries
 # in one file (docs/10-roadmap.md). --notices only for the variant whose

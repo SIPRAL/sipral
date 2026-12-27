@@ -2,14 +2,14 @@
 # Copyright (c) 2026 Sipral
 
 name: Feature request
-description: Something your product needs that Sipral does not do yet
+description: Tell us what your product needs from Sipral next
 labels: [enhancement]
 body:
   - type: textarea
     id: need
     attributes:
       label: What your product needs to do
-      description: The situation and the outcome, not the implementation.
+      description: The situation, and the outcome you want for your users.
     validations:
       required: true
   - type: textarea
@@ -20,4 +20,4 @@ body:
   - type: textarea
     id: today
     attributes:
-      label: How you work around it today
+      label: How you handle it today

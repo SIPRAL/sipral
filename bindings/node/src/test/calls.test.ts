@@ -298,6 +298,36 @@ describe('a call that is up', () => {
     assert.ok(stream.authenticated, 'the certificate matched the fingerprint');
   });
 
+  test('is keyed between two frames', async () => {
+    // Five flights cross before the keys are out. A clock that answers them
+    // once a frame spends a frame on each exchange, so the caller has had two
+    // frames at least by then; answered as they arrive, one at most. Counted
+    // in frames, not in time: every frame played is one captured, and one
+    // captured with the keys is one packet. A machine too busy to turn the
+    // loop for a whole frame gets another call.
+    const alice = await open({ srtp: SipralSrtp.DtlsRequired });
+    const bob = await open({ srtp: SipralSrtp.DtlsRequired });
+    const line = alice.addAccount('sip:alice@sipral.invalid', { registrarAddress: bob.bindAddress });
+    bob.addAccount('sip:bob@sipral.invalid', { registrarAddress: alice.bindAddress });
+    const unkeyed: number[] = [];
+    while (!unkeyed.some((frames) => frames <= 1) && unkeyed.length < 5) {
+      let played = 0;
+      const ringing = kind(bob, SipralEventKind.IncomingCall);
+      const callA = await alice.placeCall(line, `sip:bob@${bob.bindAddress}`);
+      const started = callA.next((event) => event.kind === SipralEventKind.MediaStarted);
+      const secured = callA.next((event) => event.kind === SipralEventKind.MediaSecured);
+      const callB = await bob.answerCall(await ringing);
+      kept(callA, callB);
+      await started;
+      callA.media?.on('frame', () => (played += 1));
+      await secured;
+      callA.hangup();
+      await until(() => callA.finalStatistics !== null);
+      unkeyed.push(played - Number(callA.finalStatistics?.packetsSent));
+    }
+    assert.ok(unkeyed.some((frames) => frames <= 1), `frames before the keys, call by call: ${unkeyed}`);
+  });
+
   test('is held and resumed, read back each time, and offered another codec', async () => {
     const [callA, callB] = kept(...(await up(await open({ codecs: 'PCMU,PCMA' }), await open({ codecs: 'PCMU,PCMA' }))));
     callA.hold();

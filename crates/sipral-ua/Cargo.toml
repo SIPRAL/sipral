@@ -1,6 +1,6 @@
 [package]
 name = "sipral-ua"
-description = "Registration, calls, hold, transfer and event subscriptions, built on sipral-core."
+description = "The SIP user agent of Sipral, sans-I/O: registration, calls, hold, transfer, presence, and calls announced by a push to a sleeping phone."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["sip", "user-agent", "voip", "softphone", "telephony"]
 categories.workspace = true
 publish = true
 
@@ -28,7 +28,7 @@ stir = ["dep:sipral-stir"]
 
 [dependencies]
 sipral-core.workspace = true
-sipral-stir = { path = "../sipral-stir", version = "=1.4.0", optional = true }
+sipral-stir = { path = "../sipral-stir", version = "=1.4.2", optional = true }
 # SHA-1 for the one thing RFC 6455 §4.2.2 uses it for, the
 # Sec-WebSocket-Accept a server owes for the handshake's key
 # (`crate::websocket`); the same RustCrypto family and pin line as the
@@ -37,7 +37,7 @@ sipral-stir = { path = "../sipral-stir", version = "=1.4.0", optional = true }
 sha1 = { version = "=0.11.0", default-features = false }
 
 [dev-dependencies]
-sipral-stir = { path = "../sipral-stir", version = "=1.4.0", features = ["testing"] }
+sipral-stir = { path = "../sipral-stir", version = "=1.4.2", features = ["testing"] }
 
 [lints]
 workspace = true

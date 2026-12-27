@@ -13,7 +13,9 @@ import asyncio
 import dataclasses
 import time
 import unittest
+from unittest import mock
 
+import sipral.media
 from sipral import SipralError, Stack
 from sipral._sipral_cffi import ffi, lib
 from sipral.enums import AudioMode, CallState, EventKind, HeldAudio
@@ -179,6 +181,43 @@ class TwoStacksTalkDirectly(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(record)
         self.assertEqual(record["frames_underrun"], 7)
         self.assertEqual(record["silent_for_ms"], 11)
+
+    async def test_the_far_ends_report_crosses_in_both_records(self) -> None:
+        """`far_end` comes out of its own members, in the end-of-call record
+        and in what is read during a call, and is ``None`` until there is
+        one."""
+        alice_call, bob_call = await self._place_and_answer()
+        self.addAsyncCleanup(self._close_calls, alice_call, bob_call)
+
+        class Reported:
+            """The library, with a report from the far end in every record."""
+
+            reported = 0
+
+            def __getattr__(self, name: str):
+                return getattr(lib, name)
+
+            def sipral_media_statistics(self, media, now_ms, out) -> int:
+                status = lib.sipral_media_statistics(media, now_ms, out)
+                fill(out, self.reported)
+                return status
+
+        def fill(out, reported: int) -> None:
+            out.has_far_report = reported
+            out.far_loss_rate_256 = 64
+            out.far_packets_lost = 7
+            out.far_jitter_us = 1500
+            out.far_report_age_ms = 900
+
+        expected = {"loss_rate": 0.25, "packets_lost": 7, "jitter_us": 1500, "age_ms": 900}
+        native = ffi.new("sipral_stream_stats_t *")
+        library = Reported()
+        with mock.patch.object(sipral.media, "lib", library):
+            for reported, far_end in ((0, None), (1, expected)):
+                fill(native, reported)
+                self.assertEqual(_statistics(native)["far_end"], far_end)
+                library.reported = reported
+                self.assertEqual(alice_call.media.statistics()["far_end"], far_end)
 
     async def _close_calls(self, *calls) -> None:
         for call in calls:

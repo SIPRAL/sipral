@@ -144,6 +144,7 @@ class SipralAccount internal constructor(
             headers: List<SipralHeader>,
             unsolicitedMwi: Boolean,
             subscriptionRetryMaxSeconds: Long,
+            registrationRetryMaxSeconds: Long,
         ): SipralAccount {
             val written = contact ?: if (location.advertised != null) {
                 client.defaultContact(aor, location.advertised, location.streamProtocol)
@@ -193,6 +194,7 @@ class SipralAccount internal constructor(
                 // accounts whose certificates differ on connections apart
                 tlsClientTag = location.clientCertificate?.tag,
                 subscriptionRetryMaxSeconds = subscriptionRetryMaxSeconds,
+                registrationRetryMaxSeconds = registrationRetryMaxSeconds,
             )
             val accountHandle = retryBusy { Sipral.accountAdd(client.handle, config) }
             return SipralAccount(

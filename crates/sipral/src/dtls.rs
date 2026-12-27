@@ -521,6 +521,29 @@ pub(crate) struct Association {
     peer: Option<SocketAddr>,
 }
 
+/// What is known of the address a record came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// The far end proved with a signed check that it is there (RFC 8445 §7.3).
+    #[cfg(feature = "ice")]
+    Proved,
+    /// The host the far end's description names.
+    Signalled,
+    /// Neither: no first record is taken from it.
+    Unknown,
+}
+
+impl Origin {
+    // only ICE proves one, and this build may not have it
+    #[cfg_attr(not(feature = "ice"), expect(clippy::unused_self))]
+    const fn is_proved(self) -> bool {
+        #[cfg(feature = "ice")]
+        return matches!(self, Self::Proved);
+        #[cfg(not(feature = "ice"))]
+        return false;
+    }
+}
+
 /// What a handshake came to, for the stream to act on, each once.
 #[derive(Debug)]
 pub(crate) enum Outcome {
@@ -578,8 +601,7 @@ impl Association {
         self.peer = None;
     }
 
-    /// Take a record from `from`, unless it is not the far end's. `possible` says whether a first
-    /// one may come from there.
+    /// Take a record from `from`, unless it is not the far end's.
     ///
     /// Nothing is authenticated before the fingerprint check. If any source could close the latch,
     /// one forged byte (22) from anyone who read the SDP would block the real handshake. So without
@@ -587,17 +609,22 @@ impl Association {
     /// `rtcp_origin_possible` in `sipral-rtp` does. Spoofing the far end's own address remains
     /// possible; only ICE closes that: a record from an address that signed no check has been
     /// dropped before it comes here (`Ice::handle_datagram`), and the chosen pair moves the latch.
+    ///
+    /// That check is also what a server's cookie exchange would ask for, a client that reads where
+    /// it says it is, so with ICE the call's first handshake is a round trip shorter (RFC 6347
+    /// §4.2.1 leaves the exchange to the server). A new association keeps the exchange: the call has
+    /// its audio meanwhile, and one ClientHello forged from the far end's address cannot take the
+    /// place of the far end's own.
     pub(crate) fn receive(
         &mut self,
         datagram: &[u8],
-        from: SocketAddr,
-        possible: bool,
+        (from, origin): (SocketAddr, Origin),
         now: Instant,
     ) -> bool {
         match self.peer {
             Some(latched) if latched != from => return false,
             Some(_) => {}
-            None if possible && datagram.first() == Some(&HANDSHAKE_RECORD) => {
+            None if origin != Origin::Unknown && datagram.first() == Some(&HANDSHAKE_RECORD) => {
                 self.peer = Some(from);
             }
             None => return false,
@@ -612,9 +639,13 @@ impl Association {
         {
             self.next = Some(next);
         }
-        match self.next.as_mut() {
-            Some(next) => next.on_datagram(datagram, now),
-            None => self.handshake.on_datagram(datagram, now),
+        if let Some(next) = self.next.as_mut() {
+            next.on_datagram(datagram, now);
+        } else {
+            self.handshake
+                .connection
+                .set_cookie_exchange(!origin.is_proved());
+            self.handshake.on_datagram(datagram, now);
         }
         true
     }

@@ -150,6 +150,25 @@ private suspend fun everything(): String {
             "payload.media.codec did not round-trip",
         )
 
+        // The far end's last report is read out of the record's own slots, in
+        // the event as in statistics(), and is null until there is one.
+        fun recorded(reported: Long): SipralFarEnd? {
+            val slots = LongArray(org.sipral.SipralStreamStats.SLOTS) { it.toLong() }
+            slots[49] = reported
+            val event = SipralEvent(
+                size = 0,
+                stack = clientA.handle,
+                kind = SipralEventKind.MEDIA_STATISTICS.value.toLong(),
+                account = 0,
+                call = 0,
+                message = null,
+                payloadMediaStatistics = slots,
+            )
+            return assertNotNull(event.payload.media.statistics).farEnd
+        }
+        assertEquals(null, recorded(0), "no report yet is not a report of nothing lost")
+        assertEquals(SipralFarEnd(lossRate = 50 / 256.0, packetsLost = 51, jitterUs = 52, ageMs = 53), recorded(1))
+
         // A SharedFlow never hands an already-emitted value to a late subscriber;
         // the real hazard is act-then-subscribe, which awaitNext fixes.
         run {

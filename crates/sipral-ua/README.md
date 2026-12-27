@@ -1,7 +1,7 @@
 # sipral-ua
 
-Part of [Sipral](https://sipral.org), the Session Initiation Protocol Rust Audio Layer: the user agent: accounts, registration, calls, hold, transfer and subscriptions.
+The user agent of [Sipral](https://sipral.org), the Session Initiation Protocol Rust Audio Layer: accounts and registration, calls, hold, blind and attended transfer, subscriptions, messages and presence, calls announced by a push, and an account that sleeps, wakes and changes network with its phone. Sans-I/O: a year of registrations is a test that runs in a millisecond.
 
-This crate is published because `sipral` depends on it, and is not meant to be named on its own. Its API makes no compatibility promise between releases: depend on [`sipral`](https://crates.io/crates/sipral), which names everything an application uses from here and keeps it the same across 1.x. Each release of `sipral` takes this crate at exactly its own version.
+Applications use it through [`sipral`](https://crates.io/crates/sipral), which names everything an application needs from here and keeps it the same across 1.x. This crate is one of `sipral`'s parts: its own API may change in any release, and each release of `sipral` takes it at exactly its own version.
 
 Dual-licensed AGPL-3.0 / commercial: <https://sipral.org/terms/>.

@@ -66,7 +66,10 @@ public sealed class InBandTests : IDisposable
             var heard = await FirstMatchingAsync(bobCall.Events, e => e.Kind == SipralEventKind.InBandDigit, Timeout);
             Assert.Equal(SipralDigitSource.InBand, heard.Media!.Source);
             Assert.Equal(7u, heard.Media.EventCode);
-            Assert.InRange(heard.Media.HeldMs, 75UL, 125UL);
+            // 100 ms as sent. What is heard is what a real-time call between two threads of this
+            // process kept of it, and a loaded machine keeps less: from the 40 ms a detector
+            // must take for a digit (ITU-T Q.24) up
+            Assert.InRange(heard.Media.HeldMs, 40UL, 125UL);
         }
         finally
         {

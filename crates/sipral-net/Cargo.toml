@@ -1,6 +1,6 @@
 [package]
 name = "sipral-net"
-description = "Optional networking for the Sipral core: UDP, TCP and TLS sockets, and RFC 3263's NAPTR and SRV lookups."
+description = "Networking ready to use for Sipral: UDP, TCP and TLS with pinning and client certificates, RFC 3263's NAPTR and SRV lookups, post-quantum key exchange."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["sip", "tls", "srv", "post-quantum", "voip"]
 categories.workspace = true
 publish = true
 

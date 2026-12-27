@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! Diagnostics a NOC can act on, built from D1 (`docs/14-diagnostics.md`)
-//! and D2 (`docs/18-replay.md`) output.
+//! Diagnostics a NOC can act on, made from a call's decision record
+//! (`docs/14-diagnostics.md`) and a recorded session (`docs/18-replay.md`).
 //!
-//! - [`export()`]: a D2 recording as a pcapng file that Wireshark reads as a call.
+//! - [`export()`]: a recording as a pcapng file that Wireshark reads as a call.
 //! - [`export_replayed()`]: the same, plus the messages this end writes when
 //!   the recording is replayed into a live layer.
 //! - [`redact`]: strips personal data and credentials so a recording can
 //!   leave the organisation.
 //!
-//! A recording holds only what *arrived*, never what was sent, so
-//! [`export()`] gives the far end's half; [`export_replayed()`] regenerates
-//! the other half by replaying under the recorded seed. Recordings carry no
-//! RTP (see [`Arrival`](sipral_core::replay::Arrival)).
+//! A recording holds the signalling that *arrived*, so [`export()`] gives the
+//! far end's half, and [`export_replayed()`] both halves: it regenerates this
+//! end's by replaying under the recorded seed (see
+//! [`Arrival`](sipral_core::replay::Arrival)).
 
 // tests say what they mean; the no-panic discipline is for the library
 #![cfg_attr(

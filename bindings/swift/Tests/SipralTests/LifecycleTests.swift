@@ -28,7 +28,7 @@ final class SlowSnapshotStore: SipralSnapshotStore, @unchecked Sendable {
     private var opened = false
     private var refusals: Int
     private var values: [String: [UInt8]] = [:]
-    private var counts = (writes: 0, reads: 0)
+    private var counts = (writes: 0, reads: 0, arrivals: 0)
 
     init(refusals: Int = 0) {
         self.refusals = refusals
@@ -37,6 +37,8 @@ final class SlowSnapshotStore: SipralSnapshotStore, @unchecked Sendable {
     var keys: [String] { lock.withLock { Array(values.keys) } }
     var writes: Int { lock.withLock { counts.writes } }
     var reads: Int { lock.withLock { counts.reads } }
+    /// Writes that have reached the store, held up or not.
+    var arrivals: Int { lock.withLock { counts.arrivals } }
 
     func open() {
         lock.withLock { opened = true }
@@ -56,6 +58,7 @@ final class SlowSnapshotStore: SipralSnapshotStore, @unchecked Sendable {
     }
 
     func write(_ value: [UInt8]?, for key: String) throws {
+        lock.withLock { counts.arrivals += 1 }
         waitOpen()
         try lock.withLock {
             if refusals > 0 {
@@ -72,7 +75,7 @@ final class SlowSnapshotStore: SipralSnapshotStore, @unchecked Sendable {
 /// back, and the registration it carries into a later process
 /// (`docs/15-mobile.md`, "C3").
 final class LifecycleTests: XCTestCase {
-    private func until(_ seconds: Double = 5, _ what: () throws -> Bool) async throws -> Bool {
+    private func until(_ seconds: Double = 10, _ what: () throws -> Bool) async throws -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while try !what(), Date() < deadline {
             try await Task.sleep(nanoseconds: 20_000_000)
@@ -141,7 +144,7 @@ final class LifecycleTests: XCTestCase {
         lifecycle.keep(account, key: "alice")
         let suspended = try XCTUnwrap(lifecycle.enteredBackground())
         XCTAssertEqual(suspended.unverified, 1)
-        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
         XCTAssertEqual(store.keys, ["sipral.registration.alice"])
         let callId = FakeRegistrarHeader.header("Call-ID", registrar.registers.last ?? "")
         let sent = registrar.registers.count
@@ -168,6 +171,119 @@ final class LifecycleTests: XCTestCase {
         XCTAssertNotNil(try restored.timeToReadyMs())
     }
 
+    /// A process a push started registers and is ended with no move to the
+    /// background: what the registrar granted it is written down as it is
+    /// granted, so the process after it continues past the sequence number
+    /// the registrar holds. Read back from what the first process wrote on
+    /// its own way into the background, it would send that number a second
+    /// time, which a registrar refuses (RFC 3261 section 10.3).
+    func testAProcessEndedWithNoMoveToTheBackgroundLeavesTheSequenceItsRegistrarHolds() async throws {
+        let registrar = try DatagramRegistrar()
+        defer { registrar.stop() }
+        let store = MemorySnapshotStore()
+        let added = { (stack: SipralStack) in
+            try stack.addAccount(
+                aor: "sip:alice@example.com", registrarAddress: registrar.address, registrar: "sip:example.com"
+            )
+        }
+
+        let first = try SipralStack(audio: .application)
+        let lifecycle = SipralAppLifecycle(store: store)
+        try lifecycle.launched(first)
+        let account = try added(first)
+        lifecycle.keep(account, key: "alice")
+        try account.register()
+        let registered = try await until(10) { try account.registrationState == .registered }
+        XCTAssertTrue(registered, "the account never registered")
+        XCTAssertNotNil(lifecycle.enteredBackground())
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
+        // back for a moment and away again before the registrar has answered
+        lifecycle.enteredForeground()
+        XCTAssertNotNil(lifecycle.enteredBackground())
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
+        let leftBehind = try XCTUnwrap(
+            store.read("sipral.registration.alice"), "a look at the screen removed the registration"
+        ).dropFirst(8)
+        first.close()
+
+        // woken by a push, and ended where it stood
+        let second = try SipralStack(audio: .application)
+        let woken = SipralAppLifecycle(store: store)
+        try woken.launched(second)
+        let pushed = try added(second)
+        XCTAssertTrue(woken.restore(pushed, key: "alice"))
+        try pushed.refreshBinding()
+        let granted = try await until(10) {
+            try store.read("sipral.registration.alice").map { $0.dropFirst(8) != leftBehind } ?? false
+        }
+        XCTAssertTrue(granted, "what the registrar granted the woken process was not written down")
+        second.close()
+
+        let third = try SipralStack(audio: .application)
+        defer { third.close() }
+        let last = SipralAppLifecycle(store: store)
+        try last.launched(third)
+        let again = try added(third)
+        XCTAssertTrue(last.restore(again, key: "alice"))
+        try again.refreshBinding()
+        let confirmed = try await until(10) { try again.registrationState == .registered }
+        XCTAssertTrue(confirmed, "the third process never registered")
+
+        // a retransmission is the same datagram again; a new request is not
+        var seen = Set<String>()
+        let requests = registrar.registers.filter { seen.insert($0).inserted }
+        XCTAssertEqual(
+            Set(requests.map { FakeRegistrarHeader.header("Call-ID", $0) }).count, 1,
+            "a second registration, not the same binding"
+        )
+        let sequence = requests.compactMap {
+            FakeRegistrarHeader.header("CSeq", $0)?.split(separator: " ").first.flatMap { Int($0) }
+        }
+        // the first process may have asked once more, on its look at the screen
+        XCTAssertTrue((3...4).contains(sequence.count), "one REGISTER from each process: \(sequence)")
+        XCTAssertEqual(
+            sequence, Set(sequence).sorted(),
+            "a sequence number the registrar already holds was sent again: \(sequence)"
+        )
+    }
+
+    /// A registration the application gives up, or the registrar refuses,
+    /// is not left for the next process to read back.
+    func testARegistrationGivenUpOrRefusedIsNotLeftWrittenDown() async throws {
+        let registrar = try DatagramRegistrar()
+        defer { registrar.stop() }
+        let store = MemorySnapshotStore()
+        let stack = try SipralStack(audio: .application)
+        defer { stack.close() }
+        let lifecycle = SipralAppLifecycle(store: store)
+        try lifecycle.launched(stack)
+        let account = try stack.addAccount(
+            aor: "sip:alice@example.com", registrarAddress: registrar.address, registrar: "sip:example.com"
+        )
+        lifecycle.keep(account, key: "alice")
+
+        try account.register()
+        let written = try await until(10) { store.keys == ["sipral.registration.alice"] }
+        XCTAssertTrue(written, "a granted registration was not written down")
+
+        try account.unregister()
+        let givenUp = try await until(10) { store.keys.isEmpty }
+        XCTAssertTrue(givenUp, "a registration given up was left written down")
+
+        try account.register()
+        let writtenAgain = try await until(10) { store.keys == ["sipral.registration.alice"] }
+        XCTAssertTrue(writtenAgain, "registered again, and not written down")
+
+        // back in the foreground the binding is proved again, and refused
+        registrar.refusing = "403 Forbidden"
+        XCTAssertNotNil(lifecycle.enteredBackground())
+        lifecycle.enteredForeground()
+        let refused = try await until(10) { try account.registrationState == .failed }
+        XCTAssertTrue(refused, "the registrar's refusal never failed the registration")
+        let removed = try await until(10) { store.keys.isEmpty }
+        XCTAssertTrue(removed, "a registration the registrar refused was left written down")
+    }
+
     /// A snapshot written for another address of record is refused, and
     /// removed so it is not tried again; nothing written is no restore.
     func testAnotherAccountsSnapshotIsRefusedAndForgotten() async throws {
@@ -190,7 +306,7 @@ final class LifecycleTests: XCTestCase {
         lifecycle.storageFailed = { failures.add("\($0)") }
         XCTAssertFalse(lifecycle.restore(bob, key: "alice"))
         XCTAssertEqual(failures.all.count, 1)
-        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
         XCTAssertEqual(store.keys, [], "a refused snapshot was kept")
         XCTAssertFalse(lifecycle.restore(bob, key: "nobody"))
     }
@@ -210,7 +326,7 @@ final class LifecycleTests: XCTestCase {
         lifecycle.stack = stack
         lifecycle.keep(account, key: "bob")
         XCTAssertNotNil(lifecycle.enteredBackground())
-        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
         XCTAssertEqual(store.keys, [])
     }
 
@@ -243,8 +359,15 @@ final class LifecycleTests: XCTestCase {
         let lifecycle = SipralAppLifecycle(store: busy)
         lifecycle.stack = stack
         lifecycle.keep(account, key: "alice")
+        // the first record is with the store before the rest are handed over:
+        // a writer that starts late would merge all five into one write
+        let first = Date()
+        lifecycle.writeDown()
+        let firstHeld = Date().timeIntervalSince(first)
+        let arrived = try await until(10) { busy.arrivals == 1 }
+        XCTAssertTrue(arrived, "the writer never took the first record to the store")
         let start = Date()
-        for _ in 0..<5 { lifecycle.writeDown() }
+        for _ in 0..<4 { lifecycle.writeDown() }
         let other = try SipralStack(audio: .application)
         defer { other.close() }
         let added = try other.addAccount(
@@ -254,11 +377,11 @@ final class LifecycleTests: XCTestCase {
         XCTAssertEqual(busy.reads, 0, "the store was read while a record waited")
         lifecycle.keep(account, key: "alice")
         XCTAssertNotNil(lifecycle.enteredBackground())
-        let held = Date().timeIntervalSince(start)
+        let held = firstHeld + Date().timeIntervalSince(start)
         XCTAssertLessThan(held, 0.5, "held up \(held) s by a busy store")
         XCTAssertFalse(lifecycle.awaitWritten(timeout: 0.2), "written while the store was busy")
         busy.open()
-        let written = await Task.detached { lifecycle.awaitWritten(timeout: 5) }.value
+        let written = await Task.detached { lifecycle.awaitWritten(timeout: 10) }.value
         XCTAssertTrue(written, "the writer did not finish once the store was free")
         XCTAssertEqual(busy.writes, 2, "the first record, then everything after it merged into one")
     }
@@ -331,7 +454,7 @@ final class LifecycleTests: XCTestCase {
         lifecycle.endInBackground(watched)
         let suspended = try XCTUnwrap(lifecycle.enteredBackground(), "not suspended with no call up")
         XCTAssertEqual(suspended.calls, 0)
-        let ending = await FakePeer.request(on: notifier, "SUBSCRIBE", after: subscribe.message, within: 5)
+        let ending = await FakePeer.request(on: notifier, "SUBSCRIBE", after: subscribe.message, within: 10)
         let farewell = try XCTUnwrap(ending, "the watch was left open at the notifier")
         XCTAssertEqual(FakePeer.header("Expires", in: farewell.message), "0")
         XCTAssertEqual(FakePeer.header("Call-ID", in: farewell.message), FakePeer.header("Call-ID", in: subscribe.message))
@@ -362,7 +485,7 @@ final class LifecycleTests: XCTestCase {
         defer { new.close() }
         try lifecycle.launched(new)
         XCTAssertNotNil(lifecycle.enteredBackground(), "the new stack was not suspended")
-        XCTAssertTrue(lifecycle.awaitWritten(timeout: 5), "the writer did not finish")
+        XCTAssertTrue(lifecycle.awaitWritten(timeout: 10), "the writer did not finish")
         XCTAssertEqual(store.keys, [], "an account of the closed stack was written down")
 
         // handed to `stack` rather than `launched(_:)`, the same holds

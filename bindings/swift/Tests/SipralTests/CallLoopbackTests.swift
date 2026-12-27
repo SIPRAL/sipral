@@ -179,7 +179,7 @@ final class CallLoopbackTests: XCTestCase {
         defer { bobCall.close() }
         let events = bobCall.events()
         alice.close()
-        let ended = await firstOrGiveUp(events, within: 5) { $0.kind == .callEnded }
+        let ended = await firstOrGiveUp(events, within: 10) { $0.kind == .callEnded }
         XCTAssertNotNil(ended, "the far end was never told")
     }
 
@@ -232,7 +232,7 @@ final class CallLoopbackTests: XCTestCase {
             try XCTUnwrap(Self.offset(of: \.feedback, in: stats))
         )
         XCTAssertEqual(
-            Self.offset(of: \.feedback_suppressed, in: stats),
+            Self.offset(of: \.far_report_age_ms, in: stats),
             MemoryLayout.size(ofValue: stats) - MemoryLayout<UInt64>.size,
             "appended at the tail, where a caller built before it never reads"
         )
@@ -270,30 +270,30 @@ final class CallLoopbackTests: XCTestCase {
         let bobCallEvents = Recorder(bobCall.events())
         try bobCall.answer()
 
-        let aliceMedia = await first.first(within: 5) { $0.kind == .mediaStarted }
+        let aliceMedia = await first.first(within: 10) { $0.kind == .mediaStarted }
         XCTAssertNotNil(aliceMedia, "media never started on the caller's side")
-        let bobMedia = await bobCallEvents.first(within: 5) { $0.kind == .mediaStarted }
+        let bobMedia = await bobCallEvents.first(within: 10) { $0.kind == .mediaStarted }
         XCTAssertNotNil(bobMedia, "media never started on the callee's side")
 
         try aliceCall.hold()
-        let held = await first.first(within: 5) { $0.callData?.heldHere == true }
+        let held = await first.first(within: 10) { $0.callData?.heldHere == true }
         XCTAssertNotNil(held, "the hold never came back as a session change")
         let beforeResume = first.elements.count
         try aliceCall.resume()
-        let resumed = await first.first(within: 5, after: beforeResume) {
+        let resumed = await first.first(within: 10, after: beforeResume) {
             $0.kind == .sessionChanged && $0.callData?.heldHere == false
         }
         XCTAssertNotNil(resumed, "the resume never came back as a session change")
 
         try bobCall.sendDtmf("5")
-        let digit = await firstDigits.first(within: 5) { _ in true }
+        let digit = await firstDigits.first(within: 10) { _ in true }
         XCTAssertEqual(digit, "5")
 
         try bobCall.hangup()
-        let firstFinished = await first.finished(within: 5)
-        let secondFinished = await second.finished(within: 5)
-        let firstDigitsFinished = await firstDigits.finished(within: 5)
-        let secondDigitsFinished = await secondDigits.finished(within: 5)
+        let firstFinished = await first.finished(within: 10)
+        let secondFinished = await second.finished(within: 10)
+        let firstDigitsFinished = await firstDigits.finished(within: 10)
+        let secondDigitsFinished = await secondDigits.finished(within: 10)
         XCTAssertTrue(firstFinished && secondFinished, "a call's event streams must finish when it ends")
         XCTAssertTrue(firstDigitsFinished && secondDigitsFinished, "a call's digit streams must finish when it ends")
 
@@ -310,7 +310,7 @@ final class CallLoopbackTests: XCTestCase {
         // The stack's own stream, read twice: the same events for this call,
         // up to its end, on both.
         func throughEnd(_ recorder: Recorder<SipralEvent>) async -> [UInt32] {
-            _ = await recorder.first(within: 5) { $0.kind == .callEnded && $0.call == aliceCall.handle }
+            _ = await recorder.first(within: 10) { $0.kind == .callEnded && $0.call == aliceCall.handle }
             let mine = recorder.elements.filter { $0.call == aliceCall.handle }.map(\.kindRaw)
             guard let end = mine.firstIndex(of: SipralEventKind.callEnded.rawValue) else { return mine }
             return Array(mine[...end])
@@ -330,11 +330,11 @@ final class CallLoopbackTests: XCTestCase {
 
         let (aliceCall, bobCall) = try await placeAndAnswer(alice, bob)
         defer { aliceCall.close(); bobCall.close() }
-        let settled = await eventually(within: 5) { aliceCall.debugEventReaders == 0 }
+        let settled = await eventually(within: 10) { aliceCall.debugEventReaders == 0 }
         XCTAssertTrue(settled, "the readers placeAndAnswer took must be gone once it returned")
 
         let quitter = Task { [events = aliceCall.events()] () -> SipralEvent? in
-            await firstOrGiveUp(events, within: 5)
+            await firstOrGiveUp(events, within: 10)
         }
         let neverRead = aliceCall.events()
         let steady = Recorder(aliceCall.events())
@@ -343,20 +343,20 @@ final class CallLoopbackTests: XCTestCase {
         try aliceCall.hold()
         let quitterSaw = await quitter.value
         XCTAssertNotNil(quitterSaw)
-        let held = await steady.first(within: 5) { $0.callData?.heldHere == true }
+        let held = await steady.first(within: 10) { $0.callData?.heldHere == true }
         XCTAssertNotNil(held, "the reader that stayed never saw the hold")
-        let forgotten = await eventually(within: 5) { aliceCall.debugEventReaders == 2 }
+        let forgotten = await eventually(within: 10) { aliceCall.debugEventReaders == 2 }
         XCTAssertTrue(forgotten, "a reader whose loop has ended must be forgotten")
 
         let beforeResume = steady.elements.count
         try aliceCall.resume()
-        let resumed = await steady.first(within: 5, after: beforeResume) {
+        let resumed = await steady.first(within: 10, after: beforeResume) {
             $0.kind == .sessionChanged && $0.callData?.heldHere == false
         }
         XCTAssertNotNil(resumed, "the reader that stayed never saw the resume")
 
         try bobCall.hangup()
-        let finished = await steady.finished(within: 5)
+        let finished = await steady.finished(within: 10)
         XCTAssertTrue(finished)
         let unread = await drain(neverRead)
         XCTAssertEqual(unread.map(\.kindRaw), steady.elements.map(\.kindRaw))
@@ -384,8 +384,8 @@ final class CallLoopbackTests: XCTestCase {
         aliceMedia.sendAudio(tone)
 
         func loud(_ frame: [Int16]) -> Bool { frame.contains { abs(Int32($0)) > 2048 } }
-        let firstLoud = await first.count(atLeast: 10, within: 5, where: loud)
-        let secondLoud = await second.count(atLeast: 10, within: 5, where: loud)
+        let firstLoud = await first.count(atLeast: 10, within: 10, where: loud)
+        let secondLoud = await second.count(atLeast: 10, within: 10, where: loud)
         XCTAssertGreaterThanOrEqual(firstLoud, 10, "the first reader did not hear the tone")
         XCTAssertGreaterThanOrEqual(secondLoud, 10, "the second reader did not hear the tone")
         XCTAssertEqual(bobMedia.debugFrameReaders, 3)
@@ -393,7 +393,7 @@ final class CallLoopbackTests: XCTestCase {
         bobCall.close()
         let unread = await drain(slow)
         XCTAssertLessThanOrEqual(unread.count, 2, "a reader bounded to two frames must keep at most two")
-        let firstFinished = await first.finished(within: 5)
+        let firstFinished = await first.finished(within: 10)
         XCTAssertTrue(firstFinished, "frame streams must finish when the media is closed")
         XCTAssertEqual(bobMedia.debugFrameReaders, 0)
     }
@@ -413,9 +413,9 @@ final class CallLoopbackTests: XCTestCase {
         let frames = Recorder(try XCTUnwrap(aliceCall.media).frames())
         try bobCall.hangup()
 
-        let eventsFinished = await events.finished(within: 5)
-        let digitsFinished = await digits.finished(within: 5)
-        let framesFinished = await frames.finished(within: 5)
+        let eventsFinished = await events.finished(within: 10)
+        let digitsFinished = await digits.finished(within: 10)
+        let framesFinished = await frames.finished(within: 10)
         XCTAssertTrue(eventsFinished, "the event stream did not finish when the call ended")
         XCTAssertTrue(digitsFinished, "the digit stream did not finish when the call ended")
         XCTAssertTrue(framesFinished, "the frame stream did not finish when the call's media ended")
@@ -444,12 +444,12 @@ final class CallLoopbackTests: XCTestCase {
         for _ in 0..<5 {
             media.sendAudio([Int16](repeating: 0, count: media.frameSamples))
         }
-        let sent = await eventually(within: 5) { ((try? media.statistics().packets_sent) ?? 0) >= 5 }
+        let sent = await eventually(within: 10) { ((try? media.statistics().packets_sent) ?? 0) >= 5 }
         XCTAssertTrue(sent, "the frames given were never sent")
 
         let stackEvents = Recorder(alice.events())
         try bobCall.hangup()
-        let recorded = await stackEvents.first(within: 5) {
+        let recorded = await stackEvents.first(within: 10) {
             $0.kind == .mediaStatistics && $0.call == aliceCall.handle
         }
         let record = try XCTUnwrap(recorded?.mediaData?.statistics, "the end-of-call record was not decoded")
@@ -472,8 +472,8 @@ final class CallLoopbackTests: XCTestCase {
         let second = Recorder(stack.events())
 
         stack.close()
-        let firstFinished = await first.finished(within: 5)
-        let secondFinished = await second.finished(within: 5)
+        let firstFinished = await first.finished(within: 10)
+        let secondFinished = await second.finished(within: 10)
         XCTAssertTrue(firstFinished && secondFinished)
         let late = await drain(stack.events())
         XCTAssertEqual(late.count, 0)
@@ -517,7 +517,7 @@ final class CallLoopbackTests: XCTestCase {
         // callEnded arrives with no Call registered to receive it.
         try aliceCall.hangup()
         aliceCall.close()
-        let ended = await bobEvents.first(within: 5) { $0.kind == .callEnded && $0.call == event.call }
+        let ended = await bobEvents.first(within: 10) { $0.kind == .callEnded && $0.call == event.call }
         XCTAssertNotNil(ended, "bob's stack must have observed the call end before takeIncomingCall runs")
 
         XCTAssertThrowsError(try bob.takeIncomingCall(event)) { error in

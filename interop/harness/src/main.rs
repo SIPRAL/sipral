@@ -153,6 +153,17 @@ fn run_seed() -> Result<[u8; 32], String> {
     }
 }
 
+/// Draw this run's seed and keep it for every endpoint the run binds.
+///
+/// # Errors
+/// As [`run_seed`].
+fn begin_run() -> Result<[u8; 32], String> {
+    let seed = run_seed()?;
+    // `Err` only if this ever ran twice, which neither `main` nor a tool does
+    let _ = RUN_SEED.set(seed);
+    Ok(seed)
+}
+
 fn parse_hex_seed(text: &str) -> Option<[u8; 32]> {
     let text = text.trim();
     if text.len() != 64 {
@@ -327,7 +338,7 @@ fn list_audio_devices() -> ExitCode {
 /// written where `scripts/lab.sh` then copies them from; or one DTLS-SRTP
 /// handshake against OpenSSL, for `scripts/lab.sh dtls-interop`; or one film
 /// to or from FFmpeg's RTP, for `scripts/lab.sh video`; or the far end of an
-/// application's video.
+/// application's video; or one of the probes of a call with video.
 fn tool() -> Option<ExitCode> {
     match env::args().nth(1).as_deref() {
         Some("--write-greeting") => Some(inband::write_greeting_into(env::args().nth(2))),
@@ -336,7 +347,12 @@ fn tool() -> Option<ExitCode> {
         Some("--video-rtp") => Some(video::exchange(&env::args().skip(2).collect::<Vec<_>>())),
         #[cfg(feature = "video")]
         Some("--video-echo") => Some(video::echo::run(&env::args().skip(2).collect::<Vec<_>>())),
+        #[cfg(feature = "video")]
+        Some(flag) => video::probe(flag, &env::args().skip(2).collect::<Vec<_>>()),
+        #[cfg(not(feature = "video"))]
         _ => None,
+        #[cfg(feature = "video")]
+        None => None,
     }
 }
 
@@ -392,7 +408,7 @@ fn main() -> ExitCode {
         println!("cannot resolve {server}:{port}");
         return ExitCode::FAILURE;
     };
-    let this_run_seed = match run_seed() {
+    let this_run_seed = match begin_run() {
         Ok(seed) => seed,
         Err(why) => {
             println!("cannot start: {why}");
@@ -401,14 +417,6 @@ fn main() -> ExitCode {
     };
     println!("lab: {server}:{port} at {remote}, extension {extension}, as {user}");
     println!("seed: {}", seed_hex(this_run_seed));
-    // set once, read by every `folded_seed`/`folded_media_seed` a flow's own
-    // `run` draws from; `main` is the only place that ever sets it, and it
-    // does so before the loop below calls `run` for the first time
-    // `Err` only if this ever ran twice, which `main` never does; there is
-    // nothing useful to do with that here, so it is dropped rather than
-    // matched
-    let _ = RUN_SEED.set(this_run_seed);
-
     let flows = lab_flows(&server);
 
     let mut failures = 0;
@@ -3755,6 +3763,8 @@ mod tests {
         all.extend(id![
             video::echo::SEED => crate::video::echo::SEED,
             video::echo::MEDIA_SEED => crate::video::echo::MEDIA_SEED,
+            video::end::SEED => crate::video::end::SEED,
+            video::end::MEDIA_SEED => crate::video::end::MEDIA_SEED,
         ]);
         #[cfg(feature = "video")]
         for (at, seed) in crate::video::SEEDS.into_iter().enumerate() {

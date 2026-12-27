@@ -519,25 +519,28 @@ class Protocols(unittest.IsolatedAsyncioTestCase):
                 continue
             self.assertNotEqual(event.kind, EventKind.MESSAGES_WAITING)
 
-    async def test_a_subscription_retry_limit_reaches_the_account_config(self) -> None:
+    async def test_the_retry_limits_reach_the_account_config(self) -> None:
         stack = self.stack()
         pbx = self.peer()
-        given: list[int] = []
+        given: list[tuple[int, int]] = []
 
         class Recording:
             def __getattr__(self, name: str):
                 return getattr(lib, name)
 
             def sipral_account_add(self, handle, config, out):
-                given.append(config.subscription_retry_max_seconds)
+                given.append((config.subscription_retry_max_seconds, config.registration_retry_max_seconds))
                 return lib.sipral_account_add(handle, config, out)
 
         with mock.patch.object(sipral.account, "lib", Recording()):
             stack.add_account(
                 "sip:alice@example.invalid", registrar_address=pbx.address, subscription_retry_max_seconds=120
             )
+            stack.add_account(
+                "sip:carol@example.invalid", registrar_address=pbx.address, registration_retry_max_seconds=90
+            )
             stack.add_account("sip:bob@example.invalid", registrar_address=pbx.address)
-        self.assertEqual(given, [120, 0])
+        self.assertEqual(given, [(120, 0), (0, 90), (0, 0)])
 
     # -- a recording server ------------------------------------------------
 

@@ -45,7 +45,7 @@ const UDP: TransportId = TransportId(1);
 const PREFERRED: Codec = Codec::ALL[0];
 
 /// A tick of the fake clock, and the length of one frame.
-const TICK: Duration = Duration::from_millis(20);
+pub(crate) const TICK: Duration = Duration::from_millis(20);
 
 /// Where the two stacks are.
 pub(crate) fn caller_sip() -> SocketAddr {
@@ -1969,6 +1969,40 @@ fn the_offer_a_dtls_call_writes_names_a_fingerprint_and_asks_to_multiplex() {
     );
 }
 
+/// An agent talks as soon as the call is answered, and the call has no keys yet: what it said is
+/// the first thing sent once it has, not lost.
+#[cfg(all(feature = "dtls", feature = "headless"))]
+#[test]
+fn an_agents_first_words_wait_for_the_keys() {
+    let (mut pair, call, remote) = dtls_call();
+    let mut agent = crate::HeadlessSession::open(
+        "call-1".to_owned(),
+        sipral_headless::AudioConfig::new(sipral_headless::SampleRate::Hz8000),
+        8_000,
+        8,
+        8,
+    )
+    .expect("the same rate");
+    let mut words = Vec::new();
+    sipral_headless::write_samples(&[12_000; 160], &mut words);
+    agent
+        .protocol_mut()
+        .push_playback(words)
+        .expect("one frame");
+
+    let now = Instant::now();
+    for _ in 0..5 {
+        let mut session = pair.caller.engine.session(call).expect("media");
+        assert!(agent.speak(&mut session, now).expect("no error").is_none());
+    }
+    assert_eq!(agent.protocol().playback_depth(), 1, "still to be said");
+
+    pair.shake_hands(call, remote);
+    let mut session = pair.caller.engine.session(call).expect("media");
+    assert!(agent.speak(&mut session, now).expect("no error").is_some());
+    assert_eq!(agent.protocol().playback_depth(), 0);
+}
+
 #[cfg(feature = "dtls")]
 #[test]
 fn a_call_that_agreed_dtls_srtp_sends_nothing_until_the_handshake_has_keyed_it() {
@@ -2493,6 +2527,31 @@ fn an_offer_whose_candidates_are_all_names_runs_ice() {
         [],
         "(policy, the offer trickles, the answer describes ICE, ICE ran)"
     );
+}
+
+/// What a driver asks to know that a call has nothing to send yet.
+#[cfg(feature = "ice")]
+#[test]
+fn a_call_awaits_its_path_until_one_is_chosen_and_never_without_ice() {
+    let awaits = |pair: &mut Pair, call, remote| {
+        let ends = [(&mut pair.caller, call), (&mut pair.callee, remote)];
+        ends.map(|(end, call)| {
+            let session = end.engine.session(call).expect("media");
+            session.is_awaiting_path()
+        })
+    };
+    let plain = CodecCatalog::with_order(&["PCMU"]).expect("an order");
+    let mut pair = Pair::new(plain.clone().with_ice(crate::IcePolicy::Offered));
+    let call = pair.connect();
+    let remote = pair.callee.call().expect("the callee's side of the call");
+    assert_eq!(awaits(&mut pair, call, remote), [true; 2]);
+    pair.check_paths(call, remote);
+    assert_eq!(awaits(&mut pair, call, remote), [false; 2]);
+
+    let mut pair = Pair::new(plain);
+    let call = pair.connect();
+    let remote = pair.callee.call().expect("the callee's side of the call");
+    assert_eq!(awaits(&mut pair, call, remote), [false; 2]);
 }
 
 /// The far end checks, is answered and shakes hands at once: its check is what this end has of it
@@ -3857,6 +3916,61 @@ fn hold_reaches_the_media_and_resume_gives_it_back() {
     );
 }
 
+/// What the far end hears of this end is only known from its reports: one packet in five lost on
+/// the way there shows in the sender's statistics, where before the first report there is nothing
+/// rather than a zero, and an older report says its age.
+#[test]
+fn what_the_far_end_loses_of_this_end_is_in_the_statistics() {
+    let line = |port: u16| {
+        format!(
+            "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+             m=audio {port} RTP/AVP 0\r\n"
+        )
+    };
+    let now = Instant::now();
+    let (ours, theirs) = plan_pair(&line(40_000), &line(40_002));
+    let mut sender = session(&theirs, &ours, now);
+    let mut receiver = session(&ours, &theirs, now);
+    let from_sender: SocketAddr = "192.0.2.1:40002".parse().expect("an address");
+    let from_receiver: SocketAddr = "192.0.2.1:40001".parse().expect("an address");
+    let mut samples = vec![0_i16; 160];
+    let mut phase = 0;
+    let (mut at, mut lost, mut told) = (now, 0_u64, None);
+    for index in 0..1_000 {
+        tone(&mut samples, 8_000, &mut phase);
+        let datagram = sender
+            .capture(&samples, at)
+            .expect("it encodes")
+            .map(|out| out.payload.to_vec());
+        if let Some(mut datagram) = datagram {
+            // every fourth of the packets that arrive took 8 ms longer
+            let late = Duration::from_millis(if index % 5 == 0 { 8 } else { 0 });
+            if index % 5 == 2 {
+                lost += 1;
+            } else {
+                receiver.receive(&mut datagram, from_sender, at + late);
+            }
+        }
+        receiver.playback(&mut samples.clone());
+        while let Some(report) = receiver.poll_rtcp(at) {
+            let mut report = report.payload.to_vec();
+            if told.is_none() {
+                assert_eq!(sender.statistics(at).far_end, None, "nothing said yet");
+            }
+            sender.receive_control(&mut report, from_receiver, at);
+            told = Some((at, lost));
+        }
+        at += TICK;
+    }
+    let (reported, lost) = told.expect("the far end reported");
+    let far = sender.statistics(at).far_end.expect("a report");
+    assert!((0.18..=0.22).contains(&far.loss_rate()), "{far:?}");
+    assert!(far.lost.abs_diff(lost) <= 2, "{far:?} of {lost} lost");
+    let (least, most) = (Duration::from_millis(1), Duration::from_millis(8));
+    assert!((least..=most).contains(&far.jitter), "{far:?}");
+    assert_eq!(far.age, at - reported, "how long ago it was said");
+}
+
 /// A6's other half: loss and jitter the receiver works out for itself, but the
 /// round-trip time only exists because reports went both ways, and it only
 /// reaches the application because this crate carries it.
@@ -4822,14 +4936,18 @@ fn a_call_that_ends_closes_the_recording_it_was_making() {
 /// Two descriptions, one plan, two sessions: the same wiring the engine does,
 /// without a user agent, so that a failure here is about the media and nothing
 /// else.
-fn plan_pair(offer: &str, answer: &str) -> (SessionDescription, SessionDescription) {
+pub(crate) fn plan_pair(offer: &str, answer: &str) -> (SessionDescription, SessionDescription) {
     (
         parse(offer.as_bytes()).expect("the offer parses"),
         parse(answer.as_bytes()).expect("the answer parses"),
     )
 }
 
-fn session(local: &SessionDescription, remote: &SessionDescription, now: Instant) -> MediaSession {
+pub(crate) fn session(
+    local: &SessionDescription,
+    remote: &SessionDescription,
+    now: Instant,
+) -> MediaSession {
     let plan = local
         .media_plan(remote, 0)
         .expect("a plan")
@@ -5283,6 +5401,278 @@ fn concealment_after_a_hole(hole_played_as: Playback) {
     assert!(
         splices >= 40,
         "only {splices} splices into concealment were checked"
+    );
+}
+
+/// A packet lost in the middle of a word, with the one behind it not yet
+/// arrived, leaves the jitter buffer with nothing to play and no way to tell
+/// that from a far end gone quiet. The frame was played as silence: a hole
+/// of twenty milliseconds in the word, where the same loss with a packet
+/// behind it is concealed. The first sixty milliseconds of a buffer run dry
+/// on the far end's audio are concealed now, and a stream that has stopped
+/// is silence after them.
+#[test]
+fn a_buffer_run_dry_in_the_middle_of_a_tone_plays_the_tone_on_before_it_plays_silence() {
+    let offer = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+         m=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+    let answer = "v=0\r\no=- 1 1 IN IP4 192.0.2.2\r\ns=-\r\nc=IN IP4 192.0.2.2\r\nt=0 0\r\n\
+         m=audio 40002 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+    let now = Instant::now();
+    let (ours, theirs) = plan_pair(offer, answer);
+    let mut sender = session(&theirs, &ours, now);
+    let mut receiver = session(&ours, &theirs, now);
+    let mut at = now;
+    let mut samples = vec![0_i16; 160];
+    let mut phase = 0_u32;
+    let mut played = vec![0_i16; 160];
+    let mut outcomes = Vec::new();
+    for index in 0..60_usize {
+        tone(&mut samples, 8_000, &mut phase);
+        let datagram = sender
+            .capture(&samples, at)
+            .expect("it encodes")
+            .map(|out| out.payload.to_vec());
+        // nothing of the far end arrives from its thirtieth packet on
+        if let Some(mut datagram) = datagram
+            && index < 30
+        {
+            receiver.receive(
+                &mut datagram,
+                "192.0.2.2:40002".parse().expect("an address"),
+                at,
+            );
+        }
+        outcomes.push((receiver.playback(&mut played), loudness(&played)));
+        at += TICK;
+    }
+    let dry = (10..outcomes.len())
+        .find(|&index| outcomes[index].0 != Playback::Packet)
+        .expect("the buffer ran dry");
+    let (first, loud) = outcomes[dry];
+    assert_eq!(first, Playback::Concealed, "the first frame with nothing");
+    assert!(
+        loud >= 2_000,
+        "the tone played on, at {loud} against the tone's 8000"
+    );
+    let concealed = outcomes[dry..]
+        .iter()
+        .take_while(|(outcome, _)| *outcome == Playback::Concealed)
+        .count();
+    assert_eq!(concealed, 3, "sixty milliseconds of it and no more");
+    assert!(
+        outcomes[dry + concealed..]
+            .iter()
+            .all(|&(outcome, loud)| outcome == Playback::Silence && loud == 0),
+        "and a stream that has stopped is silence: {:?}",
+        &outcomes[dry..]
+    );
+}
+
+/// What an Opus sender with its discontinuous transmission on puts on the
+/// wire, one entry a frame: a word, then the room it was said in. `None` is a
+/// frame it did not send.
+#[cfg(feature = "opus")]
+fn opus_that_stops_in_pauses(words: usize, room: usize) -> Vec<Option<Vec<u8>>> {
+    use sipral_media::opus::{Encoder, FrameDuration, SampleRate};
+    let mut encoder =
+        Encoder::new(SampleRate::Fullband, FrameDuration::Micros20000).expect("an encoder");
+    encoder.set_dtx(true).expect("it stops in pauses");
+    let mut samples = vec![0_i16; encoder.frame_samples()];
+    let mut seed = 1_u32;
+    (0..words + room)
+        .map(|index| {
+            for (n, slot) in samples.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let hiss = i16::try_from(seed >> 16 & 0x1ff).unwrap_or(0) - 256;
+                let word = voiced(index * 960 + n, 48_000);
+                *slot = if index < words { word } else { hiss };
+            }
+            let mut payload = vec![0_u8; 1_500];
+            let length = encoder.encode(&samples, &mut payload).expect("it encodes");
+            payload.truncate(length);
+            // a frame of two octets or less need not be sent (opus_encoder.h)
+            (length > 2).then_some(payload)
+        })
+        .collect()
+}
+
+/// A far end on Opus that sends nothing in its pauses but a frame of its
+/// room's noise every 400 ms. Between two of those the room was heard for
+/// 80 ms and was then dead silence for 320, over and over: the pause pulsed.
+/// The decoder's own noise carries it from one frame to the next, and a far
+/// end that has stopped for good is silence soon after.
+#[cfg(feature = "opus")]
+#[test]
+fn an_opus_far_end_that_stops_in_its_pauses_leaves_its_room_behind_it_unbroken() {
+    let now = Instant::now();
+    let (ours, theirs) = plan_pair(
+        "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+         m=audio 40000 RTP/AVP 96\r\na=rtpmap:96 opus/48000/2\r\n",
+        "v=0\r\no=- 1 1 IN IP4 192.0.2.2\r\ns=-\r\nc=IN IP4 192.0.2.2\r\nt=0 0\r\n\
+         m=audio 40002 RTP/AVP 96\r\na=rtpmap:96 opus/48000/2\r\n",
+    );
+    let mut receiver = session(&ours, &theirs, now);
+    let from: SocketAddr = "192.0.2.2:40002".parse().expect("an address");
+    let sent = opus_that_stops_in_pauses(100, 400);
+    let unsent = sent[200..].iter().filter(|frame| frame.is_none()).count();
+    assert!(unsent > 200, "it stopped in the pause: {unsent} of 300");
+
+    let mut played = vec![0_i16; receiver.frame_samples()];
+    let mut heard = Vec::new();
+    let mut at = now;
+    let mut sequence = 0_u16;
+    // two seconds more, in which nothing comes at all
+    for (index, frame) in sent.iter().chain(&vec![None; 100]).enumerate() {
+        if let Some(payload) = frame {
+            let mut datagram = vec![0x80, 96];
+            datagram.extend(sequence.to_be_bytes());
+            datagram.extend(u32::try_from(index * 960).unwrap_or(0).to_be_bytes());
+            datagram.extend([0, 0, 0, 7]);
+            datagram.extend(payload);
+            receiver.receive(&mut datagram, from, at);
+            sequence = sequence.wrapping_add(1);
+        }
+        let outcome = receiver.playback(&mut played);
+        heard.push((outcome, loudness(&played)));
+        at += TICK;
+    }
+
+    // from a second into the pause, once the sender has stopped for the first time
+    let pause = &heard[200..500];
+    let holes = pause.iter().filter(|(_, loud)| *loud == 0).count();
+    assert_eq!(holes, 0, "frames of dead silence in the pause: {pause:?}");
+    // the decoder fades what it last heard before its noise takes over, which
+    // dips for a frame or two and does not stop
+    let level = |of: Playback| {
+        let of: Vec<i64> = pause
+            .iter()
+            .filter(|(outcome, _)| *outcome == of)
+            .map(|&(_, loud)| loud)
+            .collect();
+        of.iter().sum::<i64>() / i64::try_from(of.len()).unwrap_or(1).max(1)
+    };
+    let (described, made) = (level(Playback::Packet), level(Playback::ComfortNoise));
+    assert!(
+        made * 3 >= described,
+        "the room goes on at its level: {made} between frames at {described}"
+    );
+    assert!(
+        heard[550..]
+            .iter()
+            .all(|&(outcome, loud)| outcome == Playback::Silence && loud == 0),
+        "a far end that has stopped is silence: {:?}",
+        &heard[500..]
+    );
+}
+
+/// The jitter buffer drops or adds a frame only where nothing is heard. In a
+/// room's noise the frame would be missed by the decoder behind it, and
+/// heard; the detector still calls that noise a pause for the listeners that
+/// ask it. A-law has no zero, and its silence is silence all the same.
+#[test]
+fn the_jitter_buffer_is_told_of_a_pause_only_where_there_is_nothing_to_hear() {
+    let line = |port: u16, law: &str| {
+        format!(
+            "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+             m=audio {port} RTP/AVP {law}\r\n"
+        )
+    };
+    let now = Instant::now();
+    for law in ["0", "8"] {
+        let (ours, theirs) = plan_pair(&line(40_000, law), &line(40_002, law));
+        let mut sender = session(&theirs, &ours, now);
+        let mut receiver = session(&ours, &theirs, now);
+        let mut at = now;
+        let mut paused = [false; 2];
+        for index in 0..200_usize {
+            let room = index < 100;
+            let samples: Vec<i16> = (0..160)
+                .map(|n| match (room, n % 16 < 8) {
+                    (false, _) => 0,
+                    (true, true) => 40,
+                    (true, false) => -40,
+                })
+                .collect();
+            let datagram = sender
+                .capture(&samples, at)
+                .expect("it encodes")
+                .map(|out| out.payload.to_vec());
+            if let Some(mut datagram) = datagram {
+                receiver.receive(
+                    &mut datagram,
+                    "192.0.2.1:40002".parse().expect("an address"),
+                    at,
+                );
+            }
+            let _ = receiver.playback(&mut vec![0_i16; 160]);
+            // the room, and the silence after it, each once it has settled
+            if index % 100 >= 50 {
+                paused[usize::from(!room)] |= receiver.in_a_pause_for_test();
+            }
+            at += TICK;
+        }
+        assert_eq!(paused, [false, true], "law {law}: the room, then silence");
+    }
+}
+
+/// A decoder made for a stream's new format has heard nothing yet, so it has
+/// nothing to carry on from: a buffer found dry straight after the change is
+/// silence and is called silence, as it is when a call opens.
+#[test]
+fn a_buffer_dry_after_a_change_of_format_is_silence_not_a_loss_concealed() {
+    let offer = "v=0\r\no=- 1 1 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\nt=0 0\r\n\
+         m=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+    let answer = "v=0\r\no=- 1 1 IN IP4 192.0.2.2\r\ns=-\r\nc=IN IP4 192.0.2.2\r\nt=0 0\r\n\
+         m=audio 40002 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+    let now = Instant::now();
+    let (ours, theirs) = plan_pair(offer, answer);
+    let mut sender = session(&theirs, &ours, now);
+    let mut receiver = session(&ours, &theirs, now);
+    let mut at = now;
+    let mut samples = vec![0_i16; 160];
+    let mut phase = 0_u32;
+    let mut played = vec![0_i16; 160];
+    let mut last = Playback::Silence;
+    for _ in 0..30 {
+        tone(&mut samples, 8_000, &mut phase);
+        let datagram = sender
+            .capture(&samples, at)
+            .expect("it encodes")
+            .map(|out| out.payload.to_vec());
+        if let Some(mut datagram) = datagram {
+            receiver.receive(
+                &mut datagram,
+                "192.0.2.2:40002".parse().expect("an address"),
+                at,
+            );
+        }
+        last = receiver.playback(&mut played);
+        at += TICK;
+    }
+    assert_eq!(last, Playback::Packet, "the tone was playing");
+    receiver
+        .reformat(
+            &plan_of(&ours, &theirs),
+            20,
+            &MediaConfig::default(),
+            Vec::new(),
+            false,
+            at,
+        )
+        .expect("the same format again");
+    let mut after = Vec::new();
+    for _ in 0..8 {
+        let outcome = receiver.playback(&mut played);
+        if outcome != Playback::Packet {
+            after.push((outcome, loudness(&played)));
+        }
+    }
+    assert!(!after.is_empty(), "the buffer ran dry");
+    assert!(
+        after
+            .iter()
+            .all(|&(outcome, loud)| outcome == Playback::Silence && loud == 0),
+        "a decoder that has heard nothing conceals nothing: {after:?}"
     );
 }
 
@@ -14054,8 +14444,8 @@ fn a_call_answered_after_the_account_moved_behind_a_nat_writes_the_public_contac
 struct Earpiece {
     /// Frames taken.
     played: u32,
-    /// Frames played as silence because the buffer had nothing, once
-    /// playout had begun.
+    /// Frames the buffer had nothing for, once playout had begun: played
+    /// as concealment at first and as silence after.
     dry: u32,
     /// Of those, the frames of runs that neither began straight after the
     /// tone nor ended straight into it: silence heard in the far end's
@@ -14122,10 +14512,18 @@ fn earpiece_against(skew_ppm: i64, pulls: u32, per_callback: u32) -> (crate::Qua
         let mut session = pair.callee.engine.session(remote).expect("media");
         for _ in 0..per_callback {
             let mut played = vec![0_i16; session.frame_samples()];
+            let before = session.statistics(at(next_capture)).quality;
             let outcome = session.playback(&mut played);
+            let after = session.statistics(at(next_capture)).quality;
             let tone_heard = outcome == Playback::Packet && loudness(&played) >= 500;
             heard.played += 1;
-            if outcome == Playback::Silence && started {
+            // the first frames of a dry buffer are concealed, as a loss is,
+            // and nothing here is lost: a concealed frame that neither
+            // stretched a pause nor stood for a packet is one of them
+            let concealed_dry = outcome == Playback::Concealed
+                && after.stretched == before.stretched
+                && after.lost == before.lost;
+            if (outcome == Playback::Silence || concealed_dry) && started {
                 heard.dry += 1;
                 run += 1;
             } else {

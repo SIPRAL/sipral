@@ -132,7 +132,9 @@ pub enum MediaError {
     IceRequired,
     /// ICE was offered and rtcp-mux was not agreed, leaving an RTCP component with no address. As
     /// for [`MediaError::DtlsNeedsRtcpMux`]: our ICE offers always ask for mux, so the peer removed
-    /// it.
+    /// it. Only under [`IcePolicy::Required`]; otherwise the call runs without ICE.
+    ///
+    /// [`IcePolicy::Required`]: crate::IcePolicy::Required
     #[cfg(feature = "ice")]
     IceNeedsRtcpMux,
     /// Consent on the selected pair is gone: no authenticated response for 30 s, or a 403 (RFC 7675

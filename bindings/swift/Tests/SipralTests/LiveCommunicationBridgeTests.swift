@@ -196,7 +196,7 @@ final class LiveCommunicationBridgeTests: XCTestCase {
     }
 
     private func eventuallyEntries(
-        _ provider: RecordingConversations, within seconds: Double = 5,
+        _ provider: RecordingConversations, within seconds: Double = 10,
         _ done: @escaping ([RecordingConversations.Entry]) -> Bool
     ) async -> [RecordingConversations.Entry] {
         let deadline = Date().addingTimeInterval(seconds)

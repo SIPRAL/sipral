@@ -383,8 +383,8 @@ class Stack:
         with it off is refused. Nothing is sent while suspended.
 
         ``stun_fallbacks`` (``host:port``, in order) are used when
-        ``stun_server`` gives no address within 5.5 s. A failed server is
-        skipped for 30 s, doubling up to ten minutes;
+        ``stun_server`` gives no address within 5.5 s; the first of them is
+        asked beside it after 0.5 s of silence. A failed server is skipped for 30 s, doubling up to ten minutes;
         `SIPRAL_EVENT_KIND_STUN_SERVER` reports each move or total failure.
 
         ``nat=Nat.STUN`` needs ``stun_server``; ``turn_server`` needs it plus
@@ -873,6 +873,7 @@ class Stack:
         subscription_retry_max_seconds: int = 0,
         instance_id: str | None = None,
         headers=None,
+        registration_retry_max_seconds: int = 0,
     ) -> Account:
         """`sipral_account_add`. See :class:`sipral.account.Account`.
 
@@ -919,6 +920,12 @@ class Stack:
         for a busy-lamp panel that wants its lamps back within minutes.
         ``0`` keeps RFC 5626 Section 4.5's 1800, under 30 is taken as 30, and
         a `Retry-After` from the notifier is still honoured above it.
+        ``registration_retry_max_seconds`` is the same for the account's
+        registration, so that a phone is reachable again soon after a long
+        outage of its registrar. The lower it is, the more a registrar that
+        has just come back is asked at once. ``0`` keeps RFC 5626 Section
+        4.5's 1800, under 30 is taken as 30, and a `Retry-After` from the
+        registrar is still honoured above it.
 
         ``session_timer`` (:class:`sipral.enums.SessionTimer`): ``0`` default,
         ``OFF``, or ``INTERVAL`` with ``session_interval_seconds`` (90+,
@@ -1020,6 +1027,7 @@ class Stack:
             subscription_retry_max_seconds=subscription_retry_max_seconds,
             instance_id=instance_id,
             headers=headers,
+            registration_retry_max_seconds=registration_retry_max_seconds,
         )
         account.tls_client_certificate = tls_client_certificate
         with self._lock:
@@ -2092,7 +2100,7 @@ class Stack:
         No-op without `nat=Nat.STUN`. Otherwise the poll thread routes the
         socket's traffic to the STUN entry points, and the *calling* thread
         blocks until `SIPRAL_EVENT_KIND_NAT_MAPPING`. The library answers
-        within 5.5 s; ``timeout`` above that only trips if the poll thread
+        within 5.5 s, a dead TURN server included; ``timeout`` above that only trips if the poll thread
         stopped.
         """
         if self._nat != lib.SIPRAL_NAT_STUN:

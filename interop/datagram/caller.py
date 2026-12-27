@@ -21,6 +21,8 @@ Environment: ``SIPRAL_AOR``, ``SIPRAL_AUTH_USER``, ``SIPRAL_AUTH_PASSWORD``,
 ``SIPRAL_SRTP=off`` places the call with no SDES at all, and
 ``SIPRAL_SRTP=best_effort`` offers SDES on plain ``RTP/AVP``, keyed when
 the answer takes a key and plain when it takes none (required by default);
+``SIPRAL_ICE=offered`` offers ICE and goes on without it when the far end has
+none that can be used (off by default);
 ``SIPRAL_STREAM_FALLBACK=0`` turns the layer's stream fallback off, and
 ``SIPRAL_STREAM_SERVER`` (``host:port``) names where it connects, for a
 server that takes TCP on another port than UDP. ``SIPRAL_UDP_ANYWAY_BYTES``
@@ -87,6 +89,7 @@ from sipral.errors import SipralError
 from sipral.locate import lookup
 from sipral.signalling import TlsTrust
 
+ICE_POLICIES = {"off": lib.SIPRAL_ICE_OFF, "offered": lib.SIPRAL_ICE_OFFERED}
 SRTP_POLICIES = {
     "off": lib.SIPRAL_SRTP_NOT_OFFERED,
     "best_effort": lib.SIPRAL_SRTP_BEST_EFFORT,
@@ -214,6 +217,7 @@ async def main() -> None:
         bind_host=route_to(server),
         audio=AudioMode.APPLICATION,
         codecs=os.environ.get("SIPRAL_CODECS") or None,
+        ice=ICE_POLICIES[os.environ.get("SIPRAL_ICE", "off")],
         stream_fallback=os.environ.get("SIPRAL_STREAM_FALLBACK", "1") != "0",
         stream_server=os.environ.get("SIPRAL_STREAM_SERVER") or None,
         datagram_without_stream_bytes=int(os.environ.get("SIPRAL_UDP_ANYWAY_BYTES", "0")),

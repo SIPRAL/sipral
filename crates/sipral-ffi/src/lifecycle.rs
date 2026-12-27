@@ -458,6 +458,9 @@ entry! {
     /// versioned and a build reads only its known layouts. Storing and
     /// protecting them is the application's: they name an address of record.
     ///
+    /// A binding granted and not lapsed is kept while a REGISTER for it is
+    /// unanswered too, with the sequence number that one used.
+    ///
     /// `SIPRAL_STATUS_WRONG_STATE` when there is nothing to keep: never
     /// registered, never will, failed, or given up. The clock is read, not
     /// moved, so a snapshot on the way into suspend cannot reject a later
@@ -682,6 +685,8 @@ mod tests {
             tls_client_tag_len: 0,
             subscription_retry_max_seconds: 0,
             reserved_1_13: 0,
+            registration_retry_max_seconds: 0,
+            reserved_1_18: 0,
         }
     }
 

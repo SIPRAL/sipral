@@ -68,7 +68,7 @@ pub(crate) struct Session {
     /// it said: read ahead of `base` when a stream joins.
     given: Vec<Option<Direction>>,
     /// The next `o=` version. It climbs across a refused offer too (§8).
-    version: u64,
+    pub(crate) version: u64,
     pub(crate) hold: Hold,
     /// This end offered and awaits the answer; after a 2xx it comes in the
     /// ACK (§13.2.2.4).

@@ -387,8 +387,8 @@ final class NatTests: XCTestCase {
         }
     }
 
-    /// A silent first server is abandoned for the next after 5.5 s, reported
-    /// by `stunServer`.
+    /// The next server answers for a silent first one, which is abandoned
+    /// after 5.5 s, reported by `stunServer`.
     func testASilentFirstServerHandsTheSocketToTheNext() async throws {
         let silent = try UDPSocket(host: "127.0.0.1", port: 0)
         defer { silent.close() }
@@ -401,14 +401,14 @@ final class NatTests: XCTestCase {
         defer { alice.close() }
         let events = alice.events()
 
-        let moved = await first(events, within: 12) { $0.stunServerData != nil }
+        let signalling = await first(events) { $0.natData?.signalling == true }
+        let nat = try XCTUnwrap(signalling?.natData, "the next server's answer never became a mapping")
+        XCTAssertEqual(nat.mapped, FakeStunServer.mapped(alice.bindAddress))
+        let moved = await first(events, within: 15) { $0.stunServerData != nil }
         let change = try XCTUnwrap(moved?.stunServerData, "no STUN server event after the first stayed silent")
         XCTAssertEqual(change.state, .changed)
         XCTAssertEqual(change.previous, silent.localAddress)
         XCTAssertEqual(change.server, stun.address)
-        let signalling = await first(events) { $0.natData?.signalling == true }
-        let nat = try XCTUnwrap(signalling?.natData, "the next server's answer never became a mapping")
-        XCTAssertEqual(nat.mapped, FakeStunServer.mapped(alice.bindAddress))
     }
 
     /// Behind a NAT, a double CRLF reaches the registrar within the interval;

@@ -194,6 +194,8 @@ struct Managed {
     /// Codecs offered by [`MediaEngine::change_codecs`] and not answered yet. A refusal leaves the
     /// old list (RFC 3261 §14.1).
     pending: Option<Pending>,
+    /// This end offered a new address and the far end has not agreed to it.
+    moving: bool,
     /// The far end answered with keying the call's SRTP policy refuses. The call is hung up with a
     /// `Reason` once its 2xx is acknowledged.
     refused_keying: bool,
@@ -255,6 +257,13 @@ impl Managed {
         if let Some(remote) = self.remote.as_ref() {
             self.payloads.note(remote);
         }
+    }
+
+    /// The `o=` version of an answer: above every one this end has written (RFC 3264 §8), in an offer
+    /// that crossed the far end's and was refused as well.
+    fn next_version(&self, agent: &UserAgent, call: CallHandle) -> u64 {
+        let written = agent.session_version(call).unwrap_or(0);
+        self.version.max(written).saturating_add(1)
     }
 
     /// This end's description, to change and offer again: without the streams the far end refused.
@@ -1289,7 +1298,8 @@ impl MediaEngine {
     /// # Errors
     ///
     /// As [`MediaEngine::ice_lines`], and [`MediaError::IceRequired`] for an offer without ICE where
-    /// the call requires it.
+    /// the call requires it, or [`MediaError::IceNeedsRtcpMux`] for one with RTCP on a port of its
+    /// own.
     #[cfg(feature = "ice")]
     fn reoffer_ice(
         &mut self,
@@ -1313,8 +1323,13 @@ impl MediaEngine {
         if without && !lite {
             return Ok(None);
         }
-        if matches!(peer, Some(None)) && catalog.ice().requires() {
-            return Err(MediaError::IceRequired);
+        if catalog.ice().requires() {
+            if matches!(peer, Some(None)) {
+                return Err(MediaError::IceRequired);
+            }
+            if offered.is_some_and(|stream| splits_rtcp(offer, stream)) {
+                return Err(MediaError::IceNeedsRtcpMux);
+            }
         }
         let before = self
             .calls
@@ -1380,15 +1395,17 @@ impl MediaEngine {
 
     /// The ICE agent a settled plan calls for, or `None` if the call does not use ICE.
     ///
-    /// Three peers end up with `None` and run on `c=`/`m=` with symmetric RTP: one that wrote no
-    /// ICE lines (Asterisk's default), one that listed no candidate at all, and one whose default
+    /// Four peers end up with `None` and run on `c=`/`m=` with symmetric RTP: one that wrote no
+    /// ICE lines (Asterisk's default), one that listed no candidate at all, one whose default
     /// destination is missing from its candidates (the ICE mismatch of RFC 8839 §4.2.5, typical of
-    /// an ALG). Under [`IcePolicy::Required`] each is [`MediaError::IceRequired`].
+    /// an ALG), and one that keeps RTCP on a port of its own (an Asterisk endpoint with ICE and
+    /// without `rtcp_mux`), which would need a second component this facade does not have. Under
+    /// [`IcePolicy::Required`] the first three are [`MediaError::IceRequired`] and the last
+    /// [`MediaError::IceNeedsRtcpMux`].
     ///
     /// # Errors
     ///
-    /// [`MediaError::IceRequired`] as above, [`MediaError::IceNeedsRtcpMux`] when the peer dropped
-    /// `a=rtcp-mux`, [`MediaError::Ice`] for credentials the agent refuses.
+    /// As above, and [`MediaError::Ice`] for credentials the agent refuses.
     ///
     /// [`IcePolicy::Required`]: crate::IcePolicy::Required
     #[cfg(feature = "ice")]
@@ -1448,10 +1465,12 @@ impl MediaEngine {
             return refuse(());
         };
         let heard = managed.heard.clone();
-        // a peer that agreed to ICE but dropped rtcp-mux would need a second component, which this
-        // facade does not have
         if matches!(plan.rtcp, RtcpPlan::SeparatePort { .. }) {
-            return Err(MediaError::IceNeedsRtcpMux);
+            return if required {
+                Err(MediaError::IceNeedsRtcpMux)
+            } else {
+                Ok(None)
+            };
         }
         // the agent that waited with the relay, one sharing the fork's relay, or a new one
         let mut ice = if let Some(ice) = held.take() {
@@ -2093,6 +2112,7 @@ impl MediaEngine {
                 rung_with_media: false,
                 payloads: Payloads::default(),
                 pending: None,
+                moving: false,
                 refused_keying: false,
                 exposure: Exposure::default(),
                 text,
@@ -2277,6 +2297,7 @@ impl MediaEngine {
                 rung_with_media: false,
                 payloads: Payloads::default(),
                 pending: None,
+                moving: false,
                 refused_keying: false,
                 exposure: Exposure::default(),
                 text,
@@ -3123,6 +3144,10 @@ impl MediaEngine {
                 ice.top_up();
                 ice.handle_timeout(now);
             }
+            #[cfg(feature = "video")]
+            for (_, relay) in self.moving_relays() {
+                relay.handle_timeout(now);
+            }
         }
     }
 
@@ -3142,6 +3167,11 @@ impl MediaEngine {
             let waiting = waiting.chain(self.videos_gathered.values());
             waiting.filter_map(crate::ice::Ice::deadline).min()
         };
+        #[cfg(all(feature = "ice", feature = "video"))]
+        let waiting = [waiting, self.moving_deadline()]
+            .into_iter()
+            .flatten()
+            .min();
         #[cfg(not(feature = "ice"))]
         let waiting = None;
         #[cfg(feature = "video")]
@@ -3224,6 +3254,12 @@ impl MediaEngine {
                 ));
             }
         }
+        #[cfg(feature = "video")]
+        for (call, relay) in self.moving_relays() {
+            if let Some(datagram) = relay.poll_transmit() {
+                return Some((call, datagram));
+            }
+        }
         None
     }
 
@@ -3253,6 +3289,12 @@ impl MediaEngine {
                 ice.handle_datagram(from, data, now),
                 crate::ice::Taken::Consumed
             ) {
+                return true;
+            }
+        }
+        #[cfg(feature = "video")]
+        for (_, relay) in self.moving_relays() {
+            if relay.receive(local, from, data, now) {
                 return true;
             }
         }
@@ -3555,6 +3597,7 @@ impl MediaEngine {
                 remote,
             } => {
                 self.redescribed(*call, local.as_deref(), remote.as_deref(), now);
+                self.moved_as_described(*call);
                 // tell the stream whether this end holds the far end; direction attributes alone
                 // cannot say
                 if let Some(held) = self.sessions.get(call) {
@@ -3571,6 +3614,7 @@ impl MediaEngine {
                 ..
             } => {
                 if let Some(managed) = self.calls.get_mut(call) {
+                    managed.moving = false;
                     managed.pending = None;
                     // a refused ICE restart never happened (RFC 8839 §4.4)
                     #[cfg(feature = "ice")]
@@ -3768,6 +3812,7 @@ impl MediaEngine {
                 rung_with_media: false,
                 payloads: Payloads::default(),
                 pending: None,
+                moving: false,
                 refused_keying: false,
                 exposure: Exposure::default(),
                 text: None,
@@ -3816,6 +3861,7 @@ impl MediaEngine {
                 // candidates to give, and what was asked of the first one was not asked of it
                 remote: None,
                 pending: None,
+                moving: false,
                 refused_keying: false,
                 #[cfg(feature = "ice")]
                 restarting: None,
@@ -4048,7 +4094,7 @@ impl MediaEngine {
             let _ = agent.reject_reoffer(call, StatusCode::NOT_ACCEPTABLE_HERE, now);
             return;
         };
-        let (version, session_id) = (managed.version.saturating_add(1), managed.session_id);
+        let (version, session_id) = (managed.next_version(agent, call), managed.session_id);
         let (catalog, text) = (managed.catalog.clone(), managed.text);
         let (config, ssrc) = (managed.config.clone(), managed.identity.ssrc);
         // refuse here, or an SRTP-required call silently downgrades; the far end's key under a
@@ -4123,8 +4169,8 @@ impl MediaEngine {
                     &offer,
                     &mut answer,
                 );
-                let bytes = answer.to_bytes();
-                if agent.accept_reoffer(call, &bytes, now).is_ok()
+                let moved = self.is_moved_by(call, &answer);
+                if agent.accept_reoffer(call, &answer.to_bytes(), now).is_ok()
                     && let Some(managed) = self.calls.get_mut(&call)
                 {
                     managed.version = version;
@@ -4137,6 +4183,7 @@ impl MediaEngine {
                     self.answered_ice(call, ice);
                     #[cfg(feature = "video")]
                     self.answered_video_ice(call, video_ice);
+                    let _ = moved && agent.crossed_change_made(call, now);
                     // the result comes back as UaEvent::SessionChanged, which settles the plan
                 }
             }
@@ -5354,9 +5401,16 @@ fn describe_ice(
     }
 }
 
+/// Whether an offered stream has RTCP on a port of its own.
+#[cfg(feature = "ice")]
+fn splits_rtcp(offer: &SessionDescription, offered: &MediaDescription) -> bool {
+    !offered.has_rtcp_mux() && !offer.refuses_rtcp(offered)
+}
+
 /// The same for one of its streams: `answering` is the offer and the stream of it this one answers,
 /// and `tag` the identification-tag an offer that trickles gives it. `false` when the offer has no
-/// ICE on the stream, and nothing is written.
+/// ICE on the stream, or has it with RTCP on a port of its own, and nothing is written: no agent
+/// here would answer the checks the lines ask for.
 #[cfg(feature = "ice")]
 fn describe_stream_ice(
     stream: &mut MediaDescription,
@@ -5366,7 +5420,7 @@ fn describe_stream_ice(
 ) -> bool {
     let offered = answering.and_then(|(_, offered)| offered);
     if let Some((offer, Some(offered))) = answering
-        && sipral_nat::ice::parse_remote(offer, offered).is_none()
+        && (sipral_nat::ice::parse_remote(offer, offered).is_none() || splits_rtcp(offer, offered))
     {
         return false;
     }

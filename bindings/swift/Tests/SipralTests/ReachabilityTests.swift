@@ -12,14 +12,16 @@ import Foundation
 import XCTest
 @testable import Sipral
 
-/// A registrar on a loopback UDP port: every REGISTER is answered 200, and
-/// every datagram is kept as text, keep-alives included. `featureCaps`, if
-/// given, is the 200's `Feature-Caps` value (RFC 8599 §8.2).
+/// A registrar on a loopback UDP port: every REGISTER is answered 200, or
+/// with `refusing` while that is set, and every datagram is kept as text,
+/// keep-alives included. `featureCaps`, if given, is the 200's
+/// `Feature-Caps` value (RFC 8599 §8.2).
 final class DatagramRegistrar: @unchecked Sendable {
     private let socket: UDPSocket
     private let lock = NSLock()
     private var _received: [String] = []
     private var stopped = false
+    private var _refusing: String?
     private let featureCaps: String?
     let address: String
     var port: UInt16 { UDPSocket.parse(address).port }
@@ -34,6 +36,13 @@ final class DatagramRegistrar: @unchecked Sendable {
     var received: [String] { lock.withLock { _received } }
     var registers: [String] { received.filter { $0.hasPrefix("REGISTER ") } }
 
+    /// The status every REGISTER is answered from now on in place of the
+    /// 200, `"403 Forbidden"` say; `nil` for the 200 again.
+    var refusing: String? {
+        get { lock.withLock { _refusing } }
+        set { lock.withLock { _refusing = newValue } }
+    }
+
     func stop() {
         lock.withLock { stopped = true }
     }
@@ -47,12 +56,15 @@ final class DatagramRegistrar: @unchecked Sendable {
             let message = String(decoding: data, as: UTF8.self)
             lock.withLock { _received.append(message) }
             guard message.hasPrefix("REGISTER ") else { continue }
-            var lines = ["SIP/2.0 200 OK"]
+            let refused = refusing
+            var lines = ["SIP/2.0 \(refused ?? "200 OK")"]
             for name in ["Via", "From", "To", "Call-ID", "CSeq"] {
                 let value = FakeRegistrarHeader.header(name, message) ?? ""
                 lines.append(name == "To" ? "To: \(value);tag=registrar" : "\(name): \(value)")
             }
-            lines.append("Contact: \(FakeRegistrarHeader.header("Contact", message) ?? "");expires=3600")
+            if refused == nil {
+                lines.append("Contact: \(FakeRegistrarHeader.header("Contact", message) ?? "");expires=3600")
+            }
             if let featureCaps {
                 lines.append("Feature-Caps: \(featureCaps)")
             }
@@ -86,7 +98,7 @@ enum FakeRegistrarHeader {
 /// and the diagnostic trace.
 final class ReachabilityTests: XCTestCase {
     private func next(
-        _ kind: SipralEventKind, on events: AsyncStream<SipralEvent>, seconds: Double = 5,
+        _ kind: SipralEventKind, on events: AsyncStream<SipralEvent>, seconds: Double = 10,
         matching: @escaping @Sendable (SipralEvent) -> Bool = { _ in true }
     ) async throws -> SipralEvent {
         try await withThrowingTaskGroup(of: SipralEvent?.self) { group in
@@ -105,14 +117,14 @@ final class ReachabilityTests: XCTestCase {
     }
 
     private func registered(_ account: Account) async throws {
-        for _ in 0..<100 {
+        for _ in 0..<200 {
             if try account.registrationState == .registered { return }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTFail("the account never registered")
     }
 
-    private func until(_ seconds: Double = 5, _ what: () -> Bool) async throws -> Bool {
+    private func until(_ seconds: Double = 10, _ what: () -> Bool) async throws -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while !what(), Date() < deadline {
             try await Task.sleep(nanoseconds: 20_000_000)

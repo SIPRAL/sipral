@@ -9,15 +9,17 @@ import XCTest
 /// A registrar on a loopback UDP port that challenges every REGISTER
 /// without credentials with a 401, grants an authenticated one for two
 /// seconds, so it is refreshed within one, and keeps every REGISTER it
-/// received.
+/// received. One made `refusing` answers every REGISTER 503 instead.
 final class ChallengingRegistrar: @unchecked Sendable {
     private let socket: UDPSocket
     private let lock = NSLock()
     private var _registers: [String] = []
     private var stopped = false
     let address: String
+    private let refusing: Bool
 
-    init() throws {
+    init(refusing: Bool = false) throws {
+        self.refusing = refusing
         socket = try UDPSocket(host: "127.0.0.1", port: 0)
         address = socket.localAddress
         Thread { [weak self] in self?.serve() }.start()
@@ -39,7 +41,10 @@ final class ChallengingRegistrar: @unchecked Sendable {
             guard message.hasPrefix("REGISTER ") else { continue }
             lock.withLock { _registers.append(message) }
             var lines: [String]
-            if FakeRegistrarHeader.header("Authorization", message) == nil {
+            if refusing {
+                lines = ["SIP/2.0 503 Service Unavailable"]
+                lines += Self.echoed(message)
+            } else if FakeRegistrarHeader.header("Authorization", message) == nil {
                 lines = ["SIP/2.0 401 Unauthorized"]
                 lines += Self.echoed(message)
                 lines.append("WWW-Authenticate: Digest realm=\"sipral.test\", nonce=\"5f3a9c\", algorithm=MD5")
@@ -127,6 +132,38 @@ final class RegistrationFieldsTests: XCTestCase {
             registrar.registers.dropFirst(before).first { FakeRegistrarHeader.header("Expires", $0) == "0" }
         )
         carriesBoth(leaving, "the de-registration")
+    }
+
+    /// `registrationRetryMaxSeconds` caps the back-off of a registrar that
+    /// refuses: the second wait in a row, 60 to 120 seconds by RFC 5626 §4.5,
+    /// stays within the 30 asked for.
+    func testARegistrationRetryLimitCapsTheWaitAfterARefusal() async throws {
+        let registrar = try ChallengingRegistrar(refusing: true)
+        defer { registrar.stop() }
+        let stack = try SipralStack(audio: .application)
+        defer { stack.close() }
+        let events = Recorder(stack.events())
+        let capped = try stack.addAccount(
+            aor: "sip:alice@sipral.test", registrarAddress: registrar.address, registrar: "sip:sipral.test",
+            registrationRetryMaxSeconds: 30
+        )
+        let usual = try stack.addAccount(
+            aor: "sip:bob@sipral.test", registrarAddress: registrar.address, registrar: "sip:sipral.test",
+            subscriptionRetryMaxSeconds: 30
+        )
+        for (account, waits) in [(capped, UInt64(15_000)...30_000), (usual, 60_000...120_000)] {
+            var told: [UInt64] {
+                events.elements.filter { $0.account == account.handle }
+                    .compactMap { $0.registrationData?.retryInMs }.filter { $0 > 0 }
+            }
+            for refusals in 1...2 {
+                try account.register()
+                let refused = await until(10) { told.count >= refusals }
+                XCTAssertTrue(refused, "refusal \(refusals) of \(account.aor) was not reported")
+            }
+            let second = try XCTUnwrap(told.last)
+            XCTAssertTrue(waits.contains(second), "\(account.aor) waits \(second) ms")
+        }
     }
 
     func testFieldsTheStackWritesAndFieldsNoRegisterCarriesAreRefused() throws {

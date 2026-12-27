@@ -53,7 +53,7 @@ use crate::keying::{self, Opening, Shape};
 use crate::pipeline::{self, Coder, Decoded, EXPECTED_LOSS_AT_START};
 use crate::record::{Recorder, RecordingOptions, RecordingSink};
 use crate::share::{Outbox, Ready};
-use crate::stats::StreamStatistics;
+use crate::stats::{FarEnd, StreamStatistics};
 
 /// The largest datagram this session builds; the bound on the two scratch buffers.
 ///
@@ -69,6 +69,25 @@ const DEFAULT_STALL: Duration = Duration::from_secs(10);
 /// This session's RTCP bandwidth in octets per second: 5% of a narrowband call (RFC 3550 §6.2). The
 /// §6.2 five-second minimum decides the actual cadence.
 const RTCP_BANDWIDTH: f64 = 500.0;
+
+/// How long a stream whose jitter buffer has run dry is concealed before it is taken to have
+/// stopped, in milliseconds: three frames of twenty, the longest gap the waveform concealer
+/// fills ([`sipral_media::plc::MAX_GAP_MS`]).
+///
+/// A buffer with nothing in it cannot say whether the next packet is late, lost with the one
+/// behind it, or not coming because the far end went quiet. In the first two the far end is in
+/// the middle of a word, and a frame of silence there is a hole in it; in the third the
+/// concealment fades into the pause it would have been anyway.
+const DRY_CONCEALED_MS: u32 = 60;
+
+/// How long the pause of an Opus sender that stops sending in its pauses is filled with the
+/// decoder's own noise, in milliseconds since its last packet: two of the 400 ms at which such a
+/// sender describes the noise again (RFC 7587 §3.1.3), so that one of them lost leaves no hole.
+const DTX_NOISE_MS: u32 = 800;
+
+/// The loudest sample of digital silence: A-law has no zero, and its silence decodes to eight
+/// (Recommendation G.711, table 1a).
+const UNHEARD: u16 = 8;
 
 /// A datagram to send on the media socket. Borrowed from the session's buffer to avoid allocating
 /// 50 times a second.
@@ -120,14 +139,15 @@ pub enum Playback {
     /// A packet the far end sent.
     Packet,
     /// A lost packet, concealed, or for Opus rebuilt from the FEC copy in the next packet
-    /// ([`StreamStatistics::fec_recovered`]).
+    /// ([`StreamStatistics::fec_recovered`]). Also the first frames after the jitter buffer ran
+    /// dry on the far end's audio, where the packet due is late or lost more often than unsent.
     ///
     /// [`StreamStatistics::fec_recovered`]: crate::StreamStatistics::fec_recovered
     Concealed,
     /// Comfort noise from an RFC 3389 payload or a G.729 Annex B SID frame.
     ComfortNoise,
-    /// Nothing was due: the buffer is filling or the far end stopped. Silence, or comfort noise if
-    /// described, was written.
+    /// Nothing was due: the buffer is filling or the far end has stopped for longer than is
+    /// concealed. Silence, or comfort noise if described, was written.
     Silence,
 }
 
@@ -281,6 +301,11 @@ pub struct MediaSession {
     octets_sent: u64,
     /// Frames rebuilt from FEC ([`Coder::recover`]).
     recovered: u64,
+    /// Milliseconds concealed since the jitter buffer ran dry ([`DRY_CONCEALED_MS`]); the most
+    /// there is while the last thing played was not the far end's audio.
+    dry: u32,
+    /// What tells an Opus sender that stops sending in its pauses.
+    pauses: Pauses,
     /// The loss percentage the encoder is told to expect, and how many far-end reports it has
     /// followed ([`MediaSession::follow_far_loss`]).
     expected_loss: u32,
@@ -445,6 +470,8 @@ impl MediaSession {
             packets_sent: 0,
             octets_sent: 0,
             recovered: 0,
+            dry: u32::MAX,
+            pauses: Pauses::default(),
             expected_loss: EXPECTED_LOSS_AT_START,
             far_reports: 0,
             last_inbound: now,
@@ -573,6 +600,15 @@ impl MediaSession {
         self.rtp.awaiting_keys()
     }
 
+    /// Whether a call with ICE has nowhere to send: it has not found its path yet, or lost the one
+    /// it had ([`MediaError::IcePathLost`]). No audio is sent meanwhile; it ends with
+    /// [`MediaEvent::PathChosen`]. Always `false` on a call without ICE.
+    #[cfg(feature = "ice")]
+    #[must_use]
+    pub fn is_awaiting_path(&self) -> bool {
+        !self.has_path()
+    }
+
     /// Sample rate of the frames passed in and out: the codec's, not the RTP clock's.
     #[must_use]
     pub fn sample_rate(&self) -> u32 {
@@ -686,6 +722,12 @@ impl MediaSession {
         self.expected_loss
     }
 
+    /// Whether the jitter buffer is told the far end is in a pause.
+    #[cfg(test)]
+    pub(crate) fn in_a_pause_for_test(&self) -> bool {
+        self.activity == Activity::Silence
+    }
+
     /// Queue an event as the session itself would.
     #[cfg(test)]
     pub(crate) fn push_event_for_test(&mut self, event: MediaEvent) {
@@ -702,6 +744,10 @@ impl MediaSession {
             codec: self.codec(),
             quality: self.rtp.quality(),
             round_trip: self.rtp.round_trip_time(),
+            far_end: self
+                .rtp
+                .far_report()
+                .map(|report| FarEnd::of(report, self.elapsed(now))),
             packets_sent: self.packets_sent,
             octets_sent: self.octets_sent,
             fec_recovered: self.recovered,
@@ -1168,12 +1214,12 @@ impl MediaSession {
     /// into a call that never keys must still be reported. The handshake has its own timeout.
     #[cfg(feature = "dtls")]
     fn receive_handshake(&mut self, datagram: &[u8], from: SocketAddr, now: Instant) -> Arrival {
-        let possible = self.handshake_source_possible(from);
+        let origin = self.handshake_origin(from);
         let Some(dtls) = self.dtls.as_mut() else {
             // already keyed or failed: a late retransmission, or nobody's
             return Arrival::Dropped(Discard::ForeignAddress);
         };
-        if !dtls.receive(datagram, from, possible, now) {
+        if !dtls.receive(datagram, (from, origin), now) {
             return Arrival::Dropped(Discard::ForeignAddress);
         }
         self.settle_handshake();
@@ -1190,16 +1236,19 @@ impl MediaSession {
         }
     }
 
-    /// Whether a handshake record from `from` may close the DTLS latch
-    /// ([`crate::dtls::Association::receive`]). With ICE, one that is not from an address the far
-    /// end proved has been dropped already (`Ice::handle_datagram`).
+    /// What is known of the address a handshake record came from. With ICE, one that is not from
+    /// an address the far end proved has been dropped already (`Ice::handle_datagram`).
     #[cfg(feature = "dtls")]
-    fn handshake_source_possible(&self, from: SocketAddr) -> bool {
+    fn handshake_origin(&self, from: SocketAddr) -> crate::dtls::Origin {
         #[cfg(feature = "ice")]
         if self.ice.is_some() {
-            return true;
+            return crate::dtls::Origin::Proved;
         }
-        from.ip() == self.rtp.destination().ip()
+        if from.ip() == self.rtp.destination().ip() {
+            crate::dtls::Origin::Signalled
+        } else {
+            crate::dtls::Origin::Unknown
+        }
     }
 
     /// Install the handshake's keys, or report why there are none. Done in one place so keys are
@@ -1351,10 +1400,13 @@ impl MediaSession {
         // detectors listen to the far end before anything of ours is mixed in
         self.signals.heard(room, &mut self.events);
         // the jitter buffer moves its delay only in the far end's pauses, judged on this decoded
-        // frame
-        self.activity = match self.inbound_voice.process(room) {
-            vad::Activity::Speech => Activity::Speech,
-            vad::Activity::Silence => Activity::Silence,
+        // frame. A frame it drops or adds there does not go through the decoder, which in a room's
+        // noise costs a call more than the delay is worth: only a pause with nothing in it is one
+        let paused = self.inbound_voice.process(room) == vad::Activity::Silence;
+        self.activity = if paused && room.iter().all(|said| said.unsigned_abs() <= UNHEARD) {
+            Activity::Silence
+        } else {
+            Activity::Speech
         };
         if let Some(error) = self
             .recorder
@@ -1376,6 +1428,9 @@ impl MediaSession {
     fn fill(&mut self, room: &mut [i16]) -> Playback {
         let coder = &mut self.coder;
         let noise = &mut self.noise;
+        let dry = &mut self.dry;
+        let pauses = &mut self.pauses;
+        let frame_ms = self.frame_ms;
         // the codec arrives on this end's own number for it, which a peer
         // that renumbered a dynamic type (RFC 3264 §6.1) sends with
         let payload_type = self.plan.codec_in;
@@ -1390,13 +1445,23 @@ impl MediaSession {
                 }
                 noise.fill(room);
                 coder.interrupted();
+                *dry = u32::MAX;
                 Playback::ComfortNoise
             }
             Pull::Packet(frame) if frame.payload_type == payload_type => {
+                if coder.makes_noise() {
+                    pauses.heard(&frame, self.frame_ticks);
+                }
                 match coder.decode(frame.payload, room) {
-                    Ok(Decoded::Audio(_)) => Playback::Packet,
+                    Ok(Decoded::Audio(_)) => {
+                        *dry = 0;
+                        Playback::Packet
+                    }
                     // a G.729 SID-only payload: codec comfort noise
-                    Ok(Decoded::Noise(_)) => Playback::ComfortNoise,
+                    Ok(Decoded::Noise(_)) => {
+                        *dry = u32::MAX;
+                        Playback::ComfortNoise
+                    }
                     // a corrupt payload is concealed like a loss
                     Ok(Decoded::Unreadable) | Err(_) => conceal(coder, room),
                 }
@@ -1409,6 +1474,7 @@ impl MediaSession {
                 if let Some(rest) = room.get_mut(written..) {
                     rest.fill(0);
                 }
+                *dry = 0;
                 Playback::Packet
             }
             // named events are not audio; they were read on arrival (`MediaSession::hear_event`)
@@ -1436,16 +1502,27 @@ impl MediaSession {
                     stretch(coder, room)
                 }
             }
-            // nothing decoded or concealed is played, so stop the concealer history
-            // (`Coder::interrupted`)
+            // The buffer has nothing. Straight after the far end's audio that is a packet late
+            // or lost more often than a far end gone quiet, and the first frames of it are
+            // concealed as a loss is (`DRY_CONCEALED_MS`). After that nothing decoded or
+            // concealed is played, so the concealer's history stops (`Coder::interrupted`)
             Pull::Empty => {
-                coder.interrupted();
                 if coder.pause(room).is_some() {
+                    coder.interrupted();
+                    Playback::ComfortNoise
+                } else if *dry < DRY_CONCEALED_MS {
+                    *dry = dry.saturating_add(frame_ms);
+                    conceal(coder, room)
+                } else if pauses.known && *dry < DTX_NOISE_MS {
+                    *dry = dry.saturating_add(frame_ms);
+                    conceal(coder, room);
                     Playback::ComfortNoise
                 } else if noise.is_silent() {
+                    coder.interrupted();
                     room.fill(0);
                     Playback::Silence
                 } else {
+                    coder.interrupted();
                     noise.fill(room);
                     Playback::ComfortNoise
                 }
@@ -2531,6 +2608,9 @@ impl MediaSession {
         // reported loss belongs to the path, not the codec
         coder.expect_loss(self.expected_loss);
         self.coder = coder;
+        // the new decoder has heard nothing it could carry on from
+        self.dry = u32::MAX;
+        self.pauses = Pauses::default();
         self.frame_ms = frame_ms;
         self.frame_ticks = frame_ticks;
         self.payload = vec![0; agreed.max_payload(frame_ms)];
@@ -3053,6 +3133,35 @@ fn conceal(coder: &mut Coder, room: &mut [i16]) -> Playback {
         room.fill(0);
     }
     Playback::Concealed
+}
+
+/// Whether a stream stops in its pauses, read off its packets.
+///
+/// An Opus sender with DTX on sends nothing while nobody speaks but a frame every 400 ms that
+/// describes the noise (RFC 7587 §3.1.3), and no signalling says so. Its packets do: one follows
+/// the last by sequence number and leaves a gap in time, or holds no audio at all.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pauses {
+    /// The sequence number and timestamp of the last packet played.
+    last: Option<(u16, u32)>,
+    /// It has stopped in a pause before.
+    known: bool,
+}
+
+impl Pauses {
+    /// A payload with no more than its TOC octet and a frame count codes no audio (RFC 6716
+    /// §3.2.1).
+    const EMPTY: usize = 2;
+
+    fn heard(&mut self, frame: &Frame<'_>, frame_ticks: u32) {
+        let stopped = self.last.is_some_and(|(sequence, timestamp)| {
+            frame.sequence == sequence.wrapping_add(1)
+                && (frame_ticks.saturating_mul(3)..u32::MAX / 2)
+                    .contains(&frame.timestamp.wrapping_sub(timestamp))
+        });
+        self.known |= stopped || frame.payload.len() <= Self::EMPTY;
+        self.last = Some((frame.sequence, frame.timestamp));
+    }
 }
 
 /// Lengthen a pause by one frame, concealed like a loss but keeping the stream history.

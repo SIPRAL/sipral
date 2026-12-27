@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! Networking ready to use: the sockets, the TLS and the DNS lookups the sans-I/O core leaves to
-//! its caller, for an application that does not want to write them.
+//! Networking ready to use beside the sans-I/O core: UDP and TCP sockets, TLS and the DNS lookups
+//! of RFC 3263, so that a program in Rust, C or C++ starts from its first call.
 //!
-//! The core never opens a socket (`docs/01-architecture.md`, "Who owns the sockets, the resolver
-//! and TLS"). Every binding opens its own with the platform's APIs; an application that drives the
-//! core directly, in Rust or through the C ABI, writes that layer itself or uses this crate. It is
-//! optional and nothing else in the workspace depends on it but the C ABI's `network` feature, so
-//! an application that brings its own networking links none of it.
+//! The core leaves the sockets to its caller (`docs/01-architecture.md`, "Who owns the sockets, the
+//! resolver and TLS"). Every binding opens its own with the platform's APIs; an application that
+//! drives the core directly, in Rust or through the C ABI, uses this crate or a layer of its own.
+//! It is optional, reached from the C ABI through its `network` feature, and an application that
+//! brings its own networking links none of it.
 //!
 //! # What is here
 //!
@@ -58,7 +58,7 @@
 //! # }
 //! ```
 //!
-//! # What it checks, and what it does not
+//! # How a server is checked
 //!
 //! A TLS connection is checked by rustls's `webpki` against the authorities of the platform's
 //! trust store (read with `rustls-native-certs`), beside or instead of the application's own,
@@ -67,9 +67,12 @@
 //! accepted besides, as RFC 5922 §7.1 reads one. With [`DomainRules::Rfc5922`] the name is read by
 //! RFC 5922 alone: while a `sip:` URI is there no `dNSName` counts, and no wildcard ever does. A
 //! pin replaces the chain, the name and the dates, and the handshake signature is still verified.
-//! On Android the store is read from the system's certificate directory. iOS lets no application
-//! read its store, so there the Security framework evaluates the chain itself, against its own
-//! authorities and any the application adds, as every app's TLS there is evaluated.
+//! On Android the store is read from the system's certificate directory. On iOS the Security
+//! framework evaluates the chain itself, against its own authorities and any the application adds,
+//! as every app's TLS there is evaluated.
+//!
+//! With the `aws-lc-rs` feature, TLS offers the post-quantum hybrid X25519MLKEM768 first
+//! (`docs/26-network.md`).
 
 // tests say what they mean; the no-panic discipline is for the library
 #![cfg_attr(

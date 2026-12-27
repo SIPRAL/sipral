@@ -278,6 +278,14 @@ pub struct Extensions {
     list: Vec<Extension>,
 }
 
+/// Whether any value appears twice, found in one pass over `values` sorted.
+fn has_repeat<T: Ord>(values: &mut [T]) -> bool {
+    values.sort_unstable();
+    values
+        .windows(2)
+        .any(|pair| matches!(pair, [a, b] if a == b))
+}
+
 impl Extensions {
     /// No extensions. Encoded, this is a present but empty extensions block,
     /// which is not the same message as one with the block absent.
@@ -399,11 +407,7 @@ impl Extensions {
         // search per extension compares every pair of them — a hundred
         // million comparisons for one unauthenticated datagram's worth.
         let mut types: Vec<ExtensionType> = list.iter().map(Extension::extension_type).collect();
-        types.sort_unstable();
-        if types
-            .windows(2)
-            .any(|pair| matches!(pair, [a, b] if a == b))
-        {
+        if has_repeat(&mut types) {
             return Err(Error::DuplicateExtension);
         }
         Ok(Self { list })
@@ -637,32 +641,44 @@ mod tests {
         assert_eq!(Extensions::parse(&block), Err(Error::DuplicateExtension));
     }
 
+    /// Counted in comparisons rather than timed: a loaded machine slows a
+    /// clock and changes no count.
     #[test]
     fn a_full_block_costs_in_proportion_to_its_size_not_to_its_square() {
-        use std::time::{Duration, Instant};
-        let fastest = |block: &[u8], times: usize| {
-            (0..5)
-                .map(|_| {
-                    let start = Instant::now();
-                    for _ in 0..times {
-                        assert!(Extensions::parse(block).is_ok());
-                    }
-                    start.elapsed()
-                })
-                .min()
-                .unwrap_or(Duration::MAX)
-        };
-        let small = fastest(&distinct(1023), 16);
-        let large = fastest(&distinct(16_383), 1);
-        // sixteen small blocks hold as many extensions as one large one: about
-        // the same work when duplicates are found in one pass over the sorted
-        // types, sixteen times as much in the large block when each extension
-        // is looked for among all those before it. Both runs take about as
-        // long, so a loaded machine slows both alike, and the fastest of five
-        // keeps a descheduled run from deciding it.
+        use std::cell::Cell;
+        use std::cmp::Ordering;
+
+        struct Counted<'a>(u16, &'a Cell<u32>);
+        impl Ord for Counted<'_> {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.1.set(self.1.get() + 1);
+                self.0.cmp(&other.0)
+            }
+        }
+        impl PartialOrd for Counted<'_> {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl PartialEq for Counted<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other).is_eq()
+            }
+        }
+        impl Eq for Counted<'_> {}
+
+        let made = Cell::new(0);
+        // as many as a full block holds, all different and out of order
+        let mut types: Vec<Counted<'_>> = (0..16_383_u16)
+            .map(|i| Counted(i.wrapping_mul(40_503), &made))
+            .collect();
+        assert!(!super::has_repeat(&mut types));
+        // sorting takes about fourteen each; a search of the list for each
+        // extension takes eight thousand
         assert!(
-            large < small * 4,
-            "16 blocks of 1023 extensions in {small:?}, one of 16383 in {large:?}"
+            made.get() < 64 * 16_383,
+            "{} comparisons over 16383 extensions",
+            made.get()
         );
     }
 

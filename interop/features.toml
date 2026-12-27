@@ -22,8 +22,12 @@
 #   implemented = true|false
 #   unit_tested = true|false
 #   flows = ["...", "..."]
+#   passed_in_run_of = "YYYY-MM-DD"    # optional
 #
-# blocks, in the order they should print. A flow name is exactly what
+# where `passed_in_run_of` is the date of another lab run its flows passed in,
+# read only when the log on hand did not run them (a step run by name, or one
+# whose toolchain that machine had not got), and printed as that date. The
+# blocks stand in the order they should print. A flow name is exactly what
 # `interop/harness` prints for it (`Flow::name()` in `interop/harness/src/main.rs`,
 # or the literal strings `main.rs` prints for "local conference", "inbound,
 # narrowed" and "forked, the second phone answering first"), before `scripts/interop-matrix.py` appends " (C ABI)" for the C
@@ -208,6 +212,7 @@ name = "Swift binding"
 implemented = true
 unit_tested = true
 flows = ["Swift agent example"]
+passed_in_run_of = "2026-10-28"
 
 [[feature]]
 name = "Kotlin binding"
@@ -334,6 +339,7 @@ name = "Networking run by the library for a C program: sockets, TLS, NAPTR and S
 implemented = true
 unit_tested = true
 flows = ["a C program with no networking code"]
+passed_in_run_of = "2026-10-26"
 
 [[feature]]
 name = "A call hung up while its devices open, with nothing waiting for the open"

@@ -8,7 +8,10 @@ contact_links:
     about: How to do something with Sipral, or an idea to talk over first.
   - name: Report a vulnerability privately
     url: https://github.com/SIPRAL/sipral/security/advisories/new
-    about: Security problems never go in a public issue.
+    about: Acknowledged within 7 business days. Never open a public issue for a security problem.
+  - name: Commercial licence, in private
+    url: https://sipral.org/contact/
+    about: One price per company, no royalties. The form reaches us and nobody else.
   - name: Private support for commercial licensees
     url: https://sipral.org/support/
     about: Integration help with a private ticket page.

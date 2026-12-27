@@ -1,6 +1,6 @@
 [package]
 name = "sipral-media"
-description = "Audio pipeline: resampling, mixing, codecs, and echo cancellation as an external module."
+description = "The audio pipeline of Sipral: Opus, G.722, G.711, L16 and bit-exact G.729 A and B, loss concealment, resampling, mixing and tone detection."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["g729", "g722", "opus", "codec", "voip"]
 categories.workspace = true
 publish = true
 

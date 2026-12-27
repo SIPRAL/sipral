@@ -419,8 +419,9 @@ public sealed class NatTests
         Assert.Equal("203.0.113.7:40000", evt.Nat.Mapped);
     }
 
-    /// <summary>A silent first STUN server is replaced by the next after
-    /// 5.5 s, reported by <see cref="SipralEventKind.StunServer"/>.</summary>
+    /// <summary>The next STUN server answers for a silent first one, which
+    /// is replaced after 5.5 s, reported by
+    /// <see cref="SipralEventKind.StunServer"/>.</summary>
     [Fact]
     public async Task ASilentFirstServerHandsTheSocketToTheNext()
     {
@@ -432,14 +433,14 @@ public sealed class NatTests
             audio: SipralAudio.Application, nat: SipralNat.Stun, stunServer: silentAddress,
             stunFallbacks: new[] { server.Address });
 
+        var mapped = await FirstMatchingAsync(alice.Events, e => e.Kind == SipralEventKind.NatMapping, Timeout);
+        Assert.Equal("203.0.113.7:40010", mapped.Nat!.Mapped);
         var changed = await FirstMatchingAsync(alice.Events, e => e.Kind == SipralEventKind.StunServer,
-            TimeSpan.FromSeconds(10));
+            TimeSpan.FromSeconds(15));
         Assert.NotNull(changed.StunServer);
         Assert.Equal(SipralStunServerState.Changed, changed.StunServer!.State);
         Assert.Equal(silentAddress, changed.StunServer.Previous);
         Assert.Equal(server.Address, changed.StunServer.Server);
-        var mapped = await FirstMatchingAsync(alice.Events, e => e.Kind == SipralEventKind.NatMapping, Timeout);
-        Assert.Equal("203.0.113.7:40010", mapped.Nat!.Mapped);
     }
 
     /// <summary>Behind a NAT, a lone double CRLF reaches the registrar

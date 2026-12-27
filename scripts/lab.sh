@@ -229,6 +229,10 @@
 #                               UDP anyway, when it goes as one datagram and
 #                               the call connects (part of a run that names
 #                               nothing too)
+#   scripts/lab.sh icesplit     only the calls each way with an Asterisk
+#                               endpoint that has ICE on and RTCP on a port
+#                               of its own, which run without ICE (part of a
+#                               run with nothing named, and of `ice`)
 #   scripts/lab.sh besteffort   only SRTP best effort through the Python
 #                               layer: SDES offered on RTP/AVP to Asterisk's
 #                               tone from an account with SRTP off, which
@@ -326,7 +330,8 @@
 #                               call is judged on staying bounded and on the
 #                               stack reporting every frame it ran dry, not
 #                               on never running dry
-#   scripts/lab.sh drift-netem  the same six calls, over a link made bad
+#   scripts/lab.sh drift-netem  six such calls to Asterisk's tone rather
+#                               than its echo, over a link made bad
 #                               the way `netem` makes one -- PROFILE names
 #                               which of interop/impairment/*.sh, "lossy"
 #                               unless told otherwise -- with the audio
@@ -357,7 +362,15 @@
 #                               interop/harness/src/inband.rs's module doc
 #   scripts/lab.sh video        a film beside a call to Asterisk's echo and to
 #                               FreeSWITCH's, in H.264 and in VP8, and each
-#                               film to and from FFmpeg's own RTP
+#                               film to and from FFmpeg's own RTP; then the
+#                               probes, at each server: sound and picture in
+#                               step, two ends the server bridges, video that
+#                               joins and leaves a call, a call that changes
+#                               sockets, the first picture after the answer,
+#                               twenty and fifty calls at once, and at Asterisk
+#                               one call for SIPRAL_VIDEO_MINUTES (10).
+#                               SIPRAL_VIDEO_ONLY names those to run, of "sync
+#                               bridge changes move first many long"
 #                               (interop/video/run.sh)
 #   scripts/lab.sh volume       a hundred calls (SIPRAL_VOLUME_CALLS) at once
 #                               rather than one -- SIPRAL_VOLUME_STAGGER_MS
@@ -373,7 +386,10 @@
 #                               peak memory; the real server's own peak
 #                               channel count is read over its console the
 #                               way the other steps already read it, and
-#                               printed beside it
+#                               printed beside it. PROFILE names one of
+#                               interop/impairment/*.sh to put the hundred
+#                               on a bad link, both ways, as `drift-netem`
+#                               puts its six
 #   scripts/lab.sh compare      the same scenarios for Sipral's headless
 #                               agent and for pjsua (Alpine's package),
 #                               baresip (Fedora's) and linphonec (Debian's),
@@ -395,7 +411,20 @@
 #                               CLIENTS, _PHASES, _CALLS, _PROFILES, _HOLD_S
 #                               and _WINDOW_S narrow it. Its endurance
 #                               counterpart is `scripts/soak.sh compare`
-#   scripts/lab.sh bridge       only the bridge to a voice agent
+#   scripts/lab.sh voice ...    what a call sounds like over a bad link,
+#                               client by client: the same clients as
+#                               `compare`, each recorded while Asterisk
+#                               plays speech into it over a link whose
+#                               every lost and late packet is written down
+#                               beforehand, the recording scored by ViSQOL
+#                               and the delay from the network to the ear
+#                               read beside it. Its own driver
+#                               (interop/voice/lab.py, which says how and
+#                               takes the words that follow: speech,
+#                               images, run, score, table, down), its own
+#                               containers and no Compose service; hours
+#                               for a full run, and a measurement rather
+#                               than a check
 #                               (crates/sipral/examples/agent-bridge.rs),
 #                               registered at Asterisk as labuser-bridge: one
 #                               call with the Python layer's agent.py as the
@@ -548,6 +577,16 @@ if [ -z "${SIPRAL_LAB_LOCK_HELD:-}" ] && [ "$LAB_LOCK_WANTED" -eq 1 ]; then
         flock 9 || { printf 'could not take the lab lock at %s\n' "$LOCK"; exit 2; }
     fi
     export SIPRAL_LAB_LOCK_HELD=1
+fi
+
+# The voice lab is its own driver, with containers and networks of its own
+# names: nothing below is its to wait for, and the lock above is still held
+# while it runs, so its calls are not measured under another run's load.
+if [ "${1:-}" = voice ]; then
+    shift
+    command -v python3 >/dev/null 2>&1 \
+        || { printf 'python3 not found, and interop/voice/lab.py needs it\n'; exit 2; }
+    exec python3 "$ROOT/interop/voice/lab.py" "$@"
 fi
 
 # The Compose project name, and the lab's own Docker network that follows it
@@ -901,7 +940,7 @@ else
         pass "built"
     else
         SWIFT_AGENT=""
-        printf '  note  could not build the Swift lab agent; that step is skipped\n'
+        fail "the Swift lab agent does not build on Linux: run the docker line above by hand to see why"
     fi
 fi
 
@@ -2663,15 +2702,21 @@ ice_lite_flow() {
 # Asterisk's RTP debug is read as well: it marks each packet it sends
 # through a completed ICE session "(via ICE)", and a lite end whose answers
 # never reached it gets none.
-ice_lite_asterisk() {
-    local app_log rtp_log since via_ice status=0 tries
+#
+# ice_from_asterisk calls the application registered as `$1` and leaves both
+# logs in ICE_APP_LOG and ICE_RTP_LOG; `$2`, when there is one, is run while
+# that Asterisk is up.
+ice_from_asterisk() {
+    local account="$1" beside="${2:-}" since status=0 tries
+    ICE_APP_LOG=""
+    ICE_RTP_LOG=""
     ( cd interop && docker compose -f compose.yaml -f ice/compose.override.yaml up -d asterisk ) \
         >/dev/null 2>&1 || { printf '  could not restart Asterisk with the ICE endpoint\n'; return 1; }
     wait_for asterisk "Asterisk Ready" || status=1
-    if [ "$status" -eq 0 ] && start_lite_agent labuser-agent-ice; then
+    if [ "$status" -eq 0 ] && start_lite_agent "$account"; then
         tries=0
         until ( cd interop && docker compose exec -T asterisk \
-                asterisk -rx "pjsip show contacts" 2>/dev/null ) | found labuser-agent-ice; do
+                asterisk -rx "pjsip show contacts" 2>/dev/null ) | found "$account"; do
             tries=$((tries + 1))
             if [ "$tries" -ge 30 ]; then
                 printf '  the application never registered\n'
@@ -2685,29 +2730,37 @@ ice_lite_asterisk() {
                 >/dev/null 2>&1
             since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
             ( cd interop && docker compose exec -T asterisk asterisk -rx \
-                "channel originate PJSIP/labuser-agent-ice extension s@agent-call" ) >/dev/null 2>&1
-            app_log=$(lite_agent_log 30)
-            rtp_log=$( cd interop && docker compose logs --no-color --since "$since" asterisk \
+                "channel originate PJSIP/$account extension s@agent-call" ) >/dev/null 2>&1
+            ICE_APP_LOG=$(lite_agent_log 30)
+            ICE_RTP_LOG=$( cd interop && docker compose logs --no-color --since "$since" asterisk \
                 2>/dev/null )
         fi
         stop_lite_agent
     else
         status=1
     fi
+    if [ "$status" -eq 0 ] && [ -n "$beside" ]; then
+        "$beside" || status=1
+    fi
     ( cd interop && docker compose up -d asterisk ) >/dev/null 2>&1
     wait_for asterisk "Asterisk Ready" >/dev/null || true
     [ "$status" -eq 0 ] || return 1
-    printf '%s\n' "$app_log" | found '^path chosen ' \
-        || { printf '  Asterisk never nominated a pair on the lite end\n'; return 1; }
-    printf '%s\n' "$app_log" | found '^dtmf #' \
+    printf '%s\n' "$ICE_APP_LOG" | found '^dtmf #' \
         || { printf '  it never heard the "#" the dialplan sends\n'; return 1; }
-    printf '%s\n' "$app_log" | found -E '^ended .*packets_received=[1-9]' \
+    printf '%s\n' "$ICE_APP_LOG" | found -E '^ended .*packets_received=[1-9]' \
         || { printf '  it heard no audio\n'; return 1; }
-    printf '%s\n' "$app_log" | found -E '^ended .*packets_sent=[1-9]' \
+    printf '%s\n' "$ICE_APP_LOG" | found -E '^ended .*packets_sent=[1-9]' \
         || { printf '  it sent no audio back\n'; return 1; }
+}
+
+ice_lite_asterisk() {
+    local via_ice
+    ice_from_asterisk labuser-agent-ice || return 1
+    printf '%s\n' "$ICE_APP_LOG" | found '^path chosen ' \
+        || { printf '  Asterisk never nominated a pair on the lite end\n'; return 1; }
     # a fifth of a second of Asterisk's audio, which a packet or two sent
     # before its checks finished cannot reach
-    via_ice=$(printf '%s\n' "$rtp_log" | grep -c 'Sent RTP packet to .*(via ICE)')
+    via_ice=$(printf '%s\n' "$ICE_RTP_LOG" | grep -c 'Sent RTP packet to .*(via ICE)')
     [ "$via_ice" -ge 10 ] \
         || { printf '  Asterisk sent %s packet(s) through ICE: its checks never succeeded\n' \
             "$via_ice"; return 1; }
@@ -4033,9 +4086,9 @@ if [ "$WANT" = drift ]; then
         || fail "an hour of drift"
 fi
 
-# The same six calls as drift_flow, over a link `bad_network`'s own profile
-# shapes -- ifb plus mirred, both directions, exactly the setup bad_network
-# uses, kept here as its own function because drift_flow's own container never
+# The same six calls as drift_flow, dialled at Asterisk's tone rather than its
+# echo (drift.rs says why), over a link `bad_network`'s own profile shapes --
+# ifb plus mirred, both directions, exactly the setup bad_network uses, kept here as its own function because drift_flow's own container never
 # takes NET_ADMIN or installs iproute2 and giving it both unconditionally
 # would cost every ordinary `drift` run an apt-get it never needs.
 # SIPRAL_AUDIO_GATE=1 throughout, so interop/harness/src/drift.rs's own
@@ -4047,6 +4100,10 @@ drift_under_netem() {
     WHY=""; NETEM=""; REQUIRE=""
     . "$ROOT/interop/impairment/$profile.sh"
     printf '  %-10s %s\n' "$profile" "$WHY"
+    # how far the profile scatters what crosses it, netem's own second figure
+    # after `delay`, which the harness holds the buffer to
+    local jitter
+    jitter=$(printf '%s\n' "$NETEM" | sed -n 's/^delay [0-9]*ms \([0-9]*\)ms.*/\1/p')
     lab_run "the drift flow's six calls over $profile" $((LAB_START_APT_S + ${SIPRAL_DRIFT_MS:-180000} / 1000 + LAB_CALL_S)) \
         --network "$LAB_NETWORK" \
         --cap-add NET_ADMIN \
@@ -4055,6 +4112,7 @@ drift_under_netem() {
         -e SIPRAL_DRIFT_MS="${SIPRAL_DRIFT_MS:-180000}" \
         -e SIPRAL_DRIFT_REPORT_MS="${SIPRAL_DRIFT_REPORT_MS:-30000}" \
         -e SIPRAL_DRIFT_PPM="${SIPRAL_DRIFT_PPM:-250}" \
+        -e SIPRAL_DRIFT_LINK_JITTER_MS="${jitter:-0}" \
         -e "NETEM=$NETEM" -e "REQUIRE=$REQUIRE" \
         ${SIPRAL_HARNESS_SEED:+-e SIPRAL_HARNESS_SEED} \
         -v "$HARNESS:/harness:ro" \
@@ -4165,9 +4223,13 @@ fi
 
 if [ "$WANT" = video ]; then
     step "a film beside a call -- straight at Asterisk and FreeSWITCH, and to and from FFmpeg"
-    lab_run "the films" $((2 * LAB_START_APT_S + 10 * LAB_CALL_S)) \
+    # twenty minutes for the probes at each server, and the long call's own
+    lab_run "the films" $((2 * LAB_START_APT_S + 10 * LAB_CALL_S + 2400 \
+        + 60 * ${SIPRAL_VIDEO_MINUTES:-10})) \
         --network "$LAB_NETWORK" \
         ${SIPRAL_HARNESS_SEED:+-e SIPRAL_HARNESS_SEED} \
+        ${SIPRAL_VIDEO_MINUTES:+-e SIPRAL_VIDEO_MINUTES} \
+        ${SIPRAL_VIDEO_ONLY:+-e SIPRAL_VIDEO_ONLY} \
         -v "$HARNESS:/harness:ro" \
         -v "$ROOT/interop/video:/video:ro" \
         debian:trixie-slim bash -c '
@@ -4175,7 +4237,7 @@ if [ "$WANT" = video ]; then
             apt-get -qq update >/dev/null 2>&1
             apt-get -qq install -y --no-install-recommends ffmpeg >/dev/null 2>&1
             bash /video/run.sh /harness asterisk:5060 freeswitch:5090' \
-        && pass "every picture came back as it was sent" \
+        && pass "every picture arrived as it was sent, and every probe held" \
         || fail "a film beside a call"
 fi
 
@@ -4188,8 +4250,17 @@ fi
 # which this lab's own kamailio.cfg forwards to FreeSWITCH and nowhere else).
 volume_flow() {
     local server="$1"
+    # a profile shapes this end's link both ways, as drift_under_netem does
+    WHY=""; NETEM=""; REQUIRE=""
+    if [ -n "${PROFILE:-}" ]; then
+        # shellcheck disable=SC1090
+        . "$ROOT/interop/impairment/$PROFILE.sh"
+        printf '  %-10s %s\n' "$PROFILE" "$WHY"
+    fi
     lab_run "the volume flow's calls to $server" $((LAB_START_APT_S + ${SIPRAL_VOLUME_CALLS:-100} * ${SIPRAL_VOLUME_STAGGER_MS:-50} / 1000 + ${SIPRAL_VOLUME_HOLD_MS:-5000} / 1000 + 2 * LAB_CALL_S)) \
         --network "$LAB_NETWORK" \
+        ${NETEM:+--cap-add NET_ADMIN} \
+        -e "NETEM=$NETEM" -e "REQUIRE=$REQUIRE" \
         -e SIPRAL_FLOWS=volume \
         -e SIPRAL_VOLUME_CALLS="${SIPRAL_VOLUME_CALLS:-100}" \
         -e SIPRAL_VOLUME_STAGGER_MS="${SIPRAL_VOLUME_STAGGER_MS:-50}" \
@@ -4199,7 +4270,27 @@ volume_flow() {
         debian:trixie-slim sh -c '
             export DEBIAN_FRONTEND=noninteractive
             apt-get -qq update >/dev/null 2>&1
-            apt-get -qq install -y time >/dev/null 2>&1
+            apt-get -qq install -y time ${NETEM:+iproute2} >/dev/null 2>&1
+            if [ -n "$NETEM" ]; then
+                link=$(ip route | awk "/^default/{print \$5}")
+                # shellcheck disable=SC2086
+                tc qdisc add dev "$link" root netem $NETEM
+                ip link add ifb0 type ifb
+                ip link set ifb0 up
+                tc qdisc add dev "$link" handle ffff: ingress
+                tc filter add dev "$link" parent ffff: protocol ip u32 \
+                    match u32 0 0 action mirred egress redirect dev ifb0
+                # shellcheck disable=SC2086
+                tc qdisc add dev ifb0 root netem $NETEM
+                applied_out=$(tc qdisc show dev "$link")
+                applied_in=$(tc qdisc show dev ifb0)
+                echo "  out: $applied_out"
+                echo "  in:  $applied_in"
+                case "$applied_out$applied_in" in
+                *"$REQUIRE"*"$REQUIRE"*) ;;
+                *) echo "IMPAIRMENT-NOT-APPLIED"; exit 3 ;;
+                esac
+            fi
             /usr/bin/time -v /harness '"$server"' 5060 9000'
 }
 
@@ -4783,16 +4874,19 @@ fi
 # "What a field failure is answered by". Two parts.
 #
 # robust_link_flow: interop/robust/listener.py on the lab network, a peer that
-# takes UDP and TCP on 5060 and never answers anything, printing one line for
-# whatever reached it; and the C harness's `robust` mode beside it, its own
-# egress shaped so that every IP fragment it sends is dropped -- what a good
-# many NATs and firewalls do to a datagram too large for one frame. Three tc
-# filters on a prio qdisc whose third band is netem at 100% loss: a fragment
+# takes UDP and TCP on 5060 and answers nothing but a REGISTER over TCP,
+# printing one line for whatever reached it; and the C harness's `robust`
+# mode beside it, its own egress shaped so that every IP fragment it sends is
+# dropped -- what a good many NATs and firewalls do to a datagram too large
+# for one frame. Three tc filters on a prio qdisc whose third band is netem at 100% loss: a fragment
 # with more to come, and, of what is left, anything with an offset, which is
 # a last fragment; everything else goes out as usual. SIPRAL_ROBUST_DARKEN is
 # a fourth filter the harness adds itself once its `dark` connection is up:
 # every TCP segment to the peer, so the path goes dark after the handshake
 # and the kernel is left retransmitting into nothing.
+# SIPRAL_ROBUST_DARKEN_FLOW is that filter without its end, for the harness to
+# darken the one connection an account is registered on while its process
+# sleeps, and find the account registered again on another.
 #
 # The harness proves its half on its own lines (interop/harness-c's comment
 # above ROBUST_MARKER); the listener's log proves the other: the 200-byte
@@ -4856,6 +4950,7 @@ robust_link_flow() {
             tc filter add dev \"\$dev\" parent 1: protocol ip prio 4 \
                 u32 match u32 0 0 flowid 1:3 || exit 1
             export SIPRAL_ROBUST_DARKEN=\"tc filter add dev \$dev parent 1: protocol ip prio 1 u32 match ip dst $listener/32 match ip protocol 6 0xff flowid 1:3\"
+            export SIPRAL_ROBUST_DARKEN_FLOW=\"tc filter add dev \$dev parent 1: protocol ip prio 1 u32 match ip dst $listener/32 match ip protocol 6 0xff\"
             exec /harness-c robust $listener 5060"
     status=$?
     said=$(docker logs "$name" 2>&1)
@@ -4890,8 +4985,8 @@ robust_link_flow() {
 # harness calling, the Rust harness answering -- are told to ask the second
 # NAT's own outside address first, where nothing listens on 3478, and coturn
 # behind it (SIPRAL_STUN_FALLBACKS). With SIPRAL_STUN_EXPECT_FAILOVER=1 each
-# fails its step unless the server in use moved before the mapping came back,
-# so a first server that answered after all is a failure too. The rest is the
+# fails its step unless the server in use moves as well as the mapping coming
+# back, so a first server that answered after all is a failure too. The rest is the
 # ordinary call across the pair: ICE on what coturn said, and the tone both
 # ways.
 robust_stun_failover() {
@@ -5794,6 +5889,41 @@ if [ "$WANT" = all ] || [ "$WANT" = security ] || [ "$WANT" = besteffort ]; then
     fi
 fi
 
+# Asterisk with ICE on and RTCP on a port of its own, in a call each way: its
+# own to the headless application, whose offer has two components, and one
+# the datagram caller places at the tone with ICE offered. Neither can run ICE
+# on the one component this stack has, and both must have their audio.
+ice_split_call() {
+    DATAGRAM_MARK=$(mktemp)
+    CALLER_ACCOUNT=labuser-agent-ice-split datagram_call 5060 "" "" "" \
+        -e SIPRAL_SRTP=off -e SIPRAL_ICE=offered
+    rm -f "$DATAGRAM_MARK"
+    datagram_said '^resumed$' && datagram_said '^ended LOCAL_HANGUP ' \
+        || { printf '  the call placed with ICE offered was not held, resumed and hung up\n'; return 1; }
+    # 50 packets a second each way
+    datagram_said '^media sent [0-9]{2,} received [0-9]{2,}$' \
+        || { printf '  the call placed with ICE offered had no audio both ways\n'; return 1; }
+}
+ice_split_flow() {
+    ice_from_asterisk labuser-agent-ice-split ice_split_call || return 1
+    if printf '%s\n' "$ICE_APP_LOG" | found '^path chosen '; then
+        printf '  a pair was chosen, so Asterisk did not split RTCP and the step proves nothing\n'
+        return 1
+    fi
+}
+
+if [ "$WANT" = all ] || [ "$WANT" = ice ] || [ "$WANT" = icesplit ]; then
+    step "ICE with RTCP on a port of its own -- a call each way with Asterisk's ICE without rtcp_mux"
+    if [ -n "$HARNESS_C" ] && [ -n "$HEADLESS_APP" ] && [ -n "$HEADLESS_CLIENT" ]; then
+        ice_split_flow && pass "both calls ran without ICE, with audio both ways" \
+            || fail "ICE with RTCP on a port of its own"
+    elif [ "$WANT" != all ]; then
+        fail "ICE with RTCP on a port of its own: libsipral_ffi and the socket-framed agent are both needed"
+    else
+        printf '  note  no libsipral_ffi or no socket-framed agent, so ICE with separate RTCP is skipped\n'
+    fi
+fi
+
 # RFC 3263 through the Python layer's datagram caller, with Asterisk on its
 # datagram listeners (UDP and TCP on 5060, UDP alone on 5070): a registrar
 # named by its host name, found by the A record Docker's own DNS answers for
@@ -6080,7 +6210,7 @@ if [ "$WANT" = all ] || [ "$WANT" = robust ]; then
     step "the field failures -- a link that drops fragments, and connections nobody answers on, in C"
     if [ -n "$HARNESS_C" ]; then
         robust_link_flow \
-            && pass "fragments dropped; the 1300-byte INVITE went as a datagram, the 1301- and 1600-byte ones over TCP; both silent connections ended the call by Timer B" \
+            && pass "fragments dropped; the 1300-byte INVITE went as a datagram, the 1301- and 1600-byte ones over TCP; an account woken on a connection that had died in silence registered again on a new one within five seconds; both silent connections ended the call by Timer B" \
             || fail "the field failures over a bad link"
         step "the NAT pair with its first STUN server dead -- C calling, Rust answering"
         robust_stun_failover \

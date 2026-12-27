@@ -236,6 +236,11 @@ impl HeadlessSession {
     /// the session's silence suppression. Skipping silent ticks would freeze the timestamp, strand
     /// digits from a silent agent, and make the far end think the call died.
     ///
+    /// While the call cannot send, waiting for its path ([`MediaSession::is_awaiting_path`]) or its
+    /// keys ([`MediaSession::is_awaiting_keys`]), the agent's audio stays queued: the caller hears
+    /// a greeting from its first word, and [`sipral_headless::Session::push_playback`] says when
+    /// the queue is full.
+    ///
     /// Otherwise as [`MediaSession::capture`]: `Ok(None)` for a frame deliberately not sent. For
     /// driving `media` by hand, use `fill_outbound` and `media.capture` separately
     /// (`docs/07-headless.md#real-media`).
@@ -251,9 +256,20 @@ impl HeadlessSession {
     ) -> Result<Option<Datagram<'m>>, MediaError> {
         let frame = media.frame_samples();
         let mut room = vec![0_i16; frame];
-        self.fill_outbound(&mut room);
+        if !cannot_send_yet(media) {
+            self.fill_outbound(&mut room);
+        }
         media.capture(&room, now)
     }
+}
+
+/// Whether audio handed to `media` now would go nowhere.
+fn cannot_send_yet(media: &MediaSession) -> bool {
+    #[cfg(feature = "ice")]
+    if media.is_awaiting_path() {
+        return true;
+    }
+    media.is_awaiting_keys()
 }
 
 /// Resample `input` and append the result to `scratch`.
@@ -557,6 +573,47 @@ mod tests {
             "interrupted audio played after the barge-in: {:?}",
             room.iter().filter(|&&sample| sample == 1_000).count()
         );
+    }
+
+    /// What is played before a call's first packet is digital silence, and the detector's noise
+    /// floor was seeded there; a caller's room is louder than that for the rest of the call. The
+    /// agent was told the caller had started talking at the first frame of the room, and never
+    /// that they had stopped.
+    #[test]
+    fn a_caller_in_a_room_is_heard_to_stop_talking() {
+        let mut session =
+            HeadlessSession::open("call-1".to_owned(), audio(), 8_000, 4, 4).expect("same rate");
+        for _ in 0..10 {
+            assert_eq!(session.hear(&[0; 160]), None);
+        }
+        let room: Vec<i16> = (0..160)
+            .map(|n| if n % 16 < 8 { 40 } else { -40 })
+            .collect();
+        // the room alone, before the caller says anything, is nobody talking
+        for _ in 0..50 {
+            assert_eq!(session.hear(&room), None);
+        }
+        let mut told = Vec::new();
+        for turn in 0..8 {
+            // a second and a half of the caller, then six tenths of a second of the room alone
+            for frame in 0..105 {
+                let heard = if frame < 75 {
+                    session.hear(&tone(160, 3_000))
+                } else {
+                    session.hear(&room)
+                };
+                told.extend(heard.map(|speaking| (turn, speaking)));
+            }
+        }
+        // every turn is told as one: started, and stopped
+        for turn in 0..8 {
+            let of_turn: Vec<bool> = told
+                .iter()
+                .filter(|(at, _)| *at == turn)
+                .map(|(_, speaking)| *speaking)
+                .collect();
+            assert_eq!(of_turn, [true, false], "turn {turn}");
+        }
     }
 
     #[test]

@@ -448,6 +448,14 @@ if [ -s "$POM" ] && ! grep -q '\${' "$POM"; then
 else
     fail "the flattened POM is missing or still carries a property"
 fi
+sources=$(unzip -l "$MAVEN_BUILD/sipral-jvm-$VERSION-sources.jar" 2>/dev/null)
+if ! printf '%s\n' "$sources" | found ' org/sipral/idiomatic/SipralClient\.kt$'; then
+    fail "the sources jar is missing or lacks SipralClient.kt"
+elif printf '%s\n' "$sources" | found " $RESOURCE_ROOT/"; then
+    fail "the sources jar carries the natives"
+else
+    pass "the sources jar carries sources and no native"
+fi
 [ "$FAIL" -ne 0 ] && finish
 cp "$JAR" "$OUT/$ARTIFACT-$VERSION.jar"
 cp "$MAVEN_BUILD/sipral-jvm-$VERSION-sources.jar" "$OUT/$ARTIFACT-$VERSION-sources.jar"

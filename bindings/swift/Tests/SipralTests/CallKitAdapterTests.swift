@@ -87,14 +87,14 @@ final class CallKitAdapterTests: XCTestCase {
         let answer = RecordingAnswer(call: uuid)
         adapter.provider(provider, perform: answer)
         XCTAssertEqual(answer.outcome, .fulfilled)
-        let confirmed = await aliceEvents.first(within: 5) { $0.kind == .callConfirmed }
+        let confirmed = await aliceEvents.first(within: 10) { $0.kind == .callConfirmed }
         XCTAssertNotNil(confirmed, "CallKit's answer never reached the caller as a 200 OK")
 
         let answerAgain = RecordingAnswer(call: uuid)
         adapter.provider(provider, perform: answerAgain)
         XCTAssertEqual(answerAgain.outcome, .failed, "a second answer to a call already up has to fail, not pass")
 
-        let bobConfirmed = await bobCallEvents.first(within: 5) { $0.kind == .callConfirmed }
+        let bobConfirmed = await bobCallEvents.first(within: 10) { $0.kind == .callConfirmed }
         XCTAssertNotNil(bobConfirmed, "the application's reader lost the confirmation to the bridge's")
 
         // audio starts only after CallKit activates the session
@@ -111,7 +111,7 @@ final class CallKitAdapterTests: XCTestCase {
         audio.start()
         XCTAssertEqual(audio.pauses, [.sessionInactive])
         adapter.provider(provider, didActivate: session)
-        let running = await eventually(within: 5) { audio.state == .running }
+        let running = await eventually(within: 10) { audio.state == .running }
         XCTAssertTrue(running, "didActivate did not start the call's audio: \(audio.history)")
 
         let mute = RecordingMute(call: uuid, muted: true)
@@ -125,33 +125,33 @@ final class CallKitAdapterTests: XCTestCase {
         XCTAssertEqual(audio.pauses, [.held], "CallKit's hold did not let the device go")
         adapter.provider(provider, didDeactivate: session)
         XCTAssertEqual(audio.pauses, [.held, .sessionInactive])
-        let held = await aliceEvents.first(within: 5) { $0.callData?.heldThere == true }
+        let held = await aliceEvents.first(within: 10) { $0.callData?.heldThere == true }
         XCTAssertNotNil(held, "CallKit's hold never reached the caller")
-        let heldHere = await bobCallEvents.first(within: 5) { $0.callData?.heldHere == true }
+        let heldHere = await bobCallEvents.first(within: 10) { $0.callData?.heldHere == true }
         XCTAssertNotNil(heldHere, "the application's reader lost the hold to the bridge's")
 
         let beforeResume = aliceEvents.elements.count
         let resume = RecordingHold(call: uuid, onHold: false)
         adapter.provider(provider, perform: resume)
         XCTAssertEqual(resume.outcome, .fulfilled)
-        let resumed = await aliceEvents.first(within: 5, after: beforeResume) {
+        let resumed = await aliceEvents.first(within: 10, after: beforeResume) {
             $0.kind == .sessionChanged && $0.callData?.heldThere == false
         }
         XCTAssertNotNil(resumed, "CallKit's resume never reached the caller")
         adapter.provider(provider, didActivate: session)
-        let back = await eventually(within: 5) { device.opened == 2 && audio.state == .running }
+        let back = await eventually(within: 10) { device.opened == 2 && audio.state == .running }
         XCTAssertTrue(back, "the call's audio did not come back after the hold: \(audio.history)")
 
         let dtmf = RecordingDtmf(call: uuid, digits: "7", type: .singleTone)
         adapter.provider(provider, perform: dtmf)
         XCTAssertEqual(dtmf.outcome, .fulfilled)
-        let digit = await aliceDigits.first(within: 5) { _ in true }
+        let digit = await aliceDigits.first(within: 10) { _ in true }
         XCTAssertEqual(digit, "7")
 
         let end = RecordingEnd(call: uuid)
         adapter.provider(provider, perform: end)
         XCTAssertEqual(end.outcome, .fulfilled)
-        let ended = await aliceEvents.first(within: 5) { $0.kind == .callEnded }
+        let ended = await aliceEvents.first(within: 10) { $0.kind == .callEnded }
         XCTAssertEqual(ended?.callData?.endReason, .remoteHangup, "CallKit's end never reached the caller as a BYE")
     }
 

@@ -305,15 +305,21 @@ describe('a message-summary NOTIFY no subscription asked for', () => {
   });
 });
 
-describe('a subscription retry limit', () => {
+describe('a retry limit', () => {
   test('reaches the account record as given, zero when left out, and is taken by the library', async () => {
     const stack = await open();
     const server = await peer();
-    const options: AccountOptions = { registrarAddress: server.address, subscriptionRetryMaxSeconds: 120 };
+    const options: AccountOptions = {
+      registrarAddress: server.address,
+      subscriptionRetryMaxSeconds: 120,
+      registrationRetryMaxSeconds: 90,
+    };
     const given = plain(config('sipral_account_config_t', options), 'sipral_account_config_t');
     assert.equal(given.subscriptionRetryMaxSeconds, 120);
+    assert.equal(given.registrationRetryMaxSeconds, 90);
     const left = plain(config('sipral_account_config_t', { registrarAddress: server.address }), 'sipral_account_config_t');
     assert.equal(left.subscriptionRetryMaxSeconds, 0);
+    assert.equal(left.registrationRetryMaxSeconds, 0);
     const account = stack.addAccount('sip:alice@example.invalid', options);
     assert.notEqual(account.handle, 0n);
   });

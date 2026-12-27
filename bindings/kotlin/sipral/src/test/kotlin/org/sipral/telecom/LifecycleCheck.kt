@@ -15,17 +15,23 @@ package org.sipral.telecom
 
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.sipral.SipralEventKind
 import org.sipral.SipralRegistrationState
 import org.sipral.idiomatic.DatagramRegistrar
 import org.sipral.idiomatic.SipralAccount
@@ -171,6 +177,73 @@ internal suspend fun lifecycleWriterChecks(): String {
         }
     } finally {
         scope.cancel()
+    }
+}
+
+/**
+ * An acceptance whose event is read only once the application is in the
+ * background, as when the main thread was busy: the record written on the
+ * way there stays.
+ */
+internal suspend fun lateAcceptanceChecks(): String {
+    val aor = "sip:dave@example.com"
+    val storeKey = "sipral.registration.$aor"
+    val store = MemoryStore()
+    val reader = Executors.newSingleThreadExecutor()
+    val scope = CoroutineScope(SupervisorJob() + reader.asCoroutineDispatcher())
+    val held = CountDownLatch(1)
+    try {
+        DatagramRegistrar().use { registrar ->
+            val client = SipralClient.open(audio = SipralAudioMode.Application, bindHost = "127.0.0.1")
+            try {
+                val lifecycle = SipralLifecycle(store)
+                val account = client.addAccount(aor, registrar.address, registrar = "sip:example.com")
+                lifecycle.keep(account, aor)
+                lifecycle.attach(client, scope)
+                // the reader has subscribed once this has run after it
+                scope.launch {}.join()
+                scope.launch { held.await() }
+                val accepted = CoroutineScope(Dispatchers.Unconfined).launch(start = CoroutineStart.UNDISPATCHED) {
+                    client.events.first {
+                        it.kind == SipralEventKind.REGISTRATION_CHANGED.value.toLong() &&
+                            SipralRegistrationState.of(it.payload.registration.state.toInt()) ==
+                            SipralRegistrationState.REGISTERED
+                    }
+                }
+                account.register()
+                accepted.join()
+                reaches(account, SipralRegistrationState.REGISTERED)
+                assertTrue(store.records.isEmpty(), "the event was read before the background")
+                assertNotNull(lifecycle.enteredBackground())
+                assertTrue(lifecycle.awaitWritten(10_000), "the writer did not finish")
+                assertNotNull(store.records[storeKey], "written down on the way into the background")
+                held.countDown()
+                // after everything that waited for the reader
+                scope.launch {}.join()
+                assertTrue(lifecycle.awaitWritten(10_000), "the writer did not finish")
+                assertNotNull(store.records[storeKey], "the late event removed the registration")
+                // back for a moment and away again before the registrar has answered
+                lifecycle.enteredForeground()
+                assertNotNull(lifecycle.enteredBackground())
+                assertTrue(lifecycle.awaitWritten(10_000), "the writer did not finish")
+                assertNotNull(store.records[storeKey], "a look at the screen removed the registration")
+                // an account that asked for nothing in this process has nothing to go on from
+                val erin = client.addAccount("sip:erin@example.com", registrar.address, registrar = "sip:example.com")
+                store.write("sipral.registration.erin", byteArrayOf(1))
+                lifecycle.keep(erin, "erin")
+                lifecycle.enteredForeground()
+                assertNotNull(lifecycle.enteredBackground())
+                assertTrue(lifecycle.awaitWritten(10_000), "the writer did not finish")
+                assertNull(store.records["sipral.registration.erin"], "an account that never registered kept a record")
+                return "an acceptance read only in the background leaves the record written on the way there"
+            } finally {
+                client.close()
+            }
+        }
+    } finally {
+        held.countDown()
+        scope.cancel()
+        reader.shutdown()
     }
 }
 

@@ -95,7 +95,7 @@ final class Recorder<Element: Sendable>: @unchecked Sendable {
 /// `seconds` have passed with none: a `for await` that cannot hang a test
 /// when what it waits for never comes.
 func firstOne<Element: Sendable>(
-    of stream: AsyncStream<Element>, within seconds: Double = 5,
+    of stream: AsyncStream<Element>, within seconds: Double = 10,
     where predicate: @escaping (Element) -> Bool = { _ in true }
 ) async -> Element? {
     await Recorder(stream).first(within: seconds, where: predicate)

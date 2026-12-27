@@ -302,6 +302,17 @@ impl Coder {
         matches!(&self.kind, Kind::Celp(pair) if pair.1.in_pause())
     }
 
+    /// Whether the decoder makes noise of its own for a frame that did not come, at the level of
+    /// the pause it follows.
+    // only Opus does, and this build may not have it
+    #[cfg_attr(not(feature = "opus"), expect(clippy::unused_self))]
+    pub(crate) const fn makes_noise(&self) -> bool {
+        #[cfg(feature = "opus")]
+        return matches!(self.kind, Kind::Opus(_));
+        #[cfg(not(feature = "opus"))]
+        return false;
+    }
+
     /// A frame was played that this coder did not produce (refill silence or comfort noise), so the
     /// waveform concealer's history and any open gap end here; a history joined across the hole
     /// could look periodic. G.729 and Opus keep their decoder state.

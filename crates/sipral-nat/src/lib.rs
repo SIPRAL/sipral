@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! NAT traversal.
+//! What gets a call through NAT: STUN and TURN clients, and ICE in both the
+//! lite and the full role, with restarts, trickle ICE and consent freshness.
 //!
-//! STUN and TURN clients, and ICE in both the lite and the full role.
-//! Symmetric RTP with rport covers most carriers on its own; the rest is what
-//! this crate is for.
+//! Sans-I/O, like the rest of the tree: the caller supplies the datagrams,
+//! the time and the transaction ids, and takes back what to send, so every
+//! race between two agents is a unit test.
 //!
-//! Sans-I/O, like the rest of the tree: nothing here opens a socket, reads a
-//! clock or draws a random number. The caller supplies the datagrams, the
-//! time and the transaction ids, and takes back what to send.
-//!
-//! The hashes STUN needs are written out in this crate rather than pulled in,
-//! because the tree has no dependencies. Every one of them is checked against
+//! The hashes STUN needs are written out in this crate, each checked against
 //! the digests published with its own specification.
 //!
 //! Written from RFC 8489, RFC 8445, RFC 8656, RFC 8839 and RFC 7675; see

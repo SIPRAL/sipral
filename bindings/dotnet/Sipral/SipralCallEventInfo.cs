@@ -332,7 +332,8 @@ public sealed record SipralProgressOptions
 /// jitter buffer ran dry while the far end was sending; it feeds
 /// <see cref="LossRate"/>, <see cref="Score"/> and <see cref="Suffering"/>,
 /// unlike any RTCP-XR figure. <see cref="Feedback"/> is
-/// <see langword="null"/> without RTP/AVPF.</summary>
+/// <see langword="null"/> without RTP/AVPF, and <see cref="FarEnd"/> until
+/// the far end has reported.</summary>
 public sealed record SipralStreamStatistics(
     SipralCodec Codec,
     ulong? RoundTripUs,
@@ -352,7 +353,22 @@ public sealed record SipralStreamStatistics(
     bool Suffering,
     ulong SilentForMs,
     ulong FramesUnderrun,
-    SipralFeedbackStatistics? Feedback = null);
+    SipralFeedbackStatistics? Feedback = null,
+    SipralFarEnd? FarEnd = null);
+
+/// <summary>How this end's audio arrives at the far end, as its last RTCP
+/// report has it (RFC 3550 §6.4.1): the direction only the far end can
+/// measure. <see cref="LossRate"/> is the share of packets lost over the
+/// interval of that report, 0 to 1; <see cref="PacketsLost"/> counts them
+/// since the media began; <see cref="AgeMs"/> is how long ago the report
+/// arrived, one coming about every five seconds. There is none from a far end
+/// that sends no RTCP, nor on a call whose RTCP has a port of its own rather
+/// than the audio's (RFC 5761).</summary>
+public sealed record SipralFarEnd(
+    double LossRate,
+    ulong PacketsLost,
+    ulong JitterUs,
+    ulong AgeMs);
 
 /// <summary>RTCP feedback counters for one stream (RFC 4585, RFC 5506).
 /// <see cref="FeedbackSuppressed"/> counts feedback held back for lack of

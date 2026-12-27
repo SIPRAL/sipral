@@ -716,12 +716,13 @@ impl IceAgent {
             self.valid.len() - 1
         };
 
-        // §7.2.5.3.3
+        // §7.2.5.3.3; a nomination still queued stays queued when the check
+        // answered is an earlier one, which did not carry it
         for succeeded in [Some(id), equal].into_iter().flatten() {
             if let Some(pair) = self.pair_mut(succeeded) {
                 pair.state = PairState::Succeeded;
                 pair.valid = Some(valid);
-                pair.nominate = false;
+                pair.nominate &= !check.use_candidate;
                 pair.nominate_on_success = false;
             }
         }
@@ -751,7 +752,8 @@ impl IceAgent {
         let nomination = check.use_candidate || pair.nominate_on_success;
         let (stream, component, valid) = (pair.stream, pair.component, pair.valid);
         pair.state = PairState::Failed;
-        pair.nominate = false;
+        // as in `check_succeeded`: the nomination's own check decides
+        pair.nominate &= !check.use_candidate;
         pair.nominate_on_success = false;
         if nomination {
             // "the agent MUST remove the candidate pair from the valid list,

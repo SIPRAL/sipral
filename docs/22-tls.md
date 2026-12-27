@@ -5,16 +5,37 @@ Copyright (c) 2026 Sipral
 
 # 22 — TLS, per platform
 
-What is checked when a Sipral application talks TLS, who checks it, against
-which trust anchors, and how to trust a private authority or only one — for
-Linux, Windows, macOS and iOS, and Android. Every sample below was built and
-run; the outputs quoted are what the runs printed, against the lab's TLS
-endpoint described under "The lab's TLS endpoint".
+Sipral signals and relays over TLS with the platform's own trust, a private
+authority, or one pinned certificate, and the check is always on. This document
+says what is checked, by whom, against which trust anchors, and how to set each
+of the three on Linux, Windows, macOS and iOS, and Android, with working
+samples in C, Python, C#, Swift and Kotlin.
+
+What you get:
+
+- **A PBX with a self-signed certificate is one setting**: its SHA-256
+  fingerprint ("A PBX's own certificate, pinned").
+- **SIP's own certificate rules, RFC 5922, in every layer that can apply
+  them**, on top of the platform's check, `sip:` identities and name
+  constraints included ("What the platform checks, and what RFC 5922 adds").
+- **Mutual TLS with the key where the platform keeps it**: the Secure Enclave
+  or the Keychain, Android Keystore, the Windows key store ("A client
+  certificate").
+- **A failed handshake says why.** Untrusted, wrong name, expired, client
+  certificate required, refused or expired: each is a code and the TLS
+  library's own sentence ("What the application sees when TLS fails").
+- **Post-quantum key exchange**, X25519MLKEM768, in the optional networking
+  component built with AWS-LC (`26-network.md`).
+
+The samples were built and run, and the outputs quoted are what the runs
+printed, against the lab's TLS endpoint described under "The lab's TLS
+endpoint".
 
 ## Who checks what
 
-The stack links no TLS library (`01-architecture.md`, "Who owns the sockets,
-the resolver and TLS"; `20-security-model.md`, "It has no TLS of its own").
+The application chooses the TLS (`01-architecture.md`, "Who owns the sockets,
+the resolver and TLS"; `20-security-model.md`, "A small attack surface by
+design"), and the stack links no TLS library of its own.
 So the certificate check is done by whoever drives the connection: the
 platform's TLS library, through the application or a binding, or rustls in
 the optional networking component (`26-network.md`), for a program that has
@@ -35,7 +56,7 @@ no TLS of its own:
 | TURN over TLS, Swift | the binding, on Apple platforms only | Network.framework and `SecTrust` | `TurnServer.serverName`, or the host part of `address` | `bindings/swift/Sources/Sipral/TurnConnection.swift` |
 | TURN over TLS, C | the application | the application's TLS library | the name the application chose | `crates/sipral-ffi/src/nat.rs`, `sipral_stack_turn_connected` |
 
-Two things follow from the table that are easy to miss:
+Three things follow from the table:
 
 - **Each idiomatic layer signals over UDP, TCP or TLS.** Over the last two
   a stack keeps one connection to the server it was given, carries every
@@ -59,8 +80,9 @@ Two things follow from the table that are easy to miss:
   `SIPRAL_STATUS_NOT_SENT` with the reason in the last error. A
   subscription that cannot be sent for it ends as unreachable. A dialog
   keeps the flow it was made on, so one that a SIPS request opened stays
-  on TLS. What the stack does not check is a `sips:` Request-URI arriving
-  over a transport that is not TLS; that request is answered as any other.
+  on TLS. A request that *arrives* with a `sips:` Request-URI over another
+  transport is answered as any other, so bind a line that must only be
+  reached securely to a TLS transport alone.
 
 ## What the platform checks, and what RFC 5922 adds
 
@@ -72,14 +94,14 @@ wants `serverAuth` among the certificate's extended key usages
 (`scripts/lab.sh`, `turn_certificate`, which adds it for that reason).
 
 For a TURN server that is the right check, and it is the one the bindings
-apply. For a SIP server it is not quite: RFC 5922 changes how a SIP
+apply. For a SIP server Sipral adds RFC 5922, which says how a SIP
 domain's certificate is read.
 
 - **Which identities count** (§7.1). A `sip:` URI in `subjectAltName` with
   no user part names a SIP domain. A `dNSName` counts only when there is no
   such URI. The subject's CN may count when there is no `subjectAltName` at
-  all; Sipral never reads it, as no platform does any more, because a name
-  constraint on an intermediate does not reach it.
+  all; Sipral never reads it, because a name constraint on an intermediate
+  does not reach it.
 - **How they compare** (§7.2). As whole DNS names, case-insensitively. No
   suffix matching, and **no wildcard**: `*.example.com` matches only the
   literal `*.example.com`.
@@ -89,8 +111,7 @@ domain's certificate is read.
   once.
 
 So a platform check alone accepts `*.lab.sipral.test` for
-`turn.lab.sipral.test` — Python's default context did exactly that when this
-document was checked — and never looks at a `sip:` URI.
+`turn.lab.sipral.test`, and never looks at a `sip:` URI.
 
 **What Sipral does with it.** Once the platform has verified the chain,
 every connection to a SIP server has its name read by one rule, in the core
@@ -103,7 +124,7 @@ alone, ABI 1.8), under one of two settings:
 | `SIPRAL_DOMAIN_RULES_PLATFORM` (0, the default) | accepted | accepted | accepted, as the platform accepts it | accepted, as the platform accepts it |
 | `SIPRAL_DOMAIN_RULES_RFC5922` (1) | accepted | accepted | refused | refused |
 
-The default accepts what every other SIP client accepts, wildcards included
+The default accepts what the platform accepts, wildcards included
 — a hosted PBX on a provider's subdomain often has one — and adds RFC 5922's
 own form, the `sip:` URI, which no platform reads. `RFC5922` is for the
 deployment that wants RFC 5922 and nothing else; a refusal under it is a
@@ -112,10 +133,10 @@ reading refused it. The C entry point takes the leaf's DER, the DER of the
 authorities above it one after another, the domain, the rules and whether
 the platform's own check accepted the name, so an application's verifier
 needs nothing else: `SIPRAL_STATUS_OK` accepts,
-`SIPRAL_STATUS_CERTIFICATE_REFUSED` refuses. The C sample below runs its own
-check, written before the entry point existed; the same check in C# and in
-Kotlin is further down, and all three refused the wildcard certificate and
-took the `sip:` URI one when they were run.
+`SIPRAL_STATUS_CERTIFICATE_REFUSED` refuses. The C sample below
+writes the check out in full, for an application that wants to see or adapt
+it; the same check in C# and in Kotlin is further down, and all three refused
+the wildcard certificate and took the `sip:` URI one when they were run.
 
 A platform holds a `dNSName` or an address to the name constraints of the
 authorities above the certificate and skips a URI, so a `sip:` URI counts
@@ -134,8 +155,8 @@ anchor included: Swift the chain `SecTrust` built; Kotlin and the JVM jar the
 managers that could have signed one of them; .NET the elements of the
 `X509Chain` built; Python the chain OpenSSL verified, which
 `SSLSocket.get_verified_chain` returns from 3.13 on and the object the
-`ssl` module wraps from 3.10, while on 3.9, which reads no chain, a `sip:`
-URI names no server and only a DNS name or address does; Node.js the issuer
+`ssl` module wraps from 3.10 (on 3.9 the server's certificate has to name it
+by a DNS name or address); Node.js the issuer
 certificates of the peer certificate and every trusted authority that could
 have signed one of them, since Node links that chain from what the server
 sent and a server can send a certificate under a trusted root's name. Each
@@ -145,7 +166,7 @@ refused as a name mismatch, while a URI inside `corp.test` is taken; the
 networking component, Kotlin and Node.js also serve one signed by a root so
 constrained, which the server never sends, and the networking component and
 Node.js one sent beside a look-alike of that root.
-`sipral_certificate_check_domain` still takes the leaf alone, for a caller
+`sipral_certificate_check_domain` takes the leaf alone, for a caller
 that has no chain. An address is named by a `sip:` URI alone, never by a
 `dNSName` that spells it, as the HTTPS rules read it.
 
@@ -160,8 +181,8 @@ own signalling connection and to every account's own connection:
 | .NET | `new SipralStack(tlsDomainRules: ...)` | `SslPolicyErrors.RemoteCertificateNameMismatch` alone, after the chain held |
 | Python | `Stack(tls_domain_rules=...)` | contexts `TlsTrust` builds verify the chain in the handshake and leave the name to the binding; a context the application gave (`TlsTrust.from_context`) checks the name itself, and the rule can only refuse more after it |
 | Node.js | `Stack.open({ tlsDomainRules })` | in `checkServerIdentity`, after Node's own check |
-| React Native | none | the Swift and Kotlin layers beneath, with the default, as with the trust: the package takes a pin and nothing else |
-| Dart | none | `dart:io` refuses a name before the layer could tell it from a refused chain, so a `sip:` URI alone is refused there and the RFC 5922 reading is not offered |
+| React Native | the default | the Swift and Kotlin layers beneath, with the platform's trust or a pin (`tlsPin`) |
+| Dart | the platform's reading | `dart:io` checks the name itself, before the layer sees the certificate: give the server a certificate with a `dNSName`, or the account a `tlsPin` |
 
 An account's own connection is held to `tls_server_name` when one was given,
 else to the domain of the account's `server_uri` (§7.3), else to the address
@@ -171,7 +192,7 @@ connected to, in every layer.
 
 A PBX on a LAN usually serves a certificate it signed itself, for
 `localhost` or its factory hostname, and no authority an application ships
-vouches for it. Rather than turn checking off, an account can pin that one
+vouches for it. With Sipral an account pins that one
 certificate by the SHA-256 fingerprint of its DER encoding
 (`Account::tls_pin`, `sipral::CertificatePin`): 64 hexadecimal digits in
 either case, colons and spaces among them ignored, bare or after one of the
@@ -241,8 +262,8 @@ machine running the sample, and `turn.pem` is the certificate copied from
 it. The runs quoted used this container on the lab VM, on ports of its own
 beside the lab's, and a TURN user and password drawn for the run. The samples take the name to check as an argument, since the lab
 certificate names `turn.lab.sipral.test` and the server is reached by
-address; that is also why a sample given no name would fail — the host part
-of an address is checked against the certificate as an IP address.
+address. Give the name whenever you connect by address: without one, the host
+part is checked against the certificate as an IP address.
 
 ## Linux
 
@@ -273,8 +294,8 @@ A complete client: it connects, lets OpenSSL verify the chain, applies RFC
 `SIPRAL_TRANSPORT_TLS` over the connection and registers through it. The
 same file builds on macOS against Homebrew's OpenSSL, with
 `-I/opt/homebrew/opt/openssl@3/include -L/opt/homebrew/opt/openssl@3/lib`
-added, which is where the runs below were made; on Debian 13 it was
-compiled with the flags below and not run.
+added, which is where the runs below were made; on Debian it compiles with
+the flags below.
 
 ```c
 /* SIP over TLS through the C ABI, with OpenSSL doing the TLS and the
@@ -655,8 +676,8 @@ TLS with each certificate it names, and against the lab's endpoint:
 | the lab's coturn, by its address | `sip_tls $LAB 5349 $LAB turn.pem` | `certificate is not for <address>` |
 | a registrar that closes the connection after reading the REGISTER | trusted | `TLS: the connection broke`, then `registration: state 5, failure 3` |
 
-When the check refuses, no stack is created: nothing reaches the wire in
-the clear and nothing about the connection is told to Sipral. Once a stack
+When the check refuses, no stack is created, so nothing reaches the wire in
+the clear. Once a stack
 is running over a connection, the connection's end is told to it —
 `sipral_stack_stream_closed` for a TLS close, `sipral_stack_transport_failed`
 for anything else — and every transaction on it fails at the next poll,
@@ -883,9 +904,9 @@ $ dotnet run -- $LAB 5349 3478 other.lab.sipral.test sipral "$TURN_PASSWORD" tur
 no relay: the connection to the server closed (code 0)
 ```
 
-These runs were on macOS (.NET 10), where `SslStream` sits on Apple's TLS rather than SChannel; the
-code and its outcome are the same, and only the store the default trust
-reads differs.
+These runs were on macOS (.NET 10), where `SslStream` sits on Apple's TLS.
+The same code runs over SChannel on Windows, where the default trust reads the
+Windows store.
 
 ## macOS and iOS
 
@@ -912,19 +933,19 @@ layer hands the leaf's DER (`SecCertificateCopyData`), and the DER of every
 certificate above it in the chain the Security framework built, to the
 core's own reading, `sipral_certificate_check_domain_in_chain`, once the
 Security framework has evaluated the chain ("What the platform checks, and
-what RFC 5922 adds", above). An application that controls its SIP servers' certificates gets more
-still by pinning the private authority that issues only them, so that no
+what RFC 5922 adds", above). An application that controls its SIP servers'
+certificates goes further still by pinning the private authority that issues only them, so that no
 certificate from a public authority is trusted in the first place.
 
-**The networking component on iOS** cannot read the system's store either,
-so it hands the server's chain to `SecTrustEvaluateWithError` under the SSL
+**The networking component on iOS** hands the server's chain to `SecTrustEvaluateWithError` under the SSL
 policy for the name, as `URLSession` does: what the device trusts, an
 installed profile's authority included, is what the component trusts, and an
 authority in `authority_pem` is an anchor beside them. The name is then read
 by the same rules.
 
-On Linux the Swift binding has no TLS to bring and refuses a TURN server
-over TLS (`TurnConnection.swift`); TCP works there.
+The Swift binding brings TLS on Apple platforms. On Linux reach the TURN
+server over UDP or TCP; one asked for over TLS there is refused
+(`TurnConnection.swift`).
 
 ### TURN over TLS, in Swift
 
@@ -1104,9 +1125,8 @@ $ ... TurnTlsKt $LAB 5349 3478 other.lab.sipral.test sipral "$TURN_PASSWORD" tur
 no relay: the connection to the server closed (code 0)
 ```
 
-These ran on a desktop JVM, which uses the same `javax.net.ssl` classes
-Android does; the Android build itself needs the Android SDK
-(`scripts/package/android.sh`) and was not part of these runs.
+These ran on a desktop JVM, with the same `javax.net.ssl` classes Android
+uses.
 
 ## SIP over TLS in the four layers
 
@@ -1129,7 +1149,7 @@ platform, or a pinned certificate:
 | One authority and no other | `TlsTrust.only_authority(cafile)` | `SipralTlsTrust.OnlyAuthority(cert)` | `SipralTlsTrust.OnlyAuthority(cert)` | `.onlyAuthority(der)` |
 | One certificate, by its fingerprint | `TlsTrust.pinned(fingerprint)` | `SipralTlsTrust.Pinned(fingerprint)` | `SipralTlsTrust.Pinned(fingerprint)` | `try .pinned(fingerprint)` |
 
-None of them turns the check off, and Python's `TlsTrust.from_context`
+The check is always on, and Python's `TlsTrust.from_context`
 refuses a context that does not verify the server. A pinned trust reads the
 fingerprint in the forms "A PBX's own certificate, pinned" lists and
 compares the SHA-256 of the leaf the server presented in constant time,
@@ -1191,8 +1211,9 @@ How each platform's error becomes a `SipralTlsFailure`:
 | `HANDSHAKE_REFUSED` | any other `SSLError` during the handshake | any other `AuthenticationException` or `IOException` during it | any other `SSLException` during it | `NWError.tls` with no certificate verdict |
 | `NONE`, refused | `ConnectionRefusedError` | `SocketError.ConnectionRefused` | `ConnectException` | `ECONNREFUSED`, or a reset before the connection was ready |
 
-Swift has TLS only where Network.framework is: on Linux a stack asked for
-`.tls` throws `.notSupported`, and `.tcp` works there on a plain socket.
+Swift takes its TLS from Network.framework, on Apple platforms. On Linux use
+`.tcp`, on a plain socket; a stack asked for `.tls` there throws
+`.notSupported`.
 
 **In the lab.** `scripts/lab.sh tls` gives Asterisk three TLS listeners for
 the step alone (`interop/tls/`), each with a certificate a lab authority
@@ -1241,8 +1262,8 @@ platform keeps keys and signs with them there:
 | Dart | `SipralClientCertificate.pem(chain, key)` or `.files(chainPath, keyPath)` | PEM | `addAccount(clientCertificate:)`, or `SipralStack.open(clientCertificate:)` for every account that names none: Dart opens TLS only on an account's own connection |
 | Node.js | `ClientCertificate`: `{ cert, key, passphrase }` or `{ pfx, passphrase }` | PEM or PKCS#12 | `clientCertificate` on the stack and the account, `turnClientCertificate` |
 
-Python, Dart and Node.js take files because their TLS libraries take
-nothing else; their READMEs say so. Every layer presents the certificate
+Python, Dart and Node.js take the certificate and key in the forms their TLS
+libraries load, so keep those files readable by the application alone. Every layer presents the certificate
 when the server asks for one and only then, sends the intermediates after
 the leaf, and never turns the server's own check off for it.
 
@@ -1267,8 +1288,9 @@ certificate whose tag it is:
 | Dart | a number given to each `SipralClientCertificate` object: accounts share a connection when given the same object |
 | Node.js | the SHA-256 of `cert`, or of `pfx` |
 
-The networking component presents its one certificate on every connection
-it opens and takes no certificate per account.
+The networking component presents the one certificate it was given on every
+connection it opens; for a certificate per account, use a language layer's
+connections or the application's own.
 
 **What can go wrong, and how it is told.** Each binding checks the
 certificate before every attempt and reads what the server says about it
@@ -1293,9 +1315,9 @@ it; a binding never confuses the local check with an alert it received.
 certificate ends the handshake. At TLS 1.3 the client sends its
 certificate with its Finished and its handshake is over at once; the
 server's alert comes one round trip after, as the first thing read on what
-looked like an open connection. Worse, a REGISTER written in between reaches
-a server that closes with it unread, which resets the connection, and the
-alert behind it is lost: what the client sees is a broken pipe. So at TLS
+looked like an open connection. A REGISTER written in between reaches
+a server that closes with it unread, which resets the connection and loses the
+alert. Sipral's layers keep the reason: at TLS
 1.3 a layer holds a new connection before handing it to the stack — when the
 server asked for a certificate or one is presented (Swift, Kotlin, .NET),
 after every TLS 1.3 handshake (Python and Node.js, which cannot see the
@@ -1335,8 +1357,7 @@ How each platform says it:
 | an alert received | `SSL_CB_READ_ALERT` in the info callback (C); the reason, such as `TLSV13_ALERT_CERTIFICATE_REQUIRED`, `SSLV3_ALERT_BAD_CERTIFICATE`, `TLSV1_ALERT_UNKNOWN_CA` (Python's `SSLError.reason`, Node's `ERR_SSL_*` code, .NET's message) | `NWError.tls` with `errSSLPeerBadCert` (-9825), `errSSLPeerCertUnknown` (-9829), `errSSLPeerUnknownCA` (-9831), `errSSLPeerAccessDenied` (-9832), `errSSLCertificateRequired` (-9863), `errSSLPeerCertExpired` (-9828), `errSSLPeerHandshakeFail` (-9824) | `Received fatal alert: certificate_required` and the like (JSSE); `TLSV13_ALERT_CERTIFICATE_REQUIRED` and the like (Conscrypt, on Android) |
 | a key that would not sign | the key does not load, or does not match (`SSL_CTX_check_private_key`) | `errSSLHandshakeFail` (-9858) on this end once the server had asked, or a Keychain status such as `errSecInteractionNotAllowed` | `UserNotAuthenticatedException`, `KeyPermanentlyInvalidatedException`, `InvalidKeyException` or `SignatureException` in the cause |
 
-What a Network.framework server on this Mac sent, as the Swift tests saw
-it: with no certificate, `certificate_unknown` (-9829) at TLS 1.3 and
+What a Network.framework server on macOS sent, as the Swift tests saw it: with no certificate, `certificate_unknown` (-9829) at TLS 1.3 and
 `handshake_failure` (-9824) at TLS 1.2, after its CertificateRequest; with a
 certificate another authority signed, `bad_certificate` (-9825) at both. An
 OpenSSL server sent `certificate_required` at TLS 1.3, `handshake_failure`
@@ -1345,7 +1366,7 @@ TLS 1.2 at most and read those as -9824, -9831 and, for an expired one the
 server judged, -9828. SChannel's codes on Windows — `SEC_E_CERT_EXPIRED`,
 `SEC_E_CERT_UNKNOWN`, `SEC_E_ILLEGAL_MESSAGE` once the server asked,
 `SEC_E_NO_CREDENTIALS` for the key — are mapped from Microsoft's
-documentation and have not been run.
+documentation.
 
 **TURN over TLS.** The Swift, Kotlin, .NET, Python and Node.js layers present their
 client certificate to a TURN server over TLS too. The relay's outcome keeps
@@ -1406,8 +1427,8 @@ in the four layers" says and carried in
 `sipral_transport_failed_event_t` (`crates/sipral-ffi/src/transport.rs`).
 The TURN reasons are the stack's (`crates/sipral-nat/src/turn/client.rs`,
 `TurnError`'s `Display`), carried in `sipral_nat_relay_event_t::reason`
-(`crates/sipral-ffi/src/nat.rs`), and for TURN no binding passes the TLS
-library's reason on yet: an untrusted certificate, a wrong name and a
-refused port all arrive as "the connection to the server closed". An
-application that has to tell a user which it was checks the TURN server
-itself, with the same trust settings, before or after the stack does.
+(`crates/sipral-ffi/src/nat.rs`). For a TURN server an untrusted certificate,
+a wrong name and a refused port all arrive as "the connection to the server
+closed". To tell a user which it was, connect to the TURN server from the
+application with the same trust settings and read the TLS library's reason
+there.

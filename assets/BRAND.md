@@ -6,7 +6,8 @@ Copyright (c) 2026 Sipral
 # The mark
 
 Nine cells on a modular grid. Seven filled cells trace the S; the two open
-cells are the sans-I/O core. One red cell, bottom right — the active call.
+cells are the sans-I/O core, the part of Sipral that every phone and voice
+agent built on it shares. One red cell, bottom right — the active call.
 
 The name is a trademark and is not covered by either software licence. What
 you may and may not do with these files is in [`../TRADEMARK.md`](../TRADEMARK.md);

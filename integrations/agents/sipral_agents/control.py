@@ -41,6 +41,11 @@ _MOST_BODY = 64 * 1024
 # far past what a monitoring agent or curl sends
 _MOST_HEADERS = 100
 _MOST_HEADER_BYTES = 16 * 1024
+# a request refused before it was read whole: how long, and how much, its
+# client may go on sending before the connection is closed
+_UNREAD = (400, 413, 431)
+_LINGER_S = 1.0
+_LINGER_BYTES = 1024 * 1024
 _REASONS = {
     200: "OK",
     202: "Accepted",
@@ -101,10 +106,34 @@ class ControlServer:
         try:
             writer.write(head.encode() + body)
             await writer.drain()
+            if status in _UNREAD:
+                await self._let_finish(reader, writer)
         except ConnectionError:
             pass
         finally:
             writer.close()
+
+    @staticmethod
+    async def _let_finish(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """The answer is over, and what the client still sends is taken,
+        within bounds, before the close: a connection closed on bytes nobody
+        read is reset, and a client that was still writing loses the answer
+        with it."""
+        if writer.can_write_eof():
+            writer.write_eof()
+
+        async def rest() -> None:
+            left = _LINGER_BYTES
+            while left > 0:
+                taken = await reader.read(min(left, 64 * 1024))
+                if not taken:
+                    return
+                left -= len(taken)
+
+        try:
+            await asyncio.wait_for(rest(), _LINGER_S)
+        except TimeoutError:
+            pass
 
     async def _answer(self, reader: asyncio.StreamReader) -> tuple[int, bytes, str]:
         request = (await reader.readline()).decode("latin-1").split()

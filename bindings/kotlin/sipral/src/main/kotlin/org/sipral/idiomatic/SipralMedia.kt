@@ -5,6 +5,7 @@ package org.sipral.idiomatic
 
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.ArrayBlockingQueue
@@ -13,6 +14,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import org.sipral.Sipral
+import org.sipral.SipralArrival
 import org.sipral.SipralException
 import org.sipral.SipralKeyExchange
 import org.sipral.SipralMediaKind
@@ -55,6 +57,32 @@ internal fun parseAddress(text: String): InetSocketAddress {
     val at = text.lastIndexOf(':')
     return InetSocketAddress(text.substring(0, at), text.substring(at + 1).toInt())
 }
+
+/**
+ * How this end's audio arrives at the far end, as its last RTCP report has it
+ * (RFC 3550 §6.4.1): the direction only the far end can measure ([farEnd]).
+ */
+data class SipralFarEnd(
+    /** The share of packets lost on the way there over the interval of that
+     * report, from 0 to 1. */
+    val lossRate: Double,
+    /** Packets lost on the way there since the call's media began. */
+    val packetsLost: Long,
+    /** The interarrival jitter there, in microseconds. */
+    val jitterUs: Long,
+    /** How long ago the report arrived, in milliseconds. One comes about
+     * every five seconds. */
+    val ageMs: Long,
+)
+
+/**
+ * What the far end last reported of this end's audio, on what
+ * [SipralMedia.statistics] returns and on the end-of-call record; null until
+ * its first report. It stays null with a far end that sends no RTCP, and on a
+ * call whose RTCP has a port of its own rather than the audio's (RFC 5761).
+ */
+val SipralStreamStats.farEnd: SipralFarEnd?
+    get() = if (hasFarReport == 0L) null else SipralFarEnd(farLossRate256 / 256.0, farPacketsLost, farJitterUs, farReportAgeMs)
 
 /**
  * One call's audio: the `sipral_call_media` handle and the calls that carry
@@ -155,7 +183,6 @@ class SipralMedia internal constructor(
     }
 
     init {
-        socket.soTimeout = 5
         textSocket?.soTimeout = 1
         thread.start()
     }
@@ -213,7 +240,8 @@ class SipralMedia internal constructor(
     /**
      * `sipral_media_statistics`. After the call ends the library answers
      * `WRONG_STATE`; once the end-of-call record has arrived this returns it
-     * ([SipralCall.finalStatistics]) instead.
+     * ([SipralCall.finalStatistics]) instead. Its [farEnd] is what the far
+     * end hears.
      */
     fun statistics(): SipralStreamStats =
         try {
@@ -371,15 +399,14 @@ class SipralMedia internal constructor(
 
     /** Swap in [fresh] and hand back the old socket, once
      * [SipralCall.moveMedia] has offered the new one. */
-    internal fun replaceSocket(fresh: DatagramSocket): DatagramSocket {
-        fresh.soTimeout = 5
-        return synchronized(ioLock) { socket.also { socket = fresh } }
-    }
+    internal fun replaceSocket(fresh: DatagramSocket): DatagramSocket =
+        synchronized(ioLock) { socket.also { socket = fresh } }
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) {
             return
         }
+        wake()
         if (Thread.currentThread() !== thread) {
             thread.join(5000)
         }
@@ -407,19 +434,51 @@ class SipralMedia internal constructor(
         return chunk
     }
 
-    private fun drainReceive() {
+    /** End the thread's wait for a datagram, with an empty one to itself. */
+    private fun wake() {
+        val address = synchronized(ioLock) { socket.localAddress to socket.localPort }
+        val here = if (address.first.isAnyLocalAddress) InetAddress.getLoopbackAddress() else address.first
+        sendTo(ByteArray(0), InetSocketAddress(here, address.second))
+    }
+
+    /**
+     * Take datagrams as they arrive until [due] (`System.nanoTime()`).
+     *
+     * One that waited for the next frame would reach the jitter buffer up to a
+     * frame late and look like jitter of the network's; an ICE check or a DTLS
+     * flight would hold the first word back by as much. What the library has
+     * to say to one goes out at once.
+     */
+    private fun receiveUntil(due: Long) {
         val buffer = ByteArray(2048)
-        // this pass's socket: closing it in [replaceSocket] ends the receive,
-        // and the next pass reads the new one
-        val current = synchronized(ioLock) { socket }
-        while (true) {
+        while (!closed.get()) {
+            val remainingNs = due - System.nanoTime()
+            if (remainingNs <= 0) {
+                return
+            }
+            // a socket waits in whole milliseconds, and for ever at zero
+            val millis = (remainingNs / 1_000_000L).toInt()
+            if (millis == 0) {
+                Thread.sleep(0, remainingNs.toInt())
+                return
+            }
+            // this pass's socket: closing it in [replaceSocket] ends the
+            // receive, and the next pass reads the new one
+            val current = synchronized(ioLock) { socket }
             val packet = DatagramPacket(buffer, buffer.size)
             try {
+                current.soTimeout = millis
                 current.receive(packet)
             } catch (_: SocketTimeoutException) {
-                return
+                continue
             } catch (_: Exception) {
-                return
+                // an error taken off the socket, or a socket just replaced;
+                // one that fails every read must not spin
+                Thread.sleep(1)
+                continue
+            }
+            if (packet.length == 0) {
+                continue // [wake]
             }
             val data = packet.data.copyOfRange(0, packet.length)
             val fromText = "${packet.address.hostAddress}:${packet.port}"
@@ -427,11 +486,14 @@ class SipralMedia internal constructor(
                 // the call moved while this was read: it may be the TURN server's
                 // answer about the relay left behind
                 client.receiveAfterCall(data, fromText, formatAddress(current.localAddress.hostAddress, current.localPort))
-                return
+                continue
             }
             remoteAddress = InetSocketAddress(packet.address, packet.port)
             try {
-                Sipral.mediaReceive(handle, data, fromText, client.nowMs())
+                val arrival = Sipral.mediaReceive(handle, data, fromText, client.nowMs())
+                if (arrival != SipralArrival.QUEUED.value.toLong()) {
+                    drainTransmit()
+                }
             } catch (ended: SipralException) {
                 if (ended.status != SipralStatus.WRONG_STATE) {
                     throw ended
@@ -558,7 +620,6 @@ class SipralMedia internal constructor(
         while (!closed.get()) {
             if (active) {
                 try {
-                    drainReceive()
                     if (pumpsFrames && !carriedByConference) {
                         synchronized(frameLock) {
                             val playback = ShortArray(frameSamples)
@@ -596,10 +657,9 @@ class SipralMedia internal constructor(
             // loses the oversleep sends fewer frames than the far end expects, which
             // it fills with silence
             due += frameMillis * 1_000_000L
-            val remainingNs = due - System.nanoTime()
-            if (remainingNs > 0) {
+            if (due > System.nanoTime()) {
                 try {
-                    Thread.sleep(remainingNs / 1_000_000L, (remainingNs % 1_000_000L).toInt())
+                    receiveUntil(due)
                 } catch (_: InterruptedException) {
                     return
                 }

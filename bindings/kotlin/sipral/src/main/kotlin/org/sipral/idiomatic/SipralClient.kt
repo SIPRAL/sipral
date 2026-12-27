@@ -292,7 +292,8 @@ class SipralClient private constructor(
          * by their RFC 4568 and RFC 7714 names.
          *
          * [stunFallbacks] are tried in order when [stunServer] does not answer in
-         * 5.5 s or answers without an address. A failed server is passed over for
+         * 5.5 s or answers without an address; the first of them is asked beside it
+         * after 0.5 s of silence. A failed server is passed over for
          * 30 s, doubling per failure up to ten minutes;
          * `SIPRAL_EVENT_KIND_STUN_SERVER` ([stunServerOf]) reports moves.
          *
@@ -1136,6 +1137,13 @@ class SipralClient private constructor(
      * busy-lamp panel that wants its lamps back within minutes. Zero keeps
      * RFC 5626 §4.5's 1800, under 30 is taken as 30, and a `Retry-After`
      * from the notifier is still honoured above it; 0 to 4 294 967 295.
+     *
+     * [registrationRetryMaxSeconds] is the same for the account's
+     * registration, so that a phone is reachable again soon after a long
+     * outage of its registrar. The lower it is, the more a registrar that has
+     * just come back is asked at once. Zero keeps RFC 5626 §4.5's 1800, under
+     * 30 is taken as 30, and a `Retry-After` from the registrar is still
+     * honoured above it; 0 to 4 294 967 295.
      */
     fun addAccount(
         aor: String,
@@ -1164,12 +1172,16 @@ class SipralClient private constructor(
         headers: List<SipralHeader> = emptyList(),
         unsolicitedMwi: Boolean = false,
         subscriptionRetryMaxSeconds: Long = 0,
+        registrationRetryMaxSeconds: Long = 0,
     ): SipralAccount {
         require((registrarAddress == null) != (serverUri == null)) {
             "an account names its server by registrarAddress or by serverUri, one of the two"
         }
         require(subscriptionRetryMaxSeconds in 0..0xFFFF_FFFFL) {
             "subscriptionRetryMaxSeconds is 0 to 4294967295"
+        }
+        require(registrationRetryMaxSeconds in 0..0xFFFF_FFFFL) {
+            "registrationRetryMaxSeconds is 0 to 4294967295"
         }
         require(streamProtocol == null || (streamProtocol in STREAMS && link == null)) {
             "streamProtocol is TCP, TLS, WS or WSS, on a client that signals over UDP"
@@ -1202,6 +1214,7 @@ class SipralClient private constructor(
             headers = headers,
             unsolicitedMwi = unsolicitedMwi,
             subscriptionRetryMaxSeconds = subscriptionRetryMaxSeconds,
+            registrationRetryMaxSeconds = registrationRetryMaxSeconds,
         )
         synchronized(movingLock) { accounts[account.handle] = account }
         return account
@@ -2371,7 +2384,7 @@ class SipralClient private constructor(
      * `sipral_stack_nat_map` for a media socket about to carry a call, then
      * wait until the stack can describe the call; placing or answering before
      * that is `SIPRAL_STATUS_WRONG_STATE`. STUN answers within 5.5 s whatever
-     * the server does; an unanswered TURN Allocate is abandoned after 39.5 s.
+     * the server does; each request of a TURN allocation is given up after 5.5 s.
      * Does nothing without a STUN server.
      */
     private fun mapMediaSocket(mediaSocket: DatagramSocket, local: String): String? =
@@ -2411,7 +2424,7 @@ class SipralClient private constructor(
             return null
         }
         try {
-            waiter.done.await(if (turnServer != null) 42L else 7L, TimeUnit.SECONDS)
+            waiter.done.await(if (turnServer == null) 7L else 13L, TimeUnit.SECONDS)
         } finally {
             natWaiters.remove(local)
         }

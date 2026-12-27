@@ -360,8 +360,10 @@ fn load_error(out: &mut String) {
          \x20* Where the library might be, in the order it is looked for:\n\
          \x20* `path` or `SIPRAL_LIBRARY`, whether either names the file or the\n\
          \x20* directory holding it; then beside this package, for one that\n\
-         \x20* bundled the library; then the repository's own `target/release` and\n\
-         \x20* `target/debug`, for working against a checkout.\n\
+         \x20* bundled the library; then the package npm installs with this one for\n\
+         \x20* the machine's platform, `sipral-linux-x64` and its like; then the\n\
+         \x20* repository's own `target/release` and `target/debug`, for working\n\
+         \x20* against a checkout.\n\
          \x20*/\n\
          export function libraryCandidates(path?: string): string[] {{\n\
          \x20 const name = libraryName();\n\
@@ -372,6 +374,14 @@ fn load_error(out: &mut String) {
          \x20 }}\n\
          \x20 const here = dirname(fileURLToPath(import.meta.url));\n\
          \x20 found.push(join(here, '..', name));\n\
+         \x20 const platformPackage = `sipral-${{process.platform}}-${{process.arch}}`;\n\
+         \x20 try {{\n\
+         \x20   const manifest = createRequire(import.meta.url).resolve(`${{platformPackage}}/package.json`);\n\
+         \x20   found.push(join(dirname(manifest), name));\n\
+         \x20 }} catch {{\n\
+         \x20   // a checkout, or a platform without one: named in the list of what was tried\n\
+         \x20   found.push(join(here, '..', '..', platformPackage, name));\n\
+         \x20 }}\n\
          \x20 const repository = join(here, '..', '..', '..');\n\
          \x20 found.push(join(repository, 'target', 'release', name));\n\
          \x20 found.push(join(repository, 'target', 'debug', name));\n\
@@ -402,7 +412,8 @@ fn container(out: &mut String, surface: &Surface) -> Result<(), Refused> {
          \x20   if (file === undefined) {{\n\
          \x20     throw new {LOAD_ERROR}(\n\
          \x20       `could not find ${{libraryName()}}. Tried:\\n${{tried.map((one) => `  ${{one}}`).join('\\n')}}\\n\\n` +\n\
-         \x20         'Build it with `cargo build --release -p sipral-ffi`, or set SIPRAL_LIBRARY to its path or its directory.',\n\
+         \x20         'npm installs it as an optional dependency: run `npm install` without --omit=optional. ' +\n\
+         \x20         'Or build it with `cargo build --release -p sipral-ffi`, and set SIPRAL_LIBRARY to its path or its directory.',\n\
          \x20     );\n\
          \x20   }}\n\
          \x20   const sipral = new {CONTAINER}(koffi.load(file), file);\n\
@@ -514,6 +525,7 @@ pub(crate) fn binding(surface: &Surface) -> Result<String, Refused> {
          // and are what an application reaches for.\n\
          \n\
          import { existsSync, statSync } from 'node:fs';\n\
+         import { createRequire } from 'node:module';\n\
          import { dirname, join } from 'node:path';\n\
          import { fileURLToPath } from 'node:url';\n\
          \n\

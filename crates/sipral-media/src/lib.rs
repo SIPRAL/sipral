@@ -1,31 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 // Copyright (c) 2026 Sipral
 
-//! Audio for a SIP call.
+//! Audio for a SIP call: the codecs PBXs and carriers speak, and everything
+//! between them and a microphone or a voice agent.
 //!
-//! What is here is G.711 — the two companding laws every carrier still
-//! accepts, in both directions, with the arithmetic a caller needs to cut a
-//! frame — the concealment that fills the frames the network loses on the way,
-//! and the pipeline that sits between a codec and whatever produces or
-//! consumes samples: [`resample`] between the device rate and the codec rate,
-//! [`drift`] to keep two clocks that disagree from emptying a buffer over the
-//! length of a call, and [`mix`] for a conference leg or a local tone.
+//! The codecs are [`g711`], [`g722`], [`l16`] and [`g729`], the last with its
+//! Annexes A and B bit-exact against the ITU conformance streams. Around them:
+//! [`plc`] fills the frames the network loses on the way, [`resample`] joins
+//! the device rate to the codec rate, [`drift`] keeps two clocks that disagree
+//! together over the length of a call, [`mix`] and [`nway`] make conferences,
+//! and [`inband`] hears the tones in the audio.
 //!
 #![cfg_attr(
     feature = "opus",
-    doc = "[`opus`] is the exception to all of that: the wideband codec worth
-defaulting to, linked rather than written, wrapped here so that libopus stops
-at this crate's edge. It brings its own concealment and its own forward error
-correction, which are better than [`plc`]'s and are used instead of it on an
-Opus stream. It is behind the `opus` feature, which is on unless somebody
-turned it off — `docs/05-media.md` says who does and why.\n"
+    doc = "[`opus`] is the wideband default: libopus, linked and wrapped so
+that it stops at this crate's edge, with its own concealment and forward
+error correction in place of [`plc`] on an Opus stream. The `opus` feature,
+on by default, brings it in; `docs/05-media.md` says when to build without
+it.\n"
 )]
 #![cfg_attr(
     not(feature = "opus"),
-    doc = "Opus is the exception to all of that, and this build does not have
-it: the `opus` feature is off, nothing links libopus, and what is here is
-G.711 and G.722 with [`plc`] concealing for both. `docs/05-media.md` says who
-builds it this way and why.\n"
+    doc = "This build is without Opus: the `opus` feature is off and nothing
+links libopus. `docs/05-media.md` says when to build it this way.\n"
 )]
 //!
 //! [`vad`] decides whether a frame is speech or a pause, which the jitter

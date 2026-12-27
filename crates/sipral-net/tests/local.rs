@@ -1256,6 +1256,15 @@ fn datagrams_and_media_arrive_with_both_addresses() {
 
 /// A name server on loopback that answers from `table`, and NXDOMAIN for any other name.
 fn dns_server(table: HashMap<(String, DnsType), Vec<RData>>) -> SocketAddr {
+    dns_server_late_for(table, None)
+}
+
+/// [`dns_server`], which answers a question about the name in `late` only after the time beside
+/// it, and every other question at once in the meantime.
+fn dns_server_late_for(
+    table: HashMap<(String, DnsType), Vec<RData>>,
+    late: Option<(&'static str, Duration)>,
+) -> SocketAddr {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     thread::spawn(move || {
@@ -1269,9 +1278,15 @@ fn dns_server(table: HashMap<(String, DnsType), Vec<RData>>) -> SocketAddr {
             response.metadata.authoritative = true;
             response.metadata.recursion_desired = request.metadata.recursion_desired;
             response.metadata.recursion_available = true;
+            let mut held = None;
             for query in &request.queries {
                 response.add_query(query.clone());
                 let name = query.name().to_utf8().trim_end_matches('.').to_lowercase();
+                if let Some((slow, by)) = late
+                    && slow == name
+                {
+                    held = Some(by);
+                }
                 let known = table.keys().any(|(known, _)| *known == name);
                 match table.get(&(name, query.query_type())) {
                     Some(answers) => {
@@ -1287,7 +1302,19 @@ fn dns_server(table: HashMap<(String, DnsType), Vec<RData>>) -> SocketAddr {
                     None => {}
                 }
             }
-            let _ = socket.send_to(&response.to_vec().unwrap(), from);
+            let answer = response.to_vec().unwrap();
+            match held {
+                Some(by) => {
+                    let socket = socket.try_clone().unwrap();
+                    thread::spawn(move || {
+                        thread::sleep(by);
+                        let _ = socket.send_to(&answer, from);
+                    });
+                }
+                None => {
+                    let _ = socket.send_to(&answer, from);
+                }
+            }
         }
     });
     address
@@ -1345,6 +1372,58 @@ fn a_domain_with_no_address_is_located_by_its_srv_record() {
     assert_eq!(
         located.targets,
         ["127.0.0.1:5061".parse::<SocketAddr>().unwrap()]
+    );
+}
+
+/// A name server that never answers, named first, costs a lookup nothing: the one beside it is
+/// asked in the same breath, and its answer is the lookup's.
+#[test]
+fn a_name_server_that_never_answers_does_not_hold_the_one_beside_it() {
+    // bound and never read: a question sent to it gets no answer and no error
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dns = dns_server(srv_table(5061));
+    let resolver = Resolver::with_servers(&[silent.local_addr().unwrap(), dns]).unwrap();
+
+    let asked = Instant::now();
+    let answer = resolver.look_up(&Query::new("pbx.example.test", RecordType::A));
+    let took = asked.elapsed();
+    assert!(
+        matches!(answer, Answer::Records(ref records) if records.len() == 1),
+        "{answer:?}"
+    );
+    // a name server is given five seconds before it is passed over; this one was never waited for
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    drop(silent);
+}
+
+/// A lookup the name server is slow to answer holds no other: the one asked after it is answered
+/// first, and the slow one still gets its answer.
+#[test]
+fn a_slow_answer_does_not_hold_the_lookup_asked_after_it() {
+    let mut table = srv_table(5061);
+    table.insert(
+        ("first.example.test".to_owned(), DnsType::A),
+        vec![RData::A(A(Ipv4Addr::LOCALHOST))],
+    );
+    let slow = "_sips._tcp.example.test";
+    let dns = dns_server_late_for(table, Some((slow, Duration::from_secs(3))));
+    let resolver = Resolver::with_servers(&[dns]).unwrap();
+    // a first lookup, so that the two below are made by a resolver that has already asked once
+    let first = resolver.look_up(&Query::new("first.example.test", RecordType::A));
+    assert!(matches!(first, Answer::Records(_)), "{first:?}");
+
+    let (answered, late) = mpsc::channel();
+    resolver.look_up_then(Query::new(slow, RecordType::Srv), move |answer| {
+        let _ = answered.send(answer);
+    });
+    let quick = resolver.look_up(&Query::new("pbx.example.test", RecordType::A));
+    assert!(matches!(quick, Answer::Records(_)), "{quick:?}");
+    assert_eq!(late.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    let late = late.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        matches!(late, Answer::Records(ref records) if records.len() == 1),
+        "{late:?}"
     );
 }
 

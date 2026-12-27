@@ -10,9 +10,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use sipral_core::sdp::Connection;
+use sipral_core::sdp::{Connection, MediaDescription, SessionDescription};
 #[cfg(feature = "ice")]
-use sipral_core::sdp::{MediaPlan, RtcpPlan, SessionDescription};
+use sipral_core::sdp::{MediaPlan, RtcpPlan};
 use sipral_ua::{CallHandle, UserAgent};
 
 #[cfg(feature = "ice")]
@@ -64,6 +64,27 @@ impl Paths {
 }
 
 impl Managed {
+    /// Whether `described` has the call's audio, and its video if it has any, on the sockets they
+    /// are on now.
+    fn is_where(&self, described: &SessionDescription) -> bool {
+        let is_at = |line: &MediaDescription, at: SocketAddr| {
+            described.connection_of(line).and_then(Connection::ip) == Some(at.ip())
+                && line.port == at.port()
+        };
+        #[cfg(feature = "video")]
+        if let Some(at) = self.video.is_described_at()
+            && let Some(line) = crate::video::position(described)
+                .and_then(|index| described.media.get(index))
+                .filter(|line| !line.is_rejected())
+            && !is_at(line, at)
+        {
+            return false;
+        }
+        self.address.is_some_and(|address| {
+            live_stream(described).is_some_and(|line| is_at(line, self.public.unwrap_or(address)))
+        })
+    }
+
     /// Where the last description this call agreed on says its audio is.
     pub(super) fn described_at(&self) -> Option<SocketAddr> {
         let local = self.local.as_ref()?;
@@ -186,7 +207,11 @@ impl MediaEngine {
             let _ = self.fresh_key_line(call, &mut offer);
         }
         #[cfg(feature = "video")]
-        if moved || self.video_moves(call) {
+        let video_moved = self.video_moves(call);
+        #[cfg(not(feature = "video"))]
+        let video_moved = false;
+        #[cfg(feature = "video")]
+        if moved || video_moved {
             self.fresh_video_key(call, &mut offer);
         }
         let connection = Connection::new(described.ip());
@@ -222,12 +247,36 @@ impl MediaEngine {
         if let Some(managed) = self.calls.get_mut(&call) {
             managed.address = Some(local);
             managed.public = public;
+            managed.moving = managed.moving || moved || video_moved;
         }
         #[cfg(all(feature = "ice", feature = "video"))]
         self.video_has_moved(call);
         #[cfg(feature = "ice")]
         self.take_up(call, paths, now);
         Ok(())
+    }
+
+    /// Whether `answer` takes the far end to the address this call was offered at and has not been
+    /// agreed at. An answer to an offer that crossed this end's own does; it then need not be
+    /// offered again (RFC 3261 §14.1).
+    pub(super) fn is_moved_by(&self, call: CallHandle, answer: &SessionDescription) -> bool {
+        self.calls
+            .get(&call)
+            .is_some_and(|managed| managed.moving && managed.is_where(answer))
+    }
+
+    /// The two ends have agreed on a description: one that has the call where it was offered ends
+    /// the move.
+    pub(super) fn moved_as_described(&mut self, call: CallHandle) {
+        if let Some(managed) = self.calls.get_mut(&call)
+            && managed.moving
+            && managed
+                .local
+                .as_ref()
+                .is_some_and(|local| managed.is_where(local))
+        {
+            managed.moving = false;
+        }
     }
 }
 
@@ -333,25 +382,25 @@ impl MediaEngine {
             }
             Path::Moved(local, next) => {
                 managed.restarting = Some(local);
-                let at = next.local();
+                let beside = next.allocations();
                 let left = share::lock(&held).session.move_ice(*next);
                 if let Some(left) = left {
                     self.leave_fork_relay(call);
-                    self.see_off(left, at, now);
+                    self.see_off(left, &beside, now);
                 }
             }
         }
     }
 
-    /// Have the relays of `left`, whose stream is on the socket at `next` now, deleted from the one
-    /// they are on ([`MediaEngine::poll_releasing_relay`]).
-    pub(super) fn see_off(&mut self, left: Ice, next: SocketAddr, now: Instant) {
-        // a socket bound again at the same address: the server would take the deletion for the new
-        // allocation's, which has the 5-tuple now (RFC 8656 §2.2)
-        if left.local() == next {
-            return;
-        }
-        let relays = left.leave(&mut self.keys, now);
+    /// Have the relays of `left`, whose stream runs an agent with the allocations `next` now,
+    /// deleted from the socket they are on ([`MediaEngine::poll_releasing_relay`]).
+    pub(super) fn see_off(
+        &mut self,
+        left: Ice,
+        next: &[(SocketAddr, SocketAddr, crate::TurnTransport)],
+        now: Instant,
+    ) {
+        let relays = left.leave(next, &mut self.keys, now);
         self.keep_releasing(relays);
     }
 
@@ -371,6 +420,16 @@ impl MediaEngine {
             self.leave_ice(call, now);
             return;
         };
+        // the answer to an offer that put RTCP on a port of its own says nothing of ICE
+        // (`describe_stream_ice`), and the far end answers no check from then on
+        let ours = managed.local.as_ref().and_then(|local| {
+            let stream = super::live_stream(local)?;
+            sipral_nat::ice::parse_remote(local, stream)
+        });
+        if ours.is_none() {
+            self.leave_ice(call, now);
+            return;
+        }
         let (Some(local), Some(held)) = (managed.ice.as_ref(), self.sessions.get(&call)) else {
             return;
         };
@@ -391,7 +450,11 @@ impl MediaEngine {
             }
             if split {
                 drop(slot);
-                self.fail(call, MediaError::IceNeedsRtcpMux);
+                if managed.catalog.ice().requires() {
+                    self.fail(call, MediaError::IceNeedsRtcpMux);
+                } else {
+                    self.leave_ice(call, now);
+                }
                 return;
             }
         }

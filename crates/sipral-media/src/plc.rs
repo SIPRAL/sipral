@@ -371,7 +371,8 @@ impl Gap {
 /// The window shrinks from [`WINDOW`] to [`MIN_WINDOW`] before the lag range
 /// does, so a short frame after a gap still reaches every voice pitch. A
 /// history too short even for that uses the last measured pitch, as many whole
-/// cycles as fit; if none fits, the history is repeated whole.
+/// cycles as fit; if none fits, the history is repeated, all but its first
+/// sample. A search nothing answered, over silence, measures no pitch.
 fn estimate_period(history: &[i16], pitch: Option<Pitch>) -> Option<Estimate> {
     if history.is_empty() {
         return None;
@@ -383,11 +384,13 @@ fn estimate_period(history: &[i16], pitch: Option<Pitch>) -> Option<Estimate> {
     let max_lag = MAX_PERIOD.min(history.len().saturating_sub(window_len));
     if max_lag == MAX_PERIOD {
         let (lag, best) = search(history, window_len, max_lag);
-        let cycles = best.map_or(1, |best| cycles(history, window_len, lag, best));
-        return Some(Estimate {
+        // a search nothing answered (silence, noise) measured no pitch: kept as one, its lag is
+        // the longest in range, which no shorter history can hold
+        let measured = best.map(|best| Pitch {
             lag,
-            measured: Some(Pitch { lag, cycles }),
+            cycles: cycles(history, window_len, lag, best),
         });
+        return Some(Estimate { lag, measured });
     }
     if let Some(lag) = pitch.and_then(|pitch| pitch.within(history.len())) {
         return Some(Estimate {
@@ -396,7 +399,10 @@ fn estimate_period(history: &[i16], pitch: Option<Pitch>) -> Option<Estimate> {
         });
     }
     let lag = if max_lag < MIN_PERIOD || pitch.is_some() {
-        history.len().min(MAX_PERIOD)
+        // all of it but its first sample, which stays behind as the counterpart the seam is
+        // measured against: repeated whole, the repeat opens on the history's first sample
+        // with nothing to say how far that is from its last
+        history.len().saturating_sub(1).clamp(1, MAX_PERIOD)
     } else {
         search(history, window_len, max_lag).0
     };
@@ -856,6 +862,117 @@ mod tests {
         }
     }
 
+    /// A packet lost in a pause, the first frame of the tone, the next one
+    /// lost: the search over the pause found nothing, and kept as a pitch of
+    /// the longest lag it made the second gap repeat that one frame whole,
+    /// opening on its first sample however far that was from its last (a
+    /// session replaying the lab's lossy link showed 6 140 against a
+    /// steepest step of 2 842). At every phase the second gap opens no
+    /// further from the last sample than the tone moves in one, on a period
+    /// found in the frame and not the frame itself.
+    #[test]
+    fn a_gap_in_a_pause_leaves_no_pitch_for_the_tone_that_follows() {
+        let rate = f64::from(g711::CLOCK_RATE);
+        let (low, high) = (
+            2.0 * core::f64::consts::PI * 350.0 / rate,
+            2.0 * core::f64::consts::PI * 440.0 / rate,
+        );
+        let amplitude = 4_900.0;
+        let steepest = 2.0 * amplitude * ((low / 2.0).sin() + (high / 2.0).sin());
+
+        for step in 0..40 {
+            let phase = f64::from(step) * core::f64::consts::TAU / 40.0;
+            let mut concealer = Concealer::new();
+            for _ in 0..10 {
+                concealer.received(&mut [0_i16; FRAME]);
+            }
+            for _ in 0..2 {
+                concealer.conceal(&mut [0_i16; FRAME]);
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let mut onset: Vec<i16> = (0..FRAME)
+                .map(|n| {
+                    let n = n as f64;
+                    (amplitude * ((low * n + phase).sin() + (high * n + 2.0 * phase).sin())).round()
+                        as i16
+                })
+                .collect();
+            concealer.received(&mut onset);
+            let last = f64::from(*onset.last().unwrap());
+
+            let mut next = vec![0_i16; FRAME];
+            assert_eq!(concealer.conceal(&mut next), Concealment::Extended);
+            let jump = (f64::from(next[0]) - last).abs();
+            assert!(
+                jump <= steepest + 100.0,
+                "at phase {phase:.2} the gap after the first frame of the tone opened \
+                 {jump:.0} away from its last sample, against a steepest step of {steepest:.0}"
+            );
+            let period = concealer.pitch_period().unwrap();
+            assert!(
+                period < FRAME - 1,
+                "at phase {phase:.2} the frame was repeated whole ({period} samples)"
+            );
+        }
+    }
+
+    /// A pitch of exactly one frame, measured, then a gap, one frame of
+    /// something else and another gap: no cycle of that pitch fits in the
+    /// one frame of history with a sample to spare, so the frame is repeated,
+    /// and the repeat must open where the frame left off, not on its first
+    /// sample.
+    #[test]
+    fn a_frame_repeated_for_want_of_a_pitch_that_fits_opens_where_it_left_off() {
+        let rate = f64::from(g711::CLOCK_RATE);
+        let (low, high) = (
+            2.0 * core::f64::consts::PI * 350.0 / rate,
+            2.0 * core::f64::consts::PI * 440.0 / rate,
+        );
+        let amplitude = 4_900.0;
+        let steepest = 2.0 * amplitude * ((low / 2.0).sin() + (high / 2.0).sin());
+
+        let mut clicked_before = 0;
+        for step in 0..40 {
+            let phase = f64::from(step) * core::f64::consts::TAU / 40.0;
+            let mut concealer = Concealer::new();
+            prime(&mut concealer, 10, FRAME, 8_000);
+            concealer.conceal(&mut [0_i16; FRAME]);
+            assert_eq!(concealer.pitch_period(), Some(FRAME));
+
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let arrived: Vec<i16> = (0..FRAME)
+                .map(|n| {
+                    let n = n as f64;
+                    (amplitude * ((low * n + phase).sin() + (high * n + 2.0 * phase).sin())).round()
+                        as i16
+                })
+                .collect();
+            // the history holds the frame as it arrived; the fade out of the gap is only in
+            // what was played
+            let mut other = arrived.clone();
+            concealer.received(&mut other);
+            let last = f64::from(*other.last().unwrap());
+            if (f64::from(arrived[0]) - last).abs() > steepest + 100.0 {
+                clicked_before += 1;
+            }
+
+            let mut next = vec![0_i16; FRAME];
+            assert_eq!(concealer.conceal(&mut next), Concealment::Extended);
+            assert_eq!(concealer.pitch_period(), Some(FRAME - 1));
+            let jump = (f64::from(next[0]) - last).abs();
+            assert!(
+                jump <= steepest + 100.0,
+                "at phase {phase:.2} the repeat opened {jump:.0} away from the frame's last \
+                 sample, against a steepest step of {steepest:.0}"
+            );
+        }
+        assert!(
+            clicked_before >= 10,
+            "only {clicked_before} of 40 phases would have opened on a step when the frame \
+             was repeated whole: the test no longer reaches the case"
+        );
+    }
+
     /// After a gap that ran out, the frame that ends it fades in from
     /// silence; with a period of exactly one frame, a history joined across
     /// the gap handed that fade to the next gap as the period to repeat, and
@@ -910,10 +1027,14 @@ mod tests {
 
         let mut patch = vec![0_i16; FRAME];
         assert_eq!(concealer.conceal(&mut patch), Concealment::Extended);
-        // too little to correlate: everything there is becomes the period, and
-        // the repetition starts where the frame started
-        assert_eq!(concealer.pitch_period(), Some(MIN_PERIOD));
-        assert_eq!(patch[0], sent[0]);
+        // too little to correlate: everything there is but its first sample
+        // becomes the period, and the repetition opens one step of the source
+        // on from where the frame ended, not back where it started
+        assert_eq!(concealer.pitch_period(), Some(MIN_PERIOD - 1));
+        assert_eq!(
+            i32::from(patch[0]) - i32::from(sent[MIN_PERIOD - 1]),
+            i32::from(sent[1]) - i32::from(sent[0])
+        );
     }
 
     #[test]

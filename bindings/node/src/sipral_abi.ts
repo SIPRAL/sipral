@@ -17,6 +17,7 @@
 // and are what an application reaches for.
 
 import { existsSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -55,7 +56,7 @@ export const SIPRAL_ABI_VERSION_MAJOR = 1;
  * The ABI's minor version, raised by anything the header gains. Rules:
  * Versioning section of `docs/08-ffi.md`.
  */
-export const SIPRAL_ABI_VERSION_MINOR = 17;
+export const SIPRAL_ABI_VERSION_MINOR = 18;
 
 /**
  * The ABI's patch version, raised by a fix that changes no declaration.
@@ -1571,8 +1572,10 @@ export const SipralEventKind = Object.freeze({
   CallAddressWanted: 45,
   /**
    * The STUN server in use changed, or all failed
-   * (`payload.stun_server`). A server fails after 5.5 s and is skipped
-   * for 30 s, doubling up to ten minutes. Sockets move on by themselves.
+   * (`payload.stun_server`). A server fails after 5.5 s of silence, while
+   * a socket with no address yet asks the next one too after 0.5 s; it is
+   * skipped for 30 s, doubling up to ten minutes. Sockets move on by
+   * themselves.
    * `account`, `call`: none.
    */
   StunServer: 46,
@@ -2055,7 +2058,7 @@ export const SipralNatRelay = Object.freeze({
    */
   Allocated: 1,
   /**
-   * No relay: refused (see `code`), no answer in 39.5 seconds, or allocation lost. Calls on
+   * No relay: refused (see `code`), no answer in 5.5 seconds, or allocation lost. Calls on
    * the socket go without one.
    */
   Failed: 2,
@@ -5219,6 +5222,20 @@ export interface SipralAccountConfig {
    * Zero.
    */
   reserved_1_13: number;
+  /**
+   * The longest, in seconds, the account's registration waits before
+   * trying again after failing: the wait starts under 30 seconds and
+   * doubles with each failure in a row up to this, so that a phone is
+   * reachable again soon after a long outage of its registrar. Zero
+   * for RFC 5626 §4.5's 1800; under 30 is taken as 30. A
+   * `Retry-After` the registrar sends is still honoured above it.
+   * ABI 1.18.
+   */
+  registration_retry_max_seconds: number;
+  /**
+   * Zero.
+   */
+  reserved_1_18: number;
 }
 koffi.struct('sipral_account_config_t', {
   size: 'size_t',
@@ -5293,6 +5310,8 @@ koffi.struct('sipral_account_config_t', {
   tls_client_tag_len: 'size_t',
   subscription_retry_max_seconds: 'uint32_t',
   reserved_1_13: 'uint32_t',
+  registration_retry_max_seconds: 'uint32_t',
+  reserved_1_18: 'uint32_t',
 });
 
 /**
@@ -5997,10 +6016,11 @@ export interface SipralStreamStats {
    */
   voip_mos_cq_x10: number;
   /**
-   * Frames played empty because the jitter buffer ran dry while the far
-   * end was still sending. Not lost packets (`packets_lost`), so the
-   * `voip_*` rates miss it (RFC 3611 SS4.7.1 counts packets);
-   * `loss_rate`, `score` and `suffering` include it.
+   * Frames the jitter buffer had nothing for because it ran dry while
+   * the far end was still sending: the first of a run are concealed as
+   * a loss is, the rest are silence. Not lost packets
+   * (`packets_lost`), so the `voip_*` rates miss it (RFC 3611 SS4.7.1
+   * counts packets); `loss_rate`, `score` and `suffering` include it.
    */
   frames_underrun: Wide;
   /**
@@ -6041,6 +6061,33 @@ export interface SipralStreamStats {
    * Feedback held back for lack of RTCP bandwidth.
    */
   feedback_suppressed: Wide;
+  /**
+   * Whether the far end has reported on what this end sends it (RFC
+   * 3550 SS6.4.1): zero until its first report, and always with a far
+   * end that sends no RTCP. Every `far_*` member is meaningless while
+   * this is zero. ABI 1.18, as they are.
+   */
+  has_far_report: number;
+  /**
+   * The share of this end's packets the far end lost over the interval
+   * of its last report, as the report's own 256ths (multiply by 100
+   * and divide by 256 for a percentage).
+   */
+  far_loss_rate_256: number;
+  /**
+   * The packets of this end's the far end has lost since it began to
+   * hear it. Zero where it counted more duplicates than losses.
+   */
+  far_packets_lost: Wide;
+  /**
+   * The interarrival jitter the far end measures.
+   */
+  far_jitter_us: Wide;
+  /**
+   * How long ago that report arrived. One comes about every five
+   * seconds, so an older one says the far end's reports have stopped.
+   */
+  far_report_age_ms: Wide;
 }
 koffi.struct('sipral_stream_stats_t', {
   size: 'size_t',
@@ -6092,6 +6139,11 @@ koffi.struct('sipral_stream_stats_t', {
   early_packets: 'uint64_t',
   reduced_size_packets: 'uint64_t',
   feedback_suppressed: 'uint64_t',
+  has_far_report: 'uint32_t',
+  far_loss_rate_256: 'uint32_t',
+  far_packets_lost: 'uint64_t',
+  far_jitter_us: 'uint64_t',
+  far_report_age_ms: 'uint64_t',
 });
 
 /**
@@ -10384,8 +10436,10 @@ export function libraryName(): string {
  * Where the library might be, in the order it is looked for:
  * `path` or `SIPRAL_LIBRARY`, whether either names the file or the
  * directory holding it; then beside this package, for one that
- * bundled the library; then the repository's own `target/release` and
- * `target/debug`, for working against a checkout.
+ * bundled the library; then the package npm installs with this one for
+ * the machine's platform, `sipral-linux-x64` and its like; then the
+ * repository's own `target/release` and `target/debug`, for working
+ * against a checkout.
  */
 export function libraryCandidates(path?: string): string[] {
   const name = libraryName();
@@ -10396,6 +10450,14 @@ export function libraryCandidates(path?: string): string[] {
   }
   const here = dirname(fileURLToPath(import.meta.url));
   found.push(join(here, '..', name));
+  const platformPackage = `sipral-${process.platform}-${process.arch}`;
+  try {
+    const manifest = createRequire(import.meta.url).resolve(`${platformPackage}/package.json`);
+    found.push(join(dirname(manifest), name));
+  } catch {
+    // a checkout, or a platform without one: named in the list of what was tried
+    found.push(join(here, '..', '..', platformPackage, name));
+  }
   const repository = join(here, '..', '..', '..');
   found.push(join(repository, 'target', 'release', name));
   found.push(join(repository, 'target', 'debug', name));
@@ -10419,7 +10481,8 @@ export class Sipral {
     if (file === undefined) {
       throw new SipralLoadError(
         `could not find ${libraryName()}. Tried:\n${tried.map((one) => `  ${one}`).join('\n')}\n\n` +
-          'Build it with `cargo build --release -p sipral-ffi`, or set SIPRAL_LIBRARY to its path or its directory.',
+          'npm installs it as an optional dependency: run `npm install` without --omit=optional. ' +
+          'Or build it with `cargo build --release -p sipral-ffi`, and set SIPRAL_LIBRARY to its path or its directory.',
       );
     }
     const sipral = new Sipral(koffi.load(file), file);
@@ -12553,6 +12616,9 @@ export class Sipral {
    * versioned and a build reads only its known layouts. Storing and
    * protecting them is the application's: they name an address of record.
    *
+   * A binding granted and not lapsed is kept while a REGISTER for it is
+   * unanswered too, with the sequence number that one used.
+   *
    * `SIPRAL_STATUS_WRONG_STATE` when there is nothing to keep: never
    * registered, never will, failed, or given up. The clock is read, not
    * moved, so a snapshot on the way into suspend cannot reject a later
@@ -14425,13 +14491,13 @@ export const RECORD_LAYOUTS: Readonly<Record<string, readonly [number, number, n
   sipral_poll_result_t: [48, 28, 32],
   sipral_stack_settings_t: [136, 128, 136],
   sipral_header_t: [32, 16, 16],
-  sipral_account_config_t: [536, 304, 312],
+  sipral_account_config_t: [544, 312, 320],
   sipral_call_config_t: [192, 116, 116],
   sipral_codec_info_t: [32, 28, 28],
   sipral_codec_candidate_t: [24, 20, 20],
   sipral_path_candidate_t: [88, 60, 64],
   sipral_media_info_t: [104, 92, 96],
-  sipral_stream_stats_t: [328, 312, 328],
+  sipral_stream_stats_t: [360, 344, 360],
   sipral_media_packet_t: [64, 36, 36],
   sipral_processor_frame_t: [64, 32, 32],
   sipral_transmit_t: [88, 48, 48],

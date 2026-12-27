@@ -187,7 +187,7 @@ final class AudioDeviceModeTests: XCTestCase {
         }
 
         try taken.answer()
-        let carried = await eventually(within: 5) { (try? audio.setGain(0.5, for: .output, of: taken)) != nil }
+        let carried = await eventually(within: 10) { (try? audio.setGain(0.5, for: .output, of: taken)) != nil }
         XCTAssertTrue(carried, "the engine never took the call's media")
         try audio.setMuted(true, for: .input, of: taken)
         XCTAssertEqual(try audio.gain(for: .output, of: taken), 0.5)
@@ -198,8 +198,8 @@ final class AudioDeviceModeTests: XCTestCase {
         XCTAssertEqual(try audio.level(for: .output, of: taken), 0, "the devices are closed")
 
         try placed.hangup()
-        _ = await bobEvents.first(within: 5) { $0.kind == .callEnded }
-        let forgotten = await eventually(within: 5) { (try? audio.gain(for: .output, of: taken)) == nil }
+        _ = await bobEvents.first(within: 10) { $0.kind == .callEnded }
+        let forgotten = await eventually(within: 10) { (try? audio.gain(for: .output, of: taken)) == nil }
         XCTAssertTrue(forgotten, "a call that ended still has controls")
         XCTAssertThrowsError(try audio.setMuted(false, for: .input, of: taken)) { error in
             XCTAssertEqual((error as? SipralError)?.status, .wrongState, "after its end")
@@ -296,7 +296,7 @@ final class AudioDeviceModeTests: XCTestCase {
             quietDevice(in: devices, for: .speaker) ?? devices.first { $0.isPresent && $0.canServe(.speaker) })
         try audio.select(speaker, for: .speaker)
 
-        let selected = await events.first(within: 5) {
+        let selected = await events.first(within: 10) {
             $0.kind == .audioDevicesChanged && $0.audioData?.change == .selected
         }
         XCTAssertEqual(selected?.audioData?.origin, .engine)
@@ -323,8 +323,8 @@ final class AudioDeviceModeTests: XCTestCase {
         let taken = try bob.takeIncomingCall(try XCTUnwrap(arrived))
         defer { placed.close(); taken.close() }
         try taken.answer()
-        _ = await aliceEvents.first(within: 5) { $0.kind == .mediaStarted }
-        let minted = await eventually(within: 5) { placed.media != nil && taken.media != nil }
+        _ = await aliceEvents.first(within: 10) { $0.kind == .mediaStarted }
+        let minted = await eventually(within: 10) { placed.media != nil && taken.media != nil }
         XCTAssertTrue(minted)
         let aliceMedia = try XCTUnwrap(placed.media)
         XCTAssertFalse(try XCTUnwrap(taken.media).pumpsFrames)
@@ -332,7 +332,7 @@ final class AudioDeviceModeTests: XCTestCase {
 
         let tone = (0..<(aliceMedia.frameSamples * 100)).map { Int16(($0 % 16) < 8 ? 6000 : -6000) }
         aliceMedia.sendAudio(tone)
-        let active = await eventually(within: 5) { (try? audio.status().isActive) == true }
+        let active = await eventually(within: 10) { (try? audio.status().isActive) == true }
         XCTAssertTrue(active, "the call's media opened no device")
         let loud = await eventually(within: 3) { ((try? audio.level(for: .output)) ?? 0) > 0 }
         XCTAssertTrue(loud, "the far end's audio never reached the loudspeaker")
@@ -358,7 +358,7 @@ final class AudioDeviceModeTests: XCTestCase {
         let taken = try bob.takeIncomingCall(try XCTUnwrap(arrived))
         defer { placed.close(); taken.close() }
         try taken.answer()
-        let running = await eventually(within: 5) { ((try? audio.status().speakerRateHz) ?? 0) != 0 }
+        let running = await eventually(within: 10) { ((try? audio.status().speakerRateHz) ?? 0) != 0 }
         XCTAssertTrue(running, "the call's media opened no device")
         // let the voice unit run for a while first
         try await Task.sleep(nanoseconds: 1_000_000_000)

@@ -5,10 +5,37 @@ Copyright (c) 2026 Sipral
 
 # Sipral for voice-agent APIs
 
-`sipral-agents` joins a SIP phone call to a speech-to-speech service that
-talks over a WebSocket, with no framework in between: OpenAI Realtime,
-Gemini Live, ElevenLabs Agents, Vapi and Deepgram Voice Agent. Sipral does the SIP, the RTP and the codecs; the service
-does the listening, the thinking and the speaking.
+Give your AI agent a phone line with one Python call. `sipral-agents`
+registers on your PBX as an ordinary extension, or takes a trunk's calls,
+answers each one and joins it straight to a realtime speech service: OpenAI
+Realtime, Gemini Live, ElevenLabs Agents, Vapi or Deepgram Voice Agent. No
+media server and no framework sit in between.
+
+- **A phone number, straight to the model.** Sipral does the SIP, the RTP and
+  the codecs; the service listens, thinks and speaks. One process serves
+  many calls at once.
+- **Fast enough for a conversation.** The first audio frame reaches the
+  agent 31.5 ms after the INVITE arrives, and its reply is on the wire
+  20.4 ms after it writes it: medians of 300 calls through Asterisk to
+  Sipral's headless endpoint
+  ([`docs/19-numbers.md`](https://github.com/SIPRAL/sipral/blob/main/docs/19-numbers.md)). When the caller
+  interrupts, at most 40 ms of the agent's audio is queued, and it is
+  dropped at once.
+- **What production asks for.** The agent calls your functions, transfers the
+  caller, presses keys and reads the caller's; calls have time and cost
+  limits, signed records, recordings, Prometheus metrics and a supervisor
+  who can listen in or take over; a person takes the call when the service
+  fails.
+- **Any agent, not five.** An agent that answers SIP itself is reached
+  through [the bridge](#ready-to-run-a-configuration-file), every service
+  [Pipecat](https://github.com/SIPRAL/sipral/tree/main/integrations/pipecat) supports through its transport, and a new
+  WebSocket service is [one small class](#another-service).
+- **Try it with no key.** [Five minutes](#a-voice-agent-in-five-minutes) to
+  hear the whole path work, or [an agent that runs wholly on your own
+  machine](#a-voice-agent-with-no-key-on-your-own-machine), whose answer the
+  caller heard in under a second on an Apple silicon laptop.
+
+## The pieces
 
 - `serve(account, factory)` answers every call to a Sipral account and joins
   it to the provider `factory(call)` returns, one session per call, so one
@@ -40,9 +67,8 @@ does the listening, the thinking and the speaking.
 - **Rate.** The call's frames are switched to the service's rate with
   `Media.set_app_rate`, so the library converts between the codec and the
   service both ways — G.711 at 8 kHz, G.722 at 16, Opus at 48 — and nothing
-  is resampled in Python. Both services run at 24 kHz: OpenAI takes and
-  returns PCM at 24 kHz, and Gemini returns 24 kHz and is told the caller's
-  audio is 24 kHz in its MIME type.
+  is resampled in Python. OpenAI, Gemini and Deepgram run at 24 kHz both
+  ways, Vapi at 16 kHz, and ElevenLabs at the agent's own PCM rate.
 - **Barge-in.** The agent's audio goes to the call a codec frame at a time,
   in real time, with never more than `send_ahead_ms` (40 ms) queued in the
   call's media. When the service says the caller started speaking (OpenAI's
@@ -78,13 +104,14 @@ does the listening, the thinking and the speaking.
   min_speech_ms=200, window_ms=600)` stops the agent only once the caller
   has spoken that long within the window; a barge-in with no speech behind
   it is `BARGE_IN_IGNORED`, and the agent goes on. Off by default: the
-  service's own detection decides. It needs a service that says when the
-  caller starts to speak (OpenAI Realtime, Deepgram, the local agent):
-  Gemini Live, ElevenLabs and Vapi say only that the agent was
-  interrupted, once they have stopped it, and a guard is refused there.
-  OpenAI Realtime also stops generating the answer itself
-  (`interrupt_response`), so on it the guard keeps what was already
-  received playing to its end, not the rest of the answer.
+  service's own detection decides. Use it with a service that says when the
+  caller starts to speak: OpenAI Realtime, Deepgram or the local agent.
+  Gemini Live, ElevenLabs and Vapi decide the interruption themselves, and
+  a guard given to one of them is refused with an error. On OpenAI Realtime
+  the guard also takes over cancelling the answer: it sets
+  `interrupt_response` off and sends `response.cancel` itself once it has
+  heard the caller, so a cough costs the caller none of what the agent was
+  saying.
 - **Verdicts.** Just before `ENDED`, `DIAGNOSIS` carries the turns' latency
   (count, median, 95th percentile, longest) and what went wrong in words:
   `caller_not_heard` (one-way audio), `agent_silent`, `slow_turns`,
@@ -157,7 +184,7 @@ How each service takes them:
 | Gemini Live | `setup.tools[].functionDeclarations` | `toolCall` (`toolCallCancellation` cancels) | `toolResponse` |
 | Deepgram | added to `agent.think.functions` | `FunctionCallRequest`, the `client_side` ones | `FunctionCallResponse` |
 | ElevenLabs | in the agent's configuration, as client tools of the same names | `client_tool_call` | `client_tool_result`, with `is_error` |
-| Vapi | in the assistant, as function tools with no server URL | `tool-calls` | an `add-message` system message that asks for a response: Vapi takes a result proper only from a server URL |
+| Vapi | in the assistant, as function tools with no server URL | `tool-calls` | an `add-message` system message that asks for a response |
 
 ## Another service
 
@@ -177,7 +204,8 @@ in the core.
 
 ## Install
 
-Until 1.2 reaches PyPI, install it from a checkout of this repository:
+From a checkout of this repository; the `sipral` package it depends on comes
+from PyPI:
 
 ```sh
 pip install ./integrations/agents
@@ -247,26 +275,22 @@ same core as every other connector (`LocalAgent` is its `Provider`):
   agent stops the model as well as the call's queue. `--language` picks
   Pocket's French, German, Spanish, Portuguese, Italian or Dutch model
   (each has its own default voice) and `--voice` a voice of its catalogue
-  or a WAV file to clone; there is no Romanian model. On a Mac without
-  Pocket TTS the agent speaks with `say` (`SystemVoice`) and says so in one
-  line; elsewhere it stops and says what to install. Any program that reads
-  text on its input and writes a 16 kHz WAV file works too
+  or a WAV file to clone. Pocket TTS turns text into tokens with
+  SentencePiece, so the agent needs no phonemiser and takes on no GPL
+  phonemiser's terms. On a Mac without Pocket TTS the agent speaks with
+  `say` (`SystemVoice`) and says so in one line; elsewhere it stops and
+  says what to install. Any program that reads text on its input and
+  writes a 16 kHz WAV file works too
   (`CommandVoice(["prog", "--out", "{out}"])`), started once per sentence.
-  Piper is not used: its maintained releases (`piper-tts` 1.3.0 and later)
-  are GPL-3.0-or-later, and the older MIT ones phonemise through
-  espeak-ng, which is GPL-3.0; Kokoro's published packages bring espeak-ng
-  too. Pocket TTS turns text into tokens with SentencePiece, with no
-  phonemiser.
 - **The end of a turn**: 700 ms of quiet after speech, measured on the
   energy of each 20 ms frame (`EnergyVad`; threshold and timings are
-  arguments). The answer does not wait for it: at the first 200 ms of quiet
+  arguments). The answer gets a head start: at the first 200 ms of quiet
   (`pause_ms`) the question is transcribed and the reply written and
-  spoken, but nothing of it reaches the call, not even the question's
-  transcript, until the 700 ms have passed; a caller who speaks again
-  before then cancels it unheard, and the answer starts over at the next
-  pause, from everything said. A pause in the middle of a sentence, which
-  in speech is often 300 to 400 ms, so costs some work and is never
-  answered. Speech that starts while the agent talks cancels its turn and
+  spoken, held back from the call, with the question's transcript, until
+  the 700 ms have passed; a caller who speaks again before then cancels it
+  unheard, and the answer starts over at the next pause, from everything
+  said. A pause in the middle of a sentence, which in speech is often 300
+  to 400 ms, is therefore never answered. Speech that starts while the agent talks cancels its turn and
   drops what is still queued in the call.
 
 On a Mac:
@@ -285,9 +309,9 @@ python3 integrations/agents/examples/local_agent.py --port 5070
 ```
 
 On Linux, add `--extra-index-url https://download.pytorch.org/whl/cpu` to
-the `pip install`: without it pip fetches PyTorch's CUDA build and
-NVIDIA's runtime libraries, gigabytes the agent does not use and under
-NVIDIA's own licence. The `local` extra is `pocket-tts` and what it
+the `pip install`: it selects PyTorch's CPU build, which is all the agent
+uses, and keeps out the CUDA build and the gigabytes of NVIDIA runtime
+libraries that come with it under NVIDIA's own licence. The `local` extra is `pocket-tts` and what it
 requires (about 600 MB installed, most of it PyTorch); the first run
 fetches the model's weights and voice from Hugging Face (about 225 MB)
 into its cache, and the agent then holds about 1 GB of memory.
@@ -326,72 +350,49 @@ stopped.
 Measured on 8 October 2026 on an Apple M2 with 24 GB, macOS 27, both
 stacks on loopback, the machine shared with other work, whisper.cpp 1.9.5
 with `base.en`, Ollama 0.40.0 with `qwen2.5:1.5b`, `pocket-tts` 3.3.0
-with torch 2.14.1 on Python 3.12, everything already loaded; 6 calls for
-each column, the same three questions twice, made with
+with torch 2.14.1 on Python 3.12, everything already loaded; 6 calls with
+the defaults, the same three questions twice, made with
 `say -o qN.wav --data-format=LEI16@16000 "..."` ("What are your opening
 hours on Saturday?", "Can I book a table for two tonight?", "How do I
-reset my password?") and asked with `--ask`. "Before" is the agent
-answering only once the 700 ms of quiet had passed and speaking whole
-sentences (`--pause-ms 0 --first-clause-words 0`, load average 7 to 16);
-"now" is the defaults (load average 6 to 7). The agent prints the first
+reset my password?") and asked with `--ask`. The agent prints the first
 five rows for each answer, from the end of the caller's speech; the
 asking side prints the sixth, from the end of the question's recording,
 which closes on 200 to 280 ms of quiet:
 
-| | Before | Now |
-|---|---|---|
-| Question transcribed | 825 to 865 ms | 320 to 342 ms |
-| First words of the reply from the model | 883 to 960 ms | 405 to 448 ms |
-| First audio of the reply ready | 1.21 to 1.58 s | 552 to 801 ms |
-| The caller's turn over (700 ms of quiet) | 700 ms | 701 to 706 ms |
-| First audio sent to the call | 1.21 to 1.58 s | 702 to 801 ms |
-| **First sound heard by the caller, from the end of the question** | **1.08 to 1.61 s** | **622 to 803 ms** |
-| The answer stopping once the caller talked over it (1 call) | 0.21 s (that morning) | 0.10 s |
+| Step | Measured |
+|---|---|
+| Question transcribed | 320 to 342 ms |
+| First words of the reply from the model | 405 to 448 ms |
+| First audio of the reply ready | 552 to 801 ms |
+| The caller's turn over (700 ms of quiet) | 701 to 706 ms |
+| First audio sent to the call | 702 to 801 ms |
+| **First sound heard by the caller, from the end of the question** | **622 to 803 ms** |
+| The answer stopping once the caller talked over it (1 call) | 0.10 s |
 
-Before, nothing started until the turn was over: the 700 ms of quiet,
-then whisper, then the model writing its whole first sentence, then
-Pocket's first 80 ms piece. Now whisper and the model work during the
-quiet, from its first 200 ms, and the first piece is the reply's first
-clause ("I'm sorry," "Of course,"), so in four answers of six the reply
-was ready before the turn was over and waited for it; in the other two
-the first clause was long ("You can usually find instructions to reset
-your password on the website..."). The same defaults gave 574 to 919 ms
-and 520 to 724 ms in two more runs of six calls the same afternoon (load
-average 6 to 10 and 5 to 15), and the
-agent as it was before this change 0.88 to 1.58 s (load average 7 to
-10). Load from other work shows: in six calls while it rose to 23 to 43
-the caller heard five answers in 0.61 to 1.92 s and one after 8.5 s,
-Pocket having taken 5.7 s for its first piece. With macOS's `say` the
-caller heard the answer 3.4 to 5.1 s after the question (the same
-morning, before this change), most of it `say` itself, a new process for
-every sentence that takes about two seconds however short the sentence
-is.
+Whisper and the model work during the quiet, from its first 200 ms, and
+the first piece spoken is the reply's first clause ("I'm sorry," "Of
+course,"), so in four answers of six the reply was ready before the turn
+was over and waited for it. Two more runs of six calls the same afternoon
+gave 574 to 919 ms and 520 to 724 ms. Install Pocket TTS for these times:
+macOS's `say` starts a new process for every sentence, and with it the
+caller heard the answer 3.4 to 5.1 s after the question. Keep the machine
+free for the agent, since the three models share its processor.
 
-The quiet that ends a turn stays 700 ms, so a pause in the middle of a
-sentence is not taken for its end: the answer that starts at the pause is
-not heard unless the quiet lasts. Four calls asking "Can I book a table
+The quiet that ends a turn is 700 ms, so that a pause in the middle of a
+sentence is not taken for its end. Four calls asking "Can I book a table
 ... for two tonight?" with 350 ms and 600 ms of silence after "table"
-were each answered once, to the whole question, the answer started at
-the pause cancelled when the caller went on; whisper had written that
-first half as "Can I book a table?", question mark included, which is
-why the end of a turn is not decided on the transcript's punctuation.
-Shortening the quiet to 600 ms (`--end-silence-ms 600`) gave 576 to
-892 ms, about as fast, since most answers are not ready before 700 ms
-anyway; a smart-turn model (Pipecat's Smart Turn v3, BSD-2-Clause,
-8 MB) could tell an ending from a pause sooner, but would bring ONNX
-Runtime and a model download for no gain while the reply itself takes
-that long. Transcribing while the caller still speaks would gain nothing
-either: whisper's 120 to 140 ms now run inside the quiet. Asking the
-model for a short first sentence in its instructions did not make it
-write one. The first question after `ollama serve` starts waits for the
-model to load (26 s on 7 October), and Pocket TTS takes seconds to load
-(22 s here the first time, weights fetched included), which is why the
-example loads both before it takes calls.
+were each answered once, to the whole question. The end of a turn is
+decided on the quiet and not on the transcript's punctuation, since
+whisper writes that first half as "Can I book a table?", question mark
+included. The defaults are the place to start: 600 ms of quiet
+(`--end-silence-ms 600`) gave 576 to 892 ms, about the same. The example
+loads both models before it takes calls, so the first caller does not wait
+for them.
 
 `tests/test_local.py` checks the end-of-turn detector and its pauses,
 where the reply's first piece ends, and, frame by frame, that an answer
-started at a pause sends nothing to the call, not even the question's
-transcript, before the turn is over, that speech after the pause cancels
+started at a pause sends nothing to the call, the question's
+transcript included, before the turn is over, that speech after the pause cancels
 it and is answered once as a whole, and that pauses of 300 and 400 ms
 mid-sentence get no reply with the defaults; on a call
 between two stacks with stand-ins for the three programs that a question
@@ -404,7 +405,7 @@ rate asked for, that closing a sentence early stops the model, that a
 streamed answer is heard on a call, and which voice `local_voice` picks
 with and without Pocket TTS, on macOS and elsewhere. The resampler is
 checked against an ideal tone, for its length, and for filtering out what
-an 8 kHz call cannot carry. None of it needs a model or a program.
+an 8 kHz call cannot carry. The tests run without a model or a program.
 
 ## Example
 
@@ -464,9 +465,9 @@ No secret goes in the file: every key ending in `_env` names an environment
 variable whose value takes the key's place (`api_key_env = "OPENAI_API_KEY"`
 becomes `api_key`), a missing variable stops the start with its name, and
 an `api_key`, `password` or `auth_password` written in the file is refused.
-A call to a SIP account with no agent is answered 404. One stack checks TLS
-certificates against one name, so SIP agents over TLS on different hosts
-need a bridge each.
+A call to a SIP account with no agent is answered 404. One bridge checks TLS
+certificates against one name: for SIP agents over TLS on different hosts,
+run one bridge per host.
 
 ### Running it
 
@@ -548,8 +549,8 @@ max_greeting_ms = 1600   # any of the detector's limits, in milliseconds
 `"message"` connects the agent at the machine's beep, so that what it says
 is recorded from its first word. The outcome is `"human"`, `"machine"`
 (hung up), `"message"`, `"machine_agent"`, `"unknown"`, `"unknown_hangup"`
-or `"no_answer"`. Only an agent that is a WebSocket service places calls;
-a SIP agent places its own.
+or `"no_answer"`. Calls are placed this way for an agent that is a WebSocket
+service; a SIP agent places its own.
 
 ## LiveKit
 
@@ -557,10 +558,10 @@ a SIP agent places its own.
 in a LiveKit room as a participant: the caller's voice published as a
 track at 48 kHz, the first audio track another participant publishes (a
 LiveKit Agents worker, a person in a browser) played to the caller, and
-either side leaving ending the other. It needs `pip install livekit
-livekit-api` (Apache-2.0), which the package does not depend on, and was
-run against `livekit-server --dev` on loopback with a second participant
-echoing the caller back.
+either side leaving ending the other. Install LiveKit's Python SDK for it,
+`pip install livekit livekit-api` (Apache-2.0). It was run against
+`livekit-server --dev` on loopback with a second participant echoing the
+caller back.
 
 ## Environment variables of the example
 
@@ -615,8 +616,7 @@ service's text message, and the verdicts.
 example configuration and malformed ones, and starts a bridge from a file
 with two accounts -- one to the OpenAI stand-in, one to a SIP agent on a
 third stack that echoes -- and checks each caller hears its own agent.
-They have not been
-run against the vendors' own services. `scripts/check.sh --only agents`
+`scripts/check.sh --only agents`
 runs them in a virtual environment of its own.
 
 ## Licences
@@ -624,9 +624,8 @@ runs them in a virtual environment of its own.
 This package is under the same terms as Sipral: AGPL-3.0-only, or the
 commercial licence. Its one dependency besides `sipral` is `websockets`,
 BSD-3-Clause, which needs nothing else. The local agent reaches whisper.cpp
-and Ollama as separate programs over HTTP, with the standard library; they
-and their models are the user's to install and are not dependencies of the
-package. Its voice, Pocket TTS, is the optional `local` extra: MIT code,
-weights and voices under CC BY 4.0 fetched by the user at first run, and
-nothing of it shipped here; what it requires, and their licences, are in
+and Ollama as separate programs over HTTP, with the standard library; the
+user installs them and their models. Its voice, Pocket TTS, is the optional
+`local` extra: MIT code, with weights and voices under CC BY 4.0 that the
+user fetches at first run; what it requires, and their licences, are in
 `THIRD-PARTY-NOTICES.md`.

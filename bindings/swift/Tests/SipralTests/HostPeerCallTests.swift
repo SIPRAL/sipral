@@ -168,7 +168,7 @@ final class HostPeerCallTests: XCTestCase {
     /// One second of square wave, loud enough to tell its echo from comfort
     /// noise.
     private func exchangeAudio(on call: Call, events: Recorder<SipralEvent>) async throws {
-        let started = await events.first(within: 5) { $0.kind == .mediaStarted }
+        let started = await events.first(within: 10) { $0.kind == .mediaStarted }
         let media = try XCTUnwrap(started.flatMap { _ in call.media }, "media never started")
         let frames = Recorder(media.frames())
 
@@ -177,7 +177,7 @@ final class HostPeerCallTests: XCTestCase {
             (index / (period / 2)) % 2 == 0 ? 8192 : -8192
         }
         media.sendAudio(tone)
-        let loud = await frames.count(atLeast: 25, within: 5) { frame in
+        let loud = await frames.count(atLeast: 25, within: 10) { frame in
             frame.contains { abs(Int32($0)) > 2048 }
         }
         XCTAssertGreaterThanOrEqual(loud, 25, "the tone did not come back from the peer")

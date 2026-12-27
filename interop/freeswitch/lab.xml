@@ -164,6 +164,14 @@ resume need nothing at all, since mod_sofia handles the re-INVITE itself.
       <action application="echo"/>
     </condition>
   </extension>
+  <!-- Two ends of a call with video, bridged, the number Asterisk gives it.
+       The codecs are named so that the far end is offered video whatever the
+       profile's own list says. -->
+  <extension name="sipral_lab_video_bridge">
+    <condition field="destination_number" expression="^9019$">
+      <action application="bridge" data="{absolute_codec_string=^^:PCMU:H264:VP8}user/labuser-callee@$${domain}"/>
+    </condition>
+  </extension>
   <!-- A mailbox that gets a message, 9007 as on Asterisk: once the caller
        hangs up, a MESSAGE_WAITING for the caller's own account, as
        mod_voicemail fires when a message is left, which mod_sofia sends to

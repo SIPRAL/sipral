@@ -29,10 +29,10 @@
 
 import PackageDescription
 
-let csipralURL = "https://github.com/SIPRAL/sipral/releases/download/v1.4.0/CSipral.xcframework.zip"
-let csipralChecksum = "23b21cbb11ae44d0b43c705296665495fb39b1566408cb968e624b2914af1f37"
-let csipralOpusURL = "https://github.com/SIPRAL/sipral/releases/download/v1.4.0/CSipral-opus.xcframework.zip"
-let csipralOpusChecksum = "da87fa9260ecdeb639da229d92fe681c35ce5aef6fb03ed97562d2bd724515c2"
+let csipralURL = "https://github.com/SIPRAL/sipral/releases/download/v1.4.2/CSipral.xcframework.zip"
+let csipralChecksum = "af52143cf9bff27c95dc9cd5e733a36bfdc6dddd4b7394c66e51a6ea59663878"
+let csipralOpusURL = "https://github.com/SIPRAL/sipral/releases/download/v1.4.2/CSipral-opus.xcframework.zip"
+let csipralOpusChecksum = "58b4f6886d1575aca6339d33110ba25244507b740ba4e806b439b45ba9264efb"
 
 let csipral: Target = csipralChecksum.isEmpty
     ? .binaryTarget(name: "CSipral", path: "target/xcframework/CSipral.xcframework")

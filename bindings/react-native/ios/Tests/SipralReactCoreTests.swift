@@ -386,6 +386,7 @@ final class SipralReactCoreTests: XCTestCase {
             120
         )
         XCTAssertEqual(SipralAccountOptions(["aor": "sip:a@b", "registrarAddress": "c:1"]).subscriptionRetryMaxSeconds, 0)
+        XCTAssertEqual(SipralAccountOptions(["aor": "sip:a@b", "registrarAddress": "c:1"]).registrationRetryMaxSeconds, 0)
     }
 
     /// No address advertises the route to the server; a URI-named account is
@@ -832,6 +833,29 @@ final class SipralReactCoreTests: XCTestCase {
                 XCTAssertFalse(raised, "an account that did not allow it reported an unasked mailbox")
             }
         }
+    }
+
+    /// `registrationRetryMaxSeconds` reaches the library: the second wait in a
+    /// row, 60 to 120 seconds by RFC 5626 §4.5, stays within the 30 given.
+    func testARegistrationRetryLimitCapsTheWaitAfterARefusal() async throws {
+        let server = try Mailbox()
+        defer { server.close() }
+        let alice = try Phone("alice")
+        defer { alice.core.close() }
+        let line = try alice.core.addAccount(SipralAccountOptions([
+            "aor": alice.aor, "registrarAddress": server.address, "registrar": "sip:sipral.invalid",
+            "registrationRetryMaxSeconds": NSNumber(value: 30),
+        ]))
+        var second = 0.0
+        for _ in 0..<2 {
+            let before = alice.count
+            try alice.core.register(line)
+            let asked = await server.next("REGISTER ")
+            server.answer(try XCTUnwrap(asked, "no REGISTER"), "503 Service Unavailable")
+            let told = try await alice.await("the refusal", after: before) { ($0["retryInMs"] as? Double ?? 0) > 0 }
+            second = try XCTUnwrap(told["retryInMs"] as? Double)
+        }
+        XCTAssertTrue((15_000...30_000).contains(second), "the second wait is \(second) ms")
     }
 
     /// A status reaches JavaScript by its name, and one this build has no

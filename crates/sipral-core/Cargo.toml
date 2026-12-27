@@ -1,6 +1,6 @@
 [package]
 name = "sipral-core"
-description = "SIP message parsing, transactions, dialogs, SDP and authentication. Sans-I/O."
+description = "The SIP core of Sipral, sans-I/O: message parsing, transactions, dialogs, SDP, digest authentication, ISUP and deterministic replay."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license = "AGPL-3.0-only"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["sip", "sdp", "sans-io", "voip", "telephony"]
 categories.workspace = true
 publish = true
 

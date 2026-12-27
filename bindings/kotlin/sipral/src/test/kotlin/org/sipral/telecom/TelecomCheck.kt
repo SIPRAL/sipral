@@ -47,7 +47,8 @@ fun main() {
         val real = runBlocking { overLoopback() }
         val lifecycle = runBlocking { lifecycleChecks() }
         val writer = runBlocking { lifecycleWriterChecks() }
-        "$fakes; $consults; $audio; $engine; $real; $lifecycle; $writer"
+        val late = runBlocking { lateAcceptanceChecks() }
+        "$fakes; $consults; $audio; $engine; $real; $lifecycle; $writer; $late"
     } catch (failure: Throwable) {
         failure.printStackTrace()
         exitProcess(1)

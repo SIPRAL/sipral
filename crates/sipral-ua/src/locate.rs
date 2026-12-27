@@ -63,7 +63,7 @@ use crate::advertise::check_contact;
 use crate::agent::UserAgent;
 use crate::error::UaError;
 use crate::event::{RegistrationState, UaEvent};
-use crate::registration::{backoff_delay, spread};
+use crate::registration::{backoff_delay_within, spread};
 
 /// The shortest a located address is held before the name is looked up again,
 /// whatever the DNS said.
@@ -632,11 +632,12 @@ impl UserAgent {
     fn on_locate_failed(&mut self, account: AccountId, reason: LocateError, now: Instant) {
         self.locations.relocating.retain(|id| *id != account);
         let entropy = self.endpoint.token();
+        let limit = self.registration_retry(account);
         let Some(location) = self.locations.held.get_mut(&account) else {
             return;
         };
         location.failures = location.failures.saturating_add(1);
-        let retry_in = backoff_delay(location.failures, &entropy);
+        let retry_in = backoff_delay_within(location.failures, limit, &entropy);
         let waiting = location.waiting.take();
         // a REGISTER that was waiting backs off as the registration does, and
         // its retry looks the name up again; anything else looks again here
@@ -1421,6 +1422,29 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    /// The lookup and the REGISTER behind it wait no longer than the account said.
+    #[test]
+    fn a_name_that_stays_away_is_asked_for_within_the_accounts_own_maximum() {
+        let t0 = Instant::now();
+        let limit = Duration::from_mins(2);
+        let mut agent = agent(t0);
+        let id =
+            agent.add_account(located("sip:nowhere.example.com").registration_retry_max(limit));
+        agent.register(id, t0).unwrap();
+        let end = t0 + Duration::from_hours(1);
+        let seen = run(&mut agent, id, &Dns::default(), t0, end);
+        let mut waits = Vec::new();
+        for event in &seen.events {
+            match event {
+                UaEvent::LocateFailed { retry_in, .. } => waits.push(*retry_in),
+                UaEvent::RegistrationFailed { retry_in, .. } => waits.extend(*retry_in),
+                _ => {}
+            }
+        }
+        assert!(waits.len() > 50, "{waits:?}");
+        assert!(waits.iter().all(|wait| *wait <= limit), "{waits:?}");
     }
 
     #[test]

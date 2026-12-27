@@ -541,10 +541,47 @@ public sealed class CallMedia : IDisposable
             var wait = schedule.Next();
             if (wait > TimeSpan.Zero)
             {
-                _closed.Wait(wait);
+                ReceiveUntil(clock, clock.Elapsed + wait);
             }
         }
     }
+
+    // Takes datagrams as they arrive until the next frame. One that waited for
+    // it would reach the jitter buffer up to a frame late and look like jitter
+    // of the network's; an ICE check or a DTLS flight would hold the first
+    // word back by as much. What the library has to say to one goes out at
+    // once.
+    private void ReceiveUntil(System.Diagnostics.Stopwatch clock, TimeSpan due)
+    {
+        while (!_closed.IsSet)
+        {
+            var remaining = due - clock.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return;
+            }
+            try
+            {
+                // not under the lock: Rebind may replace the socket meanwhile
+                if (!_socket.Poll((int)Math.Ceiling(remaining.TotalMicroseconds), SelectMode.SelectRead))
+                {
+                    continue;
+                }
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+            {
+            }
+            if (DrainReceive() == 0)
+            {
+                // an error taken off the socket, or a socket just replaced;
+                // one that stays readable and gives nothing must not spin
+                _closed.Wait(TimeSpan.FromMilliseconds(Math.Min(remaining.TotalMilliseconds, 1)));
+            }
+        }
+    }
+
+    // Ends the thread's wait for a datagram, with an empty one to itself.
+    private void Wake() => SendTo(Array.Empty<byte>(), _localAddress.Replace("0.0.0.0", "127.0.0.1"));
 
     private SipralStatus PlayAndCapture()
     {
@@ -568,10 +605,11 @@ public sealed class CallMedia : IDisposable
         return status;
     }
 
-    private void DrainReceive()
+    // Takes every datagram waiting; returns how many.
+    private int DrainReceive()
     {
         var buffer = new byte[2048];
-        while (true)
+        for (var taken = 0; ; taken++)
         {
             EndPoint from = new IPEndPoint(IPAddress.Any, 0);
             int count;
@@ -581,14 +619,18 @@ public sealed class CallMedia : IDisposable
                 {
                     if (!_socket.Poll(0, SelectMode.SelectRead))
                     {
-                        return;
+                        return taken;
                     }
                     count = _socket.ReceiveFrom(buffer, ref from);
                 }
                 catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
                 {
-                    return;
+                    return taken;
                 }
+            }
+            if (count == 0)
+            {
+                continue; // Wake
             }
             RemoteAddress = SipralStack.FormatAddress((IPEndPoint)from);
             var fromBytes = ToSBytes(RemoteAddress);
@@ -602,6 +644,10 @@ public sealed class CallMedia : IDisposable
                 // stack follows while sipral_stack_nat_held says so
                 var toBytes = ToSBytes(_localAddress);
                 NativeMethods.sipral_stack_receive_stun(_stack.Handle, data, (nuint)count, fromBytes, (nuint)fromBytes.Length, toBytes, (nuint)toBytes.Length, _stack.NowMs);
+            }
+            else if (arrival != (uint)SipralArrival.Queued)
+            {
+                DrainPackets(NativeMethods.sipral_media_poll_transmit);
             }
         }
     }
@@ -674,6 +720,7 @@ public sealed class CallMedia : IDisposable
             return;
         }
         _closed.Set();
+        Wake();
         if (Thread.CurrentThread != _thread)
         {
             _thread.Join(TimeSpan.FromSeconds(5));

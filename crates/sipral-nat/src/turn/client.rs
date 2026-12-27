@@ -615,6 +615,24 @@ impl TurnClient {
         Ok(())
     }
 
+    /// Send the Allocate in flight once more and start its retransmissions over: the same request
+    /// under the same transaction id, so a server that got the first one answers it alike. Nothing
+    /// over a stream, which carries each request once, or with no Allocate in flight.
+    pub fn allocate_again(&mut self, now: Instant) {
+        if self.config.transport.is_stream() {
+            return;
+        }
+        let asked = |entry: &Transaction| matches!(entry.kind, Kind::Allocate);
+        let Some(index) = self.transactions.iter().position(asked) else {
+            return;
+        };
+        if let Some(entry) = self.transactions.get_mut(index) {
+            entry.sends = 1;
+            self.outbox.push_back(entry.request.clone());
+        }
+        self.arm(index, now);
+    }
+
     /// Give the allocation back, with a Refresh whose lifetime is zero (§8.1).
     ///
     /// # Errors

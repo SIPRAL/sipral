@@ -196,7 +196,7 @@ _Static_assert(offsetof(sipral_header_t, name_len) == SIPRAL_LAYOUT(8, 4, 4), "s
 _Static_assert(offsetof(sipral_header_t, value) == SIPRAL_LAYOUT(16, 8, 8), "sipral_header_t::value");
 _Static_assert(offsetof(sipral_header_t, value_len) == SIPRAL_LAYOUT(24, 12, 12), "sipral_header_t::value_len");
 
-_Static_assert(sizeof(sipral_account_config_t) == SIPRAL_LAYOUT(536, 304, 312), "sipral_account_config_t");
+_Static_assert(sizeof(sipral_account_config_t) == SIPRAL_LAYOUT(544, 312, 320), "sipral_account_config_t");
 _Static_assert(offsetof(sipral_account_config_t, size) == SIPRAL_LAYOUT(0, 0, 0), "sipral_account_config_t::size");
 _Static_assert(offsetof(sipral_account_config_t, aor) == SIPRAL_LAYOUT(8, 4, 4), "sipral_account_config_t::aor");
 _Static_assert(offsetof(sipral_account_config_t, aor_len) == SIPRAL_LAYOUT(16, 8, 8), "sipral_account_config_t::aor_len");
@@ -269,6 +269,8 @@ _Static_assert(offsetof(sipral_account_config_t, tls_client_tag) == SIPRAL_LAYOU
 _Static_assert(offsetof(sipral_account_config_t, tls_client_tag_len) == SIPRAL_LAYOUT(520, 292, 300), "sipral_account_config_t::tls_client_tag_len");
 _Static_assert(offsetof(sipral_account_config_t, subscription_retry_max_seconds) == SIPRAL_LAYOUT(528, 296, 304), "sipral_account_config_t::subscription_retry_max_seconds");
 _Static_assert(offsetof(sipral_account_config_t, reserved_1_13) == SIPRAL_LAYOUT(532, 300, 308), "sipral_account_config_t::reserved_1_13");
+_Static_assert(offsetof(sipral_account_config_t, registration_retry_max_seconds) == SIPRAL_LAYOUT(536, 304, 312), "sipral_account_config_t::registration_retry_max_seconds");
+_Static_assert(offsetof(sipral_account_config_t, reserved_1_18) == SIPRAL_LAYOUT(540, 308, 316), "sipral_account_config_t::reserved_1_18");
 _Static_assert(offsetof(sipral_account_config_t, recording_in_clear) + sizeof(((sipral_account_config_t *)0)->recording_in_clear) == SIPRAL_LAYOUT(392, 208, 216), "sipral_account_config_t is pinned through recording_in_clear");
 
 _Static_assert(sizeof(sipral_call_config_t) == SIPRAL_LAYOUT(192, 116, 116), "sipral_call_config_t");
@@ -363,7 +365,7 @@ _Static_assert(offsetof(sipral_media_info_t, reduced_size) == SIPRAL_LAYOUT(96, 
 _Static_assert(offsetof(sipral_media_info_t, reserved) == SIPRAL_LAYOUT(100, 88, 92), "sipral_media_info_t::reserved");
 _Static_assert(offsetof(sipral_media_info_t, reserved) + sizeof(((sipral_media_info_t *)0)->reserved) == SIPRAL_LAYOUT(104, 92, 96), "sipral_media_info_t is pinned through reserved");
 
-_Static_assert(sizeof(sipral_stream_stats_t) == SIPRAL_LAYOUT(328, 312, 328), "sipral_stream_stats_t");
+_Static_assert(sizeof(sipral_stream_stats_t) == SIPRAL_LAYOUT(360, 344, 360), "sipral_stream_stats_t");
 _Static_assert(offsetof(sipral_stream_stats_t, size) == SIPRAL_LAYOUT(0, 0, 0), "sipral_stream_stats_t::size");
 _Static_assert(offsetof(sipral_stream_stats_t, codec) == SIPRAL_LAYOUT(8, 4, 4), "sipral_stream_stats_t::codec");
 _Static_assert(offsetof(sipral_stream_stats_t, has_round_trip) == SIPRAL_LAYOUT(12, 8, 8), "sipral_stream_stats_t::has_round_trip");
@@ -413,6 +415,11 @@ _Static_assert(offsetof(sipral_stream_stats_t, packets_asked_for) == SIPRAL_LAYO
 _Static_assert(offsetof(sipral_stream_stats_t, early_packets) == SIPRAL_LAYOUT(304, 288, 304), "sipral_stream_stats_t::early_packets");
 _Static_assert(offsetof(sipral_stream_stats_t, reduced_size_packets) == SIPRAL_LAYOUT(312, 296, 312), "sipral_stream_stats_t::reduced_size_packets");
 _Static_assert(offsetof(sipral_stream_stats_t, feedback_suppressed) == SIPRAL_LAYOUT(320, 304, 320), "sipral_stream_stats_t::feedback_suppressed");
+_Static_assert(offsetof(sipral_stream_stats_t, has_far_report) == SIPRAL_LAYOUT(328, 312, 328), "sipral_stream_stats_t::has_far_report");
+_Static_assert(offsetof(sipral_stream_stats_t, far_loss_rate_256) == SIPRAL_LAYOUT(332, 316, 332), "sipral_stream_stats_t::far_loss_rate_256");
+_Static_assert(offsetof(sipral_stream_stats_t, far_packets_lost) == SIPRAL_LAYOUT(336, 320, 336), "sipral_stream_stats_t::far_packets_lost");
+_Static_assert(offsetof(sipral_stream_stats_t, far_jitter_us) == SIPRAL_LAYOUT(344, 328, 344), "sipral_stream_stats_t::far_jitter_us");
+_Static_assert(offsetof(sipral_stream_stats_t, far_report_age_ms) == SIPRAL_LAYOUT(352, 336, 352), "sipral_stream_stats_t::far_report_age_ms");
 _Static_assert(offsetof(sipral_stream_stats_t, feedback_suppressed) + sizeof(((sipral_stream_stats_t *)0)->feedback_suppressed) == SIPRAL_LAYOUT(328, 312, 328), "sipral_stream_stats_t is pinned through feedback_suppressed");
 
 _Static_assert(sizeof(sipral_media_packet_t) == SIPRAL_LAYOUT(64, 36, 36), "sipral_media_packet_t");

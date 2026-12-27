@@ -2395,6 +2395,36 @@ fn the_backoff_doubles_across_consecutive_failures() {
 }
 
 #[test]
+fn an_account_may_cap_how_long_its_registration_waits_to_try_again() {
+    // a registrar gone for an hour: the wait stops growing at two minutes,
+    // and a longer Retry-After is still what the registrar said
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let id = agent.add_account(account().registration_retry_max(Duration::from_secs(120)));
+    let mut at = t0;
+    let mut wait_after = |extra: &str| {
+        agent.register(id, at).expect("the REGISTER goes");
+        let request = sent(&mut agent);
+        let refused = reply(&request, 503, "Service Unavailable", extra);
+        deliver(&mut agent, &refused, at);
+        let wait = events(&mut agent)
+            .into_iter()
+            .find_map(|event| match event {
+                UaEvent::RegistrationFailed { retry_in, .. } => retry_in,
+                _ => None,
+            })
+            .expect("a retry is scheduled");
+        at += wait;
+        wait.as_secs()
+    };
+    for bound in [60, 120, 120, 120, 120, 120] {
+        let wait = wait_after("");
+        assert!((bound / 2..=bound).contains(&wait), "{wait} of {bound}");
+    }
+    assert_eq!(wait_after("Retry-After: 600\r\n"), 600);
+}
+
+#[test]
 fn a_success_forgets_the_failures_that_came_before_it() {
     let t0 = Instant::now();
     let mut agent = agent(t0);
@@ -6741,6 +6771,33 @@ t=0 0\r\nm=audio 9000 RTP/AVP 0\r\n";
 /// The application's answer to `THEIR_NEW_CODEC`, one version past our hold.
 const OUR_PCMA_ANSWER: &[u8] = b"v=0\r\no=- 1 3 IN IP4 192.0.2.1\r\ns=-\r\nc=IN IP4 192.0.2.1\r\n\
 t=0 0\r\nm=audio 8000 RTP/AVP 8\r\n";
+
+/// The far end's change comes in an UPDATE, whose answer nothing acknowledges:
+/// no ACK follows to let go of what waited.
+#[test]
+fn a_hold_behind_a_change_that_an_answer_to_an_update_made_goes_at_once() {
+    let t0 = Instant::now();
+    let mut agent = agent(t0);
+    let id = agent.add_account(account());
+    let (call, ack) = call_up(&mut agent, id, t0);
+    agent
+        .change_formats(call, RESUMED_ON_PCMA, t0)
+        .expect("the change goes");
+    let reinvite = sent(&mut agent);
+    let refusal = answered(&reinvite, 491, "Request Pending", "desk", None);
+    deliver(&mut agent, &refusal, t0);
+    transmits(&mut agent);
+    agent.hold(call, t0).expect("it waits");
+    let update = reversed(&ack, "UPDATE", "theirs", 2, Some(THEIR_NEW_CODEC));
+    deliver(&mut agent, &update, t0);
+    let _ = events(&mut agent);
+    agent
+        .accept_reoffer(call, OUR_PCMA_ANSWER, t0)
+        .expect("the answer goes");
+    assert!(agent.crossed_change_made(call, t0));
+    assert_eq!(invites_in(&transmits(&mut agent)).len(), 1, "the hold");
+    assert!(!agent.crossed_change_made(call, t0), "nothing waits now");
+}
 
 #[test]
 fn a_retry_due_while_the_far_ends_offer_waits_on_the_application_waits_too() {

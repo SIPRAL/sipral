@@ -360,6 +360,15 @@ impl Endpoint {
         }
     }
 
+    /// Whether some call [is setting up](MediaSocket::is_setting_up), so the loop had better look
+    /// again soon.
+    pub(crate) fn is_setting_up(&mut self, now: Instant) -> bool {
+        self.media.iter().any(|(call, media)| {
+            let session = self.engine.session(*call);
+            session.is_some_and(|session| media.is_setting_up(&session, now))
+        })
+    }
+
     pub(crate) fn timers(&mut self, now: Instant) {
         self.engine.handle_timeout(now);
         self.agent.handle_timeout(now);

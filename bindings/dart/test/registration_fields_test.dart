@@ -6,8 +6,9 @@
 // no `+sip.instance`. A loopback registrar challenges the first REGISTER,
 // grants the answer for a few seconds so the refresh comes soon, and writes
 // down every REGISTER once, the de-registration included, a retransmission
-// answered as the request it repeats.
+// answered as the request it repeats; one opened refusing answers 503.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -19,7 +20,7 @@ import 'reachability_test.dart' as reach show header;
 const _urn = 'urn:uuid:f81d4fae-7ced-11d0-a765-00a0c91e6bf6';
 
 final class Registrar {
-  Registrar._(this._socket) {
+  Registrar._(this._socket, this._refusing) {
     _socket.listen((event) {
       if (event != RawSocketEvent.read) {
         return;
@@ -46,7 +47,9 @@ final class Registrar {
         );
       }
       final String status;
-      if (reach.header('Authorization', message) == null &&
+      if (_refusing) {
+        status = '503 Service Unavailable';
+      } else if (reach.header('Authorization', message) == null &&
           registers.length == 1) {
         status = '401 Unauthorized';
         lines.add(
@@ -69,11 +72,13 @@ final class Registrar {
     });
   }
 
-  static Future<Registrar> open() async => Registrar._(
+  static Future<Registrar> open({bool refusing = false}) async => Registrar._(
     await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0),
+    refusing,
   );
 
   final RawDatagramSocket _socket;
+  final bool _refusing;
   final _seen = <String>{};
   final registers = <String>[];
 
@@ -88,6 +93,23 @@ Future<void> _until(Registrar registrar, int count, Duration within) async {
       DateTime.now().isBefore(deadline)) {
     await Future<void>.delayed(const Duration(milliseconds: 50));
   }
+}
+
+/// The wait before the retry after [account]'s second refusal in a row.
+Future<int> _secondWait(SipralStack stack, SipralAccount account) async {
+  final waits = StreamController<int>();
+  stack.onRawEvent = (event) {
+    final wait = event.payload.registration.retryInMs;
+    if (event.kind == SipralEventKind.registrationChanged && wait > 0) {
+      waits.add(wait);
+    }
+  };
+  final told = StreamIterator(waits.stream);
+  for (var refusal = 0; refusal < 2; refusal++) {
+    account.register();
+    expect(await told.moveNext().timeout(const Duration(seconds: 10)), isTrue);
+  }
+  return told.current;
 }
 
 void main() {
@@ -123,6 +145,24 @@ void main() {
           contains('+sip.instance="<$_urn>"'),
         );
       }
+    } finally {
+      await stack.close();
+      registrar.close();
+    }
+  });
+
+  test('a registration retry limit caps the wait after a refusal', () async {
+    final registrar = await Registrar.open(refusing: true);
+    final stack = await SipralStack.open(bindHost: '127.0.0.1');
+    try {
+      // the second wait in a row is 60 to 120 seconds by RFC 5626 §4.5
+      final account = stack.addAccount(
+        'sip:alice@example.com',
+        registrarAddress: registrar.address,
+        registrar: 'sip:example.com',
+        registrationRetryMaxSeconds: 30,
+      );
+      expect(await _secondWait(stack, account), inInclusiveRange(15000, 30000));
     } finally {
       await stack.close();
       registrar.close();

@@ -16,7 +16,9 @@ use sipral_core::sdp::{Attribute, MediaDescription, RtcpPlan, SessionDescription
 use sipral_nat::ice::SdpFrag;
 use sipral_ua::CallHandle;
 
-use super::super::{EarlyCheck, Handed, describe_stream_ice, live_stream, restarts_ice};
+use super::super::{
+    EarlyCheck, Handed, describe_stream_ice, live_stream, restarts_ice, splits_rtcp,
+};
 use super::{Beside, CallsVideo, Given, LineIce, Managed, MediaEngine, free_tag, managed_video};
 use crate::codec::CodecCatalog;
 use crate::error::MediaError;
@@ -185,7 +187,8 @@ impl MediaEngine {
         let Some(peer) = sipral_nat::ice::parse_remote(offer, offered) else {
             return without(held, false);
         };
-        if running == Some(false) {
+        // as for the audio, RTCP on a port of its own would be a second component
+        if running == Some(false) || splits_rtcp(offer, offered) {
             return without(held, false);
         }
         let muxed = offered.has_rtcp_mux();
@@ -226,8 +229,8 @@ impl MediaEngine {
     /// # Errors
     ///
     /// [`MediaError::IceRequired`] for no agent where the call requires one,
-    /// [`MediaError::IceNeedsRtcpMux`] for a far end that uses ICE and split RTP from RTCP, and
-    /// [`MediaError::Ice`] for credentials the agent refuses.
+    /// [`MediaError::IceNeedsRtcpMux`] where it requires one and the far end uses ICE and split RTP
+    /// from RTCP, and [`MediaError::Ice`] for credentials the agent refuses.
     pub(super) fn video_agent(
         &mut self,
         call: CallHandle,
@@ -272,7 +275,11 @@ impl MediaEngine {
             };
         };
         if split {
-            return Err(MediaError::IceNeedsRtcpMux);
+            return if managed.catalog.ice().requires() {
+                Err(MediaError::IceNeedsRtcpMux)
+            } else {
+                Ok(None)
+            };
         }
         let mut agent = match waited.take() {
             Some(agent) => agent,
@@ -377,10 +384,17 @@ impl MediaEngine {
     /// The next datagram of an agent that waits for its video, for an application that polls the
     /// videos here.
     pub(super) fn poll_waiting_video(&mut self) -> Option<(CallHandle, VideoDatagram)> {
-        self.videos_gathered.iter_mut().find_map(|(call, agent)| {
+        let waiting = self.videos_gathered.iter_mut().find_map(|(call, agent)| {
             let way = agent.take_probe()?;
             let probe = agent.probe().to_vec();
             Some((*call, VideoDatagram::over(agent.local(), way, probe)))
+        });
+        waiting.or_else(|| {
+            self.moving_relays().find_map(|(call, relay)| {
+                let sent = relay.poll_transmit()?;
+                let way = (sent.destination, sent.transport);
+                Some((call, VideoDatagram::over(sent.local, way, sent.payload)))
+            })
         })
     }
 
@@ -422,6 +436,11 @@ impl MediaEngine {
             .map(|(_, server)| server)
             .or_else(|| running.as_ref().map(|(_, server)| *server))
         else {
+            for (_, relay) in self.moving_relays() {
+                if relay.receive_stream(local, bytes, now)? {
+                    return Ok(true);
+                }
+            }
             return Ok(false);
         };
         let mut frame = Vec::new();
@@ -480,6 +499,9 @@ impl MediaEngine {
         for held in self.videos_at(local) {
             video::lock(held).stream.stream_closed(now);
         }
+        for (_, relay) in self.moving_relays() {
+            relay.stream_closed(local, now);
+        }
     }
 
     /// Have the running stream's agent take up a restart the two descriptions agreed, or the answer
@@ -488,7 +510,7 @@ impl MediaEngine {
     /// # Errors
     ///
     /// [`MediaError::IceRequired`] for the last where the call requires ICE, and
-    /// [`MediaError::IceNeedsRtcpMux`] for a move the far end answered with RTCP on another port.
+    /// [`MediaError::IceNeedsRtcpMux`] for a move it answered with RTCP on another port there.
     pub(super) fn follow_video_ice(
         &mut self,
         call: CallHandle,
@@ -519,7 +541,10 @@ impl MediaEngine {
             let muxed = line.has_rtcp_mux();
             unusable = local.peer(theirs, line, muxed).is_none();
             if !unusable && !muxed {
-                return Err(MediaError::IceNeedsRtcpMux);
+                if managed.catalog.ice().requires() {
+                    return Err(MediaError::IceNeedsRtcpMux);
+                }
+                unusable = true;
             }
         }
         if unusable || remote.is_none() || described(managed.local.as_ref()).is_none() {

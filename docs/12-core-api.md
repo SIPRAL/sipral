@@ -5,13 +5,17 @@ Copyright (c) 2026 Sipral
 
 # sipral-core: the public API
 
-This is `sipral-core`'s public surface as implemented. It was chosen from
-four independent proposals scored by three reviewers with different concerns
-(implementer, binding author, protocol reviewer), and then merged by hand.
-What was taken from where, and what was rejected, is at the end, so that the
-next person to disagree with a decision can see what it was weighed against.
+Five calls drive the whole SIP core: bytes and time in, bytes and events out.
+There is no socket, thread or clock inside, so it runs in any event loop, every
+timer and race is a unit test with a fake clock ("Fake clock", below), and
+using a handle of the wrong kind does not compile. `sipral-core` depends on the
+Rust standard library alone.
 
-Anything the code changes is changed here in the same commit.
+This page is its public surface as implemented, changed in the same commit as
+the code. Applications depend on the `sipral` crate, whose Rust API is promised
+for every 1.x release (`08-ffi.md`, "The Rust crates"), or on the C ABI;
+`sipral-core` is published as a part of `sipral`, at its exact version. The
+decisions behind the design are at the end.
 
 ## The contract in five calls
 
@@ -102,9 +106,7 @@ retransmissions of the INVITE, and over UDP it sends the 2xx again on timer G's
 schedule — T1 doubling up to T2 — until the ACK arrives, which §13.3.1.4 asks
 of the layer above and which the endpoint does on its behalf. The ACK is sent
 under a branch of its own, so the dialog that takes it tells the transaction.
-Three reviewers flagged the absence of this
-state independently; it is the corner that produces "the call connected but the
-app thinks it failed" in the field.
+An application therefore never sees a call that connected reported as failed.
 
 ```rust
 pub struct TimerConfig { pub t1: Duration, pub t2: Duration, pub t4: Duration }
@@ -262,9 +264,8 @@ pub fn unescape(bytes: &[u8]) -> Cow<'_, [u8]>;
 ```
 
 `tel:+1-201-555-0123` has no host, and RFC 4475 §3.3.2 and §3.3.4 are
-well-formed messages carrying schemes a parser has no business refusing.
-Forcing either into a hostport is how a stack ends up rejecting traffic it
-should have passed upward.
+well-formed messages carrying schemes a parser has no business refusing. Both
+are kept whole and passed upward.
 
 The userinfo boundary is found before anything else, because `user` may
 contain `;` and `?` unescaped (RFC 3261 §25.1 `user-unreserved`). In
@@ -373,9 +374,7 @@ RFC 4475 `scalar02`'s hundred-digit `Expires` into a plausible small number.
 
 The borrowed/owned pairs follow one pattern: `UriRef<'a>` / `Uri`, and the
 tags and `Call-ID` a dialog is named by as `Tag` and `CallId`. An owned form
-appears when something has to keep the value past the buffer it arrived in,
-not before — that is why the list is shorter than the one this document
-carried while it was still on paper.
+appears when something has to keep the value past the buffer it arrived in.
 
 `Uri` holds the text once, in an `Arc<str>`, and records the parts as offsets
 into it: borrowing the parsed form back out is free and cannot fail, and a
@@ -561,10 +560,9 @@ between messages and counted, pings apart from pongs, so the layer that owns
 the connection can send the single CRLF a ping is owed and can see the one that
 answered its own. A pair is a ping and the odd CRLF left over is a pong,
 reported the moment it arrives rather than held to see whether a second follows
-it: on an idle connection the second one may never come, and the pong is the
-only thing that says the flow is alive. The cost is that a ping torn in half by
-the network counts as a pong and then as the ping it was — still answered, one
-keep-alive interval late.
+it: on an idle connection the second one may never come, and the pong is what
+says the flow is alive. A ping the network split in two is still answered, one
+keep-alive interval later.
 
 Work is bounded per byte received rather than per call: the search for the end
 of the headers resumes where it stopped, and once the body's length is known
@@ -608,10 +606,10 @@ always the other.
 
 `next_request` consumes a sequence number and hands back an `InDialogRequest`
 holding the Request-URI, the `Route` values, both addresses with their tags,
-the `Call-ID` and the number — and a `builder()` carrying all of it. What is
-missing is deliberate: the `Via` belongs to the transport that will carry the
-message, the `Contact` to whoever knows this host's address, and the body to
-the layer that has one. ACK and CANCEL are refused there, because §12.2.1.1
+the `Call-ID` and the number — and a `builder()` carrying all of it. The
+caller adds the rest: the `Via` from the transport that will carry the
+message, the `Contact` from whoever knows this host's address, and the body
+from the layer that has one. ACK and CANCEL are refused there, because §12.2.1.1
 gives them the number of the request they answer rather than one of their own.
 
 ```rust
@@ -713,9 +711,9 @@ pub struct Transmit {
 /// (Emitted as `Event::ResolveNeeded`, answered with `Endpoint::resolved`.)
 ```
 
-Name resolution, including NAPTR and SRV per RFC 3263, stays outside: it is
-I/O, and the platform (or the binding) usually has a better resolver than a
-library would.
+Name resolution is I/O, so the core asks and the caller answers, with the
+platform's resolver, a binding's, or `sipral-net`'s, which reads NAPTR and SRV
+(`26-network.md`).
 
 The endpoint therefore never needs an address it was not given. Every
 destination it uses is either one the caller supplied on an `OutgoingRequest`,
@@ -730,18 +728,12 @@ which is exactly what keeping the flow is — and the only thing that survives
 the NAT nearly every softphone sits behind.
 
 This fires again whenever a target refresh moves the remote target
-(§12.2.1.2, §12.2.2), not only at dialog creation — nothing else compares the
-new target to the flow, so before this a re-INVITE could move the target while
-the Request-URI named one host and the datagram went to another, with nothing
-said about it.
+(§12.2.1.2, §12.2.2), not only at dialog creation.
 
-What it does **not** do is move the flow itself, even when the new target is a
-literal address that needs no resolver. A far end behind a NAT writes its own
-private address into `Contact` — that is the ordinary case, not the exotic one
-— and following it would take the call off the only address that reaches it.
-Nothing at this layer can tell that apart from a far end that genuinely moved.
-So the event goes out, the flow stands, and the caller decides with
-`resolved`. That is what the event is for.
+The flow stands until the caller moves it with `resolved`, even when the new
+target is a literal address that needs no resolver. A far end behind a NAT
+ordinarily writes its own private address into `Contact`, and keeping the flow
+keeps the call on the address that reaches it.
 
 ## Endpoint operations
 
@@ -1113,10 +1105,8 @@ Both sequence numbers are optional and for the same reason: §12.1.1 and
 §12.1.2 each leave one of them empty at creation, because a dialog only has a
 number in a direction once something has been sent in it.
 
-The endpoint never resolves a fork. It reports every 2xx per dialog and lets
-the layer above decide which to keep. Baking "ACK and BYE the loser" into the
-core would forbid a legal and occasionally wanted sequence (keep both), and
-would put policy in the layer that is supposed to have none.
+The endpoint reports every 2xx of a fork per dialog, and the layer above
+decides which to keep: one, or both, which RFC 3261 allows.
 
 The one limit it applies is `max_dialogs`, and only past the first dialog of
 the INVITE and the first 2xx to it, which between them are the call the
@@ -1323,23 +1313,20 @@ impl AuthCache {
 }
 ```
 
-`Credentials` does have a `Debug`, which prints the user name and `<redacted>`
-where the password would be. `Secret` has none at all: a value that cannot be
-printed cannot be printed by accident, which is the only kind of leak that
-actually happens. Overwriting on drop is best effort and says so — only a
-volatile write is guaranteed to survive an optimiser, and that needs `unsafe`,
-which this crate denies.
+`Credentials` has a `Debug`, which prints the user name and `<redacted>` where
+the password would be. `Secret` has none at all: a value that cannot be printed
+cannot be printed by accident. Overwriting on drop is best effort, in safe
+code: a guarantee against the optimiser takes a volatile write, and so
+`unsafe`, which this crate denies.
 
 The same overwrite runs one level down. `respond` builds A1 —
 `user:realm:password` — in a `Secret`, and then hands it to a digest written in
 this crate, which copies the last part-block of it into a buffer of its own and
 reads that block back as words. MD5, SHA-256 and SHA-512/256 each overwrite
 both before returning, so the password does not outlive the digest of it in a
-stack frame nobody owns any more. What is *not* wiped is HA1, which is
-password-equivalent for answering a challenge and is a `String`: wiping it
-needs `hash` to hand back raw bytes with the hexadecimal done at the edge,
-which is every caller of `hash`. That is a scope decision, written here so it
-is a decision rather than an oversight.
+stack frame nobody owns any more. HA1, which answers any challenge in its realm
+as well as the password does, and what is hashed from it are built in the same
+kind of buffer (`20-security-model.md`).
 
 The cache draws no client nonce and reads no clock; both arrive from the
 caller. It answers the topmost challenge it understands per realm (RFC 8760
@@ -1417,11 +1404,9 @@ rather than repeating it. The table of destinations is capped at thirty-two.
 
 **When the same nonce never comes back.** §22.1's guard turns on the nonce
 being the same, and a server that draws a fresh one for every refusal and
-never marks it `stale` walks straight past it — one wrong password per round
-trip, for as long as the process lives, which is how an account gets locked
-out. Nothing on the wire tells that apart from a server ageing its nonces
-honestly, so the count is the defence: one request is answered at most three
-times, and the fourth challenge on it is a refusal whatever nonce it carries.
+never marks it `stale` would be sent one wrong password per round trip, which
+is how an account gets locked out. The count is the defence: one request is
+answered at most three times, and the fourth challenge on it is a refusal whatever nonce it carries.
 The credentials are then marked refused as well, so §22.2's pre-emptive answer
 stops offering a password three refusals old on every later request to that
 destination. It is not permanent — a challenge carrying a nonce this cache has
@@ -1482,7 +1467,7 @@ assert_eq!(ep.transaction_state(inv), None); // terminated and freed: the handle
 ```
 
 No socket, no thread, no sleep. Every RFC 3261 timer diagram becomes a test of
-this shape, and the test suite for phase 1 is mostly this.
+this shape, and the core's test suite is mostly this.
 
 ## Caller loop, reference shape
 
@@ -1509,12 +1494,11 @@ call vocabulary: `AccountId`, `CallHandle`, `SubscriptionHandle`, one typed
 method per operation (`register`, `call`, `answer`, `hangup`, `hold`,
 `transfer`, `subscribe`, ...) rather than a command enum, and a `UaEvent` enum
 (`Registered`, `IncomingCall`, `CallProgress`, `CallConfirmed`, `CallEnded`,
-...). It owns the policy the core refuses to
-have: registration refresh, automatic credential retry, `ForkPolicy`
+...). It owns the policy the core leaves to the layer above: registration refresh, automatic credential retry, `ForkPolicy`
 for forks, hold via re-INVITE or UPDATE, transfer sequencing. Every type it
 exposes is fully owned; no lifetime parameter leaves `sipral-core`.
 
-`CallHandle` is deliberately not called `CallId`: the core's `CallId` is the
+A `CallHandle` is not a `CallId`: the core's `CallId` is the
 RFC 3261 `Call-ID` header value, and one of those spawns several `DialogId`s in
 a fork. A `CallHandle` names one dialog the application is talking to, so a
 forked INVITE yields several handles under one dial attempt and the application
@@ -1631,37 +1615,28 @@ never advertised.
   are valid for the callback's duration only; every binding copies out.
 - Every entry point runs under `catch_unwind` and maps a caught panic to
   `SIPRAL_STATUS_PANIC`.
-- The ABI is built over `sipral-ua`, not over `sipral-core`. The core's
-  surface is public because sibling crates need it, and so is `sipral-ua`'s,
-  but neither is published: the compatibility promise of the 1.0 release is
-  made for the C ABI and the language packages over it (`08-ffi.md`, "The
-  freeze"), and the Rust crates' API may change in any release.
+- What is promised between releases is the C ABI with the language packages over
+  it, from 1.0 (`08-ffi.md`, "The freeze"), and the `sipral` crate, from 1.2.0
+  ("The Rust crates" there). `sipral-core` and `sipral-ua` are published at the
+  release's exact version as parts of `sipral`; build against `sipral` to have
+  the promise.
 
-## What was taken, and what was rejected
+## The decisions behind the design
 
-Four proposals were generated independently from `01`, `03` and `04`, each
-from a different starting constraint: endpoint-poll shape, typed handles,
-minimal surface, zero-copy ownership. Three reviewers scored them; no single
-proposal won on every lens, and the merge is deliberate.
-
-**Taken.** The message layer, `to_owned()` seam, `StreamFramer`, builders and
-refcounted `Transmit` from the zero-copy proposal. Generational
-`TransactionId<K>`, `DialogId`, `ProvisionalResponseId`, per-kind methods and
-the introspection function from the typed-handles proposal. The separate
-`handle_timeout` and the shared Input/Transmit vocabulary across both layers
-from the endpoint-poll proposal. The 1.0 stability policy, `#[non_exhaustive]`
-everywhere and `ForkPolicy` from the minimal-surface proposal. The
-pending-cancel flag for RFC 3261 §9.1 from the zero-copy proposal, in place of
-a `NoProvisionalYet` error.
-
-**Corrected.** `Accepted` on both INVITE machines (RFC 6026), which none of the
-four had on the client side. `Sha512_256` variants (RFC 8760).
-
-**Rejected.** Automatic ACK-then-BYE of a losing fork inside the core: policy
-in the wrong layer. `bytes` and `thiserror` as core dependencies: `Arc<[u8]>`
-and hand-written `Display` keep `sipral-core` on `std` alone, which `01`
-promises. Making the caller retransmit the 2xx ACK by hand on every
-retransmitted 2xx: one explicit call, then the endpoint owns it. Leaving PRACK
-out of the base surface: it is a phase 1 requirement, carriers demand it.
-Hand-written C event unions with no generator: the header is generated from
-the Rust source, per `08`.
+- **Zero-copy messages with one copy seam.** `to_owned()`, `StreamFramer`, the
+  builders and a refcounted `Transmit` keep allocation to one place.
+- **Typed, generational handles.** `TransactionId<K>`, `DialogId` and
+  `ProvisionalResponseId` make a mistake a compile error or a typed one.
+- **Time as its own call.** `handle_timeout` stands apart from `receive`, and
+  the core and `sipral-ua` share one Input and Transmit vocabulary.
+- **Room to grow.** `#[non_exhaustive]` on what can gain a member.
+- **Policy above the core.** `ForkPolicy` lives in `sipral-ua`; the core
+  reports every branch.
+- **`cancel` at any moment.** The endpoint holds a CANCEL until RFC 3261 §9.1
+  lets it go, so the caller never times it.
+- **One ACK, kept.** The caller sends the ACK for a 2xx once and the endpoint
+  answers every retransmission.
+- **The standard library alone.** `Arc<[u8]>` and a hand-written `Display` keep
+  `sipral-core` free of dependencies.
+- **RFC 6026 and RFC 8760 built in**: `Accepted` on both INVITE machines and
+  the SHA-512/256 digests.

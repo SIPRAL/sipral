@@ -106,7 +106,7 @@ codes! {
     pub enum SipralNatRelay: u32 {
         /// The relay exists at `relayed`; later calls on the socket offer it as an ICE candidate.
         Allocated = 1,
-        /// No relay: refused (see `code`), no answer in 39.5 seconds, or allocation lost. Calls on
+        /// No relay: refused (see `code`), no answer in 5.5 seconds, or allocation lost. Calls on
         /// the socket go without one.
         Failed = 2,
     }
@@ -2983,7 +2983,7 @@ pub(crate) mod tests {
             SipralStatus::Ok
         );
 
-        let out = run_signalling(stack, 10, 6_000);
+        let out = run_signalling(stack, 10, 610);
         let asked: Vec<&str> = out
             .iter()
             .filter(|(message, _)| is_stun(message))
@@ -2991,17 +2991,10 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             asked,
-            vec![SERVER, SERVER, SERVER, SERVER, SECOND],
-            "four to the first, and the second asked the moment the first is given up on"
+            vec![SERVER, SERVER, SECOND],
+            "the second asked beside the first, as its request goes again after half a second"
         );
-        assert_eq!(
-            servers_said(),
-            vec![ServerSaid {
-                state: super::SipralStunServerState::Changed as u32,
-                server: SECOND.to_owned(),
-                previous: SERVER.to_owned(),
-            }]
-        );
+        assert!(servers_said().is_empty(), "nobody has failed yet");
         let request = out
             .iter()
             .rev()
@@ -3009,12 +3002,12 @@ pub(crate) mod tests {
             .map(|(message, _)| message.clone())
             .expect("a request to the second server");
         assert_eq!(
-            from_address(stack, &answer(&request, SIP_PUBLIC), SECOND, 6_000),
+            from_address(stack, &answer(&request, SIP_PUBLIC), SECOND, 610),
             SipralStatus::Ok,
             "{}",
             last_error_text()
         );
-        let _ = poll(stack, 6_000);
+        let _ = poll(stack, 610);
         let learned = mapped();
         assert_eq!(learned.len(), 1, "{learned:?}");
         assert_eq!(learned[0].mapping, SipralNatMapping::Learned as u32);
@@ -3022,6 +3015,16 @@ pub(crate) mod tests {
         assert_eq!(
             learned[0].accounts, 1,
             "the account moved onto what it said"
+        );
+        assert!(servers_said().is_empty(), "the first may still answer");
+        let _ = run_signalling(stack, 700, 5_600);
+        assert_eq!(
+            servers_said(),
+            vec![ServerSaid {
+                state: super::SipralStunServerState::Changed as u32,
+                server: SECOND.to_owned(),
+                previous: SERVER.to_owned(),
+            }]
         );
         assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
     }
@@ -4207,6 +4210,27 @@ pub(crate) mod tests {
             (SERVER, MEDIA, protocol)
         );
         (stack, account, allocate)
+    }
+
+    /// The server took the connection and never answered. The next connection carries an Allocate of
+    /// its own, or the relay would fail for as long as the first request is remembered.
+    #[cfg(feature = "ice")]
+    #[test]
+    fn a_connection_opened_after_a_silent_one_carries_its_own_allocate() {
+        let mut observed = Observed::default();
+        let (stack, _, _) = connected_stack(&mut observed, TCP);
+        let _ = poll(stack, 5_600);
+        assert_eq!(relayed().len(), 1, "given up");
+        assert_eq!(streams().len(), 1, "closed");
+        assert_eq!(turn_closed(stack, 5_610), SipralStatus::Ok);
+        let _ = stun_out_marked(stack);
+        assert_eq!(map_media(stack, 6_000), SipralStatus::Ok);
+        let _ = poll(stack, 6_000);
+        assert_eq!(streams().len(), 1, "opened again");
+        assert_eq!(turn_connected(stack, 6_010), SipralStatus::Ok);
+        let out = stun_out_marked(stack);
+        assert!(out.iter().any(|sent| is_allocate(&sent.0)), "{out:?}");
+        assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
     }
 
     #[cfg(feature = "ice")]

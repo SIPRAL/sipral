@@ -709,7 +709,7 @@ fn rtcp_plan(
     their_stream: &MediaDescription,
     remote: SocketAddr,
 ) -> RtcpPlan {
-    if rtcp_refused(ours, our_stream) || rtcp_refused(theirs, their_stream) {
+    if ours.refuses_rtcp(our_stream) || theirs.refuses_rtcp(their_stream) {
         return RtcpPlan::Off;
     }
     if our_stream.has_rtcp_mux() && their_stream.has_rtcp_mux() {
@@ -725,10 +725,13 @@ fn rtcp_plan(
     }
 }
 
-/// Whether a description says RTCP is off: b=RS:0 and b=RR:0 (RFC 5245
-/// §9.1, RFC 3556).
-fn rtcp_refused(session: &SessionDescription, stream: &MediaDescription) -> bool {
-    bandwidth(session, stream, "RS") == Some(0) && bandwidth(session, stream, "RR") == Some(0)
+impl SessionDescription {
+    /// Whether the description turns RTCP off for one stream: `b=RS:0` and
+    /// `b=RR:0` (RFC 5245 §9.1, RFC 3556).
+    #[must_use]
+    pub fn refuses_rtcp(&self, media: &MediaDescription) -> bool {
+        bandwidth(self, media, "RS") == Some(0) && bandwidth(self, media, "RR") == Some(0)
+    }
 }
 
 /// A `b=` figure, the stream's own overriding the session's.

@@ -18,6 +18,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -145,6 +146,46 @@ private suspend fun sdesReported(): String {
 }
 
 /**
+ * Five flights cross before the keys are out. A loop that reads its port once
+ * a frame spends a frame on each exchange, so the caller has had two frames at
+ * least by then; one that waits on the port has had its first. Counted in
+ * frames, not in time: every frame played is one captured, and one captured
+ * with the keys is one packet. A machine too busy to turn either loop for a
+ * whole frame gets another call.
+ */
+private suspend fun handshakeAnsweredBetweenTwoFrames(): String {
+    val keyed = SipralAccountSecurity(srtp = SipralSrtp.DTLS_REQUIRED)
+    SipralClient.open(audio = SipralAudioMode.Application, bindHost = "127.0.0.1").use { caller ->
+        SipralClient.open(audio = SipralAudioMode.Application, bindHost = "127.0.0.1").use { callee ->
+            val account = caller.addAccount(
+                aor = "sip:alice@sipral.invalid", registrarAddress = callee.bindAddress, security = keyed,
+            )
+            callee.addAccount(aor = "sip:bob@sipral.invalid", registrarAddress = caller.bindAddress, security = keyed)
+            val unkeyed = mutableListOf<Long>()
+            while (1L !in unkeyed && unkeyed.size < 5) {
+                val (call, incoming) = callee.events.awaitNext(SipralEventKind.INCOMING_CALL, timeoutMs = 10_000) {
+                    caller.placeCall(account, "sip:bob@${callee.bindAddress}")
+                }
+                val (answered, _) = caller.events.awaitNext(SipralEventKind.MEDIA_SECURED, timeoutMs = 10_000) {
+                    callee.answerCall(incoming)
+                }
+                val media = assertNotNull(call.media, "the placed call never got its audio")
+                // stops after a whole frame, before the call is hung up
+                media.close()
+                var played = 0L
+                withTimeoutOrNull(100) { media.frames.collect { played += 1 } }
+                caller.events.awaitNext(SipralEventKind.MEDIA_STATISTICS, timeoutMs = 10_000) { call.hangup() }
+                unkeyed += played - assertNotNull(call.finalStatistics).packetsSent
+                call.close()
+                answered.close()
+            }
+            assertTrue(1L in unkeyed, "frames the caller had before its keys, call by call: $unkeyed")
+            return "a DTLS handshake was answered between two frames"
+        }
+    }
+}
+
+/**
  * A credential `sipral_stir::testing` issues for service provider code
  * 709J (also used by the C ABI tests): a root, a chain whose signer names
  * the code and no number, and its key. Located from the JVM's working
@@ -213,6 +254,7 @@ private suspend fun aClientThatAcceptsCodesVerifiesTheCaller(): String {
 internal suspend fun securityChecks(): String = listOf(
     signedAndRefused(),
     sdesReported(),
+    handshakeAnsweredBetweenTwoFrames(),
     aCodeCoversNoNumberByDefault(),
     aClientThatAcceptsCodesVerifiesTheCaller(),
 ).joinToString(", ")

@@ -41,7 +41,7 @@ published = 5254848
 margin = 245151
 where = [
     "README.md: a 5 MB shared library",
-    "docs/19-numbers.md, 27 October 2026, C ABI 1.6: 5 254 848 bytes, built for size where speed does not matter",
+    "docs/19-numbers.md, The library's size, 27 October 2026: 5 254 848 bytes, and 5.25 MB in the first table",
 ]
 
 [[figure]]
@@ -128,7 +128,7 @@ published = 18600
 # order its tables fill in; 10 % over the published top of the range
 margin = 1860
 where = [
-    "docs/19-numbers.md, 2 October 2026, 1.0.0: 16.3-18.6 KB signalling per end",
+    "docs/19-numbers.md, Signalling and memory, 2 October 2026: 16.3-18.6 KB signalling per end",
     "the website (sipral.org), its questions: about 19 KB is signalling state",
 ]
 
@@ -140,7 +140,7 @@ published = 48500
 # 5 % over the published top of the range
 margin = 2425
 where = [
-    "docs/19-numbers.md, 2 October 2026, 1.0.0: 48.4-48.5 KB media per end",
+    "docs/19-numbers.md, Signalling and memory, 2 October 2026: 48.4-48.5 KB media per end",
     "the website (sipral.org), its questions: about 49 KB its media session",
 ]
 
@@ -154,7 +154,7 @@ published = 72000
 margin = 0
 where = [
     "README.md: about 72 KB each",
-    "docs/19-numbers.md, 29 September 2026: about 72 KB of resident memory at this end",
+    "docs/19-numbers.md, Ten thousand calls held, 29 September 2026: about 72 KB of resident memory",
     "the website (sipral.org), its headline facts: 72 KB of memory per call",
 ]
 
@@ -162,13 +162,14 @@ where = [
 key = "memory.idle"
 what = "a stack's own memory with no call, counted by the allocator"
 unit = "B"
-# the smallest idle figure published, resident memory of the whole agent
-published = 4600000
+# the idle figure published, resident memory of the whole agent: 6.0 MB
+published = 6000000
 # the library's own heap is a few kilobytes of it; past a tenth of it the
-# published idle figures would no longer be what a reader gets
+# published idle figure would no longer be what a reader gets
 share = 0.1
 where = [
-    "docs/23-compared-with-pjsip.md, Memory and CPU: idle, 4.6 MB resident",
+    "README.md: 6.0 MB of memory registered and idle",
+    "docs/23-compared-with-pjsip.md, Results, 22 December 2026, Memory and CPU: idle, 6.0 MB resident",
     "the website (sipral.org), its memory chart: 6.0 MB registered and idle (22 December 2026)",
 ]
 

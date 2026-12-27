@@ -35,15 +35,41 @@ final class _MediaPacket {
   }
 }
 
+/// How this end's audio arrives at the far end, as its last RTCP report has
+/// it (RFC 3550 §6.4.1): the direction only the far end can measure.
+final class SipralFarEnd {
+  SipralFarEnd._(SipralStreamStats stats)
+    : lossRate = stats.farLossRate256 / 256,
+      packetsLost = stats.farPacketsLost,
+      jitterUs = stats.farJitterUs,
+      ageMs = stats.farReportAgeMs;
+
+  /// The share of packets lost on the way there over the interval of that
+  /// report, from 0 to 1.
+  final double lossRate;
+
+  /// Packets lost on the way there since the call's media began.
+  final int packetsLost;
+
+  /// Interarrival jitter there, in microseconds.
+  final int jitterUs;
+
+  /// How long ago the report arrived, in milliseconds. One comes about every
+  /// five seconds.
+  final int ageMs;
+}
+
 /// What a call's media has done so far, from `sipral_media_statistics`.
 final class SipralMediaStatistics {
-  SipralMediaStatistics._(SipralStreamStats stats)
+  /// Copied out of the record the library filled in.
+  SipralMediaStatistics.fromRecord(SipralStreamStats stats)
     : packetsSent = stats.packetsSent,
       packetsReceived = stats.packetsReceived,
       packetsLost = stats.packetsLost,
       jitterUs = stats.jitterUs,
       roundTripUs = stats.hasRoundTrip != 0 ? stats.roundTripUs : null,
       framesUnderrun = stats.framesUnderrun,
+      farEnd = stats.hasFarReport != 0 ? SipralFarEnd._(stats) : null,
       lossRate = stats.lossRate,
       score = stats.score;
 
@@ -62,8 +88,13 @@ final class SipralMediaStatistics {
   /// The round trip RTCP measured, in microseconds, or null before it has.
   final int? roundTripUs;
 
-  /// Frames played as nothing, because nothing had arrived in time.
+  /// Frames the jitter buffer had nothing for, because nothing had arrived in time.
   final int framesUnderrun;
+
+  /// What the far end last reported of this end's audio, or null until its
+  /// first report. It stays null with a far end that sends no RTCP, and on a
+  /// call whose RTCP has a port of its own rather than the audio's (RFC 5761).
+  final SipralFarEnd? farEnd;
 
   /// The fraction of packets lost.
   final double lossRate;
@@ -140,7 +171,8 @@ final class SipralMedia {
       }
     });
     _due = call.stack.nowMs();
-    _schedule();
+    // the first frame now, once whoever is told of this media has heard of it
+    _clock = Timer(Duration.zero, _tick);
   }
 
   /// The call it carries.
@@ -230,7 +262,7 @@ final class SipralMedia {
       return kept;
     }
     _check(call.stack._sipral, 'sipral_media_statistics', status);
-    return SipralMediaStatistics._(stats.ref);
+    return SipralMediaStatistics.fromRecord(stats.ref);
   });
 
   void _receive() {
@@ -253,6 +285,14 @@ final class SipralMedia {
         call.stack.nowMs(),
         _arrival,
       );
+      if (_arrival.value != SipralArrival.queued) {
+        // an ICE check or a DTLS flight is answered at once: held for the next
+        // frame, each would hold the first word back by as much
+        _drain(
+          (packet) =>
+              sipral.mediaPollTransmit(handle, call.stack.nowMs(), packet),
+        );
+      }
     }
   }
 

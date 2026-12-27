@@ -79,6 +79,8 @@ export type NativeAccountOptions = {
   unsolicitedMwi?: boolean;
   /** The longest a failed subscription waits before trying again, 0 to 4 294 967 295 seconds; left out or 0, 1800. */
   subscriptionRetryMaxSeconds?: CodegenTypes.Double;
+  /** The longest a failed registration waits before trying again, 0 to 4 294 967 295 seconds; left out or 0, 1800. */
+  registrationRetryMaxSeconds?: CodegenTypes.Double;
 };
 
 export type NativeSubscribeOptions = {

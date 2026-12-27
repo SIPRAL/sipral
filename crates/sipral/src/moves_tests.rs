@@ -360,6 +360,28 @@ impl Net {
         self.signal();
     }
 
+    /// Both ends offered at once (RFC 3261 §14.1): carry what they say for as long as either may
+    /// wait before it offers again.
+    fn wait_out_the_crossing(&mut self) {
+        for _ in 0..50 {
+            self.signal();
+            self.carry(Duration::from_millis(200));
+            for end in &mut self.ends {
+                end.stack.agent.handle_timeout(self.now);
+            }
+        }
+    }
+
+    /// Whether `end` was told that a change of its own was not made and will not be tried again.
+    fn gave_up(&self, end: usize) -> bool {
+        self.ends[end].stack.heard.iter().any(|event| {
+            matches!(
+                event,
+                Event::Signalling(UaEvent::SessionChangeFailed { retry_in: None, .. })
+            )
+        })
+    }
+
     fn hold(&mut self, end: usize) {
         let now = self.now;
         let (_, agent, call) = self.ends[end].parts();
@@ -414,6 +436,24 @@ impl Net {
     fn first_offer(&self) -> SessionDescription {
         let callee = &self.ends[CALLEE].stack;
         callee.offer_received().expect("the first offer")
+    }
+
+    /// The `o=` version of the last description `end` wrote.
+    fn version(&self, end: usize) -> u64 {
+        let end = &self.ends[end];
+        let call = end.call.expect("a call");
+        end.stack.agent.session_version(call).expect("a call")
+    }
+
+    /// Whether `end` agreed on a description it numbered `version`.
+    fn agreed_under(&self, end: usize, version: u64) -> bool {
+        self.ends[end].stack.heard.iter().any(|event| {
+            matches!(
+                event,
+                Event::Signalling(UaEvent::SessionChanged { local: Some(local), .. })
+                    if parse(local).is_ok_and(|local| local.origin.version == version)
+            )
+        })
     }
 
     fn failures(&self) -> Vec<MediaError> {
@@ -637,6 +677,28 @@ fn an_sdes_call_that_runs_ice_moves_under_a_new_key() {
     net.assert_heard();
 }
 
+/// The checks have proved where the far end is, which is what a HelloVerifyRequest would ask for, so
+/// a server under ICE answers the first ClientHello with its own flight (RFC 6347 §4.2.1).
+#[cfg(feature = "dtls")]
+#[test]
+fn a_handshake_under_ice_asks_for_no_cookie() {
+    const CLIENT_HELLO: u8 = 1;
+    const HELLO_VERIFY_REQUEST: u8 = 3;
+    let both = catalog().with_srtp(SrtpPolicy::DtlsRequired);
+    let mut net = Net::connected(&both, &both, [false; 2]);
+    let mut written = Vec::new();
+    for _ in 0..50 {
+        net.carry(Duration::from_millis(20));
+        let records = net.sent.iter().filter(|(_, _, data)| is_record(data));
+        // the type of a plaintext record's first handshake message
+        let handshake = records.filter(|(_, _, data)| data[0] == 22 && data[3..5] == [0, 0]);
+        written.extend(handshake.map(|(_, _, data)| data[13]));
+    }
+    net.assert_heard();
+    written.retain(|kind| [CLIENT_HELLO, HELLO_VERIFY_REQUEST].contains(kind));
+    assert_eq!(written, [CLIENT_HELLO]);
+}
+
 /// RFC 8842 §3.2: the association outlives the path it was made over.
 #[cfg(feature = "dtls")]
 #[test]
@@ -762,6 +824,35 @@ fn a_relay_left_behind_goes_back_from_the_socket_it_is_on() {
     assert!(!net.ends[CALLER].relays.holds(caller_media()));
 }
 
+/// The socket stays and its relay is on another server: the one left on the first server goes back.
+/// On the same server the new allocation has the 5-tuple of the old one, and the deletion would be
+/// taken for its own.
+#[test]
+fn a_call_given_a_relay_on_another_server_gives_the_first_one_back() {
+    for (server, goes_back) in [("198.51.100.20:3478", true), (SERVER, false)] {
+        // before ICE lets go of a relay it has no use for
+        let mut net = Net::connected(&catalog(), &catalog(), [true, false]);
+        net.carry(Duration::from_secs(1));
+        let now = net.now;
+        let engine = &mut net.ends[CALLER].stack.engine;
+        let mut relays = engine.relays(at(server), "alice", "correct horse");
+        relays.allocate(caller_media(), now);
+        while let Some(request) = relays.poll_transmit() {
+            let reply = answer(&request.payload).expect("an answer");
+            assert!(relays.receive(caller_media(), request.destination, &reply, now));
+        }
+        let relay = relays.take(caller_media()).expect("the relay");
+        net.change(CALLER, caller_media(), None, Some(relay))
+            .expect("the offer goes");
+        let left = net.ends[CALLER].stack.engine.poll_releasing_relay();
+        assert_eq!(
+            left.map(|relay| (relay.local(), relay.server())),
+            goes_back.then(|| (caller_media(), at(SERVER))),
+            "with its next one on {server}"
+        );
+    }
+}
+
 /// The far end is reached through its relay alone, from whichever socket the caller has.
 #[test]
 fn a_call_to_a_far_end_behind_its_relay_moves() {
@@ -875,26 +966,79 @@ fn a_move_that_meets_the_far_ends_own_change_is_made_in_the_end() {
     net.change(CALLER, second(), None, None)
         .expect("the offer goes");
     net.hold(CALLEE);
-    for _ in 0..50 {
-        net.signal();
-        net.carry(Duration::from_millis(200));
-        for end in &mut net.ends {
-            end.stack.agent.handle_timeout(net.now);
-        }
-    }
-    let gave_up = |event: &Event| {
-        matches!(
-            event,
-            Event::Signalling(UaEvent::SessionChangeFailed { retry_in: None, .. })
-        )
-    };
-    if net.ends[CALLER].stack.heard.iter().any(gave_up) {
+    net.wait_out_the_crossing();
+    if net.gave_up(CALLER) {
         net.moved(CALLER, second());
     }
     net.carry(Duration::from_secs(3));
     assert_eq!(net.path(CALLER), Some((second(), callee_media())));
     net.resume(CALLEE);
     net.signal();
+    net.assert_heard();
+}
+
+/// The far end's change is a restart of its own, as an end makes that has lost the path this end
+/// just left. Its offer is the one agreed, and this end's answer to it names the new socket: the
+/// call is on its new path before this end's own offer has gone again, so the application is not
+/// told the move was not made.
+#[test]
+fn a_move_that_meets_the_far_ends_restart_is_made_by_the_answer_to_it() {
+    let mut net = on_its_path(&catalog());
+    net.change(CALLER, second(), None, None)
+        .expect("the offer goes");
+    net.restart(CALLEE);
+    net.wait_out_the_crossing();
+    assert_eq!(net.path(CALLER), Some((second(), callee_media())));
+    assert_eq!(net.path(CALLEE), Some((callee_media(), second())));
+    net.assert_heard_now();
+    // made, so neither offered again nor reported as not made
+    assert!(!net.gave_up(CALLER));
+    let (_, last) = net.described(CALLEE);
+    assert_eq!(address(&last), second());
+    net.assert_heard();
+    assert_eq!(net.path(CALLER), Some((second(), callee_media())));
+    assert_eq!(net.failures(), []);
+}
+
+/// RFC 3264 §8: a version stands for one description. The far end refused this end's offer and has
+/// seen its version, so the answer to the far end's own goes under a higher one.
+#[test]
+fn an_answer_does_not_take_the_version_of_an_offer_that_was_refused() {
+    let mut moved = on_its_path(&catalog());
+    moved
+        .change(CALLER, second(), None, None)
+        .expect("the offer goes");
+    let mut held = on_its_path(&catalog());
+    held.hold(CALLER);
+    for net in [&mut moved, &mut held] {
+        let offered = net.version(CALLER);
+        net.restart(CALLEE);
+        net.wait_out_the_crossing();
+        assert!(!net.agreed_under(CALLER, offered));
+        assert!(net.version(CALLER) > offered);
+    }
+}
+
+/// The move is over once it is agreed. A change of codecs that later meets the far end's restart is
+/// not made by the answer to it, though that names the same socket: the application is told.
+#[test]
+fn a_change_after_a_move_is_not_taken_for_the_move() {
+    let mut net = on_its_path(&catalog());
+    net.moved(CALLER, second());
+    net.assert_heard();
+    let now = net.now;
+    let (engine, agent, call) = net.ends[CALLER].parts();
+    engine
+        .change_codecs(agent, call, &["PCMU"], now)
+        .expect("the offer goes");
+    net.restart(CALLEE);
+    net.wait_out_the_crossing();
+    let (_, last) = net.described(CALLEE);
+    assert_eq!(address(&last), second());
+    assert!(
+        net.gave_up(CALLER) || net.described(CALLER).0.media[0].formats == ["0"],
+        "the change was neither made nor reported"
+    );
     net.assert_heard();
 }
 
@@ -1014,6 +1158,142 @@ fn a_move_answered_without_ice_goes_by_the_descriptions_unless_ice_is_required()
             net.moved(CALLER, third());
             net.assert_heard();
         }
+    }
+}
+
+/// `message` with RTCP on the port after the media's in the description it carries, a component of
+/// its own with candidates of its own, as an Asterisk endpoint with ICE and without `rtcp_mux`
+/// writes one.
+fn without_mux(message: &[u8]) -> Vec<u8> {
+    let body = message.windows(4).position(|end| end == b"\r\n\r\n");
+    let body = body.map_or(&[][..], |end| &message[end + 4..]);
+    if !body.starts_with(b"v=0") {
+        return message.to_vec();
+    }
+    let kept: String = String::from_utf8_lossy(body)
+        .split_inclusive("\r\n")
+        .filter(|line| !line.starts_with("a=rtcp-mux"))
+        .flat_map(|line| [Some(line.to_owned()), second_component(line)])
+        .flatten()
+        .collect();
+    with_body(message, "application/sdp", &kept)
+}
+
+/// The RTCP candidate beside the media's that `line` is, if it is one (RFC 8839 §5.1).
+fn second_component(line: &str) -> Option<String> {
+    let mut fields: Vec<String> = line
+        .strip_prefix("a=candidate:")?
+        .split(' ')
+        .map(str::to_owned)
+        .collect();
+    "2".clone_into(&mut fields[1]);
+    fields[5] = (fields[5].parse::<u16>().ok()? + 1).to_string();
+    Some(format!("a=candidate:{}", fields.join(" ")))
+}
+
+/// A far end that uses ICE and keeps RTCP on a port of its own would need a second component. The
+/// call it offers is answered without ICE and heard at both ends, unless it requires ICE.
+#[test]
+fn an_offer_with_ice_and_rtcp_on_its_own_port_is_answered_without_ice() {
+    for policy in [IcePolicy::Offered, IcePolicy::Required] {
+        let mut net = Net::between(Pair::asymmetric(catalog(), catalog().with_ice(policy)));
+        net.place(None);
+        let now = net.now;
+        net.ends[CALLER].stack.drain(now, false);
+        let _ = net.ends[CALLEE].stack.account("bob", caller_sip());
+        for invite in net.ends[CALLER].stack.outbound() {
+            let callee = &mut net.ends[CALLEE].stack;
+            callee.deliver(&without_mux(&invite), caller_sip(), now);
+        }
+        let callee = &mut net.ends[CALLEE];
+        callee.stack.drain(now, false);
+        callee.call = callee.stack.call();
+        let media = callee.media(None);
+        let (engine, agent, call) = callee.parts();
+        engine
+            .answer_with(agent, call, callee_media(), media, now)
+            .expect("the answer goes");
+        net.signal();
+        if policy == IcePolicy::Offered {
+            net.assert_heard();
+            assert_eq!(net.failures(), []);
+        } else {
+            assert_eq!(net.failures(), [MediaError::IceNeedsRtcpMux]);
+        }
+    }
+}
+
+/// The same far end answering: its answer has ICE and no `a=rtcp-mux`, and the audio goes where
+/// the answer says without waiting for a pair.
+#[test]
+fn an_answer_with_ice_and_rtcp_on_its_own_port_gets_the_audio_without_ice() {
+    for policy in [IcePolicy::Offered, IcePolicy::Required] {
+        let mut net = Net::between(Pair::asymmetric(catalog().with_ice(policy), catalog()));
+        net.place(None);
+        let now = net.now;
+        net.ends[CALLER].stack.drain(now, false);
+        let _ = net.ends[CALLEE].stack.account("bob", caller_sip());
+        for invite in net.ends[CALLER].stack.outbound() {
+            net.ends[CALLEE].stack.deliver(&invite, caller_sip(), now);
+        }
+        let callee = &mut net.ends[CALLEE];
+        callee.stack.drain(now, false);
+        callee.call = callee.stack.call();
+        let media = callee.media(None);
+        let (engine, agent, call) = callee.parts();
+        engine
+            .answer_with(agent, call, callee_media(), media, now)
+            .expect("the answer goes");
+        net.signal_through(without_mux);
+        if policy == IcePolicy::Required {
+            assert_eq!(net.failures(), [MediaError::IceNeedsRtcpMux]);
+            continue;
+        }
+        net.carry(Duration::from_secs(1));
+        assert!(
+            net.sent.iter().any(|(from, to, data)| {
+                (*from, *to) == (caller_media(), callee_media()) && data[0] & 0xc0 == 0x80
+            }),
+            "to where the answer says"
+        );
+        assert_eq!(net.failures(), []);
+        assert_eq!(net.path(CALLER), None);
+    }
+}
+
+/// The far end's party changes for one that keeps RTCP on a port of its own, and its next offer has
+/// ICE and no `a=rtcp-mux`. The answer says nothing of ICE, so the far end checks no pair and the
+/// audio goes where the descriptions say; a call that requires ICE refuses the offer and stays on
+/// the pair it has.
+#[test]
+fn an_offer_that_puts_rtcp_on_its_own_port_takes_a_running_call_off_ice() {
+    for policy in [IcePolicy::Offered, IcePolicy::Required] {
+        let mut net = on_its_path(&catalog().with_ice(policy));
+        net.restart(CALLER);
+        let now = net.now;
+        for _ in 0..8 {
+            for (from, source) in [(CALLER, caller_sip()), (CALLEE, callee_sip())] {
+                net.ends[from].stack.drain(now, false);
+                for message in net.ends[from].stack.outbound() {
+                    let message = if message.starts_with(b"INVITE ") {
+                        without_mux(&message)
+                    } else {
+                        message
+                    };
+                    net.ends[1 - from].stack.deliver(&message, source, now);
+                }
+            }
+        }
+        // longer than a pair lives without an answer (RFC 7675 §5.1)
+        for _ in 0..60 {
+            net.carry(Duration::from_secs(1));
+        }
+        if policy == IcePolicy::Offered {
+            assert_eq!(net.failures(), []);
+        } else {
+            assert_eq!(net.failures(), [MediaError::IceNeedsRtcpMux]);
+        }
+        net.assert_heard();
     }
 }
 

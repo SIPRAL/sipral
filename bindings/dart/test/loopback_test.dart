@@ -10,8 +10,10 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:ffi/ffi.dart';
 import 'package:sipral/sipral.dart';
-import 'package:sipral/sipral_abi.dart' show Sipral, SipralCodec, SipralEvent;
+import 'package:sipral/sipral_abi.dart'
+    show Sipral, SipralCodec, SipralEvent, SipralStreamStats;
 import 'package:test/test.dart';
 
 /// Poll [probe] every 20 ms until it holds, or fail after [within].
@@ -122,6 +124,76 @@ void main() {
     callA.close();
     callB.close();
     expect(callA.media, isNull);
+  });
+
+  test("the far end's report is read out of its own members, and is null "
+      'until there is one', () {
+    final record = calloc<SipralStreamStats>();
+    addTearDown(() => calloc.free(record));
+    record.ref
+      ..feedbackSuppressed = 3
+      ..farLossRate256 = 64
+      ..farPacketsLost = 7
+      ..farJitterUs = 1500
+      ..farReportAgeMs = 900;
+    expect(SipralMediaStatistics.fromRecord(record.ref).farEnd, isNull);
+    record.ref.hasFarReport = 1;
+    final heard = SipralMediaStatistics.fromRecord(record.ref).farEnd!;
+    expect(heard.lossRate, 0.25);
+    expect(heard.packetsLost, 7);
+    expect(heard.jitterUs, 1500);
+    expect(heard.ageMs, 900);
+  });
+
+  test('a handshake is answered between two frames', () async {
+    // Five flights cross before the keys are out. A clock that answers them
+    // once a frame spends a frame on each exchange, so the caller has had two
+    // frames at least by then; answered as they arrive, one at most. Counted
+    // in frames, not in time: every frame played is one captured, and one
+    // captured with the keys is one packet. A machine too busy to turn the
+    // loop for a whole frame gets another call.
+    final alice = await SipralStack.open(srtp: SipralSrtp.dtlsRequired);
+    final bob = await SipralStack.open(srtp: SipralSrtp.dtlsRequired);
+    addTearDown(alice.close);
+    addTearDown(bob.close);
+    final fromAlice = alice.addAccount(
+      'sip:alice@sipral.invalid',
+      registrarAddress: bob.bindAddress,
+    );
+    bob.addAccount(
+      'sip:bob@sipral.invalid',
+      registrarAddress: alice.bindAddress,
+    );
+    final unkeyed = <int>[];
+    while (!unkeyed.any((frames) => frames <= 1) && unkeyed.length < 5) {
+      const patience = Duration(seconds: 15);
+      final ringing = bob.events.firstWhere(
+        (event) => event.kind == SipralEventKind.incomingCall,
+      );
+      final callA = await alice.placeCall(
+        fromAlice,
+        'sip:bob@${bob.bindAddress}',
+      );
+      Future<SipralStackEvent> next(int kind) => alice.events
+          .firstWhere(
+            (event) => event.kind == kind && event.call == callA.handle,
+          )
+          .timeout(patience);
+      var played = 0;
+      final started = next(SipralEventKind.mediaStarted);
+      final secured = next(SipralEventKind.mediaSecured);
+      final callB = await bob.answerCall(await ringing.timeout(patience));
+      await started;
+      final listening = callA.media!.frames.listen((_) => played += 1);
+      await secured;
+      callA.hangup();
+      await until(() => callA.finalStatistics != null);
+      unkeyed.add(played - callA.finalStatistics!.packetsSent);
+      await listening.cancel();
+      callA.close();
+      callB.close();
+    }
+    expect(unkeyed, contains(lessThanOrEqualTo(1)));
   });
 
   test('frames cross at the rate the application chose', () async {

@@ -218,14 +218,17 @@ class SipralLifecycle(
         synchronized(lock) { client }?.resumed()
     }
 
+    /** With no binding to freeze the record goes unless a REGISTER is still
+     * to bring one: the account never asked in this process, or its
+     * registration is over. */
     private fun write(key: String, account: SipralAccount) {
         val snapshot = try {
             account.freeze()
         } catch (refused: SipralException) {
-            if (refused.status == SipralStatus.WRONG_STATE) {
-                hand(PREFIX + key, null)
-            } else {
+            if (refused.status != SipralStatus.WRONG_STATE) {
                 failed(refused)
+            } else if (runCatching { account.registrationState }.getOrNull() in ENDED) {
+                hand(PREFIX + key, null)
             }
             return
         }
@@ -301,6 +304,9 @@ class SipralLifecycle(
 
     internal companion object {
         const val PREFIX = "sipral.registration."
+        private val ENDED = setOf(
+            SipralRegistrationState.IDLE, SipralRegistrationState.FAILED, SipralRegistrationState.UNREGISTERED,
+        )
         private val RETRY_SECONDS = longArrayOf(1, 2, 4, 8, 16, 32)
 
         /** One daemon thread per lifecycle: the store is only ever written
