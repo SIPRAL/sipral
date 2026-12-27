@@ -373,11 +373,11 @@
 #                               leaves its relays on one TURN server for new
 #                               ones on another and comes back to one that
 #                               waited eleven minutes, and a call each way
-#                               with baresip and with linphone
+#                               with baresip, with linphone and with Chrome
 #                               (interop/video/partners.sh).
 #                               SIPRAL_VIDEO_ONLY names those to run, of "sync
 #                               bridge changes move first many long relay
-#                               baresip linphone"
+#                               baresip linphone chrome"
 #   scripts/lab.sh volume       a hundred calls (SIPRAL_VOLUME_CALLS) at once
 #                               rather than one -- SIPRAL_VOLUME_STAGGER_MS
 #                               apart, held on the tone for
@@ -4291,7 +4291,7 @@ video_relay_flow() {
 }
 
 if [ "$WANT" = video ]; then
-    VIDEO_KNOWN="sync bridge changes move first many long relay baresip linphone"
+    VIDEO_KNOWN="sync bridge changes move first many long relay baresip linphone chrome"
     for name in ${SIPRAL_VIDEO_ONLY:-}; do
         case " $VIDEO_KNOWN " in
             *" $name "*) ;;
@@ -4313,8 +4313,12 @@ if [ "$WANT" = video ]; then
             && pass "every relay left was given back at once, and the one that waited carried the call" \
             || fail "a call with video moved between two TURN servers"
     fi
-    for partner in $(video_parts "baresip linphone"); do
+    for partner in $(video_parts "baresip linphone chrome"); do
         step "a call with video each way with $partner"
+        if [ "$partner" = chrome ] && ! docker build -q -t sipral-lab-browser interop/browser >/dev/null 2>&1; then
+            fail "docker build interop/browser"
+            continue
+        fi
         timeout $((LAB_START_APT_S + 1200)) \
             bash interop/video/partners.sh "$HARNESS" "$LAB_NETWORK" "$partner" \
             && pass "$partner: its picture arrived, ours was on its screen, and each sent a keyframe when asked" \

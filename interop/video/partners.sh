@@ -5,10 +5,11 @@
 # A call with video between this stack and another client, one each way, for
 # `scripts/lab.sh video`:
 #
-#   partners.sh <harness> <network> baresip|linphone ...
+#   partners.sh <harness> <network> baresip|linphone|chrome ...
 #
 # Each client is its distribution's package, run and never read, in an image
-# built from that package alone, with a synthetic picture for a camera. The harness holds the calls to what
+# built from that package alone (chrome's is `scripts/lab.sh browser`'s own),
+# with a synthetic picture for a camera. The harness holds the calls to what
 # interop/harness/src/video/partner.rs says: its pictures counted, a keyframe
 # asked of it, and one it has to ask for. This adds what only the client can
 # show: the picture it says is on its screen, and the one it says it sends,
@@ -167,8 +168,44 @@ direct() {
 dial_baresip() { printf 'dial %s' "$1"; }
 dial_linphone() { printf 'call %s' "$1"; }
 
+# Chrome, in a page that is a phone at the lab's Kamailio, called and then
+# calling in one run of the harness: the network has to be the lab's, with
+# that proxy on it.
+chrome() {
+    local way status count=0 films=(partner.called.ivf partner.ivf)
+    ffmpeg_ -f lavfi -i "testsrc=size=640x360:rate=25" -frames:v 50 -pix_fmt yuv420p camera.y4m \
+        || { said FAIL "chrome: no film for its camera"; return; }
+    rm -f "$WORK/partner.ivf"
+    docker run -d --name "$PREFIX-client" --network "$NETWORK" --shm-size 256m \
+        -v "$HERE:/video:ro" -v "$WORK:/films" --entrypoint sh sipral-lab-browser \
+        -c 'cp /video/chrome/page.js . && npx esbuild page.js --bundle --format=iife --platform=browser \
+                --log-level=error --outfile=/tmp/page.bundle.js && cp /video/chrome/run.mjs video.mjs \
+            && exec node video.mjs' >/dev/null
+    harness browser kamailio:5060
+    for way in called calling; do
+        count=$((count + 1))
+        told look "$count" >/dev/null || break
+        docker exec "$PREFIX-client" touch /films/look
+        sleep 2
+        mv "$WORK/shown.png" "$WORK/shown.$way.png"
+        [ "$way" = calling ] || { told dial >/dev/null && mv "$WORK/partner.ivf" "$WORK/partner.called.ivf"; }
+    done
+    finished
+    status=$(timeout 60 docker wait "$PREFIX-client") || status=1
+    docker logs "$PREFIX-client" 2>&1
+    [ "$status" = 0 ] || STATUS=1
+    count=0
+    for way in called calling; do
+        found "chrome, $way: the picture on its screen is of the film" "shown.$way.png" film.ivf
+        ffmpeg_ -i "${films[$count]}" -update 1 last.png
+        found "chrome, $way: the picture it sends arrives" last.png camera.y4m
+        count=$((count + 1))
+    done
+    gone
+}
+
 # one keyframe in the film, and twenty seconds to the next: a client that lost
-# a picture has to ask
+# a picture has to ask, Chrome after three seconds without one it can decode
 image tools <<'RECIPE' || exit 1
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
@@ -182,6 +219,7 @@ for client in "$@"; do
     case $client in
         baresip) direct baresip png ;;
         linphone) direct linphone jpg ;;
+        chrome) chrome ;;
         *) said FAIL "$client is not a client this calls" ;;
     esac
 done
