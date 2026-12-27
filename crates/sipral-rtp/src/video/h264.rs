@@ -280,6 +280,12 @@ struct H264Builder {
     info: H264FrameInfo,
     /// How many NAL units were added.
     units: usize,
+    /// Whether what came before the first packet of this one is unknown.
+    uncertain: bool,
+    /// Whether a keyframe without parameter sets is whole: the far end wrote
+    /// them out of band, or sends some keyframes without. One that sends them
+    /// with every keyframe lost them on the way.
+    bare: bool,
 }
 
 impl H264Builder {
@@ -344,7 +350,8 @@ impl FrameBuilder for H264Builder {
         })
     }
 
-    fn begin(&mut self) {
+    fn begin(&mut self, uncertain: bool) {
+        self.uncertain = uncertain;
         self.data.clear();
         self.fragment = None;
         self.info = H264FrameInfo::default();
@@ -404,6 +411,14 @@ impl FrameBuilder for H264Builder {
         if self.fragment.take().is_some() || self.units == 0 {
             return Err(Incomplete::Malformed);
         }
+        if self.info.idr {
+            // the slice of an IDR picture can begin an access unit, so nothing
+            // else says that the packet with its parameter sets is missing
+            if self.uncertain && !self.info.sps && !self.bare {
+                return Err(Incomplete::NoStart);
+            }
+            self.bare = !self.info.sps;
+        }
         Ok((
             core::mem::take(&mut self.data),
             self.info.idr,
@@ -425,9 +440,20 @@ impl Default for H264Depacketizer {
 }
 
 impl H264Depacketizer {
-    /// One with nothing taken yet.
+    /// One with nothing taken yet, for a far end whose parameter sets are
+    /// known out of band.
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_sets_known(true)
+    }
+
+    /// One with nothing taken yet. Unless the parameter sets are `known` out
+    /// of band (RFC 6184 §8.1), a first keyframe without them, or one that
+    /// follows a loss, is [`Incomplete::NoStart`]: they were in a packet that
+    /// was lost or overtaken, and nothing decodes without them. A far end that
+    /// is seen to send keyframes without is taken at its word from there on.
+    #[must_use]
+    pub const fn with_sets_known(known: bool) -> Self {
         Self {
             framer: Framer::new(H264Builder {
                 data: Vec::new(),
@@ -438,6 +464,8 @@ impl H264Depacketizer {
                     pps: false,
                 },
                 units: 0,
+                uncertain: false,
+                bare: known,
             }),
         }
     }

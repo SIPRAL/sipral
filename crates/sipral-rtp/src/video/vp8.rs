@@ -391,7 +391,7 @@ impl FrameBuilder for Vp8Builder {
         Ok(descriptor.starts_frame())
     }
 
-    fn begin(&mut self) {
+    fn begin(&mut self, _uncertain: bool) {
         self.data.clear();
         self.first = None;
         self.keyframe = false;

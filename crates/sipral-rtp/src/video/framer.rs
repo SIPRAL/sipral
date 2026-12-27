@@ -26,8 +26,9 @@ pub(crate) trait FrameBuilder {
     /// a format that cannot tell a first packet by its own marks has to judge
     /// it by what it carries.
     fn opens(&self, payload: &[u8], uncertain: bool) -> Result<bool, Incomplete>;
-    /// Start a frame.
-    fn begin(&mut self);
+    /// Start a frame, whose packets before the first are unknown when
+    /// `uncertain`.
+    fn begin(&mut self, uncertain: bool);
     /// Add one packet's payload to the frame begun.
     fn add(&mut self, payload: &[u8]) -> Result<(), Incomplete>;
     /// The frame's bytes, whether it is a keyframe, and what the format read,
@@ -123,7 +124,7 @@ impl<B: FrameBuilder> Framer<B> {
             Some(open) => open,
             None => match self.builder.opens(packet.payload, uncertain) {
                 Ok(true) => {
-                    self.builder.begin();
+                    self.builder.begin(uncertain);
                     self.octets = 0;
                     Open {
                         timestamp: packet.timestamp,
@@ -145,7 +146,7 @@ impl<B: FrameBuilder> Framer<B> {
         if self.octets > MAX_FRAME_OCTETS {
             // begun again so that nothing of it is carried into the next one;
             // what it held stays bounded by the limit just reached
-            self.builder.begin();
+            self.builder.begin(false);
             self.open = None;
             self.throw_away(packet.timestamp, Incomplete::TooLarge, packet.marker);
             return;

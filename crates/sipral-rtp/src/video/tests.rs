@@ -466,6 +466,80 @@ fn reserved_nal_unit_types_are_ignored_and_a_frame_of_nothing_else_is_not_one() 
     );
 }
 
+/// The NAL units, by their header octets, of the pictures `depacketizer` makes
+/// of `packets`: number, payload and marker.
+fn made_of(mut depacketizer: H264Depacketizer, packets: &[(u16, &[u8], bool)]) -> Vec<Vec<u8>> {
+    for &(sequence, payload, marker) in packets {
+        depacketizer.push(VideoPacket {
+            sequence,
+            timestamp: u32::from(sequence / 10),
+            marker,
+            payload,
+        });
+    }
+    let events = drain(&mut depacketizer);
+    frames(&events)
+        .into_iter()
+        .map(|frame| nal_units(&frame.data).map(|unit| unit[0]).collect())
+        .collect()
+}
+
+/// An IDR picture's first slice can begin an access unit, so nothing in it
+/// says that the packet before it, with the parameter sets, was lost or came
+/// too late. It used to be handed on as whole, and no decoder reads it.
+#[test]
+fn a_keyframe_whose_parameter_sets_were_lost_is_not_whole() {
+    const SETS: &[u8] = &[0x78, 0, 2, 0x67, 0x42, 0, 2, 0x68, 0xce];
+    const IDR: &[u8] = &[0x65, 0x88, 1];
+    const SLICE: &[u8] = &[0x41, 0x9a, 1];
+    let unsaid = || H264Depacketizer::with_sets_known(false);
+    let whole = vec![0x67, 0x68, 0x65];
+
+    // overtaken by the slice at the start of the stream, and none after that
+    assert!(made_of(unsaid(), &[(11, IDR, true), (10, SETS, false)]).is_empty());
+    // lost between two pictures, whether they were said out of band or not
+    for depacketizer in [unsaid(), H264Depacketizer::new()] {
+        let got = made_of(
+            depacketizer,
+            &[
+                (10, SETS, false),
+                (11, IDR, true),
+                (12, SLICE, true),
+                (21, IDR, true),
+                (22, SETS, false),
+                (23, IDR, true),
+            ],
+        );
+        assert_eq!(got, [whole.clone(), vec![0x41], whole.clone()]);
+    }
+    // a far end that said them out of band sends none
+    let bare = [(11, IDR, true), (21, IDR, true)];
+    assert_eq!(made_of(H264Depacketizer::new(), &bare), [[0x65], [0x65]]);
+    // and one that sends them once is believed from the first it sends without
+    let once = [
+        (10, SETS, false),
+        (11, IDR, true),
+        (12, IDR, true),
+        (21, IDR, true),
+    ];
+    assert_eq!(made_of(unsaid(), &once), [whole, vec![0x65], vec![0x65]]);
+}
+
+#[test]
+fn a_keyframe_overtaken_by_its_own_slice_is_asked_for_again() {
+    let at = start();
+    let config = AssemblerConfig::default().with_sets_known(false);
+    let mut assembler =
+        FrameAssembler::new(H264Depacketizer::with_sets_known(config.sets_known), config);
+    assembler.insert(one_packet(2, &[0x65, 0x88, 1]), at);
+    let mut asked = false;
+    while let Some(event) = assembler.poll_event() {
+        assert!(!matches!(event, AssemblerEvent::Frame(_)), "{event:?}");
+        asked |= event == AssemblerEvent::KeyframeRequest;
+    }
+    assert!(asked, "nothing would repair the picture");
+}
+
 #[test]
 fn an_fu_a_whose_start_was_lost_cannot_begin_a_frame() {
     // joining in the middle of a fragmented slice, then the next picture
