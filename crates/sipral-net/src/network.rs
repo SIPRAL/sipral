@@ -34,6 +34,10 @@ const DATAGRAM: usize = 65_535;
 /// How often a datagram socket's reader looks up from its socket, so a closed one ends.
 const DATAGRAM_PATIENCE: Duration = Duration::from_millis(250);
 
+/// How many ports the system is asked for before [`Network::open_media_pair`] settles for one whose
+/// next is taken: every other port it names is odd, and hardly any even one has a neighbour in use.
+const PAIR_TRIES: usize = 64;
+
 /// How much of what the readers read may wait for [`Network::wait`] at once, in [`weight`]. Past
 /// it a datagram is dropped, as a full socket buffer would drop it, and a connection's reader
 /// waits, so that TCP's own flow control holds the far end back: a loop that falls behind costs
@@ -220,6 +224,8 @@ enum Arrival {
         serial: u64,
         happening: Happening,
     },
+    /// A [`Waker`]'s: nothing arrived.
+    Woken,
 }
 
 impl Arrival {
@@ -249,6 +255,25 @@ impl MediaSender {
     /// The send's own error; a refused datagram is one destination's, not the socket's.
     pub fn send(&self, to: SocketAddr, data: &[u8]) -> io::Result<()> {
         self.0.send_to(data, to).map(|_| ())
+    }
+}
+
+/// Ends a [`Network::wait`] under way, or the next one, from any thread ([`Network::waker`]): for a
+/// thread that has given the loop something to send.
+#[derive(Clone, Debug)]
+pub struct Waker {
+    postbox: Sender<Arrival>,
+    /// One waits in the inbox already, so that a loop that never comes back does not gather them.
+    asked: Arc<AtomicBool>,
+}
+
+impl Waker {
+    /// Have [`Network::wait`] return, with whatever has arrived, or nothing.
+    pub fn wake(&self) {
+        if !self.asked.swap(true, Ordering::AcqRel) {
+            // a network that is gone waits for nothing
+            let _ = self.postbox.send(Arrival::Woken);
+        }
     }
 }
 
@@ -455,6 +480,8 @@ pub struct Network {
     resolver: Resolver,
     inbox: Receiver<Arrival>,
     postbox: Sender<Arrival>,
+    /// A [`Waker`]'s, whose [`Arrival::Woken`] was not taken yet.
+    woken: Arc<AtomicBool>,
     backlog: Arc<Backlog>,
     datagrams: HashMap<TransportId, Datagram>,
     streams: HashMap<TransportId, (u64, Line)>,
@@ -504,6 +531,7 @@ impl Network {
             resolver,
             inbox,
             postbox,
+            woken: Arc::default(),
             backlog: Arc::default(),
             datagrams: HashMap::new(),
             streams: HashMap::new(),
@@ -535,11 +563,13 @@ impl Network {
         local: SocketAddr,
     ) -> io::Result<SocketAddr> {
         let (datagram, bound) =
-            self.read_datagrams(local, move |remote, local, data| Happening::Datagram {
-                transport,
-                remote,
-                local,
-                data,
+            self.read_datagrams(bound_at(local)?, move |remote, local, data| {
+                Happening::Datagram {
+                    transport,
+                    remote,
+                    local,
+                    data,
+                }
             })?;
         self.datagrams.insert(transport, datagram);
         Ok(bound)
@@ -551,8 +581,39 @@ impl Network {
     /// # Errors
     /// The bind's own error, or [`io::ErrorKind::InvalidInput`] for a wildcard address.
     pub fn open_media(&mut self, local: SocketAddr) -> io::Result<SocketAddr> {
+        self.read_media(bound_at(local)?)
+    }
+
+    /// Open two media sockets, at `local` and at the port after it, for a stream whose RTCP may
+    /// have a port of its own (RFC 3550 §11). Where `local` leaves the port to the system the first
+    /// is an even one. Each is [`Network::open_media`]'s, closed on its own. The second is `None`
+    /// when that port is taken.
+    ///
+    /// # Errors
+    /// As [`Network::open_media`], for the first.
+    pub fn open_media_pair(
+        &mut self,
+        local: SocketAddr,
+    ) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
+        let mut first = bound_at(local)?;
+        let mut second = bound_after(&first);
+        if local.port() == 0 {
+            for _ in 1..PAIR_TRIES {
+                if second.is_some() && first.local_addr()?.port() % 2 == 0 {
+                    break;
+                }
+                first = bound_at(local)?;
+                second = bound_after(&first);
+            }
+        }
+        let first = self.read_media(first)?;
+        let second = second.and_then(|socket| self.read_media(socket).ok());
+        Ok((first, second))
+    }
+
+    fn read_media(&mut self, socket: UdpSocket) -> io::Result<SocketAddr> {
         let (datagram, bound) =
-            self.read_datagrams(local, |remote, local, data| Happening::Media {
+            self.read_datagrams(socket, |remote, local, data| Happening::Media {
                 local,
                 remote,
                 data,
@@ -591,22 +652,22 @@ impl Network {
             .map(|datagram| MediaSender(Arc::clone(&datagram.socket)))
     }
 
-    /// Bind a socket and start a reader that posts what `made` makes of every packet.
+    /// What ends a [`Network::wait`] from another thread.
+    #[must_use]
+    pub fn waker(&self) -> Waker {
+        Waker {
+            postbox: self.postbox.clone(),
+            asked: Arc::clone(&self.woken),
+        }
+    }
+
+    /// Start a reader on `socket` that posts what `made` makes of every packet.
     fn read_datagrams(
         &self,
-        local: SocketAddr,
+        socket: UdpSocket,
         made: impl Fn(SocketAddr, SocketAddr, Vec<u8>) -> Happening + Send + 'static,
     ) -> io::Result<(Datagram, SocketAddr)> {
-        if local.ip().is_unspecified() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "{local} is a wildcard address, and what is sent from it has to say where it \
-                     can be answered (RFC 3581 section 4, RFC 4566 c=): name the interface"
-                ),
-            ));
-        }
-        let socket = Arc::new(UdpSocket::bind(local)?);
+        let socket = Arc::new(socket);
         let bound = socket.local_addr()?;
         socket.set_read_timeout(Some(DATAGRAM_PATIENCE))?;
         let open = Arc::new(AtomicBool::new(true));
@@ -889,7 +950,7 @@ impl Network {
     }
 
     /// Everything that has arrived, waiting up to `timeout` for the first of it (`None`: until
-    /// something arrives). Empty when the time ran out.
+    /// something arrives). Empty when the time ran out, or a [`Waker`] ended it.
     pub fn wait(&mut self, timeout: Option<Duration>) -> Vec<Happening> {
         let first = match timeout {
             Some(timeout) => self.inbox.recv_timeout(timeout).ok(),
@@ -917,6 +978,10 @@ impl Network {
     fn arrived(&mut self, arrival: Arrival) -> Option<Happening> {
         match arrival {
             Arrival::Plain(happening) => Some(happening),
+            Arrival::Woken => {
+                self.woken.store(false, Ordering::Release);
+                None
+            }
             Arrival::Connected {
                 serial,
                 line,
@@ -961,6 +1026,27 @@ impl Network {
             }
         }
     }
+}
+
+/// A UDP socket at `local`, which has to name an interface.
+fn bound_at(local: SocketAddr) -> io::Result<UdpSocket> {
+    if local.ip().is_unspecified() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{local} is a wildcard address, and what is sent from it has to say where it can \
+                 be answered (RFC 3581 section 4, RFC 4566 c=): name the interface"
+            ),
+        ));
+    }
+    UdpSocket::bind(local)
+}
+
+/// One at the port after `socket`'s, if that is free.
+fn bound_after(socket: &UdpSocket) -> Option<UdpSocket> {
+    let mut next = socket.local_addr().ok()?;
+    next.set_port(next.port().checked_add(1)?);
+    UdpSocket::bind(next).ok()
 }
 
 /// The transport a connection's happening is about.
@@ -1013,6 +1099,61 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_wait_is_ended_from_another_thread_and_once_for_any_number_of_wakes() {
+        let mut network = Network::new(NetworkConfig::default()).unwrap();
+        let waker = network.waker();
+        let since = Instant::now();
+        let waking = thread::spawn(move || {
+            for _ in 0..1000 {
+                waker.wake();
+            }
+            waker
+        });
+        assert!(network.wait(Some(Duration::from_secs(60))).is_empty());
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "nothing ended the wait"
+        );
+        let waker = waking.join().unwrap();
+        // the last of them, if it came after the wait, and no more than that
+        let _ = network.wait(Some(Duration::ZERO));
+        assert!(network.inbox.try_recv().is_err(), "the wakes piled up");
+        // and it can be woken again
+        waker.wake();
+        assert!(network.wait(None).is_empty());
+    }
+
+    #[test]
+    fn a_pair_of_media_sockets_is_an_even_port_and_the_one_after_it() {
+        let mut network = Network::new(NetworkConfig::default()).unwrap();
+        let anywhere = "127.0.0.1:0".parse().unwrap();
+        for _ in 0..20 {
+            let (first, second) = network.open_media_pair(anywhere).unwrap();
+            assert_eq!(first.port() % 2, 0, "{first}");
+            assert_eq!(second.unwrap().port(), first.port() + 1);
+            // both are read, and sent from
+            for at in [first, second.unwrap()] {
+                network.send_media(first, at, b"here").unwrap();
+                let heard = network.wait(Some(Duration::from_secs(10)));
+                assert!(
+                    matches!(heard[..], [Happening::Media { local, .. }] if local == at),
+                    "{heard:?}"
+                );
+            }
+        }
+        // the first is worth having where another program holds the second
+        let held = (0..100)
+            .find_map(|_| {
+                let held = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let at = held.local_addr().unwrap();
+                let before = std::net::SocketAddr::new(at.ip(), at.port() - 1);
+                UdpSocket::bind(before).is_ok().then_some((before, held))
+            })
+            .unwrap();
+        assert_eq!(network.open_media_pair(held.0).unwrap(), (held.0, None));
+    }
 
     #[test]
     fn a_loop_that_falls_behind_keeps_no_more_datagrams_than_the_backlog() {
