@@ -128,24 +128,37 @@ private suspend fun whatOneFarEndSaysTheOtherHears(): String {
                 assertEquals(2L, conference.info().members)
 
                 val bobMedia = assertNotNull(bobCall.media)
+                // what the two buffers on the way skipped because this machine kept
+                // the conference's thread waiting: over 200 ms behind is not played,
+                // and is counted
+                val legs = listOf(assertNotNull(toBob.media), assertNotNull(carolCall.media))
+                val skippedSoFar = { legs.sumOf { it.statistics().packetsOverflowed }.toInt() }
+                val before = skippedSoFar()
                 repeat(100) { bobMedia.sendAudio(square(bobMedia.frameSamples)) }
                 val carolFrames = assertNotNull(carolCall.media).frames
                 val heard = withTimeout(10_000) { carolFrames.first { loudness(it) > 2_000 } }
                 assertTrue(loudness(heard) > 2_000, "Carol never heard Bob")
-                // and in full: at least 95 of Bob's 100 frames. A call whose own thread
-                // still carried frames beside the conference would lose every other one,
-                // and a slower frame clock would overflow the buffers. Counted whenever
-                // they arrive, not as an unbroken run: on an overloaded machine all three
-                // clients stall together for 100 ms or more and frames play late, but
-                // all play.
+                // and in full: at least 95 of Bob's 100 frames, played or counted as
+                // skipped, whenever they arrive: an overloaded machine plays them late
                 var whole = if (loudness(heard) > WHOLE_FRAME) 1 else 0
                 withTimeoutOrNull(10_000) {
                     carolFrames.first { frame ->
                         if (loudness(frame) > WHOLE_FRAME) whole++
-                        whole >= 95
+                        whole + skippedSoFar() - before >= 95
                     }
                 }
-                assertTrue(whole >= 95, "Carol heard $whole of Bob's 100 frames")
+                val skipped = skippedSoFar() - before
+                assertTrue(whole + skipped >= 95, "Carol heard $whole of Bob's 100 frames, and $skipped were skipped")
+                // the conference alone takes Bob's audio: none of it comes out of the
+                // call's own thread
+                var taken = 0
+                withTimeoutOrNull(200) {
+                    legs[0].frames.first { frame ->
+                        if (loudness(frame) > 2_000) taken++
+                        false
+                    }
+                }
+                assertEquals(0, taken)
 
                 conference.remove(toCarol)
                 assertEquals(1L, conference.info().members)

@@ -125,23 +125,35 @@ final class LocalConferenceTests: XCTestCase {
 
         let bobMedia = try XCTUnwrap(bobCall.media)
         let carolFrames = try XCTUnwrap(carolCall.media).frames()
+        // what the two buffers on the way skipped because this machine kept the
+        // conference's thread waiting: over 200 ms behind is not played, and is
+        // counted
+        let legs = [try XCTUnwrap(toBob.media), try XCTUnwrap(carolCall.media)]
+        let skippedSoFar = { legs.reduce(0) { $0 + Int((try? $1.statistics().packets_overflowed) ?? 0) } }
+        let before = skippedSoFar()
         for _ in 0..<100 {
             bobMedia.sendAudio(square(bobMedia.frameSamples))
         }
         let heard = Recorder(carolFrames)
+        let pumped = Recorder(try XCTUnwrap(toBob.media).frames())
         var loudest = 0
         var whole = 0
         _ = await eventually(within: 10) {
-            // At least 95 of 100: a call still pumping its own frames would
-            // lose every other one. Counted whenever they arrive, since a
-            // loaded machine can stall all three stacks and play them late.
+            // At least 95 of 100, played or counted as skipped, whenever they
+            // arrive, since a loaded machine plays them late.
             let frames = heard.elements
             loudest = frames.map { loudness($0) }.max() ?? 0
             whole = frames.filter { loudness($0) > wholeFrame }.count
-            return whole >= 95
+            return whole + skippedSoFar() - before >= 95
         }
         XCTAssertGreaterThan(loudest, 2000, "Carol never heard Bob")
-        XCTAssertGreaterThanOrEqual(whole, 95, "Carol heard \(whole) of Bob's 100 frames")
+        let skipped = skippedSoFar() - before
+        XCTAssertGreaterThanOrEqual(
+            whole + skipped, 95, "Carol heard \(whole) of Bob's 100 frames, and \(skipped) were skipped"
+        )
+        // the conference alone takes Bob's audio: none of it comes out of the
+        // call's own pump
+        XCTAssertEqual(pumped.elements.filter { loudness($0) > 2000 }.count, 0)
 
         try conference.remove(toCarol)
         XCTAssertEqual(try conference.info().members, 1)

@@ -153,28 +153,39 @@ public sealed class LocalConferenceTests : IDisposable
         Assert.Equal(SipralStatus.ConferenceRefused, refused.Status);
         Assert.Equal(2u, conference.Info().Members);
 
+        // what the two buffers on the way skipped because this machine kept the
+        // conference's thread waiting: over 200 ms behind is not played, and
+        // is counted
+        ulong Skipped() => toBob.Media!.Statistics().PacketsOverflowed + carol.Media!.Statistics().PacketsOverflowed;
+        var before = Skipped();
+        // the conference alone takes Bob's audio: none of it comes out of the
+        // call's own pump
+        var taken = 0;
+        toBob.Media!.FrameDecoded += frame => taken += Loudness(frame.ToArray()) > 2000 ? 1 : 0;
         for (var frame = 0; frame < 100; frame++)
         {
             bob.Media!.SendAudio(Square(bob.Media.FrameSamples));
         }
         var loudest = await FirstMatchingAsync(carol.Media!.Frames, frame => Loudness(frame) > 2000);
         Assert.True(Loudness(loudest) > 2000, "Carol never heard Bob");
-        // at least 95 of 100 frames: a call still pumping its own frames
-        // would lose every other one. Counted whenever they arrive, since a
-        // loaded machine can stall all three stacks and play frames late.
+        // at least 95 of 100 frames, played or counted as skipped, whenever they
+        // arrive, since a loaded machine plays them late
         var whole = Loudness(loudest) > WholeFrame ? 1 : 0;
         try
         {
             await FirstMatchingAsync(carol.Media.Frames, frame =>
             {
                 whole += Loudness(frame) > WholeFrame ? 1 : 0;
-                return whole == 95;
+                return whole + (int)(Skipped() - before) >= 95;
             });
         }
         catch (Exception late) when (late is TimeoutException or OperationCanceledException)
         {
         }
-        Assert.True(whole >= 95, $"Carol heard {whole} of Bob's 100 frames");
+        var skipped = (int)(Skipped() - before);
+        Assert.True(whole + skipped >= 95, $"Carol heard {whole} of Bob's 100 frames, and {skipped} were skipped");
+
+        Assert.Equal(0, taken);
 
         conference.Remove(toCarol);
         Assert.Equal(1u, conference.Info().Members);

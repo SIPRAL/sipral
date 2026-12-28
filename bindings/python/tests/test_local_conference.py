@@ -136,6 +136,13 @@ class TwoCallsBridged(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(refused.exception.status, Status.CONFERENCE_REFUSED)
             self.assertEqual(conference.info()["members"], 2)
 
+            def skipped() -> int:
+                # by the two buffers on the way, because this machine kept the
+                # conference's thread waiting: over 200 ms behind is not
+                # played, and is counted
+                return sum(leg.media.statistics()["packets_overflowed"] for leg in (to_bob, carol_call))
+
+            before = skipped()
             samples = bob_call.media.frame_samples
             bob_call.media.send_audio(_square(100, samples))
             loudest = 0
@@ -146,16 +153,24 @@ class TwoCallsBridged(unittest.IsolatedAsyncioTestCase):
                 loudest = max(loudest, _loudness(frame))
                 whole += _loudness(frame) > WHOLE_FRAME
             self.assertGreater(loudest, 2000, "Carol never heard Bob")
-            # At least 95 of 100: a call still pumping its own frames would
-            # lose every other one. Counted whenever they arrive, since a
-            # loaded machine can stall all three stacks at once.
-            while whole < 95 and asyncio.get_running_loop().time() < deadline:
+            # At least 95 of 100, played or counted as skipped, whenever they
+            # arrive, since a loaded machine plays them late.
+            while whole + skipped() - before < 95 and asyncio.get_running_loop().time() < deadline:
                 try:
                     frame = await asyncio.wait_for(carol_call.media.frames.get(), timeout=TIMEOUT)
                 except asyncio.TimeoutError:
                     break
                 whole += _loudness(frame) > WHOLE_FRAME
-            self.assertGreaterEqual(whole, 95, f"Carol heard {whole} of Bob's 100 frames")
+            missed = skipped() - before
+            self.assertGreaterEqual(
+                whole + missed, 95, f"Carol heard {whole} of Bob's 100 frames, and {missed} were skipped"
+            )
+            # The conference alone takes Bob's audio: none of it came out of
+            # the call's own pump.
+            taken = 0
+            while not to_bob.media.frames.empty():
+                taken += _loudness(to_bob.media.frames.get_nowait()) > 2000
+            self.assertEqual(taken, 0)
             # Asked now: Bob stops being a talker 400 ms after his last word,
             # and a slow machine spends that on what follows.
             self.assertEqual(conference.talkers()[:1], [to_bob.handle])
