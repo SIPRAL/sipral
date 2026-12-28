@@ -1295,7 +1295,7 @@ that the area holds on a loaded one:
 
 | Figure | Published | Measured as | Budget |
 |---|---|---|---|
-| The shared library | 5.25 MB (5 254 848 bytes), "a 5 MB shared library" | `libsipral_ffi.dylib` as the `abi` area's release build leaves it, in bytes | under 5.5 MB, where "5 MB" still rounds true |
+| The shared library | 5.90 MB (5 902 192 bytes), "a 6 MB shared library" | `libsipral_ffi.dylib` as the `abi` area's release build leaves it, in bytes | under 6 MB |
 | The INVITE, first and authenticated, every default codec, without ICE and with it | 922 and 1221 B, 1087 and 1235 B | `crates/sipral/src/numbers_tests.rs`: the lab's call rebuilt -- its user, target, addresses and Asterisk's challenge, the same lengths -- and the bytes the stack writes, counted with the `o=` line's random session id at its longest | one byte over: the published run's session id drew 19 digits, the gate counts 20; RFC 3261 §18.1.1's 1300 B is a ceiling no budget may pass, and the test asserts it too |
 | The same, G.711 alone, ICE | 953 and 1252 B | the same | two bytes over: that run's session id drew 18 digits |
 | A live call's memory at one end: signalling, media, and the two together | 16.3–18.6 KB, 48.4–48.5 KB; about 72 KB of resident memory | `crates/sipral-ffi/tests/signalling_load.rs`, its own counting allocator, a hundred calls settled | 10 % over the signalling's top, 5 % over the media's; the two together no more than the 72 KB |

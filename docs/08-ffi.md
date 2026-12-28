@@ -4473,10 +4473,42 @@ socket). In Rust it is
 
 ## What ABI 1.18 added
 
+### Video in a call
+
+A picture beside a call's audio ([`28-video.md`](28-video.md)): new entry
+points, new structs and new constants, and nothing changed in what was there.
+There is no new event kind in `sipral_stack_poll`, so an application that knows
+nothing of video sees nothing of it; `sipral_stack_poll_video_event` is where
+it is told.
+
+| Entry points | What for |
+|---|---|
+| `sipral_call_place_with_video`, `_ring_media_with_video`, `_answer_with_video`, `_offers_video` | a call that starts with video |
+| `sipral_call_add_video`, `_remove_video`, `_direct_video`, `_move_video` | one that gains it, loses it, turns it one way, or moves to another network |
+| `sipral_stack_poll_video_event`, `sipral_stack_poll_video_farewell` | what became of it, and the last packets of one that ended |
+| `sipral_call_video`, `sipral_video_release` | the handle, which any thread may use: none of the entry points below takes the stack's lock |
+| `sipral_video_info`, `_statistics`, `_parameter_sets` | what it runs with, what it counted, the H.264 parameter sets the far end described |
+| `sipral_video_send_frame`, `_next`, `_request_keyframe`, `_adapt_bit_rate`, `_set_bit_rate` | the encoder and the decoder |
+| `sipral_video_receive`, `_poll_transmit` | the picture's own socket |
+| `sipral_network_video_attach` | the networking component carries that socket (`26-network.md`, "Video") |
+
+| Struct | Length: 64-bit, i386, ARM and Windows x86 | What it is |
+|---|---|---|
+| `sipral_video_config_t` | 56, 36, 36 | where a call's video goes and what it may be |
+| `sipral_video_info_t` | 56, 52, 56 | what it runs with now |
+| `sipral_video_stats_t` | 104, 100, 104 | what it has counted |
+| `sipral_video_packet_t` | 88, 60, 64 | a packet to send |
+| `sipral_video_frame_t` | 72, 56, 56 | a frame for the decoder, or word for the encoder |
+| `sipral_video_event_t` | 24, 20, 24 | what became of a call's video |
+
+Each begins with `size`, as every struct that may grow does. A build without
+the `video` feature does not have these entry points; every library Sipral
+ships has them.
+
 ### What the far end hears of a call
 
 Five members appended to `sipral_stream_stats_t` and two to
-`sipral_account_config_t`, no entry point, no event kind and no status code.
+`sipral_account_config_t`.
 The pins stay where 1.0 put them, at `feedback_suppressed` and
 `recording_in_clear`.
 

@@ -6,8 +6,7 @@
 //! `cargo run -p sipral-abi-gen` writes them; `--check` prints them into
 //! memory and says which committed file no longer matches, which is what
 //! `scripts/check.sh` runs. `--out DIR` writes the same tree under `DIR`
-//! instead, which is the only way a build with the unpublished `video`
-//! feature prints anything. Nothing here reads Rust source: the surface is a
+//! instead. Nothing here reads Rust source: the surface is a
 //! `const` the compiler built out of the declarations themselves, so a `cfg`
 //! that changed what is declared changes what is printed.
 
@@ -134,10 +133,6 @@ fn main() -> ExitCode {
     let checking = std::env::args().any(|argument| argument == "--check");
     let here = match elsewhere(std::env::args()) {
         Ok(Some(dir)) => dir,
-        Ok(None) if cfg!(feature = "video") => {
-            eprintln!("video is not published: --out DIR says where to write what has it");
-            return ExitCode::FAILURE;
-        }
         Ok(None) => root(),
         Err(why) => {
             eprintln!("{why}");

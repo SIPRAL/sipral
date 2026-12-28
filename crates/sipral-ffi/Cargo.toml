@@ -78,11 +78,9 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 # first. `network-aws-lc-rs` adds `sipral-net`'s `aws-lc-rs` provider, and
 # with it the hybrid post-quantum key exchange; it needs CMake to build.
 #
-# `video` is not published and no shipped library has it: its entry points
-# (`src/video.rs`) are not in the committed header or bindings, and may change
-# without a version.
-# `cargo run -p sipral-abi-gen --features video -- --out DIR` prints the header
-# and bindings of a build that has them.
+# `video` is on by default: a picture beside a call's audio, `sipral_video_*`
+# (`src/video.rs`). Unlike the others its entry points are declared only by a
+# build that has it, so a library built without it is missing them.
 default = ["opus", "dtls", "ice", "stun", "stir", "video"]
 network = ["dep:sipral-net"]
 network-aws-lc-rs = ["network", "sipral-net/aws-lc-rs"]

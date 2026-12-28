@@ -53,6 +53,7 @@ state machines were derived from the specifications
 | [25-network-test.md](25-network-test.md) | the network test before a call: STUN, TURN, the account's server and an echo call, rated, and the thresholds of its verdict |
 | [26-network.md](26-network.md) | the optional networking component: the sockets, TLS and NAPTR and SRV lookups run by the library for a C, C++ or Rust program, its trust choices, its failures and post-quantum key exchange |
 | [27-cpp.md](27-cpp.md) | Sipral from C++: the header-only classes over the C ABI, their lifetimes, errors and handlers, and how they are held |
+| [28-video.md](28-video.md) | Video in a call: what the library does and what the application does, the calls in each language, the limits, and what is proven |
 
 ## Conventions
 

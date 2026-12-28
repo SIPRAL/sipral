@@ -365,8 +365,9 @@ crosses `sipral-ua` as a `SocketAddr`; `sipral-ua` still names no NAT crate.
   their own manifests, where C and the devices are.
 - **Browsers over SIP.** A PBX WebRTC line, and a browser at the other end
   through a SIP over WebSocket server, since 1.3 (`10-roadmap.md`, "Phase 7").
-- **Room to grow.** Video is planned for 2.0, on top of the same audio path
-  ([`10-roadmap.md`](10-roadmap.md)).
+- **Video beside the audio.** A call's picture has a session and a socket of its
+  own, and nothing that becomes of it touches the voice
+  ([`28-video.md`](28-video.md)).
 
 ## Errors and panics
 

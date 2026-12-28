@@ -21,7 +21,7 @@ the command that measures it again.
 | A frame of G.711 through the jitter buffer, two hundred calls at once | 0.72 µs | 3 October 2026 |
 | Setting a call up, inside the library | 146 to 243 µs at the caller | 2 October 2026 |
 | A week without a restart | 3,337 calls, 6,795 registrations, no error, 6.07 MB | 15 October 2026 |
-| The library | 5.25 MB, one file | 27 October 2026 |
+| The library | 5.90 MB, one file, video included | 28 December 2026 |
 | Beside `pjsua`, baresip and `linphonec` | the least memory, idle and per call, and the least processor time per call of the four | 22 December 2026, [23-compared-with-pjsip.md](23-compared-with-pjsip.md) |
 
 ## Measure them again
@@ -317,11 +317,12 @@ under a counting allocator, and fails if what the library holds grows. Two
 stacks together held 203,479 bytes in 613 blocks after 5,000 calls, and exactly
 the same after 15,000 and after 35,000 calls and 70,428 registrations.
 
-## The library's size, 27 October 2026
+## The library's size, 28 December 2026
 
-`libsipral_ffi.dylib`, the default features, `rustc 1.99.1`, C ABI 1.6:
-5 254 848 bytes, stripped as the release profile builds it, with Opus, the
-cryptography and everything else it needs inside.
+`libsipral_ffi.dylib`, the default features, `rustc 1.99.1`, C ABI 1.18:
+5 902 192 bytes, stripped as the release profile builds it, with Opus, video,
+the cryptography and everything else it needs inside. Before video it was
+5 487 008.
 
 The release profile builds for size (`opt-level = "s"`) and keeps full speed
 (`3`) for the crates every frame, packet or SIP message goes through:

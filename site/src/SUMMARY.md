@@ -36,6 +36,7 @@ Copyright (c) 2026 Sipral
 - [A network test before the call](docs/25-network-test.md)
 - [The networking component](docs/26-network.md)
 - [Sipral from C++](docs/27-cpp.md)
+- [Video in a call](docs/28-video.md)
 
 # Repository
 

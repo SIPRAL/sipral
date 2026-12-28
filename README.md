@@ -59,7 +59,7 @@ Firefox and WebKit. Sipral has also run against FreePBX 16 and 17, VitalPBX
 | Concurrent calls | ten thousand held in one process, about 72 KB each, set up at 499 a second; five thousand with every audio packet on time |
 | Processor time | under 1 µs per audio frame with two hundred calls on four threads, the in-band digit detector included while the far end is quiet; about 1.4 µs more while the library listens for digits in a far end that is talking |
 | A week of calls | 3,337 calls and 6,795 registrations against Asterisk, no error, resident memory flat at 6.07 MB |
-| Size | a 5 MB shared library on macOS with Opus, SRTP, DTLS, ICE, STIR and the device engine in it |
+| Size | a 6 MB shared library on macOS with Opus, video, SRTP, DTLS, ICE, STIR and the device engine in it |
 
 Every figure has its date, its machine and the command that repeats it in
 [`docs/19-numbers.md`](docs/19-numbers.md). A stack accepts 128 calls at once

@@ -13,6 +13,10 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Added
 
+- **Video in a call, in H.264 and VP8 (C ABI 1.18).** A call is placed, answered or changed with a picture beside its audio, from Swift, Kotlin, Java, .NET, Python, Node.js, Dart, React Native, C++ and C. The application encodes and decodes with its platform's codec; Sipral describes the video, splits and joins its frames, encrypts them with SDES or DTLS, takes them through ICE and TURN, sends lost packets again, asks for keyframes, says which bit rate the network carries and when each picture goes with the voice. A video survives a hold and a move to another network. `docs/28-video.md` has the chapter; the library is 5.9 MB with it.
+
+- **Sipral Phone makes video calls**, with the camera and the codec of the iPhone or Android phone: the camera off and on, front and back, the far end's request to add video, and the picture stopped while the application is off the screen.
+
 - **A lab that scores what a call sounds like over a bad network.** `scripts/lab.sh voice` records what a client plays while Asterisk speaks to it over a link whose every lost and late packet is drawn beforehand from a description and a seed, so every client meets the same packets lost. ViSQOL scores the recording and the delay from the network to the earpiece is measured beside it, for Sipral's headless agent, `pjsua`, baresip, `linphonec` and Chrome. Beside the lab's own profiles a link can hold everything once for a moment (`hiccup`: how long a receiver keeps the delay it took for it), hold it every few seconds (`scan`), or carry the call from one network to another every quarter of a minute (`changing`) (`interop/voice/`, `docs/11-testing.md`).
 
 - **Hours of calls on a client that keeps changing address.** `SOAK_MOVE_S="20 90" scripts/soak.sh compare 2` moves the four clients of the endurance comparison to another address at the same random moments, told (`SOAK_MOVE_TOLD`) or left to notice, and says for each how many moves were made under a call and when Asterisk's audio reached the new address after each (`interop/compare/endurance.sh`, `wire.py moves`).
