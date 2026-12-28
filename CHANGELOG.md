@@ -45,6 +45,8 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
+- **The library's own network loop waits for another thread in the stack.** `sipral_network_run` answered `SIPRAL_STATUS_BUSY` when a call of the application's, on another thread, was inside the stack just as a turn began, though it says it does so only from inside its own callback. It now waits, for half a second at most, as it did for everything else it asks of the stack.
+
 - **A call moved to another socket sends its RTCP from that one.** With the
   networking component of the C library, a call attached to a second media
   socket after its network changed went on sending its reports, connectivity

@@ -819,7 +819,7 @@ fn turn(shared: &Shared, clock: &Clock) -> Result<Duration, Fail> {
     };
     // with no lock of the component's held: the callback may call back into it
     answered(
-        unsafe { sipral_stack_poll(stack, clock.now(), &raw mut polled) },
+        patiently(|| unsafe { sipral_stack_poll(stack, clock.now(), &raw mut polled) }),
         "sipral_stack_poll",
     )?;
     let mut driver = locked(&shared.driver);
