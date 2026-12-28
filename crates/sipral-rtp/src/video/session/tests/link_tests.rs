@@ -262,6 +262,17 @@ struct Sending {
     least_key: usize,
 }
 
+impl Sending {
+    /// The octets of a picture, where one between keyframes has `each`.
+    fn weighs(&self, each: usize, key: bool) -> usize {
+        if key {
+            (each * KEYFRAME_WEIGHS).max(self.least_key)
+        } else {
+            each
+        }
+    }
+}
+
 /// The pictures a decoder can make something of: those that lean on none the
 /// stream refused.
 #[derive(Default)]
@@ -316,11 +327,7 @@ fn show(way: Way, seed: u64, sending: Sending) -> Showing {
         if written < pictures && now >= start + PICTURE * written {
             let key = key_next || since_key >= KEYFRAME_EVERY;
             let each = usize::try_from(target.max(sending.least) / 8 / 25).unwrap();
-            let len = if key {
-                (each * KEYFRAME_WEIGHS).max(sending.least_key)
-            } else {
-                each
-            };
+            let len = sending.weighs(each, key);
             let sent = alice_end.send_frame(&picture(written, key, len), now);
             shown.note(written, key, sent.is_ok());
             if sent.is_ok() {
