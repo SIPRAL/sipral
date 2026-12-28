@@ -1078,7 +1078,9 @@ fn refused(why: &VideoFrameRefused) -> Fail {
         | VideoFrameRefused::Stream(VideoSendError::NotKeyed | VideoSendError::NoPath) => {
             SipralStatus::WrongState
         }
-        VideoFrameRefused::Stream(VideoSendError::QueueFull { .. }) => SipralStatus::Exhausted,
+        VideoFrameRefused::Stream(
+            VideoSendError::QueueFull { .. } | VideoSendError::KeyframeOwed,
+        ) => SipralStatus::Exhausted,
         _ => SipralStatus::InvalidArgument,
     };
     fail(status, why.to_string())

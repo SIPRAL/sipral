@@ -120,6 +120,9 @@ pub(super) struct Outbound {
     again_counted: u64,
     /// How many may go again, in [`ONE_AGAIN_IN`]ths of a packet.
     again_allowed: u32,
+    /// Whether a frame was refused, or dropped before it left, and no keyframe
+    /// has been queued since: what leans on it cannot be decoded.
+    broken: bool,
     /// When the last packet of the last keyframe left.
     pub(super) keyframe_left: Option<Instant>,
 }
@@ -145,6 +148,7 @@ impl Outbound {
             again_left: VecDeque::new(),
             again_counted: 0,
             again_allowed: AGAIN_AT_FIRST * ONE_AGAIN_IN,
+            broken: false,
             keyframe_left: None,
         }
     }
@@ -313,6 +317,7 @@ impl Outbound {
                 first.wrapping_add(1)
             };
         }
+        self.broken |= !self.queue.is_empty();
         self.queue.clear();
         self.queued = 0;
         self.forget_left();
@@ -386,8 +391,9 @@ impl VideoSession {
     ///
     /// # Errors
     /// [`VideoSendError`]: a frame the format cannot carry, a malformed
-    /// length-prefixed access unit, a stream without its keys or a path, or a
-    /// queue with no room for it; nothing of the frame is queued then.
+    /// length-prefixed access unit, a stream without its keys or a path, a
+    /// queue with no room for it, or one that leans on a frame that never
+    /// left; nothing of the frame is queued then.
     pub fn send_frame(&mut self, frame: &[u8], captured: Instant) -> Result<usize, VideoSendError> {
         if self.is_mute() {
             self.pass_over(frame);
@@ -402,6 +408,11 @@ impl VideoSession {
             .max_packet
             .saturating_sub(FIXED_HEADER_LEN + self.rtp_overhead());
         let (payloads, keyframe) = self.out.packetize(frame, budget)?;
+        if self.out.broken && !keyframe {
+            // the far end sees no gap in the numbers: it would show it broken
+            self.keyframe_requested(captured);
+            return Err(VideoSendError::KeyframeOwed);
+        }
         let frame_octets: usize = payloads
             .iter()
             .map(|payload| FIXED_HEADER_LEN + payload.data.len())
@@ -409,6 +420,7 @@ impl VideoSession {
         let limit = self.out.limit();
         if self.out.queued.saturating_add(frame_octets) > limit {
             // the far end sees no gap in the numbers, so it would never ask
+            self.out.broken = true;
             self.keyframe_requested(captured);
             return Err(VideoSendError::QueueFull {
                 queued: self.out.queued,
@@ -448,6 +460,7 @@ impl VideoSession {
             self.counted.keyframes_sent = self.counted.keyframes_sent.saturating_add(1);
             // whatever asked for one has it
             self.asks.waiting = false;
+            self.out.broken = false;
             self.events
                 .retain(|event| !matches!(event, VideoEvent::KeyframeRequested));
         }

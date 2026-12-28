@@ -213,6 +213,36 @@ fn a_frame_past_what_the_queue_carries_is_refused_whole() {
     assert_eq!(alice_end.poll_event(), Some(VideoEvent::KeyframeRequested));
 }
 
+/// The far end sees no gap in the numbers, so a frame that leans on one that
+/// was refused would be shown broken, and no keyframe asked for.
+#[test]
+fn nothing_goes_after_a_refused_frame_until_a_keyframe_does() {
+    let start = Instant::now();
+    let config = config(1, 96, 0, 0, bob(), VideoFormat::Vp8).with_pacing_rate(80_000);
+    let mut alice_end = session(&config, start);
+    alice_end.send_frame(&vp8_keyframe(15_000), start).unwrap();
+    assert!(
+        alice_end
+            .send_frame(&vp8_interframe(15_000), start)
+            .is_err()
+    );
+    assert_eq!(alice_end.poll_event(), Some(VideoEvent::KeyframeRequested));
+    let queued = alice_end.queued();
+    let next = start + Duration::from_millis(40);
+    assert_eq!(
+        alice_end.send_frame(&vp8_interframe(100), next),
+        Err(VideoSendError::KeyframeOwed)
+    );
+    assert_eq!(alice_end.queued(), queued);
+    // an encoder that missed the request is asked again, not at every frame
+    assert_eq!(alice_end.poll_event(), None);
+    let later = start + Duration::from_millis(400);
+    alice_end.handle_timeout(later);
+    assert_eq!(alice_end.poll_event(), Some(VideoEvent::KeyframeRequested));
+    alice_end.send_frame(&vp8_keyframe(1_000), later).unwrap();
+    alice_end.send_frame(&vp8_interframe(100), later).unwrap();
+}
+
 /// An H.264 access unit as Annex B: each NAL unit behind a four-octet start code.
 fn annex_b(units: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
