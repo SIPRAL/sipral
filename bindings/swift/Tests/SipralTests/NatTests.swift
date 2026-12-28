@@ -47,9 +47,8 @@ final class FakeStunServer: @unchecked Sendable {
 
     /// The mapped address; tests that send to it use a local one.
     let publicHost: String
-
-    /// The nonce a Refresh has to carry; one with the Allocate's gets a 438
-    /// that names it (RFC 8656 §8.3). `nil`: no Refresh is answered.
+    /// The nonce the end of a relay has to carry; one with the Allocate's
+    /// gets a 438 that names it (RFC 8656 §8.3). `nil`: any does.
     private let nextNonce: String?
 
     init(
@@ -134,19 +133,25 @@ final class FakeStunServer: @unchecked Sendable {
                 (0x000D, [0, 0, 0x02, 0x58]),
             ], key: key)
         case 0x0004:
-            guard let nextNonce, let credential,
+            guard let credential, let lifetime = request.attributes[0x000D],
                   let key = Self.longTermKey(credential.username, credential.password) else { return nil }
-            guard request.attributes[0x0015] == Array(nextNonce.utf8) else {
+            if let nextNonce, lifetime == [0, 0, 0, 0], request.attributes[0x0015] != Array(nextNonce.utf8) {
                 return Self.message(0x0114, transaction, [
                     (0x0009, [0, 0, 4, 38] + Array("Stale Nonce".utf8)),
                     (0x0014, Array(Self.realm.utf8)),
                     (0x0015, Array(nextNonce.utf8)),
                 ])
             }
-            return Self.signed(0x0104, transaction, [(0x000D, [0, 0, 0, 0])], key: key)
+            return Self.signed(0x0104, transaction, [(0x000D, lifetime)], key: key)
         default:
             return nil
         }
+    }
+
+    /// The ports whose relay was asked to end, one entry for each request.
+    var releases: [UInt16] {
+        requests.filter { $0.method == 0x0004 && $0.attributes[0x000D] == [0, 0, 0, 0] }
+            .map { UDPSocket.parse($0.from).port }
     }
 
     // MARK: - the wire format, RFC 8489 §5 and §14
@@ -238,35 +243,32 @@ final class FakeStunServer: @unchecked Sendable {
     }
 }
 
+/// A non-loopback local address, since RFC 8445 §5.1.1.1 excludes loopback
+/// from candidates. Traffic stays on this machine.
+func hostAddress() throws -> String {
+    var list: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&list) == 0, let first = list else { throw XCTSkip("no interfaces") }
+    defer { freeifaddrs(list) }
+    for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
+        // `Int` on both sides: Darwin imports the `IFF_*` flags as `Int32`
+        // and Glibc as `Int`, and `ifa_flags` is a `UInt32`
+        let flags = Int(entry.pointee.ifa_flags)
+        guard let address = entry.pointee.ifa_addr, address.pointee.sa_family == sa_family_t(AF_INET),
+              flags & Int(IFF_UP) != 0, flags & Int(IFF_LOOPBACK) == 0,
+              flags & Int(IFF_POINTOPOINT) == 0 else { continue }
+        var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { inet in
+            var sin = inet.pointee.sin_addr
+            _ = inet_ntop(AF_INET, &sin, &text, socklen_t(INET_ADDRSTRLEN))
+        }
+        return String(cString: text)
+    }
+    throw XCTSkip("no interface but loopback: ICE has no host candidate to test with")
+}
+
 /// STUN mappings reach `Contact` and SDP, TURN relays are allocated with the
 /// credential and offered, and two ICE-required stacks carry audio.
 final class NatTests: XCTestCase {
-    /// A non-loopback local address, since RFC 8445 §5.1.1.1 excludes
-    /// loopback from candidates. Traffic stays on this machine.
-    private func hostAddress() throws -> String {
-        var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0, let first = list else { throw XCTSkip("no interfaces") }
-        defer { freeifaddrs(list) }
-        var found: String?
-        for entry in sequence(first: first, next: { $0.pointee.ifa_next }) {
-            // `Int` on both sides: Darwin imports the `IFF_*` flags as
-            // `Int32` and Glibc as `Int`, and `ifa_flags` is a `UInt32`
-            let flags = Int(entry.pointee.ifa_flags)
-            guard let address = entry.pointee.ifa_addr, address.pointee.sa_family == sa_family_t(AF_INET),
-                  flags & Int(IFF_UP) != 0, flags & Int(IFF_LOOPBACK) == 0,
-                  flags & Int(IFF_POINTOPOINT) == 0 else { continue }
-            var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { inet in
-                var sin = inet.pointee.sin_addr
-                _ = inet_ntop(AF_INET, &sin, &text, socklen_t(INET_ADDRSTRLEN))
-            }
-            found = String(cString: text)
-            break
-        }
-        guard let found else { throw XCTSkip("no interface but loopback: ICE has no host candidate to test with") }
-        return found
-    }
-
     /// Waits for the first event `match` accepts, for up to `seconds`.
     private func first(
         _ events: AsyncStream<SipralEvent>, within seconds: Double = 10,

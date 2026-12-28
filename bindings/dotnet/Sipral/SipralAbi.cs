@@ -3376,6 +3376,132 @@ public enum SipralDomainIdentity : uint
 }
 
 /// <summary>
+/// A video codec.
+/// </summary>
+public enum SipralVideoCodec : uint
+{
+    /// <summary>
+    /// None yet, or one this ABI has no number for.
+    /// </summary>
+    Unknown = 0,
+    /// <summary>
+    /// VP8 (RFC 7741).
+    /// </summary>
+    Vp8 = 1,
+    /// <summary>
+    /// H.264, packetization mode 1 (RFC 6184).
+    /// </summary>
+    H264 = 2,
+}
+
+/// <summary>
+/// How the application's H.264 encoder writes a frame.
+/// </summary>
+public enum SipralH264Input : uint
+{
+    /// <summary>
+    /// Annex B.
+    /// </summary>
+    Default = 0,
+    /// <summary>
+    /// NAL units behind start codes, as Android's MediaCodec writes them.
+    /// </summary>
+    AnnexB = 1,
+    /// <summary>
+    /// Each NAL unit behind its length in four bytes, big-endian, as
+    /// VideoToolbox writes them. It leaves the parameter sets in the format
+    /// description: put them in front of the keyframes, in the same form.
+    /// </summary>
+    LengthPrefixed = 2,
+}
+
+/// <summary>
+/// What a video handle has to say (sipral_video_next).
+/// </summary>
+public enum SipralVideoNews : uint
+{
+    /// <summary>
+    /// Nothing.
+    /// </summary>
+    None = 0,
+    /// <summary>
+    /// A frame for the decoder.
+    /// </summary>
+    Frame = 1,
+    /// <summary>
+    /// The far end needs a keyframe: the encoder's next frame should be one.
+    /// </summary>
+    KeyframeRequested = 2,
+    /// <summary>
+    /// The encoder is to aim for `bit_rate` from now on
+    /// (sipral_video_adapt_bit_rate).
+    /// </summary>
+    BitRate = 3,
+}
+
+/// <summary>
+/// What became of a call's video (sipral_stack_poll_video_event).
+/// </summary>
+public enum SipralVideoChange : uint
+{
+    /// <summary>
+    /// Nothing happened.
+    /// </summary>
+    None = 0,
+    /// <summary>
+    /// The call has video: sipral_call_video gives its handle.
+    /// </summary>
+    Started = 1,
+    /// <summary>
+    /// It was agreed again: a camera on or off, a hold, another format.
+    /// sipral_video_info has what stands now.
+    /// </summary>
+    Changed = 2,
+    /// <summary>
+    /// The call goes on without video. Not said for a call that ends. A
+    /// SipralVideoChange.Started right after it is the same video under
+    /// other keys, on the same socket: release the handle, take the new one,
+    /// and keep the socket until both were read.
+    /// </summary>
+    Ended = 3,
+    /// <summary>
+    /// The far end took the call, or the change, without the video offered.
+    /// The offer stands: should the far end add its video later, it is
+    /// answered with this one, at the same socket. A phone that asks its
+    /// user first does so within seconds, so give the offer that long before
+    /// taking it back. An application that closes the socket or gives the
+    /// camera up says so with sipral_call_remove_video, which nothing
+    /// answers here.
+    /// </summary>
+    Refused = 4,
+    /// <summary>
+    /// The far end added video to a call this end gave none.
+    /// sipral_call_add_video offers it back.
+    /// </summary>
+    Offered = 5,
+    /// <summary>
+    /// The video could not start or go on; `fault` says why. The audio is
+    /// not touched. With `SIPRAL_MEDIA_FAULT_ICE`, of a video that had
+    /// started, its path is lost and its handle stays good:
+    /// `sipral_call_restart_ice` looks for another. After any other fault,
+    /// and for one that never started, it is over: the library takes it out
+    /// of the call with a re-INVITE of its own, nothing is left to remove,
+    /// and sipral_call_add_video offers another once that is answered.
+    /// </summary>
+    Failed = 6,
+    /// <summary>
+    /// The far end asked for a keyframe by SIP: sipral_video_next says
+    /// it, and no datagram of the video's came to wake its thread.
+    /// </summary>
+    KeyframeRequested = 7,
+    /// <summary>
+    /// A video whose path was lost has another, after an ICE restart of
+    /// either end: its pictures go on under the same handle.
+    /// </summary>
+    PathFound = 8,
+}
+
+/// <summary>
 /// The one callback a stack has.
 ///
 /// Called inside `sipral_stack_poll` on its thread, never concurrently
@@ -8972,6 +9098,411 @@ public struct SipralNetworkConfig
 }
 
 /// <summary>
+/// Where a call's video goes and what it may be.
+///
+/// Set `size` and zero the rest before filling it in.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SipralVideoConfig
+{
+    /// <summary>
+    /// `sizeof` this struct, as the caller's header declares it.
+    /// </summary>
+    public nuint Size;
+    /// <summary>
+    /// The socket video arrives at, as `host:port`: one of its own, never
+    /// the audio's. RTCP uses the port after it unless the ends agree to
+    /// share one.
+    ///
+    /// With `SIPRAL_NAT_STUN`, name it to `sipral_stack_nat_map` first, as
+    /// the audio's: the video is then described by its public address, and
+    /// in a call with ICE by its TURN relay too. Until both are answered the
+    /// call is `SIPRAL_STATUS_WRONG_STATE`, with full trickle as well: the
+    /// video's candidates all go in its description.
+    /// </summary>
+    public IntPtr Address;
+    /// <summary>
+    /// How many bytes of it.
+    /// </summary>
+    public nuint AddressLen;
+    /// <summary>
+    /// The codecs, most preferred first, comma separated: `H264`, `VP8`.
+    /// Null for both in that order.
+    /// </summary>
+    public IntPtr Codecs;
+    /// <summary>
+    /// How many bytes of it.
+    /// </summary>
+    public nuint CodecsLen;
+    /// <summary>
+    /// The H.264 `profile-level-id` as a number, `0x42e01f` for constrained
+    /// baseline at level 3.1, which zero stands for.
+    /// </summary>
+    public uint H264ProfileLevelId;
+    /// <summary>
+    /// How the H.264 encoder writes a frame.
+    /// </summary>
+    public uint H264Input;
+    /// <summary>
+    /// Which way pictures may flow. Zero for both;
+    /// `SIPRAL_DIRECTION_RECV_ONLY` shows the far end's picture with this
+    /// end's camera off.
+    /// </summary>
+    public uint Direction;
+    /// <summary>
+    /// Zero.
+    /// </summary>
+    public uint Reserved;
+
+    /// <summary>A zeroed one with its size filled in, which is
+    /// what every struct here has to be handed over as.</summary>
+    public static SipralVideoConfig Sized()
+    {
+        var value = default(SipralVideoConfig);
+        value.Size = (nuint)Marshal.SizeOf<SipralVideoConfig>();
+        return value;
+    }
+}
+
+/// <summary>
+/// What a call's video runs with now. Set `size` first.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SipralVideoInfo
+{
+    /// <summary>
+    /// How many bytes of this struct the library filled in.
+    /// </summary>
+    public nuint Size;
+    /// <summary>
+    /// The codec to send. The far end may send any other the two agreed:
+    /// each frame of its says which.
+    /// </summary>
+    public uint Codec;
+    /// <summary>
+    /// Which way pictures may flow, as seen from here.
+    /// </summary>
+    public uint Direction;
+    /// <summary>
+    /// Whether frames are taken for sending. Zero while the call is held or
+    /// the direction does not send, and until the video has its keys (DTLS)
+    /// and its path (ICE): `SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED` says when.
+    /// </summary>
+    public uint Sending;
+    /// <summary>
+    /// Whether the stream is encrypted.
+    /// </summary>
+    public uint Encrypted;
+    /// <summary>
+    /// The far end's H.264 `profile-level-id`; zero for VP8.
+    /// </summary>
+    public uint H264ProfileLevelId;
+    /// <summary>
+    /// The highest H.264 level to encode at, as a `level_idc`: 31 for level
+    /// 3.1, 9 for level 1b. Zero for VP8.
+    /// </summary>
+    public uint H264SendLevel;
+    /// <summary>
+    /// The most VP8 frames a second the far end decodes; zero for no limit
+    /// said, and for H.264.
+    /// </summary>
+    public uint Vp8MaxFrameRate;
+    /// <summary>
+    /// The most 16x16 macroblocks in a VP8 frame it decodes; zero for no
+    /// limit said, and for H.264.
+    /// </summary>
+    public uint Vp8MaxMacroblocks;
+    /// <summary>
+    /// Whether `round_trip_us` is known.
+    /// </summary>
+    public uint HasRoundTrip;
+    /// <summary>
+    /// Zero.
+    /// </summary>
+    public uint Reserved;
+    /// <summary>
+    /// The round trip to the far end, from its last report.
+    /// </summary>
+    public ulong RoundTripUs;
+
+    /// <summary>A zeroed one with its size filled in, which is
+    /// what every struct here has to be handed over as.</summary>
+    public static SipralVideoInfo Sized()
+    {
+        var value = default(SipralVideoInfo);
+        value.Size = (nuint)Marshal.SizeOf<SipralVideoInfo>();
+        return value;
+    }
+}
+
+/// <summary>
+/// What a call's video has counted since it started. Set `size` first.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SipralVideoStats
+{
+    /// <summary>
+    /// How many bytes of this struct the library filled in.
+    /// </summary>
+    public nuint Size;
+    /// <summary>
+    /// RTP packets sent.
+    /// </summary>
+    public ulong PacketsSent;
+    /// <summary>
+    /// Their bytes, headers included and encryption's own left out.
+    /// </summary>
+    public ulong BytesSent;
+    /// <summary>
+    /// Frames taken for sending.
+    /// </summary>
+    public ulong FramesSent;
+    /// <summary>
+    /// Those of them that were keyframes.
+    /// </summary>
+    public ulong KeyframesSent;
+    /// <summary>
+    /// Times the encoder was asked for a keyframe.
+    /// </summary>
+    public ulong KeyframesRequested;
+    /// <summary>
+    /// RTP packets of the far end's taken.
+    /// </summary>
+    public ulong PacketsReceived;
+    /// <summary>
+    /// Packets that never came. One that arrives late, or is sent again, is
+    /// taken back out of the count.
+    /// </summary>
+    public ulong PacketsLost;
+    /// <summary>
+    /// Frames of the far end's put together whole.
+    /// </summary>
+    public ulong FramesReceived;
+    /// <summary>
+    /// Frames given up on: a packet missing, or a keyframe waited for.
+    /// </summary>
+    public ulong FramesDropped;
+    /// <summary>
+    /// Times this end needed a keyframe of the far end's.
+    /// </summary>
+    public ulong KeyframesNeeded;
+    /// <summary>
+    /// The interarrival jitter of what the far end sends (RFC 3550 §6.4.1).
+    /// </summary>
+    public ulong JitterUs;
+    /// <summary>
+    /// Packets of this end's the far end counted lost, as of its last
+    /// report.
+    /// </summary>
+    public uint FarLost;
+    /// <summary>
+    /// Whether it has reported.
+    /// </summary>
+    public uint HasFarLost;
+
+    /// <summary>A zeroed one with its size filled in, which is
+    /// what every struct here has to be handed over as.</summary>
+    public static SipralVideoStats Sized()
+    {
+        var value = default(SipralVideoStats);
+        value.Size = (nuint)Marshal.SizeOf<SipralVideoStats>();
+        return value;
+    }
+}
+
+/// <summary>
+/// One datagram of a call's video on its way out.
+///
+/// The caller fills in `size`, the two pointers and the two capacities.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SipralVideoPacket
+{
+    /// <summary>
+    /// `sizeof` this struct, as the caller's header declares it.
+    /// </summary>
+    public nuint Size;
+    /// <summary>
+    /// Where to write the packet. At least `SIPRAL_MEDIA_PACKET_BYTES`.
+    /// </summary>
+    public IntPtr Data;
+    /// <summary>
+    /// How much room `data` has.
+    /// </summary>
+    public nuint Capacity;
+    /// <summary>
+    /// How much was written. Zero: nothing is due.
+    /// </summary>
+    public nuint Len;
+    /// <summary>
+    /// Where to write the destination, as `host:port` with a trailing NUL,
+    /// or null.
+    /// </summary>
+    public IntPtr Destination;
+    /// <summary>
+    /// How much room it has. At least `SIPRAL_ADDRESS_BYTES` when not null.
+    /// </summary>
+    public nuint DestinationCapacity;
+    /// <summary>
+    /// How many bytes of it were written, the NUL not counted.
+    /// </summary>
+    public nuint DestinationLen;
+    /// <summary>
+    /// Milliseconds until something may be due, when `len` is zero and
+    /// `has_deadline` is one. Never zero then.
+    /// </summary>
+    public ulong NextPollInMs;
+    /// <summary>
+    /// Whether there is such a time. Zero: wait for a frame or a datagram.
+    /// </summary>
+    public uint HasDeadline;
+    /// <summary>
+    /// One for a packet that leaves from the port after the video socket's:
+    /// RTCP, where the ends did not agree to share the port.
+    /// </summary>
+    public uint Control;
+    /// <summary>
+    /// One when sipral_video_next has something to say. Not all of it
+    /// comes with a datagram.
+    /// </summary>
+    public uint HasNews;
+    /// <summary>
+    /// One when the stack is to be polled at once, whatever its own time
+    /// says: the far end takes keyframe requests by SIP alone, and there is
+    /// one to send. Said once.
+    /// </summary>
+    public uint PollStack;
+    /// <summary>
+    /// How the packet leaves: UDP for a datagram, or TCP or TLS for bytes
+    /// to write, in order, on the video socket's connection to the TURN
+    /// server (`SIPRAL_EVENT_KIND_TURN_STREAM`).
+    /// </summary>
+    public uint Protocol;
+    /// <summary>
+    /// The port of the socket it leaves from, `control` counted in: which of
+    /// a call's sockets, once its video moved or came back on another.
+    /// </summary>
+    public uint FromPort;
+
+    /// <summary>A zeroed one with its size filled in, which is
+    /// what every struct here has to be handed over as.</summary>
+    public static SipralVideoPacket Sized()
+    {
+        var value = default(SipralVideoPacket);
+        value.Size = (nuint)Marshal.SizeOf<SipralVideoPacket>();
+        return value;
+    }
+}
+
+/// <summary>
+/// What sipral_video_next hands over: a frame, or word of the far end.
+///
+/// The caller fills in `size`, `data` and `capacity`.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SipralVideoFrame
+{
+    /// <summary>
+    /// `sizeof` this struct, as the caller's header declares it.
+    /// </summary>
+    public nuint Size;
+    /// <summary>
+    /// Where to write the frame.
+    /// </summary>
+    public IntPtr Data;
+    /// <summary>
+    /// How much room `data` has.
+    /// </summary>
+    public nuint Capacity;
+    /// <summary>
+    /// The frame's length, written also when there was no room for it.
+    /// </summary>
+    public nuint Len;
+    /// <summary>
+    /// When its last packet arrived, on the caller's clock.
+    /// </summary>
+    public ulong ArrivedMs;
+    /// <summary>
+    /// When to show it for the picture to match the sound, on the same
+    /// clock: as long after it arrived as audio takes to be heard, set
+    /// right by the far end's reports. Never before `arrived_ms`; the audio
+    /// does not wait for a picture shown later. It may be hundreds of
+    /// milliseconds away: keep frames as they came until shortly before,
+    /// since a decoder has room for few decoded ones.
+    /// </summary>
+    public ulong ShowAtMs;
+    /// <summary>
+    /// What this is. `bit_rate` is SipralVideoNews.BitRate's, and the
+    /// other members a frame's.
+    /// </summary>
+    public uint Kind;
+    /// <summary>
+    /// The codec it is in, which may change from one to the next where the
+    /// ends agreed several.
+    /// </summary>
+    public uint Codec;
+    /// <summary>
+    /// Whether it decodes on its own.
+    /// </summary>
+    public uint Keyframe;
+    /// <summary>
+    /// Its RTP timestamp, on the 90 kHz clock.
+    /// </summary>
+    public uint Timestamp;
+    /// <summary>
+    /// Whether something was lost since the last frame handed over, so that
+    /// what this one depends on may never have arrived.
+    /// </summary>
+    public uint AfterLoss;
+    /// <summary>
+    /// What the encoder is to aim for, in bits a second.
+    /// </summary>
+    public uint BitRate;
+
+    /// <summary>A zeroed one with its size filled in, which is
+    /// what every struct here has to be handed over as.</summary>
+    public static SipralVideoFrame Sized()
+    {
+        var value = default(SipralVideoFrame);
+        value.Size = (nuint)Marshal.SizeOf<SipralVideoFrame>();
+        return value;
+    }
+}
+
+/// <summary>
+/// What became of one call's video. Set `size` first.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct SipralVideoEvent
+{
+    /// <summary>
+    /// How many bytes of this struct the library filled in.
+    /// </summary>
+    public nuint Size;
+    /// <summary>
+    /// The call.
+    /// </summary>
+    public ulong Call;
+    /// <summary>
+    /// What happened. `SIPRAL_VIDEO_CHANGE_NONE`: nothing left to tell.
+    /// </summary>
+    public uint Change;
+    /// <summary>
+    /// Why, for `SIPRAL_VIDEO_CHANGE_FAILED`.
+    /// </summary>
+    public uint Fault;
+
+    /// <summary>A zeroed one with its size filled in, which is
+    /// what every struct here has to be handed over as.</summary>
+    public static SipralVideoEvent Sized()
+    {
+        var value = default(SipralVideoEvent);
+        value.Size = (nuint)Marshal.SizeOf<SipralVideoEvent>();
+        return value;
+    }
+}
+
+/// <summary>
 /// A list of SipralHeader as the array the library reads, for the length of
 /// one call. Every piece of text in every element is copied into one
 /// buffer, the records point into it, and both are pinned until Dispose,
@@ -9740,6 +10271,75 @@ internal static class NativeMethods
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     internal static extern SipralStatus sipral_network_media_close(ulong stack, sbyte[] address, nuint addressLen);
 
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_call_place_with_video(ulong stack, ulong account, in SipralCallConfig config, in SipralVideoConfig video, out ulong call, ulong nowMs);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_call_ring_media_with_video(ulong stack, ulong call, in SipralCallConfig config, in SipralVideoConfig video, ulong nowMs);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_call_answer_with_video(ulong stack, ulong call, in SipralCallConfig config, in SipralVideoConfig video, ulong nowMs);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_call_offers_video(ulong stack, ulong call, out uint offers);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_call_add_video(ulong stack, ulong call, in SipralVideoConfig video, ulong nowMs);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_call_remove_video(ulong stack, ulong call, ulong nowMs);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_call_direct_video(ulong stack, ulong call, uint direction, ulong nowMs);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_call_move_video(ulong stack, ulong call, sbyte[] address, nuint addressLen, sbyte[] publicAddress, nuint publicAddressLen);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_stack_poll_video_event(ulong stack, ref SipralVideoEvent @event);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_stack_poll_video_farewell(ulong stack, out ulong call, ref SipralVideoPacket packet);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_call_video(ulong stack, ulong call, out ulong video);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_video_release(ulong video);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_video_info(ulong video, ref SipralVideoInfo info);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_video_statistics(ulong video, ref SipralVideoStats stats);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_video_parameter_sets(ulong video, byte[] buffer, nuint capacity, out nuint len);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_video_send_frame(ulong video, byte[] data, nuint len, ulong capturedMs, out uint packets);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_video_adapt_bit_rate(ulong video, uint most, ulong nowMs);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_video_set_bit_rate(ulong video, uint bitsPerSecond, ulong nowMs);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_video_receive(ulong video, byte[] data, nuint len, sbyte[] from, nuint fromLen, ulong nowMs, out uint taken);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_video_poll_transmit(ulong video, ulong nowMs, ref SipralVideoPacket packet);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_video_next(ulong video, ref SipralVideoFrame frame);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_video_request_keyframe(ulong video, ulong nowMs);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    internal static extern SipralStatus sipral_network_video_attach(ulong stack, sbyte[] address, nuint addressLen, ulong call, ulong video);
+
 }
 
 /// <summary>Everything the library does, with the C conventions read
@@ -10256,6 +10856,12 @@ public static partial class Sipral
         ("sipral_network_test_config_t", Marshal.SizeOf<SipralNetworkTestConfig>(), 48, 36, 40),
         ("sipral_isup_t", Marshal.SizeOf<SipralIsup>(), 80, 76, 76),
         ("sipral_network_config_t", Marshal.SizeOf<SipralNetworkConfig>(), 216, 124, 124),
+        ("sipral_video_config_t", Marshal.SizeOf<SipralVideoConfig>(), 56, 36, 36),
+        ("sipral_video_info_t", Marshal.SizeOf<SipralVideoInfo>(), 56, 52, 56),
+        ("sipral_video_stats_t", Marshal.SizeOf<SipralVideoStats>(), 104, 100, 104),
+        ("sipral_video_packet_t", Marshal.SizeOf<SipralVideoPacket>(), 88, 60, 64),
+        ("sipral_video_frame_t", Marshal.SizeOf<SipralVideoFrame>(), 72, 56, 56),
+        ("sipral_video_event_t", Marshal.SizeOf<SipralVideoEvent>(), 24, 20, 24),
     };
 
     /// <summary>The calling thread's last error, or an empty string
@@ -14662,6 +15268,455 @@ public static partial class Sipral
         var addressSigned = new sbyte[addressBytes.Length];
         Buffer.BlockCopy(addressBytes, 0, addressSigned, 0, addressBytes.Length);
         Check(NativeMethods.sipral_network_media_close(stack, addressSigned, (nuint)addressSigned.Length));
+    }
+
+    /// <summary>
+    /// `sipral_call_place` with video offered beside the audio.
+    ///
+    /// `config.media_address` is required. A far end without video takes the
+    /// call without it (`SIPRAL_VIDEO_CHANGE_REFUSED`), and the call keeps the
+    /// offer until `sipral_call_remove_video` or its end.
+    ///
+    /// Safety
+    ///
+    /// `config` and `out_call` as for `sipral_call_place`. `video` must point at
+    /// a `sipral_video_config_t` whose `size` member says how long it is, with
+    /// every pointer in it readable for the length beside it.
+    /// </summary>
+    public static ulong CallPlaceWithVideo(ulong stack, ulong account, in SipralCallConfig config, (string Name, string Value)[]? configHeaders, in SipralVideoConfig video, ulong nowMs)
+    {
+        using var configHeadersArray = new SipralHeaderArray(configHeaders);
+        var configValue = config;
+        configValue.Headers = configHeadersArray.Address;
+        configValue.HeadersLen = configHeadersArray.Count;
+        Check(NativeMethods.sipral_call_place_with_video(stack, account, in configValue, in video, out var call, nowMs));
+        return call;
+    }
+
+    /// <summary>
+    /// `sipral_call_ring_media`, describing the video too. The call keeps the
+    /// video it rang with, answered with `sipral_call_answer_with` or with
+    /// `sipral_call_answer_with_video`.
+    ///
+    /// Safety
+    ///
+    /// `config` as for `sipral_call_ring_media`, and `video` as for
+    /// `sipral_call_place_with_video`.
+    /// </summary>
+    public static void CallRingMediaWithVideo(ulong stack, ulong call, in SipralCallConfig config, (string Name, string Value)[]? configHeaders, in SipralVideoConfig video, ulong nowMs)
+    {
+        using var configHeadersArray = new SipralHeaderArray(configHeaders);
+        var configValue = config;
+        configValue.Headers = configHeadersArray.Address;
+        configValue.HeadersLen = configHeadersArray.Count;
+        Check(NativeMethods.sipral_call_ring_media_with_video(stack, call, in configValue, in video, nowMs));
+    }
+
+    /// <summary>
+    /// `sipral_call_answer_with`, answering the video the far end offers too.
+    ///
+    /// A call without video in its offer is answered without, and video the far
+    /// end adds later is then answered with `video`.
+    ///
+    /// `SIPRAL_STATUS_WRONG_STATE`, with nothing sent, for a call rung with
+    /// media and no video: what it was told stands, so answer without and call
+    /// `sipral_call_add_video`. One rung with video keeps the video it rang
+    /// with.
+    ///
+    /// Safety
+    ///
+    /// `config` as for `sipral_call_answer_with`, and `video` as for
+    /// `sipral_call_place_with_video`.
+    /// </summary>
+    public static void CallAnswerWithVideo(ulong stack, ulong call, in SipralCallConfig config, (string Name, string Value)[]? configHeaders, in SipralVideoConfig video, ulong nowMs)
+    {
+        using var configHeadersArray = new SipralHeaderArray(configHeaders);
+        var configValue = config;
+        configValue.Headers = configHeadersArray.Address;
+        configValue.HeadersLen = configHeadersArray.Count;
+        Check(NativeMethods.sipral_call_answer_with_video(stack, call, in configValue, in video, nowMs));
+    }
+
+    /// <summary>
+    /// Whether the far end's last description has video: for a call that came
+    /// in, whether to answer it with some, and for a running one without video,
+    /// whether the far end wanted it.
+    ///
+    /// Safety
+    ///
+    /// `out_offers` must point at one `uint32_t`.
+    /// </summary>
+    public static uint CallOffersVideo(ulong stack, ulong call)
+    {
+        Check(NativeMethods.sipral_call_offers_video(stack, call, out var offers));
+        return offers;
+    }
+
+    /// <summary>
+    /// Add video to a call that has none, with a re-INVITE.
+    ///
+    /// `SIPRAL_STATUS_WRONG_STATE` for a call that has video or can have none,
+    /// or with another change of it still unanswered.
+    ///
+    /// Safety
+    ///
+    /// `video` as for `sipral_call_place_with_video`.
+    /// </summary>
+    public static void CallAddVideo(ulong stack, ulong call, in SipralVideoConfig video, ulong nowMs)
+    {
+        Check(NativeMethods.sipral_call_add_video(stack, call, in video, nowMs));
+    }
+
+    /// <summary>
+    /// Take the video out of a call and leave its audio. For a call whose video
+    /// the far end refused, take back what it was offered: video the far end
+    /// adds later is then `SIPRAL_VIDEO_CHANGE_OFFERED`.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle values.
+    /// </summary>
+    public static void CallRemoveVideo(ulong stack, ulong call, ulong nowMs)
+    {
+        Check(NativeMethods.sipral_call_remove_video(stack, call, nowMs));
+    }
+
+    /// <summary>
+    /// Change which way a call's video may flow, as a `sipral_direction_t`:
+    /// `SIPRAL_DIRECTION_RECV_ONLY` turns this end's camera off.
+    /// `SIPRAL_VIDEO_CHANGE_CHANGED` follows once the far end agrees. A far end
+    /// that refuses is `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`, as for a hold,
+    /// and the direction stays what sipral_video_info says.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle values.
+    /// </summary>
+    public static void CallDirectVideo(ulong stack, ulong call, uint direction, ulong nowMs)
+    {
+        Check(NativeMethods.sipral_call_direct_video(stack, call, direction, nowMs));
+    }
+
+    /// <summary>
+    /// Give a call's video another socket, before the
+    /// `sipral_call_media_readdress` that tells the far end of both.
+    /// `public_address` is that socket as seen from outside, or empty for what
+    /// `sipral_stack_nat_map` learned of it.
+    ///
+    /// A video over ICE takes the socket's TURN relay too, and stays on its old
+    /// socket until that re-INVITE goes. If the video ends before, the new
+    /// socket carried no call: `sipral_stack_nat_unmap` gives its relay back.
+    /// `SIPRAL_STATUS_WRONG_STATE` while its mapping, or its relay under ICE,
+    /// is still awaited.
+    ///
+    /// Safety
+    ///
+    /// `address` must be readable for `address_len` bytes, and
+    /// `public_address` null or readable for `public_address_len`.
+    /// </summary>
+    public static void CallMoveVideo(ulong stack, ulong call, string address, string publicAddress)
+    {
+        var addressBytes = Encoding.UTF8.GetBytes(address);
+        var addressSigned = new sbyte[addressBytes.Length];
+        Buffer.BlockCopy(addressBytes, 0, addressSigned, 0, addressBytes.Length);
+        var publicAddressBytes = Encoding.UTF8.GetBytes(publicAddress);
+        var publicAddressSigned = new sbyte[publicAddressBytes.Length];
+        Buffer.BlockCopy(publicAddressBytes, 0, publicAddressSigned, 0, publicAddressBytes.Length);
+        Check(NativeMethods.sipral_call_move_video(stack, call, addressSigned, (nuint)addressSigned.Length, publicAddressSigned, (nuint)publicAddressSigned.Length));
+    }
+
+    /// <summary>
+    /// The next thing that happened to a call's video. Call after every
+    /// `sipral_stack_poll` until `change` is `SIPRAL_VIDEO_CHANGE_NONE`.
+    ///
+    /// Safety
+    ///
+    /// `event` must point at a `sipral_video_event_t` whose `size` member says
+    /// how long it is.
+    /// </summary>
+    public static SipralVideoEvent StackPollVideoEvent(ulong stack)
+    {
+        var @event = SipralVideoEvent.Sized();
+        Check(NativeMethods.sipral_stack_poll_video_event(stack, ref @event));
+        return @event;
+    }
+
+    /// <summary>
+    /// The last packets of a video that ended, from the socket the call named by
+    /// `out_call` gave it: its RTCP goodbye, and the request that gives its TURN
+    /// relay back. Call after every `sipral_stack_poll` until `packet` has `len`
+    /// zero, and before closing the connection a `SIPRAL_TURN_STREAM_CLOSE`
+    /// names. The socket is still needed while `sipral_stack_nat_held` says so.
+    ///
+    /// Safety
+    ///
+    /// `out_call` must point at one `sipral_handle_t`, and `packet` at a
+    /// `sipral_video_packet_t` as `sipral_video_poll_transmit` describes.
+    /// </summary>
+    public static ulong StackPollVideoFarewell(ulong stack, ref SipralVideoPacket packet)
+    {
+        Check(NativeMethods.sipral_stack_poll_video_farewell(stack, out var call, ref packet));
+        return call;
+    }
+
+    /// <summary>
+    /// A handle on one call's running video, written to `out_video`.
+    ///
+    /// `SIPRAL_VIDEO_CHANGE_STARTED` says when there is one. Any thread may use
+    /// it: no `sipral_video_` entry point takes the stack's lock or the audio's.
+    /// Holds and changes keep it valid; once the video ends they answer
+    /// `SIPRAL_STATUS_WRONG_STATE`, except `sipral_video_statistics`. Several handles on one call are the same
+    /// video, and what one reads the others do not. Release each with
+    /// `sipral_video_release`.
+    ///
+    /// `SIPRAL_STATUS_WRONG_STATE` for a call without video.
+    ///
+    /// Safety
+    ///
+    /// `out_video` must point at one `sipral_handle_t`.
+    /// </summary>
+    public static ulong CallVideo(ulong stack, ulong call)
+    {
+        Check(NativeMethods.sipral_call_video(stack, call, out var video));
+        return video;
+    }
+
+    /// <summary>
+    /// Let a video handle go. The video itself is not touched.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle value.
+    /// </summary>
+    public static void VideoRelease(ulong video)
+    {
+        Check(NativeMethods.sipral_video_release(video));
+    }
+
+    /// <summary>
+    /// What the video runs with now.
+    ///
+    /// Safety
+    ///
+    /// `info` must point at a `sipral_video_info_t` whose `size` member says how
+    /// long it is.
+    /// </summary>
+    public static SipralVideoInfo VideoInfo(ulong video)
+    {
+        var info = SipralVideoInfo.Sized();
+        Check(NativeMethods.sipral_video_info(video, ref info));
+        return info;
+    }
+
+    /// <summary>
+    /// What the video has counted since it started, whatever holds, moves and
+    /// changes of format came between. Once it ended, what it had counted by
+    /// then, until the handle is released.
+    ///
+    /// Safety
+    ///
+    /// `stats` must point at a `sipral_video_stats_t` whose `size` member says
+    /// how long it is.
+    /// </summary>
+    public static SipralVideoStats VideoStatistics(ulong video)
+    {
+        var stats = SipralVideoStats.Sized();
+        Check(NativeMethods.sipral_video_statistics(video, ref stats));
+        return stats;
+    }
+
+    /// <summary>
+    /// The H.264 parameter sets the far end described, as an Annex B stream to
+    /// give the decoder before its first frame. `out_len` zero: it described
+    /// none, and sends them in its stream.
+    ///
+    /// Always writes the length needed; `SIPRAL_STATUS_BUFFER_TOO_SMALL` when
+    /// `capacity` is less.
+    ///
+    /// Safety
+    ///
+    /// `buffer` must be writable for `capacity` bytes, or null with a capacity
+    /// of zero, and `out_len` must point at one `size_t`.
+    /// </summary>
+    public static nuint VideoParameterSets(ulong video, byte[] buffer)
+    {
+        Check(NativeMethods.sipral_video_parameter_sets(video, buffer, (nuint)buffer.Length, out var len));
+        return len;
+    }
+
+    /// <summary>
+    /// Send one encoded frame, captured at `captured_ms` on the clock every
+    /// other call here is given. `out_packets`, when not null, gets how many
+    /// packets it made; `sipral_video_poll_transmit` gives them.
+    ///
+    /// H.264 parameter sets go in front of the first keyframe, in the same
+    /// form, and of any keyframe they changed at; the ones after it carry them
+    /// whether the encoder repeats them or not.
+    ///
+    /// `SIPRAL_STATUS_WRONG_STATE` while the video is not sending, or has no
+    /// keys or no path yet (`sending` in sipral_video_info): the frame is
+    /// gone, its parameter sets are kept for the keyframe asked for next.
+    /// `SIPRAL_STATUS_EXHAUSTED` when the encoder writes faster than the rate
+    /// set, with nothing of the frame queued: the next to send is a keyframe,
+    /// since the ones that refer to this one no longer decode, and
+    /// `SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED` asks for it;
+    /// `SIPRAL_STATUS_INVALID_ARGUMENT` for bytes that are no frame, and for a
+    /// keyframe with no parameter sets in it or before it on this video.
+    ///
+    /// Safety
+    ///
+    /// `data` must be readable for `len` bytes, and `out_packets` null or
+    /// pointing at one `uint32_t`.
+    /// </summary>
+    public static uint VideoSendFrame(ulong video, byte[] data, ulong capturedMs)
+    {
+        Check(NativeMethods.sipral_video_send_frame(video, data, (nuint)data.Length, capturedMs, out var packets));
+        return packets;
+    }
+
+    /// <summary>
+    /// Have the far end's reports settle the encoder's bit rate, up to `most`:
+    /// `SIPRAL_VIDEO_NEWS_BIT_RATE` says what to aim for, now and whenever it
+    /// moves. It starts at 300 kbit/s, or at `most` if that is less, falls when
+    /// packets are lost or pile up on the way, and rises again after; for a far
+    /// end that sends no reports it stays where it starts.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle value.
+    /// </summary>
+    public static void VideoAdaptBitRate(ulong video, uint most, ulong nowMs)
+    {
+        Check(NativeMethods.sipral_video_adapt_bit_rate(video, most, nowMs));
+    }
+
+    /// <summary>
+    /// The bit rate the encoder was set to, which paces the packets, whatever
+    /// the way to the far end carries.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle value.
+    /// </summary>
+    public static void VideoSetBitRate(ulong video, uint bitsPerSecond, ulong nowMs)
+    {
+        Check(NativeMethods.sipral_video_set_bit_rate(video, bitsPerSecond, nowMs));
+    }
+
+    /// <summary>
+    /// Hand in a datagram that arrived on the video socket, or on the port after
+    /// it, whatever it is: ICE checks, the handshake and the TURN server's
+    /// answers come here too. `out_taken`, when not null, is 1 when it was this
+    /// video's. What arrives before there is a handle goes to
+    /// `sipral_stack_receive_stun`, and bytes of a connection to the TURN server
+    /// to `sipral_stack_turn_receive`; poll this video after both.
+    ///
+    /// Safety
+    ///
+    /// `data` must be readable for `len` bytes, `from` for `from_len`, and
+    /// `out_taken` null or pointing at one `uint32_t`.
+    /// </summary>
+    public static uint VideoReceive(ulong video, byte[] data, string from, ulong nowMs)
+    {
+        var fromBytes = Encoding.UTF8.GetBytes(from);
+        var fromSigned = new sbyte[fromBytes.Length];
+        Buffer.BlockCopy(fromBytes, 0, fromSigned, 0, fromBytes.Length);
+        Check(NativeMethods.sipral_video_receive(video, data, (nuint)data.Length, fromSigned, (nuint)fromSigned.Length, nowMs, out var taken));
+        return taken;
+    }
+
+    /// <summary>
+    /// The next packet the video has to send, from its socket, or from the port
+    /// after it when `control` is one, the way `protocol` says. Loop until `len`
+    /// is zero, then again when `next_poll_in_ms` has passed, a frame or
+    /// datagram went in, or the rate or a keyframe was asked for. It starts at
+    /// once: the checks and the handshake that come before the first picture
+    /// leave here. Read `has_news` and `poll_stack` every
+    /// time. One thread at a time, so that packets leave in order.
+    ///
+    /// Safety
+    ///
+    /// `packet` must point at a `sipral_video_packet_t` whose `size` member says
+    /// how long it is, with `data` writable for `capacity` bytes and
+    /// `destination` null or writable for `destination_capacity`.
+    /// </summary>
+    public static void VideoPollTransmit(ulong video, ulong nowMs, ref SipralVideoPacket packet)
+    {
+        Check(NativeMethods.sipral_video_poll_transmit(video, nowMs, ref packet));
+    }
+
+    /// <summary>
+    /// The next frame for the decoder, or word for the encoder: a keyframe the
+    /// far end needs, or another bit rate. Loop until `kind` is
+    /// `SIPRAL_VIDEO_NEWS_NONE`: once the video starts or changes, after every
+    /// datagram taken in, and when `sipral_video_poll_transmit` sets
+    /// `has_news`. H.264 comes as an Annex B stream. Until a second packet came
+    /// the source is not believed, so a first picture that fits one packet
+    /// waits for the next.
+    ///
+    /// `SIPRAL_STATUS_BUFFER_TOO_SMALL` writes `len`, and the frame waits for a
+    /// call with room for it, on this handle or another of the same call.
+    ///
+    /// Safety
+    ///
+    /// `frame` must point at a `sipral_video_frame_t` whose `size` member says
+    /// how long it is, with `data` writable for `capacity` bytes or null with a
+    /// capacity of zero.
+    /// </summary>
+    public static void VideoNext(ulong video, ref SipralVideoFrame frame)
+    {
+        Check(NativeMethods.sipral_video_next(video, ref frame));
+    }
+
+    /// <summary>
+    /// The decoder cannot go on without a keyframe: ask the far end for one.
+    /// `sipral_video_poll_transmit` has the packet that does, or says that the
+    /// stack does it.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle value.
+    /// </summary>
+    public static void VideoRequestKeyframe(ulong video, ulong nowMs)
+    {
+        Check(NativeMethods.sipral_video_request_keyframe(video, nowMs));
+    }
+
+    /// <summary>
+    /// Give a call's video to a socket sipral_network_media_open opened at `address`, one of its
+    /// own beside the audio's, once `SIPRAL_VIDEO_CHANGE_STARTED` has come and `sipral_call_video`
+    /// has given `video`: from now on sipral_network_run does all that
+    /// `sipral_video_poll_transmit`, `sipral_video_receive` and `sipral_stack_poll_video_farewell`
+    /// have an application do. It is the one sender of the video's packets, on time and in order:
+    /// call neither of the first two for it. RTCP has the port after the socket's, opened with it.
+    ///
+    /// The rest stays the application's, from any thread: `sipral_video_send_frame`, whose packets
+    /// leave at once even while the loop waits, and `sipral_video_next`, to be called until it has
+    /// nothing after every sipral_network_run. What it has to say waits there until read.
+    ///
+    /// The socket closes, and its port goes back, once the call no longer describes a video on it:
+    /// the call or its video ended, or `sipral_call_move_video` took it to another socket, which is
+    /// attached under the same handle; the old one then goes on taking pictures until none has come
+    /// for a second. After a `SIPRAL_VIDEO_CHANGE_ENDED` with a `SIPRAL_VIDEO_CHANGE_STARTED` right
+    /// behind it, attach the new handle at the same address. A socket the call never came to
+    /// describe its video on, refused or not moved to, is closed with
+    /// sipral_network_media_close.
+    ///
+    /// `SIPRAL_STATUS_INVALID_ARGUMENT` for an address the component has no socket at, or one a
+    /// call's audio is attached to; `SIPRAL_STATUS_WRONG_STATE` for a video that is over;
+    /// `SIPRAL_STATUS_TRANSPORT_DOWN` when the port after the socket's, RTCP's, is another
+    /// program's.
+    ///
+    /// Safety
+    ///
+    /// `address` must be readable for `address_len` bytes.
+    /// </summary>
+    public static void NetworkVideoAttach(ulong stack, string address, ulong call, ulong video)
+    {
+        var addressBytes = Encoding.UTF8.GetBytes(address);
+        var addressSigned = new sbyte[addressBytes.Length];
+        Buffer.BlockCopy(addressBytes, 0, addressSigned, 0, addressBytes.Length);
+        Check(NativeMethods.sipral_network_video_attach(stack, addressSigned, (nuint)addressSigned.Length, call, video));
     }
 
 }

@@ -555,3 +555,158 @@ Java_org_sipral_idiomatic_SipralSignalNative_stackTransportRebind(JNIEnv *env, j
     (*env)->ReleaseByteArrayElements(env, local, local_buf, JNI_ABORT);
     return (jint)status;
 }
+
+/* Video (SipralVideoNative.kt). Frames and datagrams cross in direct
+ * buffers, so the library reads and writes them where the codec and the
+ * socket do. */
+
+/* A direct buffer's address, or NULL when `room` octets from `offset` are
+ * not in it. */
+static uint8_t *
+direct_octets(JNIEnv *env, jobject buffer, jlong offset, jlong room)
+{
+    uint8_t *start = (uint8_t *)(*env)->GetDirectBufferAddress(env, buffer);
+
+    if (start == NULL || offset < 0 || room < 0
+        || offset > (*env)->GetDirectBufferCapacity(env, buffer) - room) {
+        return NULL;
+    }
+    return start + offset;
+}
+
+/* One sipral_video_packet_t over `outData` and `outDestination`, filled by
+ * the video at `video`, or by the stack at `stack` when that is not zero.
+ * `out` comes back as [len, destination_len, next_poll_in_ms, has_deadline,
+ * from_port, has_news, poll_stack, call, protocol]. */
+static jint
+video_packet(JNIEnv *env, jlong stack, jlong video, jlong now_ms, jobject outData,
+    jbyteArray outDestination, jlongArray out)
+{
+    sipral_video_packet_t packet;
+    sipral_handle_t call = 0;
+    sipral_status_t status;
+    jbyte *destination;
+    jlong said[9];
+
+    memset(&packet, 0, sizeof packet);
+    packet.size = sizeof packet;
+    packet.data = direct_octets(env, outData, 0, 0);
+    if (packet.data == NULL) {
+        return (jint)SIPRAL_STATUS_INVALID_ARGUMENT;
+    }
+    packet.capacity = (size_t)(*env)->GetDirectBufferCapacity(env, outData);
+    destination = (*env)->GetByteArrayElements(env, outDestination, NULL);
+    if (destination == NULL) {
+        return (jint)-1;
+    }
+    packet.destination = (char *)destination;
+    packet.destination_capacity = (size_t)(*env)->GetArrayLength(env, outDestination);
+
+    if (stack != 0) {
+        status = sipral_stack_poll_video_farewell((sipral_handle_t)stack, &call, &packet);
+    } else {
+        status = sipral_video_poll_transmit((sipral_handle_t)video, (uint64_t)now_ms, &packet);
+    }
+
+    (*env)->ReleaseByteArrayElements(env, outDestination, destination, 0);
+    said[0] = (jlong)packet.len;
+    said[1] = (jlong)packet.destination_len;
+    said[2] = (jlong)packet.next_poll_in_ms;
+    said[3] = (jlong)packet.has_deadline;
+    said[4] = (jlong)packet.from_port;
+    said[5] = (jlong)packet.has_news;
+    said[6] = (jlong)packet.poll_stack;
+    said[7] = (jlong)call;
+    said[8] = (jlong)packet.protocol;
+    (*env)->SetLongArrayRegion(env, out, 0, 9, said);
+    return (jint)status;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_sipral_idiomatic_SipralVideoNative_pollTransmit(JNIEnv *env, jclass cls, jlong video,
+    jlong nowMs, jobject outData, jbyteArray outDestination, jlongArray out)
+{
+    (void)cls;
+    return video_packet(env, 0, video, nowMs, outData, outDestination, out);
+}
+
+JNIEXPORT jint JNICALL
+Java_org_sipral_idiomatic_SipralVideoNative_pollFarewell(JNIEnv *env, jclass cls, jlong stack,
+    jobject outData, jbyteArray outDestination, jlongArray out)
+{
+    (void)cls;
+    return video_packet(env, stack, 0, 0, outData, outDestination, out);
+}
+
+/* sipral_video_next: `out` comes back as [len, kind, keyframe, timestamp,
+ * arrived_ms, after_loss, show_at_ms, codec, bit_rate]. */
+JNIEXPORT jint JNICALL
+Java_org_sipral_idiomatic_SipralVideoNative_next(JNIEnv *env, jclass cls, jlong video,
+    jobject outData, jlongArray out)
+{
+    sipral_video_frame_t frame;
+    sipral_status_t status;
+    jlong said[9];
+
+    (void)cls;
+    memset(&frame, 0, sizeof frame);
+    frame.size = sizeof frame;
+    frame.data = direct_octets(env, outData, 0, 0);
+    if (frame.data == NULL) {
+        return (jint)SIPRAL_STATUS_INVALID_ARGUMENT;
+    }
+    frame.capacity = (size_t)(*env)->GetDirectBufferCapacity(env, outData);
+    status = sipral_video_next((sipral_handle_t)video, &frame);
+    said[0] = (jlong)frame.len;
+    said[1] = (jlong)frame.kind;
+    said[2] = (jlong)frame.keyframe;
+    said[3] = (jlong)frame.timestamp;
+    said[4] = (jlong)frame.arrived_ms;
+    said[5] = (jlong)frame.after_loss;
+    said[6] = (jlong)frame.show_at_ms;
+    said[7] = (jlong)frame.codec;
+    said[8] = (jlong)frame.bit_rate;
+    (*env)->SetLongArrayRegion(env, out, 0, 9, said);
+    return (jint)status;
+}
+
+/* sipral_video_send_frame over `length` octets of `data` from `offset`. */
+JNIEXPORT jint JNICALL
+Java_org_sipral_idiomatic_SipralVideoNative_sendFrame(JNIEnv *env, jclass cls, jlong video,
+    jobject data, jint offset, jint length, jlong capturedMs)
+{
+    const uint8_t *frame = direct_octets(env, data, offset, length);
+    uint32_t packets = 0;
+
+    (void)cls;
+    if (frame == NULL) {
+        return (jint)SIPRAL_STATUS_INVALID_ARGUMENT;
+    }
+    return (jint)sipral_video_send_frame((sipral_handle_t)video, frame, (size_t)length,
+        (uint64_t)capturedMs, &packets);
+}
+
+/* sipral_video_receive over the first `length` octets of `data`. */
+JNIEXPORT jint JNICALL
+Java_org_sipral_idiomatic_SipralVideoNative_receive(JNIEnv *env, jclass cls, jlong video,
+    jobject data, jint length, jbyteArray from, jlong nowMs)
+{
+    const uint8_t *datagram = direct_octets(env, data, 0, length);
+    uint32_t taken = 0;
+    jbyte *from_buf;
+    sipral_status_t status;
+
+    (void)cls;
+    if (datagram == NULL) {
+        return (jint)SIPRAL_STATUS_INVALID_ARGUMENT;
+    }
+    from_buf = (*env)->GetByteArrayElements(env, from, NULL);
+    if (from_buf == NULL) {
+        return (jint)-1;
+    }
+    status = sipral_video_receive((sipral_handle_t)video, datagram, (size_t)length,
+        (const char *)from_buf, (size_t)(*env)->GetArrayLength(env, from), (uint64_t)nowMs,
+        &taken);
+    (*env)->ReleaseByteArrayElements(env, from, from_buf, JNI_ABORT);
+    return (jint)status;
+}

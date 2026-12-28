@@ -111,6 +111,7 @@ for (;;)
 | `sipral_network_media_open(stack, buffer, capacity, out_needed)` | a UDP socket for one call's media, on the stack's address, at a port from its RTP range when it has one |
 | `sipral_network_media_attach(stack, address, len, call, media)` | the call's media handle on that socket: what arrives goes to `sipral_media_receive`, what the handshake, the checks, RTCP and the goodbye produce leaves from it |
 | `sipral_network_media_capture(stack, media, now_ms, samples, count)` | `sipral_media_capture`, and the packet sent |
+| `sipral_network_video_attach(stack, address, len, call, video)` | the call's video handle on a socket of its own: its packets, its RTCP and its goodbye sent and received ("Video", below) |
 | `sipral_network_media_close(stack, address, len)` | a socket whose call never reached media; one whose call ended closed with it |
 
 The stack it runs is created on `SIPRAL_TRANSPORT_UDP` at an address that names
@@ -255,6 +256,50 @@ checked as HTTPS checks one, by trust members of its own:
 | `turn_server_name` | the name its certificate must carry; null for the address `turn_server` names |
 | `turn_client_certificate_pem`, `turn_client_key_pem` | the client certificate presented when it asks for one |
 
+### Video
+
+A call's video has a socket of its own, opened as the audio's is and named in
+the `sipral_video_config_t`. Once `SIPRAL_VIDEO_CHANGE_STARTED` has come and
+`sipral_call_video` has minted the handle, `sipral_network_video_attach` gives
+it to the loop, which does from then on what `sipral_video_poll_transmit`,
+`sipral_video_receive` and `sipral_stack_poll_video_farewell` have an
+application do; it calls none of the three itself.
+
+```c
+sipral_network_video_attach(stack, film, strlen(film), call, video);
+for (;;) {
+    sipral_network_run(stack, now_ms(), 1000);
+    /* and sipral_video_next(video, &frame) until it has nothing more */
+}
+```
+
+- **The loop is the one sender.** It takes the packets out in order and comes
+  back when the pacer has the next one due, however long `wait_ms` is.
+  `sipral_video_send_frame`, `sipral_video_request_keyframe` and the two that
+  set the bit rate may be called on any thread, an encoder's for one, and end
+  the loop's wait, so that a frame does not sit out the rest of it.
+- **What arrived waits for the application.** Frames, requests for a keyframe
+  and a new bit rate stay with the video until `sipral_video_next` reads them.
+  Reading until it has nothing, after every `sipral_network_run`, misses none:
+  a run ends when something has arrived.
+- **RTCP has the port after the video's** where the two ends did not agree to
+  share one (RFC 3550 §11). `sipral_network_media_open` therefore opens both,
+  an even port and the next; `sipral_network_media_attach` closes the second,
+  since a call's audio sends its RTCP from the first.
+- **A socket closes when its video is over**, not when the call is: a video
+  taken out of the call gives its port back after its goodbye has gone. The
+  stack keeps the port of one the far end refused until
+  `sipral_call_remove_video`, and its socket, never attached, is the
+  application's to close.
+- **A video that moves is on two sockets for a while.** Open the new one, wait
+  for its mapping and relay where the stack asks for them, then
+  `sipral_call_move_video`, attach the same handle at the new address, and
+  `sipral_call_media_readdress`. The old socket goes on taking what the far end
+  sends there until nothing has come for a second, and gives its relay back.
+
+STUN, TURN over UDP, TCP and TLS, and ICE run over a video's socket as over the
+audio's.
+
 The signalling socket needs nothing of the component: its requests and their
 answers go through the stack's own queue and receive call, as `06-nat.md`
 says.
@@ -289,7 +334,10 @@ opened, and given back on it with a Refresh of lifetime zero before the
 connection closes; over TLS the same, the TURN server trusted by its own
 authority and checked against its own name while the SIP servers' trust is
 the platform's, and the same server held to a name its certificate does not
-carry gives no relay and is asked nothing.
+carry gives no relay and is asked nothing. Its `video` tests carry a film both
+ways between two stacks that have no socket but the component's, with RTCP on
+its own port, a video taken out, added again and moved, and one whose only path
+is a relay over TCP.
 
 `scripts/lab.sh network` runs `interop/network/register-and-hold.c` — a C
 program with no socket, TLS or resolver of its own — against Asterisk: the

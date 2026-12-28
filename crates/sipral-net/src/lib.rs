@@ -19,7 +19,8 @@
 //!   user agent as `Input`s and answers, exactly as it would with sockets of its own. A
 //!   connection to a server that is not a SIP server — a TURN server's over TCP or TLS (RFC 8656
 //!   §3.1) — is [`Network::connect_host`], with a [`HostTrust`] of its own, and a
-//!   [`StreamSender`] or a [`MediaSender`] writes from an audio thread.
+//!   [`StreamSender`] or a [`MediaSender`] writes from an audio thread; a [`Waker`] ends the wait
+//!   for a thread that has something for the loop to send.
 //! - [`Resolver`]: RFC 3263's NAPTR, SRV, A and AAAA lookups (`docs/04-ua.md`), against the
 //!   system's resolver configuration or the name servers the application names, with
 //!   [`Resolver::locate`] running the core's own `Locator` to the end for a caller that wants an
@@ -93,7 +94,7 @@ mod trust;
 
 pub use failure::{Failure, TlsFailure};
 pub use network::{
-    Happening, HostTrust, MediaSender, Network, NetworkConfig, StreamSender, StreamTarget,
+    Happening, HostTrust, MediaSender, Network, NetworkConfig, StreamSender, StreamTarget, Waker,
 };
 pub use resolver::Resolver;
 pub use sipral_core::domain_certificate::DomainRules;

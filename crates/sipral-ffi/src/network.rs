@@ -193,6 +193,15 @@ pub(crate) fn forget(stack: SipralHandle) {
     let _ = stack;
 }
 
+/// Have the component send what a video of `stack`'s was given, if it runs.
+#[cfg(feature = "video")]
+pub(crate) fn wake(stack: SipralHandle) {
+    #[cfg(feature = "network")]
+    driver::wake(stack);
+    #[cfg(not(feature = "network"))]
+    let _ = stack;
+}
+
 entry! {
     /// Have the library run this stack's networking (ABI 1.6).
     ///
@@ -438,6 +447,55 @@ entry! {
         #[cfg(not(feature = "network"))]
         {
             let _ = (stack, media, now_ms, samples, sample_count);
+            Err(not_built())
+        }
+    }
+}
+
+#[cfg(feature = "video")]
+entry! {
+    /// Give a call's video to a socket [`sipral_network_media_open`] opened at `address`, one of its
+    /// own beside the audio's, once `SIPRAL_VIDEO_CHANGE_STARTED` has come and `sipral_call_video`
+    /// has given `video`: from now on [`sipral_network_run`] does all that
+    /// `sipral_video_poll_transmit`, `sipral_video_receive` and `sipral_stack_poll_video_farewell`
+    /// have an application do. It is the one sender of the video's packets, on time and in order:
+    /// call neither of the first two for it. RTCP has the port after the socket's, opened with it.
+    ///
+    /// The rest stays the application's, from any thread: `sipral_video_send_frame`, whose packets
+    /// leave at once even while the loop waits, and `sipral_video_next`, to be called until it has
+    /// nothing after every [`sipral_network_run`]. What it has to say waits there until read.
+    ///
+    /// The socket closes, and its port goes back, once the call no longer describes a video on it:
+    /// the call or its video ended, or `sipral_call_move_video` took it to another socket, which is
+    /// attached under the same handle; the old one then goes on taking pictures until none has come
+    /// for a second. After a `SIPRAL_VIDEO_CHANGE_ENDED` with a `SIPRAL_VIDEO_CHANGE_STARTED` right
+    /// behind it, attach the new handle at the same address. A socket the call never came to
+    /// describe its video on, refused or not moved to, is closed with
+    /// [`sipral_network_media_close`].
+    ///
+    /// `SIPRAL_STATUS_INVALID_ARGUMENT` for an address the component has no socket at, or one a
+    /// call's audio is attached to; `SIPRAL_STATUS_WRONG_STATE` for a video that is over;
+    /// `SIPRAL_STATUS_TRANSPORT_DOWN` when the port after the socket's, RTCP's, is another
+    /// program's.
+    ///
+    /// # Safety
+    ///
+    /// `address` must be readable for `address_len` bytes.
+    fn sipral_network_video_attach(
+        stack: SipralHandle,
+        address: *const c_char,
+        address_len: usize,
+        call: SipralHandle,
+        video: SipralHandle,
+    ) {
+        let local = unsafe { crate::media::address(address, address_len, "address") }?;
+        #[cfg(feature = "network")]
+        {
+            driver::video::attach(stack, local, call, video)
+        }
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = (stack, local, call, video);
             Err(not_built())
         }
     }

@@ -24,6 +24,7 @@ import { Media } from './media.js';
 import { SipralCallState, SipralDtmf, SipralEventKind, SipralStatus, SipralTransport } from './sipral_abi.js';
 import type { CallOptions, Stack } from './stack.js';
 import { Subscription } from './subscription.js';
+import { CallVideo, type Video, type VideoNotice, type VideoOptions, type VideoSaid, type VideoSockets, videoStarted } from './video.js';
 
 /** What a call emits. */
 export interface CallEvents {
@@ -39,6 +40,8 @@ export interface CallEvents {
   ended: [StackEvent];
   /** The media started: {@link Call.media} is there from now on. */
   media: [Media];
+  /** What became of the call's video, {@link Call.video} set right before it. */
+  videoChange: [VideoNotice];
 }
 
 /** Header fields for a request or an answer: name and value pairs, or an object. */
@@ -135,6 +138,7 @@ export class Call extends EventEmitter<CallEvents> {
   private kept: MediaStatistics | null = null;
   private suite: number | null = null;
   private joined: Call | null = null;
+  private readonly filmed: CallVideo;
 
   /** @internal Built by the stack. */
   constructor(
@@ -144,6 +148,7 @@ export class Call extends EventEmitter<CallEvents> {
     mediaAddress: string,
     incoming: boolean,
     textSocket: Socket | null = null,
+    videoSockets: VideoSockets | null = null,
   ) {
     super();
     this.stack = stack;
@@ -152,6 +157,7 @@ export class Call extends EventEmitter<CallEvents> {
     this.address = mediaAddress;
     this.incoming = incoming;
     this.textSocket = textSocket;
+    this.filmed = new CallVideo(this, videoSockets);
     const bound = textSocket?.address();
     this.textAddress = bound === undefined ? null : formatAddress(bound.address, bound.port);
   }
@@ -169,6 +175,16 @@ export class Call extends EventEmitter<CallEvents> {
   /** The call's media, from `MediaStarted` until the call is closed. */
   get media(): Media | null {
     return this.mediaStream;
+  }
+
+  /** The call's video, from `SipralVideoChange.Started` until it ends. */
+  get video(): Video | null {
+    return this.filmed.video;
+  }
+
+  /** Whether the far end's last description has video (`sipral_call_offers_video`). */
+  get offersVideo(): boolean {
+    return this.stack.offersVideo(this.handle);
   }
 
   /** Whether `CallEnded` has been delivered. */
@@ -298,14 +314,56 @@ export class Call extends EventEmitter<CallEvents> {
     );
   }
 
+  /** Resolve with the call's video once it has started. */
+  videoStarted(timeoutMs = 15000): Promise<Video> {
+    return videoStarted(this, timeoutMs);
+  }
+
+  /**
+   * `sipral_call_add_video`: offer video in a running call that has none, or
+   * take what the far end added (`SipralVideoChange.Offered`), with a
+   * re-INVITE; `videoChange` says what came of it. `SipralStatus.WrongState`
+   * for a call that has video, or with another change still unanswered.
+   */
+  async addVideo(options: VideoOptions = {}): Promise<void> {
+    this.stack.ensureOpen();
+    await this.filmed.add(options);
+    this.stack.poll();
+  }
+
+  /**
+   * `sipral_call_remove_video`: take the video out and leave the audio;
+   * `SipralVideoChange.Ended` once the far end agrees. After `Refused` it
+   * takes back the offer, which stands until then, and nothing is said.
+   */
+  async removeVideo(): Promise<void> {
+    this.stack.ensureOpen();
+    await this.filmed.remove();
+    this.stack.poll();
+  }
+
+  /**
+   * `sipral_call_direct_video`: which way pictures may flow, a
+   * `SipralDirection` value. `RecvOnly` turns this end's camera off and keeps
+   * the far end's picture; `SipralVideoChange.Changed` once the far end
+   * agrees.
+   */
+  async directVideo(direction: number): Promise<void> {
+    this.stack.ensureOpen();
+    await this.filmed.direct(direction);
+    this.stack.poll();
+  }
+
   /**
    * Answer a call this stack rang with {@link Stack.ringCall}, on the media
    * socket it opened then: `sipral_call_answer_media`, or
-   * `sipral_call_answer_with` given `options`.
+   * `sipral_call_answer_with` given `options`. A call rung with video keeps
+   * it.
    */
-  answer(options: Pick<CallOptions, 'feedback' | 'focus' | 'codecs'> = {}): void {
+  answer(options: Pick<CallOptions, 'feedback' | 'focus' | 'codecs' | 'video'> = {}): void {
     this.stack.ensureOpen();
-    if (options.feedback === undefined && options.focus === undefined && options.codecs === undefined && this.textSocket === null) {
+    const video = this.filmed.answered(options.video);
+    if (video === null && options.feedback === undefined && options.focus === undefined && options.codecs === undefined && this.textSocket === null) {
       const [media, length] = text(this.address);
       checkNow(this.stack.sipral, 'sipral_call_answer_media', () =>
         this.stack.sipral.sipral_call_answer_media(this.stack.handle, this.handle, media, length, this.stack.nowMs()),
@@ -318,8 +376,10 @@ export class Call extends EventEmitter<CallEvents> {
         focus: options.focus,
         codecs: options.codecs,
       });
-      checkNow(this.stack.sipral, 'sipral_call_answer_with', () =>
-        this.stack.sipral.sipral_call_answer_with(this.stack.handle, this.handle, made, this.stack.nowMs()),
+      checkNow(this.stack.sipral, video === null ? 'sipral_call_answer_with' : 'sipral_call_answer_with_video', () =>
+        video === null
+          ? this.stack.sipral.sipral_call_answer_with(this.stack.handle, this.handle, made, this.stack.nowMs())
+          : this.stack.sipral.sipral_call_answer_with_video(this.stack.handle, this.handle, made, video, this.stack.nowMs()),
       );
     }
     this.stack.poll();
@@ -338,14 +398,19 @@ export class Call extends EventEmitter<CallEvents> {
   /**
    * `sipral_call_ring_media`: a 183 whose answer this stack writes against
    * the call's media socket, so the caller hears what the application plays
-   * before {@link answer}, which reuses that session.
+   * before {@link answer}, which reuses that session. `video` needs the
+   * sockets {@link Stack.ringCall} opens for it.
    */
-  ringMedia(options: Pick<CallOptions, 'srtp' | 'codecs'> = {}): void {
+  ringMedia(options: Pick<CallOptions, 'srtp' | 'codecs' | 'video'> = {}): void {
     this.stack.ensureOpen();
     const made = config('sipral_call_config_t', { mediaAddress: this.address, srtp: options.srtp, codecs: options.codecs });
-    checkNow(this.stack.sipral, 'sipral_call_ring_media', () =>
-      this.stack.sipral.sipral_call_ring_media(this.stack.handle, this.handle, made, this.stack.nowMs()),
+    const video = this.filmed.answered(options.video);
+    checkNow(this.stack.sipral, video === null ? 'sipral_call_ring_media' : 'sipral_call_ring_media_with_video', () =>
+      video === null
+        ? this.stack.sipral.sipral_call_ring_media(this.stack.handle, this.handle, made, this.stack.nowMs())
+        : this.stack.sipral.sipral_call_ring_media_with_video(this.stack.handle, this.handle, made, video, this.stack.nowMs()),
     );
+    this.filmed.rung = video === null ? null : (options.video ?? null);
     this.stack.poll();
   }
 
@@ -457,7 +522,7 @@ export class Call extends EventEmitter<CallEvents> {
   /** Put the far end on hold (`sipral_call_hold`). */
   hold(): void {
     this.stack.ensureOpen();
-    checkNow(this.stack.sipral, 'sipral_call_hold', () =>
+    this.stack.askingSoon('sipral_call_hold', () =>
       this.stack.sipral.sipral_call_hold(this.stack.handle, this.handle, this.stack.nowMs()),
     );
     this.stack.poll();
@@ -466,7 +531,7 @@ export class Call extends EventEmitter<CallEvents> {
   /** Take the far end off hold (`sipral_call_resume`). */
   resume(): void {
     this.stack.ensureOpen();
-    checkNow(this.stack.sipral, 'sipral_call_resume', () =>
+    this.stack.askingSoon('sipral_call_resume', () =>
       this.stack.sipral.sipral_call_resume(this.stack.handle, this.handle, this.stack.nowMs()),
     );
     this.stack.poll();
@@ -511,7 +576,7 @@ export class Call extends EventEmitter<CallEvents> {
    */
   restartIce(): void {
     this.stack.ensureOpen();
-    checkNow(this.stack.sipral, 'sipral_call_restart_ice', () =>
+    this.stack.askingSoon('sipral_call_restart_ice', () =>
       this.stack.sipral.sipral_call_restart_ice(this.stack.handle, this.handle, this.stack.nowMs()),
     );
     this.stack.poll();
@@ -595,6 +660,7 @@ export class Call extends EventEmitter<CallEvents> {
    * `publicAddress` in its place when a NAT the application knows sits in
    * front of it; the old socket is closed. Under ICE the re-INVITE offers a
    * restart from the new socket, and audio goes on at `MediaPathChosen`.
+   * Video goes with its call, to sockets of its own at `mediaHost`.
    */
   async readdress(mediaHost: string, options: { mediaPort?: number; publicAddress?: string } = {}): Promise<void> {
     this.stack.ensureOpen();
@@ -603,10 +669,17 @@ export class Call extends EventEmitter<CallEvents> {
     const address = formatAddress(bound.address, bound.port);
     const [local, localLength] = text(address);
     const [published, publishedLength] = text(options.publicAddress);
+    const before = this.filmed.described;
+    let fresh: VideoSockets | null = null;
     try {
-      await this.stack.mapMediaSocket(socket, address);
+      fresh = before === null ? null : await this.stack.videos.open(mediaHost);
+      await this.stack.mapMediaSockets(socket, address, fresh);
       this.stack.ensureOpen();
-      checkNow(this.stack.sipral, 'sipral_call_media_readdress', () =>
+      if (fresh !== null && !this.filmed.tellAt(fresh)) {
+        this.stack.videos.giveBack(fresh);
+        fresh = null;
+      }
+      await this.stack.asking('sipral_call_media_readdress', () =>
         this.stack.sipral.sipral_call_media_readdress(
           this.stack.handle,
           this.handle,
@@ -620,6 +693,13 @@ export class Call extends EventEmitter<CallEvents> {
     } catch (error) {
       this.stack.forgetMediaSocket(address);
       this.stack.closeMediaSocket(socket);
+      if (fresh !== null) {
+        if (before !== null && !this.hasEnded) {
+          // the call stays where it was, and its video with it
+          this.filmed.tellAt(before);
+        }
+        this.stack.videos.giveBack(fresh);
+      }
       throw error;
     }
     const [old, left] = [this.socket, this.address];
@@ -631,6 +711,9 @@ export class Call extends EventEmitter<CallEvents> {
       this.mediaStream.rebind(socket);
     }
     this.stack.closeCallSocket(old, left);
+    if (fresh !== null && before !== null) {
+      this.filmed.move(before, fresh);
+    }
     this.stack.poll();
   }
 
@@ -747,6 +830,7 @@ export class Call extends EventEmitter<CallEvents> {
       return;
     }
     this.closed = true;
+    this.filmed.close();
     if (this.mediaStream !== null) {
       this.mediaStream.close();
       this.mediaStream = null;
@@ -760,6 +844,18 @@ export class Call extends EventEmitter<CallEvents> {
       this.stack.closeMediaSocket(this.textSocket);
     }
     this.stack.forget(this);
+  }
+
+  /** @internal What became of the call's video. */
+  deliverVideo(said: VideoSaid): void {
+    if (this.filmed.deliver(said)) {
+      this.emit('videoChange', { change: said.change, fault: said.fault });
+    }
+  }
+
+  /** @internal Everything one poll said was delivered. */
+  settleVideo(): void {
+    this.filmed.settle();
   }
 
   /** @internal What the stack hands each event about this call to. */

@@ -16,6 +16,7 @@ import org.sipral.SipralIceTrickle
 import org.sipral.SipralStatus
 import org.sipral.idiomatic.SipralAnnounced
 import org.sipral.idiomatic.SipralPrivacy
+import org.sipral.idiomatic.VideoOptions
 
 /**
  * What [TelecomBridge] asks of the telecom framework.
@@ -101,8 +102,9 @@ enum class TelecomDisconnect {
  * What an outgoing call chose for itself, each in place of the client's or
  * the account's when set ([org.sipral.idiomatic.SipralClient.placeCall]):
  * [headers] on its INVITE as written, its [ice] and [iceTrickle], the
- * [caller] URI its `From` names, and its [privacy] (an empty set shows the
- * number from an account that withholds it). The defaults choose nothing.
+ * [caller] URI its `From` names, its [privacy] (an empty set shows the
+ * number from an account that withholds it), and the [video] it offers beside
+ * its audio. The defaults choose nothing.
  */
 data class SipCallChoices(
     val headers: List<SipralHeader> = emptyList(),
@@ -110,6 +112,7 @@ data class SipCallChoices(
     val iceTrickle: SipralIceTrickle? = null,
     val caller: String? = null,
     val privacy: Set<SipralPrivacy>? = null,
+    val video: VideoOptions? = null,
 )
 
 /**
@@ -142,6 +145,17 @@ interface SipCalls {
      * is showing. */
     fun ring(call: Long)
     fun answer(call: Long)
+
+    /** [answer], taking the video the far end offers or adds later as [video]
+     * says; null refuses it. A SIP side that carries none refuses with
+     * `NOT_SUPPORTED`. */
+    fun answer(call: Long, video: VideoOptions?): Unit =
+        if (video == null) {
+            answer(call)
+        } else {
+            throw SipralException(SipralStatus.NOT_SUPPORTED, "this SIP side carries no video")
+        }
+
     fun reject(call: Long, code: Long)
 
     /** `sipral_call_place`; the new call's handle. */
@@ -164,7 +178,7 @@ interface SipCalls {
         if (choices.copy(headers = emptyList()) == SipCallChoices()) {
             place(account, target, choices.headers)
         } else {
-            throw SipralException(SipralStatus.NOT_SUPPORTED, "this SIP side does not choose ICE or identity per call")
+            throw SipralException(SipralStatus.NOT_SUPPORTED, "this SIP side does not choose ICE, identity or video per call")
         }
 
     /** The consultation leg of an attended transfer from [call]: a call to

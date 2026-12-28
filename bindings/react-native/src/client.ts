@@ -38,7 +38,35 @@ import type {
   NetworkProbe,
   NetworkVerdict,
   ServerReach,
+  CallVideo,
+  VideoChange,
+  VideoDirection,
+  VideoOptions,
+  VideoStatistics,
 } from './types';
+
+/** What became of a call's video. One that is running ends with its call, with no word but "ended" of the call. */
+export interface VideoChangedEvent {
+  call: SipralCall;
+  change: VideoChange;
+  /** Why, for "failed": "ice" with the video still running is a lost path that may be found again. */
+  fault: string;
+}
+
+const VIDEO_DIRECTIONS = ['sendRecv', 'sendOnly', 'recvOnly', 'inactive'];
+
+function videoDirection(direction: string | undefined): void {
+  if (direction !== undefined && !VIDEO_DIRECTIONS.includes(direction)) {
+    throw new SipralError('invalidArgument', `a video's direction is ${VIDEO_DIRECTIONS.join(', ')}, not ${direction}`);
+  }
+}
+
+/** A call's options with its video's beside them, as they cross. */
+function withVideo<T extends {video?: VideoOptions}>({video, ...rest}: T) {
+  return video === undefined
+    ? rest
+    : {...rest, video: true, videoCodecs: video.codecs, videoDirection: video.direction};
+}
 
 export interface RegistrationChangedEvent {
   account: SipralAccount;
@@ -204,6 +232,7 @@ export interface ClientEvents {
   transferProgress: TransferReportEvent;
   transferDone: TransferReportEvent;
   digitReceived: DigitEvent;
+  videoChanged: VideoChangedEvent;
   located: LocatedEvent;
   locateFailed: LocateFailedEvent;
   challengeDeclined: ChallengeDeclinedEvent;
@@ -226,6 +255,7 @@ export interface CallEvents {
   transferProgress: TransferReportEvent;
   transferDone: TransferReportEvent;
   digit: DigitEvent;
+  videoChanged: VideoChangedEvent;
 }
 
 /** What one account's own emitter carries. */
@@ -560,6 +590,55 @@ export class SipralCall {
       ),
   };
 
+  /**
+   * The call's video. Its pictures are carried by the application's native
+   * code ({@link VideoOptions}); what becomes of it is "videoChanged".
+   */
+  readonly video = {
+    /** Whether the far end wants video, in a call that arrived or a running one without any. */
+    offered: (): Promise<boolean> =>
+      this.client.run(() => this.alive(), (native) => native.offersVideo(this.id)),
+    /** Offer video in a running call that has none, or take what the far end added ("offered"). */
+    add: (options: VideoOptions = {}): Promise<void> =>
+      this.client.run(
+        () => {
+          this.established();
+          videoDirection(options.direction);
+        },
+        (native) => native.addVideo(this.id, {videoCodecs: options.codecs, videoDirection: options.direction}),
+      ),
+    /** Take the video out and leave the audio, or take back an offer the far end refused. */
+    remove: (): Promise<void> =>
+      this.client.run(() => this.alive(), (native) => native.removeVideo(this.id)),
+    /** Which way pictures may flow: "recvOnly" turns this end's camera off. */
+    direct: (direction: VideoDirection): Promise<void> =>
+      this.client.run(
+        () => {
+          this.established();
+          videoDirection(direction);
+        },
+        (native) => native.directVideo(this.id, direction),
+      ),
+    read: async (): Promise<CallVideo> =>
+      (await this.client.run(() => this.alive(), (native) => native.callVideo(this.id))) as CallVideo,
+    statistics: (): Promise<VideoStatistics> =>
+      this.client.run(() => this.alive(), (native) => native.videoStatistics(this.id)),
+    /** Ask the far end for a picture that decodes on its own. */
+    requestKeyframe: (): Promise<void> =>
+      this.client.run(() => this.alive(), (native) => native.requestKeyframe(this.id)),
+    /** Have the far end's reports settle the encoder's bit rate, up to `most` bits a second. */
+    adaptBitRate: (most: number): Promise<void> =>
+      this.client.run(
+        () => {
+          this.alive();
+          if (!(Number.isInteger(most) && most > 0 && most <= 0xffffffff)) {
+            throw new SipralError('invalidArgument', 'a bit rate is a whole number of bits a second above zero');
+          }
+        },
+        (native) => native.adaptVideoBitRate(this.id, most),
+      ),
+  };
+
   /** Answer a call that arrived. The audio runs on the phone's own devices. */
   async answer(options: AnswerOptions = {}): Promise<void> {
     await this.client.run(
@@ -568,8 +647,9 @@ export class SipralCall {
         if (this.direction !== 'incoming' || this.answered) {
           throw new SipralError('wrongState', `call ${this.id} is not waiting to be answered`);
         }
+        videoDirection(options.video?.direction);
       },
-      (native) => native.answer(this.id, {...options}),
+      (native) => native.answer(this.id, withVideo(options)),
     );
     this.answered = true;
   }
@@ -727,6 +807,16 @@ export class SipralCall {
           this.emitter.emit('digit', payload);
           this.client.emit('digitReceived', payload);
         }
+        break;
+      }
+      case 'videoChanged': {
+        const payload = {
+          call: this,
+          change: (event.videoChange ?? 'changed') as VideoChange,
+          fault: event.videoFault ?? 'none',
+        };
+        this.emitter.emit('videoChanged', payload);
+        this.client.emit('videoChanged', payload);
         break;
       }
       default:
@@ -923,8 +1013,9 @@ export class SipralClient {
         if (target.trim() === '') {
           throw new SipralError('invalidArgument', 'a call needs a target');
         }
+        videoDirection(options.video?.direction);
       },
-      (native) => native.placeCall(account.id, target, {...options}),
+      (native) => native.placeCall(account.id, target, withVideo(options)),
     );
     return this.callFor(id, 'outgoing', target);
   }

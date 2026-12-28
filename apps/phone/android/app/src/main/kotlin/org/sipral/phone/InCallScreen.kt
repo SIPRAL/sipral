@@ -82,10 +82,24 @@ fun InCall(phone: Phone, call: TelecomCall) {
     val number = shownNumber(call.caller)
     val name = call.displayName?.takeIf { it.isNotBlank() && it != number }
     val status = when (call.phase) {
-        TelecomPhase.RINGING -> if (call.direction == TelecomDirection.INCOMING) "Incoming call" else "Ringing"
+        TelecomPhase.RINGING -> when {
+            call.direction != TelecomDirection.INCOMING -> "Ringing"
+            call.id in phone.videoOffered -> "Incoming video call"
+            else -> "Incoming call"
+        }
         TelecomPhase.REQUESTED, TelecomPhase.DIALING -> "Calling..."
         TelecomPhase.ACTIVE, TelecomPhase.HELD -> phone.answeredAt[call.id]?.let { duration(((now - it) / 1000).toInt()) } ?: "Connected"
         TelecomPhase.ENDED -> "Call ended"
+    }
+    val pictures = phone.pictures[call.id]
+    var ordinary by rememberSaveable(call.id) { mutableStateOf(false) }
+    LaunchedEffect(pictures?.stage) {
+        // a video that starts is shown, whatever the last one was left at
+        if (pictures != null && pictures.stage != VideoStage.ON) ordinary = false
+    }
+    if (pictures?.stage == VideoStage.ON && !ordinary) {
+        VideoCall(phone, call, pictures, status, more = { ordinary = true })
+        return
     }
     Column(
         Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding().padding(horizontal = 24.dp),
@@ -109,11 +123,22 @@ fun InCall(phone: Phone, call: TelecomCall) {
         phone.transferError?.let {
             Text(it, color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp))
         }
+        pictures?.let { VideoMessage(phone, it, MaterialTheme.colorScheme.onSurfaceVariant) }
+        if (pictures?.stage == VideoStage.ON) {
+            TextButton(onClick = { ordinary = false }) { Text("Back to the video") }
+        }
         Spacer(Modifier.weight(1f))
         if (ringing) {
+            // refused the camera, the caller's picture is still worth answering for
+            val withVideo = askingForCamera(phone) { phone.answer(call.id, video = true) }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 Labelled("Decline") { RoundAction(Glyphs.hangUp, "Decline", Brand.endRed) { phone.decline(call.id) } }
-                Labelled("Answer") { RoundAction(Glyphs.phone, "Answer", Brand.callGreen) { phone.answer(call.id) } }
+                if (call.id in phone.videoOffered) {
+                    Labelled("Sound only") { RoundAction(Glyphs.phone, "Answer with sound only", Brand.callGreen) { phone.answer(call.id) } }
+                    Labelled("Video") { RoundAction(Glyphs.video, "Answer with video", Brand.callGreen, onClick = withVideo) }
+                } else {
+                    Labelled("Answer") { RoundAction(Glyphs.phone, "Answer", Brand.callGreen) { phone.answer(call.id) } }
+                }
             }
         } else if (keypad) {
             Text(sent.ifEmpty { " " }, fontSize = 28.sp, maxLines = 1, overflow = TextOverflow.StartEllipsis)
@@ -124,7 +149,7 @@ fun InCall(phone: Phone, call: TelecomCall) {
             }, keySize = 64)
             TextButton(onClick = { keypad = false }, modifier = Modifier.padding(top = 8.dp)) { Text("Hide keypad") }
         } else {
-            CallButtons(phone, call, openKeypad = { keypad = true }, transfer = { transferring = true }, chooseRoute = { choosingRoute = true })
+            CallButtons(phone, call, pictures, openKeypad = { keypad = true }, transfer = { transferring = true }, chooseRoute = { choosingRoute = true })
         }
         Spacer(Modifier.height(28.dp))
         if (!ringing) {
@@ -137,6 +162,16 @@ fun InCall(phone: Phone, call: TelecomCall) {
         phone.transfer(call.id, target)
     }
     if (choosingRoute) RouteDialog(phone, call.id) { choosingRoute = false }
+    if (pictures?.stage == VideoStage.OFFERED) {
+        val take = startingVideo(phone, pictures)
+        AlertDialog(
+            onDismissRequest = pictures::notNow,
+            title = { Text("Turn on video?") },
+            text = { Text("The other side wants to go on with video.") },
+            confirmButton = { TextButton(onClick = take) { Text("Video") } },
+            dismissButton = { TextButton(onClick = pictures::notNow) { Text("Not now") } },
+        )
+    }
 }
 
 /** On hold, the network and the audio's quality, and whether it is
@@ -148,6 +183,7 @@ private fun Pills(phone: Phone, call: TelecomCall) {
         if (call.phase == TelecomPhase.HELD) Pill("On hold", Brand.connecting)
         if (call.remoteHold) Pill("Held by the other side", Brand.connecting)
         if (call.id in phone.transferring) Pill("Transferring...", null)
+        if (phone.pictures[call.id]?.stage == VideoStage.ASKED) Pill("Asking for video...", null)
         if (q != null) {
             val network = when (q.network) {
                 SipralLink.WIFI -> "Wi-Fi"
@@ -186,13 +222,20 @@ private fun Pill(text: String, colour: Color?, glyph: ImageVector? = null) {
     }
 }
 
-/** Mute, Keypad, Speaker / Hold, Transfer, Audio. */
+/** Mute, Keypad, Speaker / Hold, Transfer, Audio / Video. */
 @Composable
-private fun CallButtons(phone: Phone, call: TelecomCall, openKeypad: () -> Unit, transfer: () -> Unit, chooseRoute: () -> Unit) {
+private fun CallButtons(
+    phone: Phone,
+    call: TelecomCall,
+    pictures: CallPictures?,
+    openKeypad: () -> Unit,
+    transfer: () -> Unit,
+    chooseRoute: () -> Unit,
+) {
     val up = call.phase == TelecomPhase.ACTIVE || call.phase == TelecomPhase.HELD
     val (_, route) = routesState(call.id)
     val speaker = route?.kind == AudioRoute.Kind.SPEAKER
-    Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
             CallButton(if (call.id in phone.muted) Glyphs.micOff else Glyphs.mic, "Mute", on = call.id in phone.muted) { phone.toggleMute(call.id) }
             CallButton(Glyphs.keypad, "Keypad", enabled = up, onClick = openKeypad)
@@ -207,6 +250,16 @@ private fun CallButtons(phone: Phone, call: TelecomCall, openKeypad: () -> Unit,
             ) { phone.toggleHold(call) }
             CallButton(Glyphs.transfer, "Transfer", enabled = up && call.id !in phone.transferring, onClick = transfer)
             CallButton(Glyphs.headset, "Audio", onClick = chooseRoute)
+        }
+        if (pictures != null) {
+            val start = startingVideo(phone, pictures)
+            val on = pictures.stage == VideoStage.ON
+            CallButton(
+                if (on) Glyphs.videoOff else Glyphs.video,
+                if (on) "Stop video" else "Video",
+                on = on,
+                enabled = call.phase == TelecomPhase.ACTIVE && pictures.stage != VideoStage.ASKED,
+            ) { if (on) pictures.stop() else start() }
         }
     }
 }
@@ -307,7 +360,7 @@ private fun RouteDialog(phone: Phone, id: String, close: () -> Unit) {
 /** The routes the platform offers for call [id] and the one in use, as
  * state the screen follows. */
 @Composable
-private fun routesState(id: String): Pair<List<AudioRoute>, AudioRoute?> {
+fun routesState(id: String): Pair<List<AudioRoute>, AudioRoute?> {
     val all by SipralTelecom.callRoutes.collectAsStateWithLifecycle()
     val routed = all[id]
     val routes by remember(routed) { routed?.routes ?: MutableStateFlow(emptyList()) }.collectAsStateWithLifecycle()

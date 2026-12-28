@@ -168,6 +168,12 @@ public final class SipralStack: @unchecked Sendable {
 
     private let callsQueue = DispatchQueue(label: "org.sipral.stack.calls")
     private var calls: [SipralHandle: Call] = [:]
+    /// Every call's video sockets, and the poll round they were given back
+    /// in: a goodbye leaves from them up to the round after. `videoQueue`.
+    private var videoSockets: [(call: SipralHandle, sockets: VideoSockets, retired: UInt64?)] = []
+    private var pollRound: UInt64 = 0
+    private var pollingOver = false
+    private let videoQueue = DispatchQueue(label: "org.sipral.stack.video")
     private let box: StackBox
     private let closedSemaphore = DispatchSemaphore(value: 0)
     private let stateQueue = DispatchQueue(label: "org.sipral.stack.state")
@@ -344,7 +350,9 @@ public final class SipralStack: @unchecked Sendable {
     /// (`transportFailedData.detail` names destination and reason) and the
     /// waiting call ends as unreachable, `endCause` SIP 513. `streamServer`
     /// (`host:port`) redirects that connection, for a server whose TCP port
-    /// differs from its UDP port.
+    /// differs from its UDP port. `placeCall` and what offers a call again
+    /// wait for it, which ICE with video asks for: two streams with their
+    /// candidates seldom fit.
     ///
     /// `bindHost` is the signalling address. Left `nil`, the socket listens
     /// on every interface and advertises the route toward the first
@@ -886,6 +894,25 @@ public final class SipralStack: @unchecked Sendable {
         }
     }
 
+    /// Runs `ask`, and once more if its request was too large for a datagram
+    /// and refused as `.notSent`: with `transportWanted` answered, it goes
+    /// over the connection opened for it. Not from the poll thread, which
+    /// opens that connection.
+    func asking<R>(_ ask: () throws -> R) throws -> R {
+        do {
+            return try retryingBusy(ask)
+        } catch let error as SipralError where error.status == .notSent && signalling == .udp {
+            let asked = videoQueue.sync { pollRound }
+            let deadline = DispatchTime.now() + .milliseconds(Self.patienceMs + 1000)
+            while !isClosed, DispatchTime.now() < deadline {
+                let heard = videoQueue.sync { pollRound } > asked + 1
+                if heard, signallingQueue.sync(execute: { streamsAsked.isEmpty && streamsOpening.isEmpty }) { break }
+                usleep(5_000)
+            }
+            return try retryingBusy(ask)
+        }
+    }
+
     /// The pin the stack asked a connection to be held to if there is one,
     /// else `tlsTrust`.
     private func streamTrust(for target: StreamTarget) -> TLSTrust {
@@ -950,10 +977,11 @@ public final class SipralStack: @unchecked Sendable {
         let destination = target.destination
         let made: SignallingConnection
         let server = over == .tcp ? streamServer ?? destination : destination
+        // once the stack knows what became of it (`asking(_:)`)
+        defer { signallingQueue.sync { _ = streamsOpening.remove(target) } }
         do {
             try sayOpening(id, target, boundAs: boundAs ?? over)
         } catch {
-            signallingQueue.sync { _ = streamsOpening.remove(target) }
             sayNoStream(id, .other, "to \(destination) not tried: \(error)", over: over)
             return
         }
@@ -965,7 +993,6 @@ public final class SipralStack: @unchecked Sendable {
                 identity: over == .tls ? streamIdentity(for: target) : nil, patienceMs: Self.patienceMs
             )
         } catch {
-            signallingQueue.sync { _ = streamsOpening.remove(target) }
             let refusal = error as? SignallingRefusal
             let kind = refusal?.error ?? .other
             let reached = server == destination ? destination : "\(server) (for \(destination))"
@@ -978,7 +1005,6 @@ public final class SipralStack: @unchecked Sendable {
         }
         let closing = isClosed
         signallingQueue.sync {
-            streamsOpening.remove(target)
             if !closing {
                 streamLinks[id] = (target, made)
             }
@@ -1321,6 +1347,18 @@ public final class SipralStack: @unchecked Sendable {
     /// Milliseconds since creation: the `now_ms` every entry point expects.
     public func nowMs() -> UInt64 {
         (DispatchTime.now().uptimeNanoseconds &- origin.uptimeNanoseconds) / 1_000_000
+    }
+
+    /// `nowMs()` as it was at `uptimeNs` on `DispatchTime`'s clock; `nil` is
+    /// now.
+    func milliseconds(atUptime uptimeNs: UInt64?) -> UInt64 {
+        guard let uptimeNs else { return nowMs() }
+        return uptimeNs <= origin.uptimeNanoseconds ? 0 : (uptimeNs - origin.uptimeNanoseconds) / 1_000_000
+    }
+
+    /// A time of the stack's on `DispatchTime`'s clock.
+    func uptimeNs(atMs ms: UInt64) -> UInt64 {
+        origin.uptimeNanoseconds &+ ms &* 1_000_000
     }
 
     // MARK: - accounts and calls
@@ -1691,6 +1729,11 @@ public final class SipralStack: @unchecked Sendable {
     /// `[]` shows it from an account that withholds it, `nil` keeps the
     /// account's. Write `[]`, not `.none`: on this optional parameter Swift
     /// reads a bare `.none` as `nil`, which keeps a withheld number withheld.
+    ///
+    /// `video` offers video beside the audio, on a socket of its own;
+    /// `Call.videoEvents()` says what became of it. A far end without video
+    /// takes the call without it. With ICE and DTLS-SRTP the video has a path
+    /// and keys of its own, and its socket is mapped beside the audio's.
     public func placeCall(
         account: Account,
         target: String,
@@ -1707,12 +1750,13 @@ public final class SipralStack: @unchecked Sendable {
         followRedirects: Bool = false,
         iceTrickle: SipralIceTrickle? = nil,
         caller: String? = nil,
-        privacy: Privacy? = nil
+        privacy: Privacy? = nil,
+        video: VideoOptions? = nil
     ) throws -> Call {
         try place(
             account: account, target: target, mediaHost: mediaHost, mediaPort: mediaPort, destination: destination,
             srtp: srtp, ice: ice, headers: headers, codecs: codecs, text: text, feedback: feedback, focus: focus,
-            followRedirects: followRedirects, iceTrickle: iceTrickle, caller: caller, privacy: privacy,
+            followRedirects: followRedirects, iceTrickle: iceTrickle, caller: caller, privacy: privacy, video: video,
             consulting: nil
         )
     }
@@ -1736,23 +1780,33 @@ public final class SipralStack: @unchecked Sendable {
         iceTrickle: SipralIceTrickle?,
         caller: String? = nil,
         privacy: Privacy? = nil,
+        video: VideoOptions? = nil,
         consulting: SipralHandle?
     ) throws -> Call {
         let mediaHost = self.mediaHost(mediaHost, account: account, destination: destination)
         let mediaSocket = try openMediaSocket(host: mediaHost, port: mediaPort)
         let textSocket: UDPSocket?
+        let videoSockets: VideoSockets?
+        do {
+            videoSockets = try video.map {
+                try openVideoSockets(host: $0.host ?? mediaHost, port: $0.port, beside: mediaSocket)
+            }
+        } catch {
+            giveBackMediaSocket(mediaSocket)
+            throw error
+        }
         do {
             textSocket = text ? try UDPSocket(host: mediaHost, port: 0) : nil
         } catch {
             giveBackMediaSocket(mediaSocket)
+            if let videoSockets { retireVideoSockets(videoSockets) }
             throw error
         }
         let stackHandle = handle
 
         let callHandle: SipralHandle
         do {
-            try mapMediaSocket(mediaSocket)
-            let now = nowMs()
+            if videoSockets == nil { try mapMediaSocket(mediaSocket) }
             callHandle = try CStrings.with(
                 [target, mediaSocket.localAddress, destination, codecs, textSocket?.localAddress, caller]
             ) { parts in
@@ -1778,19 +1832,30 @@ public final class SipralStack: @unchecked Sendable {
                 config.caller = parts[5].pointer
                 config.caller_len = parts[5].count
                 config.privacy = privacy.map { $0.isEmpty ? Privacy.none.rawValue : $0.rawValue } ?? 0
-                return try retryingBusy {
+                return try asking {
                     if let consulting {
                         return try Sipral.callConsult(
-                            stack: stackHandle, call: consulting, config: config, configHeaders: headers, nowMs: now
+                            stack: stackHandle, call: consulting, config: config, configHeaders: headers,
+                            nowMs: nowMs()
                         )
                     }
+                    if let video, let videoSockets {
+                        return try video.withConfig(at: videoSockets.localAddress) { videoConfig in
+                            try Sipral.callPlaceWithVideo(
+                                stack: stackHandle, account: account.handle, config: config, configHeaders: headers,
+                                video: videoConfig, nowMs: nowMs()
+                            )
+                        }
+                    }
                     return try Sipral.callPlace(
-                        stack: stackHandle, account: account.handle, config: config, configHeaders: headers, nowMs: now
+                        stack: stackHandle, account: account.handle, config: config, configHeaders: headers,
+                        nowMs: nowMs()
                     )
                 }
             }
         } catch {
             giveBackMediaSocket(mediaSocket)
+            if let videoSockets { retireVideoSockets(videoSockets) }
             textSocket?.close()
             throw error
         }
@@ -1798,6 +1863,10 @@ public final class SipralStack: @unchecked Sendable {
         let call = Call(
             stack: self, handle: callHandle, mediaSocket: mediaSocket, textSocket: textSocket, account: account
         )
+        if let videoSockets {
+            videoSocketsGiven(videoSockets, to: callHandle)
+            _ = call.exchangeVideoSockets(videoSockets)
+        }
         registerCall(call)
         return call
     }
@@ -1807,7 +1876,8 @@ public final class SipralStack: @unchecked Sendable {
     /// take `Call.events()`, then `Call.answer()`.
     ///
     /// `text` accepts offered real-time text on its own socket; `codecs`,
-    /// `focus` and `feedback` are as in `Call.answer(codecs:focus:feedback:)`.
+    /// `focus`, `feedback` and `video` are as in
+    /// `Call.answer(codecs:focus:feedback:video:)`.
     public func answerCall(
         _ event: SipralEvent,
         mediaHost: String? = nil,
@@ -1815,11 +1885,17 @@ public final class SipralStack: @unchecked Sendable {
         text: Bool = false,
         codecs: String? = nil,
         focus: Bool = false,
-        feedback: Bool = false
+        feedback: Bool = false,
+        video: VideoOptions? = nil
     ) throws -> Call {
         let call = try takeIncomingCall(event, mediaHost: mediaHost, mediaPort: mediaPort, text: text)
-        try call.answer(codecs: codecs, focus: focus, feedback: feedback)
+        try call.answer(codecs: codecs, focus: focus, feedback: feedback, video: video)
         return call
+    }
+
+    /// `Call.offersVideo()` for `event`'s incoming call, before it is taken.
+    public func offersVideo(_ event: SipralEvent) throws -> Bool {
+        try retryingBusy { try Sipral.callOffersVideo(stack: handle, call: event.call) != 0 }
     }
 
     /// A `Call` for an incoming call that is left ringing: its media socket
@@ -1984,6 +2060,154 @@ public final class SipralStack: @unchecked Sendable {
         callsQueue.sync { Array(calls.values) }.filter { !$0.ended }.count
     }
 
+    // MARK: - video sockets
+
+    /// A video socket at `host` and the one after it, mapped where there is a
+    /// STUN server, together with the audio's `mediaSocket` if named: at
+    /// `port` if named, else from the RTP range or wherever the OS has two in
+    /// a row.
+    func openVideoSockets(host: String, port: UInt16, beside mediaSocket: UDPSocket? = nil) throws -> VideoSockets {
+        let (rtp, rtcp) = try videoPair(host: host, port: port)
+        do {
+            let mapped = try mapMediaSockets([rtp] + (mediaSocket.map { [$0] } ?? []))
+            return VideoSockets(rtp: rtp, rtcp: rtcp, publicAddress: mapped[0])
+        } catch {
+            rtcp.close()
+            giveBackMediaSocket(rtp)
+            throw error
+        }
+    }
+
+    private func videoPair(host: String, port: UInt16) throws -> (UDPSocket, UDPSocket) {
+        var failure: Error?
+        for _ in 0..<(port == 0 ? 64 : 1) {
+            let rtp = try openMediaSocket(host: host, port: port)
+            let bound = UDPSocket.parse(rtp.localAddress).port
+            do {
+                // RFC 3550 §11: the even port, and RTCP on the odd one after it
+                guard bound != .max, port != 0 || bound % 2 == 0 else {
+                    throw SipralBindingError.socket("port \(bound) has no RTCP port after it")
+                }
+                return (rtp, try UDPSocket(host: host, port: bound + 1))
+            } catch {
+                rtp.close()
+                giveBackPort(bound)
+                failure = error
+            }
+        }
+        throw failure ?? SipralError(status: .exhausted, message: "no two ports in a row could be bound")
+    }
+
+    /// `call`'s goodbyes leave from `sockets` until they are given back.
+    func videoSocketsGiven(_ sockets: VideoSockets, to call: SipralHandle) {
+        videoQueue.sync { videoSockets.append((call, sockets, nil)) }
+    }
+
+    /// Close `sockets` once a goodbye that is still to come has left, and the
+    /// TURN server has answered the end of their relay. Until then the poll
+    /// thread reads them again.
+    func retireVideoSockets(_ sockets: VideoSockets) {
+        let local = sockets.localAddress
+        forgetMapping(local)
+        if turnServer != nil {
+            natQueue.sync { stunSockets[local] = sockets.media }
+        }
+        drainStun()
+        let held = natHeld(local)
+        let now = videoQueue.sync { () -> Bool in
+            let index = videoSockets.firstIndex { $0.sockets === sockets }
+            guard !pollingOver, index != nil || held else {
+                videoSockets.removeAll { $0.sockets === sockets }
+                return true
+            }
+            if let index {
+                videoSockets[index].retired = pollRound
+            } else {
+                videoSockets.append((0, sockets, pollRound))
+            }
+            return false
+        }
+        if now { closeVideoSockets(sockets) }
+    }
+
+    private func closeVideoSockets(_ sockets: VideoSockets) {
+        mediaSocketTaken(sockets.localAddress)
+        sockets.close()
+        giveBackPort(UDPSocket.parse(sockets.localAddress).port)
+    }
+
+    /// The call a video socket at `local` belongs to has something to send.
+    private func wakeVideo(at local: String) {
+        let call = videoQueue.sync { videoSockets.last { $0.sockets.localAddress == local }?.call }
+        call.flatMap(callFor)?.video?.changed()
+    }
+
+    /// Tell each call what became of its video, the video already in place.
+    private func drainVideoEvents() {
+        var told: [SipralHandle: Call] = [:]
+        while let event = try? retryingBusy({ try Sipral.stackPollVideoEvent(stack: handle) }),
+              let change = SipralVideoChange(rawValue: event.change), change != .none {
+            guard let call = callFor(event.call) else { continue }
+            told[event.call] = call
+            call.deliver(CallVideoEvent(change: change, fault: SipralMediaFault(rawValue: event.fault) ?? .other))
+        }
+        told.values.forEach { $0.videoSettled() }
+    }
+
+    /// Send the last packets of the videos that ended, each from the socket it
+    /// names, and close the sockets that had a whole round for theirs.
+    private func drainVideoFarewells() {
+        var destination = [CChar](repeating: 0, count: Sipral.addressBytes)
+        while true {
+            var packet = sipral_video_packet_t.sized()
+            packet.data = farewellData
+            packet.capacity = 1500
+            let call = destination.withUnsafeMutableBufferPointer { buffer -> SipralHandle? in
+                packet.destination = buffer.baseAddress
+                packet.destination_capacity = buffer.count
+                return try? retryingBusy { try Sipral.stackPollVideoFarewell(stack: handle, packet: &packet) }
+            }
+            guard let call, packet.len > 0 else { break }
+            let port = packet.from_port &- packet.control
+            guard let sockets = videoQueue.sync(execute: {
+                videoSockets.first {
+                    $0.call == call && UInt32(UDPSocket.parse($0.sockets.localAddress).port) == port
+                }?.sockets
+            }) else { continue }
+            let payload = Array(UnsafeBufferPointer(start: farewellData, count: packet.len))
+            if Self.overStream(packet.protocol) {
+                writeTurn(sockets.localAddress, payload)
+                continue
+            }
+            sockets.send(
+                payload,
+                to: String(
+                    decoding: destination.prefix(packet.destination_len).map(UInt8.init(bitPattern:)), as: UTF8.self
+                ),
+                control: packet.control != 0
+            )
+        }
+        let due = videoQueue.sync { videoSockets.filter { ($0.retired ?? .max) < pollRound }.map(\.sockets) }
+        for sockets in due where !natHeld(sockets.localAddress) {
+            videoQueue.sync { videoSockets.removeAll { $0.sockets === sockets } }
+            closeVideoSockets(sockets)
+        }
+    }
+
+    /// The poll thread is gone, and with it every goodbye.
+    private func closeVideoSockets() {
+        let left = videoQueue.sync { () -> [VideoSockets] in
+            pollingOver = true
+            defer { videoSockets.removeAll() }
+            return videoSockets.map(\.sockets)
+        }
+        left.forEach(closeVideoSockets)
+    }
+
+    /// Video sockets still open; `internal` for tests.
+    var debugVideoSockets: Int { videoQueue.sync { videoSockets.count } }
+    var debugVideoDescriptors: [Int32] { videoQueue.sync { videoSockets.flatMap(\.sockets.debugDescriptors) } }
+
     // MARK: - media sockets behind a NAT
 
     /// STUN gives up after 5.5 s, and so does each of the two requests an
@@ -1998,23 +2222,40 @@ public final class SipralStack: @unchecked Sendable {
     /// a STUN server.
     @discardableResult
     private func mapMediaSocket(_ socket: UDPSocket) throws -> String? {
-        guard stunServer != nil else { return nil }
-        let local = socket.localAddress
-        let waiter = NatWaiter(needsRelay: turnServer != nil)
+        try mapMediaSockets([socket])[0]
+    }
+
+    /// `mapMediaSocket` for several at once, in one wait.
+    private func mapMediaSockets(_ sockets: [UDPSocket]) throws -> [String?] {
+        guard stunServer != nil else { return sockets.map { _ in nil } }
+        let asked = sockets.map { (local: $0.localAddress, waiter: NatWaiter(needsRelay: turnServer != nil)) }
         natQueue.sync {
-            stunSockets[local] = socket
-            natWaiters[local] = waiter
+            for (socket, (local, waiter)) in zip(sockets, asked) {
+                stunSockets[local] = socket
+                natWaiters[local] = waiter
+            }
         }
-        defer { natQueue.sync { _ = natWaiters.removeValue(forKey: local) } }
-        try retryingBusy { try Sipral.stackNatMap(stack: handle, local: local, nowMs: nowMs()) }
-        _ = waiter.done.wait(timeout: .now() + natPatience)
-        return natQueue.sync { waiter.publicAddress }
+        defer { natQueue.sync { asked.forEach { natWaiters[$0.local] = nil } } }
+        for (local, _) in asked {
+            try retryingBusy { try Sipral.stackNatMap(stack: handle, local: local, nowMs: nowMs()) }
+        }
+        let deadline = DispatchTime.now() + natPatience
+        return asked.map { _, waiter in
+            _ = waiter.done.wait(timeout: deadline)
+            return natQueue.sync { waiter.publicAddress }
+        }
     }
 
     /// The public address of the socket `Call.moveMedia` binds, or `nil`
     /// without STUN.
     func mapMovedSocket(_ socket: UDPSocket) throws -> String? {
         try mapMediaSocket(socket)
+    }
+
+    /// Stop refreshing the old socket's mapping. No-op without STUN.
+    private func forgetMapping(_ local: String) {
+        guard stunServer != nil else { return }
+        try? retryingBusy { try Sipral.stackNatUnmap(stack: handle, local: local, nowMs: nowMs()) }
     }
 
     /// Whether `local` is still needed for the TURN server's answer to its
@@ -2107,11 +2348,11 @@ public final class SipralStack: @unchecked Sendable {
         }
     }
 
-    /// A call moved away from `socket`: send what gives back the relay on it,
-    /// or on the new socket if the call has no use for that one.
-    func leaveMediaSocket(_ socket: UDPSocket) {
+    /// A call moved away from `sockets`: send what gives back the relays on
+    /// them, or on the new ones if the call has no use for those.
+    func leaveMediaSockets(_ sockets: [UDPSocket]) {
         guard stunServer != nil else { return }
-        natQueue.sync { stunSockets[socket.localAddress] = socket }
+        natQueue.sync { sockets.forEach { stunSockets[$0.localAddress] = $0 } }
         drainStun()
     }
 
@@ -2124,8 +2365,7 @@ public final class SipralStack: @unchecked Sendable {
 
     /// The Refresh that ends the relay leaves from the socket itself.
     private func unmapAndClose(_ socket: UDPSocket) {
-        let local = socket.localAddress
-        try? retryingBusy { try Sipral.stackNatUnmap(stack: handle, local: local, nowMs: nowMs()) }
+        forgetMapping(socket.localAddress)
         drainStun()
         closeMediaSocket(socket)
     }
@@ -2176,7 +2416,7 @@ public final class SipralStack: @unchecked Sendable {
 
     // MARK: - a TURN server reached over TCP or TLS
 
-    private static func overStream(_ protocolRaw: UInt32) -> Bool {
+    static func overStream(_ protocolRaw: UInt32) -> Bool {
         protocolRaw == SipralTransport.tcp.rawValue || protocolRaw == SipralTransport.tls.rawValue
     }
 
@@ -2226,6 +2466,7 @@ public final class SipralStack: @unchecked Sendable {
                         try Sipral.stackTurnClosed(stack: self.handle, local: local, nowMs: self.nowMs())
                     }
                 }
+                self.wakeVideo(at: local)
             },
             bytes: { [weak self] bytes in self?.turnReceived(local, bytes) },
             closed: { [weak self] in
@@ -2235,6 +2476,7 @@ public final class SipralStack: @unchecked Sendable {
                 try? retryingBusy {
                     try Sipral.stackTurnClosed(stack: self.handle, local: local, nowMs: self.nowMs())
                 }
+                self.wakeVideo(at: local)
             }
         )
         natQueue.sync { turnConnections[local] = connection }
@@ -2244,9 +2486,10 @@ public final class SipralStack: @unchecked Sendable {
     /// busy stack is waited for. A connection the stack found broken is
     /// closed silently.
     private func turnReceived(_ local: String, _ bytes: [UInt8]) {
-        while !isClosed {
+        while !stateQueue.sync(execute: { saidGoodbye }) {
             do {
                 try Sipral.stackTurnReceive(stack: handle, local: local, data: bytes, nowMs: nowMs())
+                wakeVideo(at: local)
                 return
             } catch let error as SipralError where error.status == .busy || error.status == .clockBehind {
                 usleep(1_000)
@@ -2608,11 +2851,14 @@ public final class SipralStack: @unchecked Sendable {
                     )
                 }
             }
+            videoQueue.sync { pollRound += 1 }
             guard (try? Sipral.stackPoll(stack: handle, nowMs: nowMs())) != nil else { continue }
             drainTransmit()
             drainStun()
             drainFarewells()
             seeOff()
+            drainVideoEvents()
+            drainVideoFarewells()
             actOnTurnStreams()
             // where a server was located before any connection to it is
             // opened: the connection finds its account's pin and name by it
@@ -2701,16 +2947,24 @@ public final class SipralStack: @unchecked Sendable {
         for call in openCalls {
             call.close()
         }
+        // A video's goodbye takes a round, and the end of its relay the
+        // server's answer.
+        let patience = DispatchTime.now() + 1
+        while debugVideoSockets > 0, DispatchTime.now() < patience {
+            usleep(10_000)
+        }
         // A socket mapped for a call that was never placed still holds a
         // relay the server would keep for up to ten minutes after the stack
         // is gone, since `sipral_stack_destroy` sends nothing.
-        let unspent = natQueue.sync { Array(stunSockets.values) }
+        let videos = Set(videoQueue.sync { videoSockets.map(\.sockets.localAddress) })
+        let unspent = natQueue.sync { stunSockets.filter { !videos.contains($0.key) }.map(\.value) }
         for socket in unspent {
             giveBackMediaSocket(socket)
         }
 
         stateQueue.sync { saidGoodbye = true }
         _ = closedSemaphore.wait(timeout: .now() + 5)
+        closeVideoSockets()
         // Remaining TURN connections: releases were sent above.
         let connections = natQueue.sync { () -> [TurnConnection] in
             defer { turnConnections = [:] }

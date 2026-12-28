@@ -159,7 +159,8 @@ public sealed partial class SipralStack
                     $"to {destination} not tried: streamFallback is off");
                 continue;
             }
-            new Thread(() => OpenSipStream(transport, target, over, bound))
+            Interlocked.Increment(ref _streamsUnsettled);
+            new Thread(() => CarrySipStream(transport, target, over, bound))
             {
                 IsBackground = true,
                 Name = "sipral-stream",
@@ -229,20 +230,36 @@ public sealed partial class SipralStack
         }
     }
 
+    private void CarrySipStream(uint transport, StreamTarget target, SipralTransport over, SipralTransport bound)
+    {
+        SipStream? stream;
+        try
+        {
+            stream = OpenSipStream(transport, target, over, bound);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _streamsUnsettled);
+        }
+        if (stream is not null)
+        {
+            ReadSipStream(stream);
+        }
+    }
+
     // Says so (SayOpening), connects (to streamServer instead, for TCP, when
     // given), checked against target, binds it as the stream to its
-    // destination, as `bound` (WS/WSS for a WebSocket), and reads it. A
-    // failure is reported on the same transport id, which ends whatever was
+    // destination, as `bound` (WS/WSS for a WebSocket), and hands it back to
+    // be read. A failure is reported on the same transport id, which ends whatever was
     // waiting: the accounts of that identity alone.
-    private void OpenSipStream(
-        uint transport, StreamTarget target, SipralTransport over = SipralTransport.Tcp, SipralTransport? bound = null)
+    private SipStream? OpenSipStream(uint transport, StreamTarget target, SipralTransport over, SipralTransport bound)
     {
         SipStream stream;
         var destination = target.Destination;
         var server = over == SipralTransport.Tcp ? _streamServer ?? destination : destination;
         try
         {
-            SayOpening(transport, target, bound ?? over);
+            SayOpening(transport, target, bound);
         }
         catch (Exception ex) when (ex is SipralException or ObjectDisposedException)
         {
@@ -251,7 +268,7 @@ public sealed partial class SipralStack
                 _streamsOpening.Remove(target);
             }
             SayNoStream(transport, SipralTransportError.Other, $"to {destination} not tried: {ex.Message}", over);
-            return;
+            return null;
         }
         try
         {
@@ -328,7 +345,7 @@ public sealed partial class SipralStack
             SayNoStream(transport, error,
                 $"to {reached} {Verdict(error)}{(said.Length == 0 ? "" : ": " + said)}", over,
                 refused?.Tls ?? SipralTlsFailure.None);
-            return;
+            return null;
         }
         lock (_streamLock)
         {
@@ -337,7 +354,7 @@ public sealed partial class SipralStack
             {
                 stream.Stream.Dispose();
                 stream.Client.Dispose();
-                return;
+                return null;
             }
             _sipStreams[transport] = stream;
         }
@@ -347,7 +364,7 @@ public sealed partial class SipralStack
         {
             SipralErrors.Call(
                 () => NativeMethods.sipral_stack_transport_bind(
-                    Handle, transport, (uint)(bound ?? over), local, (nuint)local.Length,
+                    Handle, transport, (uint)bound, local, (nuint)local.Length,
                     remote, (nuint)remote.Length, NowMs, out _),
                 "sipral_stack_transport_bind");
         }
@@ -356,9 +373,9 @@ public sealed partial class SipralStack
             LoseSipStream(transport, tell: false);
             SayNoStream(transport, SipralTransportError.Other,
                 $"to {destination} connected, and the stack would not bind it: {ex.Message}");
-            return;
+            return null;
         }
-        ReadSipStream(stream);
+        return stream;
     }
 
     private void ReadSipStream(SipStream stream)

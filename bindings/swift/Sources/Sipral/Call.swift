@@ -107,6 +107,30 @@ public final class Call: @unchecked Sendable {
     /// The call's real-time text socket, as `host:port`, when it has one.
     public let textAddress: String?
 
+    let videoBroadcast = Broadcast<CallVideoEvent>(
+        label: "org.sipral.call.video", policy: .bufferingNewest(Call.eventBuffer)
+    )
+    private var _video: CallVideo?
+    /// What the call was given for its video, kept while the far end may still
+    /// take it.
+    private var _videoSockets: VideoSockets?
+    /// What `ringMedia(video:)` described, which the answer keeps.
+    private var _rungVideo: VideoOptions?
+    /// Its last video ended, and nothing has taken its place.
+    private var videoOver = false
+
+    /// The running video, set before `.started` is read from `videoEvents()`
+    /// and `nil` once it ended.
+    public var video: CallVideo? { stateQueue.sync { _video } }
+
+    private var _videoAnswer: VideoOptions?
+    /// What `answer()` takes the offered video with when it names none, for a
+    /// call answered on the system's screen (`CallKitBridge`).
+    public var videoAnswer: VideoOptions? {
+        get { stateQueue.sync { _videoAnswer } }
+        set { stateQueue.sync { _videoAnswer = newValue } }
+    }
+
     /// The running recording session, if any.
     private var _recordingSession: RecordingSession?
     public var recordingSession: RecordingSession? { stateQueue.sync { _recordingSession } }
@@ -160,10 +184,12 @@ public final class Call: @unchecked Sendable {
             media?.ended(with: record)
         }
         if event.kindRaw == SipralEventKind.callEnded.rawValue {
+            takeVideo()?.close()
             stateQueue.sync { _ended = true }
             eventBroadcast.finish(after: event)
             dtmfBroadcast.finish()
             textBroadcast.finish()
+            videoBroadcast.finish()
             return
         }
         if let typed = event.textData {
@@ -174,6 +200,70 @@ public final class Call: @unchecked Sendable {
             || event.kindRaw == SipralEventKind.inBandDigit.rawValue
         if isDigit, let digit = event.mediaData?.digit {
             dtmfBroadcast.send(digit)
+        }
+    }
+
+    /// Called by `SipralStack` on its poll thread, after the poll. As with
+    /// `deliver(_:)`, `video` is right before a reader sees `event`.
+    func deliver(_ event: CallVideoEvent) {
+        switch event.change {
+        case .started:
+            takeVideo()?.close()
+            if let sockets = stateQueue.sync(execute: { _videoSockets }) {
+                stack.mediaSocketTaken(sockets.localAddress)
+                let minted = try? CallVideo(stack: stack, callHandle: handle, sockets: sockets)
+                let unwanted = stateQueue.sync { () -> CallVideo? in
+                    videoOver = false
+                    guard !_closed else { return minted }
+                    _video = minted
+                    return nil
+                }
+                unwanted?.close()
+            }
+        case .changed, .keyframeRequested, .pathFound:
+            video?.changed()
+        case .ended:
+            takeVideo()?.close()
+            stateQueue.sync { videoOver = true }
+        case .failed:
+            if event.fault == .ice, let video {
+                // its path is lost, and `restartIce()` finds it another
+                video.changed()
+                break
+            }
+            takeVideo()?.close()
+            stateQueue.sync { videoOver = true }
+        case .refused, .offered, .none:
+            break
+        }
+        videoBroadcast.send(event)
+    }
+
+    /// Every change of this round is told: a video that ended with none in
+    /// its place leaves its sockets.
+    func videoSettled() {
+        let over = stateQueue.sync { () -> VideoSockets? in
+            guard videoOver else { return nil }
+            videoOver = false
+            defer { _videoSockets = nil }
+            return _videoSockets
+        }
+        if let over { stack.retireVideoSockets(over) }
+    }
+
+    private func takeVideo() -> CallVideo? {
+        stateQueue.sync {
+            defer { _video = nil }
+            return _video
+        }
+    }
+
+    /// The sockets the call's video runs on from now on, for the ones before.
+    func exchangeVideoSockets(_ fresh: VideoSockets?) -> VideoSockets? {
+        stateQueue.sync {
+            defer { _videoSockets = fresh }
+            videoOver = false
+            return _videoSockets
         }
     }
 
@@ -196,7 +286,38 @@ public final class Call: @unchecked Sendable {
     /// marks this end as a conference focus (RFC 4579). An offer asking for
     /// RTCP feedback is answered on RTP/AVPF regardless (RFC 4585 §4.1);
     /// `feedback` adds Generic NACKs and reduced-size RTCP.
-    public func answer(codecs: String? = nil, focus: Bool = false, feedback: Bool = false) throws {
+    ///
+    /// `video` takes the video the far end offers (`offersVideo()`), and any
+    /// it adds later. With `nil`, and no `videoAnswer`, the video offered is
+    /// refused and the audio goes on alone. A call rung with
+    /// `ringMedia(video:)` keeps the video it rang with; one rung with media
+    /// and no video is `.wrongState` here with some: answer without, then
+    /// `addVideo(_:)`.
+    public func answer(
+        codecs: String? = nil, focus: Bool = false, feedback: Bool = false, video: VideoOptions? = nil
+    ) throws {
+        if let rung = stateQueue.sync(execute: { _videoSockets == nil ? nil : _rungVideo }) {
+            try rung.withConfig(at: videoAddress) { videoConfig in
+                try answering(codecs: codecs, focus: focus, feedback: feedback) { config in
+                    try Sipral.callAnswerWithVideo(
+                        stack: stack.handle, call: handle, config: config, configHeaders: [], video: videoConfig,
+                        nowMs: stack.nowMs()
+                    )
+                }
+            }
+            return
+        }
+        if let video = video ?? videoAnswer {
+            try givingVideo(video) { videoConfig in
+                try answering(codecs: codecs, focus: focus, feedback: feedback) { config in
+                    try Sipral.callAnswerWithVideo(
+                        stack: stack.handle, call: handle, config: config, configHeaders: [], video: videoConfig,
+                        nowMs: stack.nowMs()
+                    )
+                }
+            }
+            return
+        }
         guard textSocket != nil || codecs != nil || focus || feedback else {
             try retryingBusy {
                 try Sipral.callAnswerMedia(
@@ -205,6 +326,17 @@ public final class Call: @unchecked Sendable {
             }
             return
         }
+        try answering(codecs: codecs, focus: focus, feedback: feedback) { config in
+            try Sipral.callAnswerWith(
+                stack: stack.handle, call: handle, config: config, configHeaders: [], nowMs: stack.nowMs()
+            )
+        }
+    }
+
+    /// Runs `answer` with the call's own sockets and these choices.
+    private func answering(
+        codecs: String?, focus: Bool, feedback: Bool, _ answer: (sipral_call_config_t) throws -> Void
+    ) throws {
         try CStrings.with([mediaAddress, textAddress, codecs]) { parts in
             var config = sipral_call_config_t.sized()
             config.media_address = parts[0].pointer
@@ -215,11 +347,7 @@ public final class Call: @unchecked Sendable {
             config.codecs_len = parts[2].count
             config.focus = focus ? 1 : 0
             config.feedback = feedback ? SipralToggle.on.rawValue : 0
-            try retryingBusy {
-                try Sipral.callAnswerWith(
-                    stack: stack.handle, call: handle, config: config, configHeaders: [], nowMs: stack.nowMs()
-                )
-            }
+            try retryingBusy { try answer(config) }
         }
     }
 
@@ -233,6 +361,35 @@ public final class Call: @unchecked Sendable {
             try Sipral.callRing(stack: stack.handle, call: handle, sdp: [], nowMs: stack.nowMs())
         }
     }
+
+    /// `sipral_call_ring_media`: ring with this end's audio already running,
+    /// so the caller hears what is played before anybody answers; with
+    /// `video`, `sipral_call_ring_media_with_video`, and sees it too.
+    /// `answer()` keeps what was described here. `codecs`, `focus` and
+    /// `feedback` are as in `answer(codecs:focus:feedback:video:)`.
+    public func ringMedia(
+        codecs: String? = nil, focus: Bool = false, feedback: Bool = false, video: VideoOptions? = nil
+    ) throws {
+        guard let video else {
+            try answering(codecs: codecs, focus: focus, feedback: feedback) { config in
+                try Sipral.callRingMedia(
+                    stack: stack.handle, call: handle, config: config, configHeaders: [], nowMs: stack.nowMs()
+                )
+            }
+            return
+        }
+        try givingVideo(video) { videoConfig in
+            try answering(codecs: codecs, focus: focus, feedback: feedback) { config in
+                try Sipral.callRingMediaWithVideo(
+                    stack: stack.handle, call: handle, config: config, configHeaders: [], video: videoConfig,
+                    nowMs: stack.nowMs()
+                )
+            }
+        }
+        stateQueue.sync { _rungVideo = video }
+    }
+
+    private var videoAddress: String { stateQueue.sync { _videoSockets?.localAddress ?? "" } }
 
     /// `sipral_call_reject`: 486 Busy Here, 603 Decline, or whatever
     /// response code fits.
@@ -288,42 +445,94 @@ public final class Call: @unchecked Sendable {
     /// and the port (RFC 3264 §8.3.1) with the new `Contact`. The new socket
     /// is used whatever the answer: `.sessionChanged` or
     /// `.sessionChangeFailed`. Under ICE the re-INVITE offers a restart from
-    /// the new socket, and audio goes on at `.mediaPathChosen`.
+    /// the new socket, and audio goes on at `.mediaPathChosen`. A video moves
+    /// with its call, to sockets of its own at `host`.
+    ///
+    /// `.wrongState` with another change of the call still unanswered: ask
+    /// again a little later.
     public func moveMedia(host: String? = nil, port: UInt16 = 0) throws {
         try stack.moving {
             guard let media else {
                 throw SipralError(status: .wrongState, message: "the call has no media to move yet")
             }
-            let fresh = try stack.openMediaSocket(host: host ?? stack.currentHost, port: port)
+            let host = host ?? stack.currentHost
+            let fresh = try stack.openMediaSocket(host: host, port: port)
+            var video: (from: VideoSockets, to: VideoSockets)?
             do {
                 let publicAddress = try stack.mapMovedSocket(fresh)
-                try retryingBusy {
+                video = try offerVideo(at: host)
+                try stack.asking {
                     try Sipral.callMediaReaddress(
                         stack: stack.handle, call: handle, mediaAddress: fresh.localAddress,
                         publicAddress: publicAddress ?? "", nowMs: stack.nowMs()
                     )
                 }
             } catch {
+                if let video {
+                    try? tellVideo(at: video.from)
+                    stack.retireVideoSockets(video.to)
+                }
                 stack.giveBackMediaSocket(fresh)
                 throw error
             }
             // no longer read by the media before the TURN server can answer on it
             let left = media.replaceSocket(with: fresh)
-            stack.leaveMediaSocket(left)
+            stack.leaveMediaSockets([left] + (video.map { [$0.from.media] } ?? []))
             stack.mediaSocketTaken(fresh.localAddress)
             stack.retireMediaSocket(left)
             stateQueue.sync { _mediaAddress = fresh.localAddress }
+            if let video { moveVideo(from: video.from, to: video.to) }
         }
     }
 
-    public func hold() throws {
+    /// Give the call's video, if it has any, sockets at `host` for the
+    /// re-INVITE about to describe both. Under ICE it stays on the old ones
+    /// until that has left.
+    private func offerVideo(at host: String) throws -> (from: VideoSockets, to: VideoSockets)? {
+        guard let old = stateQueue.sync(execute: { _videoSockets }) else { return nil }
+        let fresh = try stack.openVideoSockets(host: host, port: 0)
+        do {
+            try tellVideo(at: fresh)
+            return (old, fresh)
+        } catch {
+            // the call has no video to move, and its audio still can
+            stack.retireVideoSockets(fresh)
+            return nil
+        }
+    }
+
+    private func tellVideo(at sockets: VideoSockets) throws {
         try retryingBusy {
+            try Sipral.callMoveVideo(
+                stack: stack.handle, call: handle, address: sockets.localAddress,
+                publicAddress: sockets.publicAddress ?? ""
+            )
+        }
+    }
+
+    /// The video goes on from `new`, unless it ended or was replaced on the
+    /// way.
+    private func moveVideo(from old: VideoSockets, to new: VideoSockets) {
+        stack.videoSocketsGiven(new, to: handle)
+        stack.mediaSocketTaken(new.localAddress)
+        let moved = stateQueue.sync { () -> Bool in
+            guard _videoSockets === old else { return false }
+            _videoSockets = new
+            return true
+        }
+        guard moved else { return stack.retireVideoSockets(new) }
+        video?.replaceSockets(with: new)
+        stack.retireVideoSockets(old)
+    }
+
+    public func hold() throws {
+        try stack.asking {
             try Sipral.callHold(stack: stack.handle, call: handle, nowMs: stack.nowMs())
         }
     }
 
     public func resume() throws {
-        try retryingBusy {
+        try stack.asking {
             try Sipral.callResume(stack: stack.handle, call: handle, nowMs: stack.nowMs())
         }
     }
@@ -383,11 +592,12 @@ public final class Call: @unchecked Sendable {
     }
 
     /// `sipral_call_restart_ice`: re-offer with new ICE credentials (RFC 8445
-    /// §9) and recheck pairs while the current path carries audio; for lost
-    /// consent (a network change is `moveMedia`'s). The new path arrives as
-    /// `.mediaPathChosen`.
+    /// §9), the video's too, and recheck pairs while the current path carries
+    /// audio; for lost consent (a network change is `moveMedia`'s). The
+    /// audio's new path arrives as `.mediaPathChosen`; a video that had lost
+    /// its own is sending again (`CallVideoInfo.sending`) once it has another.
     public func restartIce() throws {
-        try retryingBusy {
+        try stack.asking {
             try Sipral.callRestartIce(stack: stack.handle, call: handle, nowMs: stack.nowMs())
         }
     }
@@ -591,10 +801,15 @@ public final class Call: @unchecked Sendable {
             stack.giveBackMediaSocket(mediaSocket)
             textSocket?.close()
         }
+        takeVideo()?.close()
+        if let sockets = exchangeVideoSockets(nil) {
+            stack.retireVideoSockets(sockets)
+        }
         stack.forgetCall(handle)
         eventBroadcast.finish()
         dtmfBroadcast.finish()
         textBroadcast.finish()
+        videoBroadcast.finish()
     }
 }
 

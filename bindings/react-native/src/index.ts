@@ -28,6 +28,7 @@ export type {
   TokenRequiredEvent,
   TransferReportEvent,
   TransferRequestedEvent,
+  VideoChangedEvent,
 } from './client';
 export {SipralError} from './errors';
 export type {SipralErrorCode} from './errors';
@@ -42,6 +43,7 @@ export type {
   CallAudio,
   CallDirection,
   CallState,
+  CallVideo,
   ChallengeRefusal,
   EndReason,
   Header,
@@ -62,6 +64,10 @@ export type {
   Signalling,
   Srtp,
   SubscribeMailboxOptions,
+  VideoChange,
+  VideoDirection,
+  VideoOptions,
+  VideoStatistics,
 } from './types';
 
 export const Sipral = {

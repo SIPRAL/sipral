@@ -587,8 +587,9 @@ entry! {
 }
 
 entry! {
-    /// `sipral_call_ring_media`, describing the video too, for a call answered
-    /// with `sipral_call_answer_with_video` afterwards.
+    /// `sipral_call_ring_media`, describing the video too. The call keeps the
+    /// video it rang with, answered with `sipral_call_answer_with` or with
+    /// `sipral_call_answer_with_video`.
     ///
     /// # Safety
     ///
@@ -863,6 +864,8 @@ struct VideoEntry {
     share: VideoShare,
     /// The minting stack's clock origin, copied so video never touches it.
     origin: Instant,
+    /// The minting stack, for its networking component to be told of what there is to send.
+    stack: SipralHandle,
 }
 
 impl VideoEntry {
@@ -889,6 +892,25 @@ fn with_video<R>(
                  destroyed, and all that is left to do with the handle is release it",
             )
         })?
+}
+
+/// [`with_video`], for what leaves the video something to send: the networking component's loop,
+/// where it carries the video, may be waiting on another thread.
+fn with_video_to_send<R>(
+    video: SipralHandle,
+    act: impl FnOnce(&mut VideoStream, &VideoEntry) -> Result<R, Fail>,
+) -> Result<R, Fail> {
+    let (done, stack) = with_video(video, |stream, entry| {
+        Ok((act(stream, entry)?, entry.stack))
+    })?;
+    crate::network::wake(stack);
+    Ok(done)
+}
+
+/// Whether `video` names a video that runs, and if not why.
+#[cfg(feature = "network")]
+pub(crate) fn running(video: SipralHandle) -> Result<(), Fail> {
+    with_video(video, |_, _| Ok(()))
 }
 
 entry! {
@@ -919,6 +941,7 @@ entry! {
             let entry = VideoEntry {
                 share,
                 origin: state.origin(),
+                stack,
             };
             Ok((entry, state.tag.tag()))
         })?;
@@ -955,6 +978,8 @@ entry! {
     /// `info` must point at a `sipral_video_info_t` whose `size` member says how
     /// long it is.
     fn sipral_video_info(video: SipralHandle, info: *mut SipralVideoInfo) {
+        // size first, so a wrong size is reported before anything about the call
+        unsafe { crate::versioned::declared_size(info.cast_const()) }?;
         let mut out = SipralVideoInfo {
             size: size_of::<SipralVideoInfo>(),
             codec: SipralVideoCodec::Unknown as u32,
@@ -1123,7 +1148,7 @@ entry! {
             ));
         }
         let frame = unsafe { slice::from_raw_parts(data, len) };
-        let packets = with_video(video, |stream, entry| {
+        let packets = with_video_to_send(video, |stream, entry| {
             let captured = instant_at(entry.origin, captured_ms)?;
             stream.send_frame(frame, captured).map_err(|why| refused(&why))
         })?;
@@ -1148,7 +1173,7 @@ entry! {
         if most == 0 {
             return Err(fail(SipralStatus::InvalidArgument, "most is zero"));
         }
-        with_video(video, |stream, entry| {
+        with_video_to_send(video, |stream, entry| {
             stream.adapt_bit_rate(most, instant_at(entry.origin, now_ms)?);
             Ok(())
         })
@@ -1166,7 +1191,7 @@ entry! {
         if bits_per_second == 0 {
             return Err(fail(SipralStatus::InvalidArgument, "bits_per_second is zero"));
         }
-        with_video(video, |stream, entry| {
+        with_video_to_send(video, |stream, entry| {
             stream.set_bit_rate(bits_per_second, instant_at(entry.origin, now_ms)?);
             Ok(())
         })
@@ -1413,7 +1438,7 @@ entry! {
     ///
     /// Safe to call with any handle value.
     fn sipral_video_request_keyframe(video: SipralHandle, now_ms: u64) {
-        with_video(video, |stream, entry| {
+        with_video_to_send(video, |stream, entry| {
             stream.request_keyframe(instant_at(entry.origin, now_ms)?);
             Ok(())
         })

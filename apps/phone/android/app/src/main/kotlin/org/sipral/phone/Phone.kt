@@ -3,6 +3,7 @@
 
 package org.sipral.phone
 
+import android.Manifest
 import android.app.Application
 import android.app.Notification
 import android.app.NotificationChannel
@@ -11,6 +12,7 @@ import android.app.PendingIntent
 import android.app.Person
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.net.Uri
@@ -40,6 +42,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.sipral.SipralAudioActivation
 import org.sipral.SipralAudioDirection
 import org.sipral.SipralCallEndReason
+import org.sipral.SipralDirection
 import org.sipral.SipralDtmf
 import org.sipral.SipralEvent
 import org.sipral.SipralEventKind
@@ -47,8 +50,10 @@ import org.sipral.SipralException
 import org.sipral.SipralIce
 import org.sipral.SipralLink
 import org.sipral.SipralLogLevel
+import org.sipral.SipralMediaFault
 import org.sipral.SipralRegistrationState
 import org.sipral.SipralSrtp
+import org.sipral.SipralStatus
 import org.sipral.SipralTransport
 import org.sipral.android.telecom.AndroidTelecomPlatform
 import org.sipral.android.telecom.CoreTelecomPlatform
@@ -64,6 +69,7 @@ import org.sipral.idiomatic.SipralAudioMode
 import org.sipral.idiomatic.SipralClient
 import org.sipral.idiomatic.SipralLifecycle
 import org.sipral.idiomatic.SipralNetwork
+import org.sipral.idiomatic.VideoOptions
 import org.sipral.idiomatic.awaitNext
 import org.sipral.telecom.AudioRoute
 import org.sipral.telecom.IdiomaticSipCalls
@@ -148,6 +154,17 @@ class Phone(private val app: Application) {
     var transferring by mutableStateOf<Set<String>>(emptySet())
         private set
 
+    /** Each answered or placed call's video, whether or not it has any, by id. */
+    var pictures by mutableStateOf<Map<String, CallPictures>>(emptyMap())
+        private set
+
+    /** Calls ringing here whose caller offers video, by id. */
+    var videoOffered by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /** What the call being placed or answered offers or takes of video. */
+    private var videoGiven: SipralDirection? = null
+
     /** The address the stack is bound to, for Connection details. */
     var boundAddress by mutableStateOf("")
         private set
@@ -203,6 +220,7 @@ class Phone(private val app: Application) {
 
     init {
         history.changed = { recents = it }
+        VideoTest.read(app)
     }
 
     fun note(line: String) {
@@ -272,6 +290,7 @@ class Phone(private val app: Application) {
      */
     fun leftScreen() {
         onScreen = false
+        for (shown in pictures.values) shown.onScreen(false)
         if (current == null) closeForBackground()
     }
 
@@ -296,6 +315,7 @@ class Phone(private val app: Application) {
      */
     fun cameToFront() {
         onScreen = true
+        for (shown in pictures.values) shown.onScreen(true)
         val opened = added ?: return ensureStarted("the screen opened")
         if (registration == Registration.REGISTERED && SystemClock.elapsedRealtime() - registeredAt > 60_000) {
             scope.launch(Dispatchers.IO) {
@@ -352,6 +372,9 @@ class Phone(private val app: Application) {
                     ice = if (a.ice) SipralIce.OFFERED else null,
                     audio = mode,
                     network = network,
+                    // sound and video with their paths outgrow a datagram; a server that takes no
+                    // TCP either gets it in pieces rather than not at all
+                    datagramWithoutStreamBytes = 4_000,
                     signalling = transport,
                     signallingServer = if (streamed) server else null,
                     tlsServerName = if (transport == SipralTransport.TLS && server != typed) {
@@ -377,6 +400,7 @@ class Phone(private val app: Application) {
                             Encryption.PREFERRED -> SipralSrtp.OFFERED
                             Encryption.REQUIRED -> SipralSrtp.REQUIRED
                         },
+                        webrtc = VideoTest.webrtc,
                     ),
                     // a PBX that ties the mailbox to the extension reports it unasked
                     unsolicitedMwi = true,
@@ -473,7 +497,8 @@ class Phone(private val app: Application) {
                 wired.onEvent(event)
             }
         }
-        monitor = SipralNetworkMonitor(app, opened, sip, scope, network) { note(it) }
+        // the calls follow the network by [findPath]
+        monitor = SipralNetworkMonitor(app, opened, sip, scope, network, movesCalls = false) { note(it) }
         foreground = SipralCallForeground.follow(app, wired, scope, ::ongoing) { note(it) }
         val audios = SipralCallAudios(app, wired, sip, opened.events, scope)
         audio = audios
@@ -544,7 +569,50 @@ class Phone(private val app: Application) {
                 keepDiagnostics()
             }
             SipralEventKind.TRANSFER_DONE -> transferDone(event)
+            SipralEventKind.CALL_ADDRESS_WANTED -> ofPath(event) { it.moved(SystemClock.elapsedRealtime()) }
+            SipralEventKind.MEDIA_FAILED -> if (event.payload.media.fault.toInt() == SipralMediaFault.ICE.value) {
+                note("the sound lost its path")
+                ofPath(event) { it.soundLost = true }
+            }
+            SipralEventKind.MEDIA_PATH_CHOSEN -> ofPath(event) { it.soundLost = false }
+            SipralEventKind.SESSION_CHANGED -> ofPath(event) { it.settled(refused = false, SystemClock.elapsedRealtime()) }
+            SipralEventKind.SESSION_CHANGE_FAILED -> ofPath(event) {
+                if (it.settled(refused = true, SystemClock.elapsedRealtime())) note("the far end did not take the other path")
+            }
             else -> Unit
+        }
+    }
+
+    /** What happened to a call's path is told to its search, and acted on. */
+    private fun ofPath(event: SipralEvent, tell: (PathSearch) -> Unit) {
+        val (id, call) = tracked.entries.firstOrNull { it.value.handle == event.call } ?: return
+        tell(call.path)
+        findPath(id)
+    }
+
+    /** Ask a call's far end for another path when it is time to: the network
+     * changed, or ICE lost the path there was. Off the main thread, since a
+     * new socket waits for the STUN server. */
+    private fun findPath(id: String) {
+        val path = tracked[id]?.path ?: return
+        val call = sipCalls?.call(tracked[id]?.handle ?: return) ?: return
+        val lost = path.soundLost || pictures[id]?.pathLost == true
+        val way = path.next(SystemClock.elapsedRealtime(), lost) ?: return
+        scope.launch {
+            val refusal = withContext(Dispatchers.IO) {
+                try {
+                    if (way == PathSearch.Way.SAME_SOCKETS) call.restartIce() else call.moveMedia()
+                    null
+                } catch (refused: Exception) {
+                    refused
+                }
+            }
+            if ((refusal as? SipralException)?.status == SipralStatus.WRONG_STATE) {
+                path.busy(SystemClock.elapsedRealtime())
+                return@launch
+            }
+            path.done(sent = refusal == null)
+            note(refusal?.let { "the call could not take another path: ${it.message} ($id)" } ?: "the call offered on another path, ${way.name.lowercase()} ($id)")
         }
     }
 
@@ -656,6 +724,8 @@ class Phone(private val app: Application) {
         monitor = null
         audio?.close()
         audio = null
+        for (shown in pictures.values) shown.close()
+        pictures = emptyMap()
         // before the client goes: afterwards nothing would end the calls the
         // framework still shows
         bridge?.endAll()
@@ -676,9 +746,9 @@ class Phone(private val app: Application) {
      * Call what the keypad, Recents or Contacts give: an emergency number
      * goes to the phone's own dialler; anything else through the account.
      * With STUN, placing waits for the media socket's mapping, so it runs off
-     * the main thread.
+     * the main thread. With [video] the call offers this phone's picture too.
      */
-    fun dial(typed: String, name: String? = null) {
+    fun dial(typed: String, name: String? = null, video: Boolean = VideoTest.place) {
         val number = typed.trim()
         if (number.isEmpty()) return
         callError = null
@@ -696,10 +766,11 @@ class Phone(private val app: Application) {
         if (current != null) return
         val target = dialTarget(number, a.aor)
         name?.takeIf { it.isNotBlank() }?.let { dialledNames[target] = it }
-        note("calling $target")
+        note("calling $target" + if (video) " with video" else "")
+        val offered = giveVideo(video)
         scope.launch {
             try {
-                withContext(Dispatchers.IO) { wired.placeCall(made.handle, target) }
+                withContext(Dispatchers.IO) { wired.placeCall(made.handle, target, video = offered) }
             } catch (failed: Exception) {
                 callError = "The call did not start: ${failed.message}"
                 note("call to $target failed: ${failed.message}")
@@ -711,11 +782,30 @@ class Phone(private val app: Application) {
         settings.voicemail.takeIf { it.isNotBlank() }?.let { dial(it, "Voicemail") }
     }
 
-    fun answer(id: String) {
+    /** What a call placed or answered now does about video, kept for its
+     * [CallPictures]: both ways, or only to see without the camera. */
+    private fun giveVideo(wanted: Boolean): VideoOptions? {
+        videoGiven = when {
+            !wanted -> null
+            mayFilm -> SipralDirection.SEND_RECV
+            else -> SipralDirection.RECV_ONLY
+        }
+        return videoGiven?.let { VideoOptions(codecs = CallPictures.CODEC, direction = it) }
+    }
+
+    /** Whether this phone may send a picture: the camera is allowed, or a
+     * test takes its place. */
+    val mayFilm: Boolean
+        get() = VideoTest.synthetic || app.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    /** Answer, with [video] when the caller's picture is wanted too. */
+    fun answer(id: String, video: Boolean = false) {
         tracked[id]?.answering = true
+        val taken = giveVideo(video)
+        note("answering" + if (video) " with video" else "")
         scope.launch {
             try {
-                withContext(Dispatchers.IO) { bridge?.answer(id) }
+                withContext(Dispatchers.IO) { bridge?.answer(id, taken) }
             } catch (failed: Exception) {
                 note("answer failed: ${failed.message}")
             }
@@ -798,6 +888,15 @@ class Phone(private val app: Application) {
         SipralTelecom.callRoutes.value[id]?.requestRoute(route)
     }
 
+    /** A picture is looked at with the phone away from the ear: the speaker,
+     * unless something else than the earpiece was chosen or plugged in. */
+    fun speakerForVideo(id: String) {
+        val (routes, now) = routesOf(id)
+        if (now?.kind == AudioRoute.Kind.EARPIECE) {
+            routes.firstOrNull { it.kind == AudioRoute.Kind.SPEAKER }?.let { selectRoute(id, it) }
+        }
+    }
+
     /** Speaker on, or back to the headset, Bluetooth or earpiece. */
     fun toggleSpeaker(id: String) {
         val (routes, now) = routesOf(id)
@@ -844,6 +943,7 @@ class Phone(private val app: Application) {
                 seen.answeredAt = at
                 answeredAt = answeredAt + (call.id to at)
             }
+            followVideo(call, seen)
         }
         val gone = tracked.keys.filter { id -> now.none { it.id == id && it.phase != TelecomPhase.ENDED } }
         for (id in gone) {
@@ -859,6 +959,9 @@ class Phone(private val app: Application) {
             answeredAt = answeredAt - id
             quality = quality - id
             transferring = transferring - id
+            pictures[id]?.close()
+            pictures = pictures - id
+            videoOffered = videoOffered - id
             if (id in muted) setMuted(id, false)
         }
         if (now.none { it.phase == TelecomPhase.RINGING }) {
@@ -873,9 +976,39 @@ class Phone(private val app: Application) {
         }
     }
 
+    /** Ask once whether a ringing call comes with video, and give a call that
+     * was placed or answered its [CallPictures]. */
+    private fun followVideo(call: TelecomCall, seen: Tracked) {
+        if (call.call == 0L || call.phase == TelecomPhase.ENDED) return
+        val opened = client ?: return
+        if (call.phase == TelecomPhase.RINGING && call.direction == TelecomDirection.INCOMING && !seen.askedVideo) {
+            seen.askedVideo = true
+            scope.launch {
+                val offered = withContext(Dispatchers.IO) {
+                    try {
+                        opened.offersVideo(call.call)
+                    } catch (_: SipralException) {
+                        false
+                    }
+                }
+                if (!offered || call.id !in tracked) return@launch
+                note("the caller offers video")
+                videoOffered = videoOffered + call.id
+                if (VideoTest.answer) answer(call.id, video = true)
+            }
+        }
+        if (call.id in pictures) return
+        sipCalls?.call(call.call)?.let { answered ->
+            pictures = pictures + (call.id to CallPictures(app, call.id, answered, videoGiven, onScreen, ::note))
+            videoGiven = null
+        }
+    }
+
     /** One call between its first sight and Recents. */
     private class Tracked(val incoming: Boolean, val number: String, var name: String?, val startedAt: Long) {
+        val path = PathSearch(outgoing = !incoming)
         var handle = 0L
+        var askedVideo = false
         var answeredAt: Long? = null
         var declined = false
         var answering = false
@@ -908,8 +1041,9 @@ class Phone(private val app: Application) {
 
     /**
      * Every live call's score, encryption and network, read each second while
-     * there are calls, and a line in the log whenever inbound audio stops and
-     * when it comes back, with the length of the gap.
+     * there are calls, with a look at whether it is to ask for another path,
+     * and a line in the log whenever inbound audio stops and when it comes
+     * back, with the length of the gap.
      */
     private suspend fun watchMedia() {
         val watches = HashMap<String, MediaWatch>()
@@ -944,7 +1078,12 @@ class Phone(private val app: Application) {
                     }
                 }
             }
-            if (tick++ % 4 == 0) main.post { quality = read }
+            if (tick++ % 4 == 0) {
+                main.post {
+                    quality = read
+                    for (call in live) findPath(call.id)
+                }
+            }
             delay(250)
         }
     }

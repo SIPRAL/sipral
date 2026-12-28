@@ -1080,6 +1080,8 @@ pub const SURFACE: Surface = Surface {
         crate::video::sipral_video_next::ABI,
         #[cfg(feature = "video")]
         crate::video::sipral_video_request_keyframe::ABI,
+        #[cfg(feature = "video")]
+        crate::network::sipral_network_video_attach::ABI,
     ],
 };
 

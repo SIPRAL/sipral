@@ -327,6 +327,8 @@ pub(crate) struct Media {
     /// What decides whether a run of silence is [`Heard::cut`].
     gaps: Gaps,
     phase: u32,
+    /// Whether silence is sent in the tone's place ([`Media::hush`]).
+    hushed: bool,
     heard: Heard,
     inbox: [u8; 2_048],
     /// `Some` only when [`AUDIO_GATE_ENV`] is set — see its own doc comment.
@@ -400,6 +402,13 @@ impl Media {
         Ok(Self::bind_on(socket, now))
     }
 
+    /// Send silence in the tone's place, to an application whose loudspeaker
+    /// somebody sits beside.
+    #[cfg(feature = "video")]
+    pub(crate) const fn hush(&mut self) {
+        self.hushed = true;
+    }
+
     /// A call's media on `socket`, already bound and non-blocking.
     fn bind_on(socket: UdpSocket, now: Instant) -> Self {
         Self {
@@ -416,6 +425,7 @@ impl Media {
             silence_run: 0,
             gaps: Gaps::default(),
             phase: 0,
+            hushed: false,
             heard: Heard::default(),
             inbox: [0; 2_048],
             quality: env::var_os(AUDIO_GATE_ENV)
@@ -828,7 +838,7 @@ impl Media {
                     slot.fill(MARK_AMPLITUDE);
                 }
                 pending.sent = Some(now);
-            } else if in_spurt(elapsed) {
+            } else if in_spurt(elapsed) && !self.hushed {
                 tone(
                     samples.get_mut(..frame).unwrap_or_default(),
                     &mut self.phase,

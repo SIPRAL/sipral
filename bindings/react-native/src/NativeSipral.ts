@@ -121,10 +121,53 @@ export type NativeCallOptions = {
   destination?: string;
   codecs?: string;
   followRedirects?: boolean;
+  /** Offer video beside the audio, carried by the application's own native code. */
+  video?: boolean;
+  /** Its codecs, most preferred first, comma-separated: "H264,VP8". */
+  videoCodecs?: string;
+  /** "sendRecv", "sendOnly", "recvOnly" or "inactive". */
+  videoDirection?: string;
 };
 
 export type NativeAnswerOptions = {
   codecs?: string;
+  /** Take the video the call offers. */
+  video?: boolean;
+  videoCodecs?: string;
+  videoDirection?: string;
+};
+
+export type NativeVideoOptions = {
+  videoCodecs?: string;
+  videoDirection?: string;
+};
+
+/** What a call's video runs with. */
+export type NativeCallVideo = {
+  /** "h264" or "vp8". */
+  codec: string;
+  direction: string;
+  sending: boolean;
+  encrypted: boolean;
+  /** Left out before it is known. */
+  roundTripMs?: CodegenTypes.Double;
+};
+
+/** What a call's video has counted since it started. */
+export type NativeVideoStatistics = {
+  packetsSent: CodegenTypes.Double;
+  bytesSent: CodegenTypes.Double;
+  framesSent: CodegenTypes.Double;
+  keyframesSent: CodegenTypes.Double;
+  keyframesRequested: CodegenTypes.Double;
+  packetsReceived: CodegenTypes.Double;
+  packetsLost: CodegenTypes.Double;
+  framesReceived: CodegenTypes.Double;
+  framesDropped: CodegenTypes.Double;
+  keyframesNeeded: CodegenTypes.Double;
+  jitterMs: CodegenTypes.Double;
+  /** Left out until the far end has reported. */
+  farLost?: CodegenTypes.Double;
 };
 
 /** One event, flattened: the members an event's kind does not use are left out. */
@@ -230,6 +273,10 @@ export type NativeEvent = {
   urgentOldMessages?: CodegenTypes.Double;
   /** The `Message-Account` the server named, when it named one. */
   messageAccount?: string;
+  /** What became of the call's video, in lower camel case: "started", "changed", "ended", "refused", "offered", "failed". */
+  videoChange?: string;
+  /** Why it failed, in lower camel case. */
+  videoFault?: string;
 };
 
 export interface Spec extends TurboModule {
@@ -267,6 +314,16 @@ export interface Spec extends TurboModule {
   acceptTransfer(call: string): Promise<string>;
   rejectTransfer(call: string, code: CodegenTypes.Int32): Promise<void>;
   sendDtmf(call: string, digits: string): Promise<void>;
+
+  /** Whether the far end's last description has video. */
+  offersVideo(call: string): Promise<boolean>;
+  addVideo(call: string, options: NativeVideoOptions): Promise<void>;
+  removeVideo(call: string): Promise<void>;
+  directVideo(call: string, direction: string): Promise<void>;
+  callVideo(call: string): Promise<NativeCallVideo>;
+  videoStatistics(call: string): Promise<NativeVideoStatistics>;
+  requestKeyframe(call: string): Promise<void>;
+  adaptVideoBitRate(call: string, most: CodegenTypes.Double): Promise<void>;
 
   activateAudio(): Promise<void>;
   deactivateAudio(): Promise<void>;

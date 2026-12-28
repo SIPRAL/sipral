@@ -20,7 +20,7 @@ use crate::call::tests::{
     accepted, acknowledged, as_text, body, call_config, called, deliver, invitation,
     managed_config, media_call, media_line, one, ring_media_config, sent, start_line,
 };
-use crate::call::{SipralCallConfig, sipral_call_ring_media};
+use crate::call::{SipralCallConfig, sipral_call_answer_with, sipral_call_ring_media};
 use crate::error::last_error_text;
 use crate::handle::{SIPRAL_HANDLE_NONE, SipralHandle};
 use crate::media::{SIPRAL_ADDRESS_BYTES, SIPRAL_MEDIA_PACKET_BYTES, SipralDirection};
@@ -775,6 +775,35 @@ fn a_call_that_rang_without_video_is_not_answered_with_it() {
 }
 
 #[test]
+fn a_call_rung_with_video_keeps_it_answered_with_or_without_naming_it() {
+    for named in [true, false] {
+        let mut observed = Observed::default();
+        let (handle, call, _) = offered(&mut observed, &description(&h264_line("")));
+        let (config, video) = (ring_media_config(), video_config());
+        let (config, video) = (&raw const config, &raw const video);
+        let status =
+            unsafe { sipral_call_ring_media_with_video(handle, call, config, video, 1_050) };
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let rang = String::from_utf8(body(&one(handle))).expect("UTF-8");
+        assert!(rang.contains("m=video 40004 "), "{rang}");
+        let status = if named {
+            unsafe { sipral_call_answer_with_video(handle, call, config, video, 1_100) }
+        } else {
+            unsafe { sipral_call_answer_with(handle, call, config, 1_100) }
+        };
+        assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        let mut stream = SIPRAL_HANDLE_NONE;
+        assert_eq!(
+            unsafe { sipral_call_video(handle, call, &raw mut stream) },
+            SipralStatus::Ok,
+            "{}",
+            last_error_text()
+        );
+        assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+    }
+}
+
+#[test]
 fn a_configuration_that_says_nothing_usable_is_refused_before_anything_goes_out() {
     let mut observed = Observed::default();
     let (handle, account) = media_line(&mut observed, |_| {});
@@ -803,6 +832,19 @@ fn a_configuration_that_says_nothing_usable_is_refused_before_anything_goes_out(
     assert_eq!(said, (bad, SIPRAL_HANDLE_NONE), "{}", last_error_text());
     assert!(sent(handle).is_empty(), "nothing went out");
     assert_eq!(unsafe { sipral_stack_destroy(handle) }, SipralStatus::Ok);
+}
+
+#[test]
+fn a_length_is_judged_before_the_handle_is_looked_up() {
+    let mut info: SipralVideoInfo = unsafe { std::mem::zeroed() };
+    for (size, said) in [
+        (8, SipralStatus::UnsupportedVersion),
+        (size_of::<SipralVideoInfo>(), SipralStatus::InvalidHandle),
+    ] {
+        info.size = size;
+        let status = unsafe { sipral_video_info(SIPRAL_HANDLE_NONE, &raw mut info) };
+        assert_eq!(status, said, "{size}");
+    }
 }
 
 #[test]

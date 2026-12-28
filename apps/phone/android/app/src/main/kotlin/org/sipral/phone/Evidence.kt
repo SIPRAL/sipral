@@ -94,6 +94,38 @@ class MediaWatch(private val quietMs: Long = 300) {
     }
 }
 
+/** What a call's video has carried so far, as one line of the log. */
+data class VideoTally(
+    val sent: Long,
+    val keyframesSent: Long,
+    /** Frames the encoder made faster than they leave. */
+    val tooFast: Long,
+    val received: Long,
+    /** Frames of the far end's that could not be put together. */
+    val givenUp: Long,
+    val decoded: Long,
+    /** Times a keyframe was wanted of this phone, and of the far end. */
+    val askedByFarEnd: Long,
+    val askedOfFarEnd: Long,
+    val packetsSent: Long,
+    val packetsReceived: Long,
+    /** Packets that did not come, and those the far end says did not. */
+    val lost: Long,
+    val farLost: Long?,
+    val jitterMs: Long,
+    /** What the encoder aims for. */
+    val bitsPerSecond: Int,
+    /** How long the far end's picture waits for its sound. */
+    val heldMs: Long,
+) {
+    fun text(): String = "video: sent $sent frames, $keyframesSent of them keyframes, in $packetsSent packets" +
+        (if (farLost != null) ", $farLost lost" else "") +
+        (if (tooFast > 0) ", $tooFast frames dropped as too fast" else "") + ", now at ${bitsPerSecond / 1_000} kbit/s" +
+        "; received $received in $packetsReceived packets, $lost lost, jitter $jitterMs ms" +
+        (if (givenUp > 0) ", $givenUp frames given up on" else "") + ", decoded $decoded, shown $heldMs ms after they came" +
+        "; keyframes wanted by the far end $askedByFarEnd, of the far end $askedOfFarEnd"
+}
+
 /**
  * One bundle: named text files in a zip, every one of them with every
  * [secrets] value replaced, and every credential header a SIP message could

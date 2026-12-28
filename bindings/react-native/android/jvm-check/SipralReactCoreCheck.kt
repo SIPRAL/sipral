@@ -20,8 +20,10 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.SocketAddress
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 import kotlin.test.assertEquals
@@ -43,9 +45,13 @@ import org.sipral.SipralNetworkVerdict
 import org.sipral.SipralServerReach
 import org.sipral.SipralToggle
 import org.sipral.SipralTokenError
+import org.sipral.idiomatic.CallVideo
+import org.sipral.idiomatic.CallVideoListener
 import org.sipral.idiomatic.SipralAccountSecurity
 import org.sipral.idiomatic.SipralAudioMode
 import org.sipral.idiomatic.SipralClient
+import org.sipral.idiomatic.VideoFrame
+import org.sipral.idiomatic.VideoSent
 import org.sipral.idiomatic.awaitNext
 
 private class Phone(
@@ -53,9 +59,10 @@ private class Phone(
     mode: SipralAudioMode = SipralAudioMode.Application,
     host: String = "127.0.0.1",
     codecs: String? = null,
+    video: SipralVideoHook? = null,
 ) {
     val events: MutableList<Map<String, Any>> = Collections.synchronizedList(ArrayList())
-    val core = SipralReactCore(emit = { events += it }, audio = { mode })
+    val core = SipralReactCore(emit = { events += it }, audio = { mode }, video = { video })
     val address = core.open(SipralOpenOptions(bindHost = host, codecs = codecs))
     val aor = "sip:$name@sipral.invalid"
 
@@ -944,6 +951,140 @@ private fun theMessageRulesReachTheWireAndTheMessagesAreHandedOver(): String {
     return "the message rules reached the wire and the messages were handed over"
 }
 
+/** The application's own code: the video each call has, and its pictures. */
+private class Camera : SipralVideoHook, CallVideoListener {
+    val videos = LinkedBlockingQueue<Pair<String, CallVideo?>>()
+    val frames = LinkedBlockingQueue<ByteArray>()
+    val wanted = LinkedBlockingQueue<Boolean>()
+
+    override fun onVideo(call: String, video: CallVideo?) {
+        video?.listener = this
+        videos += call to video
+    }
+
+    override fun onFrame(video: CallVideo, frame: VideoFrame) {
+        frames += ByteArray(frame.data.remaining()).also { frame.data.get(it) }
+    }
+
+    override fun onKeyframeWanted(video: CallVideo) {
+        wanted += true
+    }
+
+    fun next(): Pair<String, CallVideo?> = assertNotNull(videos.poll(15, TimeUnit.SECONDS), "no video was handed over")
+
+    /** Whether [frame] comes within [waitMs]. */
+    fun comes(frame: ByteArray, waitMs: Long): Boolean {
+        val deadline = System.nanoTime() + waitMs * 1_000_000
+        while (true) {
+            val came = frames.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) ?: return false
+            if (came.contentEquals(frame)) return true
+        }
+    }
+}
+
+/** A keyframe that only looks like H.264. Of 3000 bytes it takes more than a
+ * packet: a source is believed after two in a row (RFC 3550 A.1). */
+private fun keyframe(fill: Int): ByteArray =
+    byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0xe0.toByte(), 0x1f, 0, 0, 0, 1, 0x68, 0xce.toByte(), 0x06, 0xe2.toByte(), 0, 0, 0, 1, 0x65) +
+        ByteArray(3000) { (fill or 0x80).toByte() }
+
+private fun change(name: String): (Map<String, Any>) -> Boolean = { it["kind"] == "videoChanged" && it["videoChange"] == name }
+
+/** Video asked for as JavaScript asks, its pictures through the hook alone:
+ * placed, answered, the camera off and on, taken out and added again. */
+private fun picturesGoThroughTheApplicationsOwnCode(): String {
+    val filming = Camera()
+    val showing = Camera()
+    val alice = Phone("alice", video = filming)
+    val bob = Phone("bob", video = showing)
+    val plain = Phone("carol")
+    try {
+        val options = SipralReactCore.videoOptions("H264", null)
+        refusal("invalidArgument") { SipralReactCore.videoOptions(null, "sideways") }
+        val plainLine = plain.core.addAccount(SipralAccountOptions(aor = plain.aor, registrarAddress = bob.address))
+        refusal("notSupported") { plain.core.placeCall(plainLine, bob.aor, destination = null, codecs = null, video = options) }
+
+        val line = alice.core.addAccount(SipralAccountOptions(aor = alice.aor, registrarAddress = bob.address))
+        bob.core.addAccount(SipralAccountOptions(aor = bob.aor, registrarAddress = alice.address))
+        val placed = alice.core.placeCall(line, "sip:bob@${bob.address}", destination = null, codecs = null, video = options)
+        val taken = bob.await("the incoming call") { it["kind"] == "incomingCall" }["call"] as String
+        assertTrue(bob.core.offersVideo(taken))
+        refusal("invalidHandle") { bob.core.callVideo(taken) }
+        bob.core.answer(taken, video = options)
+        val (filmed, camera) = filming.next()
+        val (shown, screen) = showing.next()
+        assertEquals(placed to taken, filmed to shown)
+        alice.await("the video started", matches = change("started"))
+        bob.await("the video started", matches = change("started"))
+        val info = alice.core.callVideo(placed)
+        assertEquals(listOf("h264", "sendRecv", true, false), listOf("codec", "direction", "sending", "encrypted").map { info[it] })
+        assertNotNull(filming.wanted.poll(15, TimeUnit.SECONDS), "no keyframe was asked for")
+        assertEquals(VideoSent.QUEUED, camera!!.sendFrame(ByteBuffer.wrap(keyframe(1))))
+        assertTrue(showing.comes(keyframe(1), 15_000), "the picture never came")
+        assertEquals(1.0, alice.core.videoStatistics(placed)["framesSent"])
+        filming.wanted.clear()
+        bob.core.requestKeyframe(taken)
+        assertNotNull(filming.wanted.poll(15, TimeUnit.SECONDS), "the keyframe asked for was never heard of")
+
+        var mark = alice.seen()
+        alice.core.directVideo(placed, "recvOnly")
+        alice.await("the camera off", mark, matches = change("changed"))
+        assertEquals("recvOnly", alice.core.callVideo(placed)["direction"])
+        alice.core.adaptVideoBitRate(placed, 900_000.0)
+
+        alice.core.removeVideo(placed)
+        alice.await("the video's end", matches = change("ended"))
+        assertEquals(placed to null, filming.next())
+        assertEquals(taken to null, showing.next())
+        refusal("wrongState") { alice.core.videoStatistics(placed) }
+        mark = bob.seen()
+        alice.core.addVideo(placed, options)
+        bob.await("the video offered", mark, matches = change("offered"))
+        assertTrue(waitUntil { runCatching { bob.core.addVideo(taken, options) }.isSuccess }, "the video could not be taken")
+        assertNotNull(filming.next().second)
+        assertTrue(showing.next().second !== screen, "a video that started again is another one")
+
+        alice.core.hangup(placed)
+        assertEquals(placed to null, filming.next())
+        assertEquals(taken to null, showing.next())
+        return "video placed, answered, turned, taken out and added again, its pictures through the application's own code"
+    } finally {
+        listOf(alice, bob, plain).forEach { it.core.close() }
+    }
+}
+
+/** A call to the harness's picture echo, named by SIPRAL_VIDEO_ECHO. */
+private fun picturesComeBackFromTheEcho(): String {
+    val tool = assertNotNull(
+        System.getenv("SIPRAL_VIDEO_ECHO"), "SIPRAL_VIDEO_ECHO names the harness: cargo build -p sipral-interop --features video",
+    )
+    val there = DatagramSocket(0, InetAddress.getLoopbackAddress()).use { "127.0.0.1:${it.localPort}" }
+    val echo = ProcessBuilder(tool, "--video-echo", there).redirectErrorStream(true).start()
+    val camera = Camera()
+    val phone = Phone("caller", video = camera)
+    try {
+        val said = echo.inputStream.bufferedReader()
+        val ready = CompletableFuture.supplyAsync { said.readLine() }.get(15, TimeUnit.SECONDS)
+        assertTrue(ready.startsWith("echoing pictures"), ready)
+        val line = phone.core.addAccount(SipralAccountOptions(aor = phone.aor, registrarAddress = there))
+        phone.core.placeCall(line, "sip:echo@$there", destination = null, codecs = null, video = SipralReactCore.videoOptions(null, null))
+        val video = assertNotNull(camera.next().second)
+        for (at in 1..10) {
+            // like an encoder, which goes on: the echo drops what comes before
+            // the ACK that brings its call up
+            val patience = System.nanoTime() + 15_000_000_000
+            do {
+                assertTrue(System.nanoTime() < patience, "picture $at never came back")
+                assertEquals(VideoSent.QUEUED, video.sendFrame(ByteBuffer.wrap(keyframe(at))))
+            } while (!camera.comes(keyframe(at), 500))
+        }
+        return "ten pictures back from the echo as they left"
+    } finally {
+        phone.core.close()
+        echo.destroyForcibly().waitFor()
+    }
+}
+
 fun main() {
     val said = try {
         theMessageRulesChangeWhatFitsThemAndNothingElse() + "; " + theMessageRulesReachTheWireAndTheMessagesAreHandedOver() +
@@ -954,7 +1095,8 @@ fun main() {
             theRateOfACallsFramesIsChosen() + "; " + theEchoCancellationIsSwitchedAndReadBack() + "; " +
             aCallsOwnCodecsReachTheLibrary() + "; " + aWebRtcLineReachesTheLibrary() + "; " +
             aSubscribedMailboxReachesJavaScript() + "; " + anUnaskedMailboxReachesOnlyAnAccountThatAllowsIt() +
-            "; " + aRegistrationRetryLimitCapsTheWaitAfterARefusal()
+            "; " + aRegistrationRetryLimitCapsTheWaitAfterARefusal() + "; " +
+            picturesGoThroughTheApplicationsOwnCode() + "; " + picturesComeBackFromTheEcho()
     } catch (failure: Throwable) {
         failure.printStackTrace()
         exitProcess(1)

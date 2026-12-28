@@ -215,10 +215,17 @@ listed() {
     sed -n '/^pub const SURFACE/,/^};/p' crates/sipral-ffi/src/abi.rs | grep -o "$1" | sort -u
 }
 
-# The same, of the default build: a line under a `#[cfg(feature` is another build's.
+# The same, of the default build: a line under a `#[cfg(feature` that is not
+# on by default is another build's.
 listed_by_default() {
+    local on
+    on=$(sed -n 's/^default = \[\(.*\)\]$/\1/p' crates/sipral-ffi/Cargo.toml | tr -d ' ')
     sed -n '/^pub const SURFACE/,/^};/p' crates/sipral-ffi/src/abi.rs |
-        awk '/#\[cfg\(feature/ { getline; next } { print }' | grep -o "$1" | sort -u
+        awk -v on=",$on," '/#\[cfg\(feature/ {
+            match($0, /"[a-z]+"/)
+            if (!index(on, "," substr($0, RSTART, RLENGTH) ",")) getline
+            next
+        } { print }' | grep -o "$1" | sort -u
 }
 
 # The C library, as the release build of sipral-ffi leaves it: what the abi
@@ -299,6 +306,19 @@ need_library() {
     prep library build_library && return 0
     fail "cargo build -p sipral-ffi --release, the library this area loads:"
     tail -20 "$PREP/library.log" | sed 's/^/        /'
+    return 1
+}
+
+# The harness, built to answer calls with video and send every picture back:
+# each layer's own tests call it (SIPRAL_VIDEO_ECHO names it).
+build_video_echo() {
+    cargo build -p sipral-interop --features video && cp target/debug/sipral-interop "$1/"
+}
+export SIPRAL_VIDEO_ECHO="$PREP/video_echo/sipral-interop"
+need_video_echo() {
+    prep video_echo build_video_echo && return 0
+    fail "cargo build -p sipral-interop --features video, the far end of the video tests:"
+    tail -20 "$PREP/video_echo.log" | sed 's/^/        /'
     return 1
 }
 
@@ -1176,6 +1196,20 @@ step_linked_from_c() {
         else
             fail "bindings/cpp/smoke.cpp does not compile:"
             sed 's/^/        /' "$work/cxx"
+        fi
+        if c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -I bindings/c/include \
+            -o "$work/video-cpp" bindings/cpp/video.cpp \
+            -L"$ROOT/target/release" -lsipral_ffi -Wl,-rpath,"$ROOT/target/release" \
+            >"$work/cxx-video" 2>&1; then
+            if ran=$("$work/video-cpp" 2>&1); then
+                pass "bindings/cpp/video.cpp"
+            else
+                fail "bindings/cpp/video.cpp did not come back zero:"
+                printf '%s\n' "$ran" | sed 's/^/        /'
+            fi
+        else
+            fail "bindings/cpp/video.cpp does not compile:"
+            sed 's/^/        /' "$work/cxx-video"
         fi
         if c++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -I bindings/c/include -I bindings/cpp/include \
             -o "$work/register-and-hold-cpp" interop/network/register-and-hold.cpp \
@@ -2275,7 +2309,9 @@ step_jvm() {
             fail "javac, over bindings/jvm/src/test/java:"
             sed 's/^/        /' "$AREA_WORK/jvm-javac"
         else
-            selected=(--select-class org.sipral.jvm.LoopbackCallJavaIT)
+            selected=(--select-class org.sipral.jvm.LoopbackCallJavaIT
+                --select-class org.sipral.jvm.VideoCallJavaIT
+                --select-class org.sipral.jvm.VideoEchoJavaCheck)
             for method in linuxOnX64SpellingsChooseLinuxX64 linuxOnArm64SpellingsChooseLinuxArm64 \
                 anythingElseChoosesNothing eachPlatformReadsItsOwnDirectory \
                 theElfMachineIsReadFromTheHeader eachStagedPairIsForItsOwnMachine; do
@@ -2295,14 +2331,14 @@ step_jvm() {
             skipped=$(printf '%s\n' "$ran" | sed -n 's/.*\[ *\([0-9]*\) tests aborted *\].*/\1/p' | tail -1)
             warned=$(printf '%s\n' "$ran" \
                 | grep -E 'WARNING in native method|WARNING: JNI|FATAL ERROR in native method' || true)
-            if [ "$exited" -ne 0 ] || [ "${succeeded:-0}" -ne 13 ] || [ "${skipped:-0}" -ne 1 ]; then
-                fail "bindings/jvm's tests, the loader's five and the Java caller's eight (${succeeded:-0} of 13 passed, ${skipped:-0} of 1 skipped by its assumption):"
+            if [ "$exited" -ne 0 ] || [ "${succeeded:-0}" -ne 16 ] || [ "${skipped:-0}" -ne 1 ]; then
+                fail "bindings/jvm's tests, the loader's five and the Java caller's eleven (${succeeded:-0} of 16 passed, ${skipped:-0} of 1 skipped by its assumption):"
                 printf '%s\n' "$ran" | grep -vE '^[[:space:]]+at ' | tail -40 | sed 's/^/        /'
             elif [ -n "$warned" ]; then
                 fail "-Xcheck:jni found something wrong under SipralJava:"
                 printf '%s\n' "$warned" | sed 's/^/        /'
             else
-                pass "bindings/jvm: the loader's platform and ELF checks, a Java loopback call, an account on a TCP connection of its own, an account's instance and REGISTER fields, its realms, the raised ceilings, the application's frame rate, the echo cancellation switch and the ABI check's 1.x rule through the Java layer (13 tests; the staged pairs' check skipped, as no natives are staged off Linux)"
+                pass "bindings/jvm: the loader's platform and ELF checks, Java loopback calls with and without video, the picture echo, an account on a TCP connection of its own, an account's instance and REGISTER fields, its realms, the raised ceilings, the application's frame rate, the echo cancellation switch and the ABI check's 1.x rule through the Java layer (16 tests; the staged pairs' check skipped, as no natives are staged off Linux)"
             fi
         fi
         rm -rf "$jvm_classes"
@@ -2455,10 +2491,13 @@ step_windows_python() {
     elif ! ssh "${ssh_args[@]}" "cd /d $base\\$run && set CARGO_TARGET_DIR=$base\\target&& %USERPROFILE%\\.cargo\\bin\\cargo.exe build --release -p sipral-ffi" >"$work/out" 2>&1; then
         fail "the python bindings on Windows: cargo build --release -p sipral-ffi failed:"
         tail -40 "$work/out" | sed 's/^/        /'
+    elif ! ssh "${ssh_args[@]}" "cd /d $base\\$run && set CARGO_TARGET_DIR=$base\\target&& %USERPROFILE%\\.cargo\\bin\\cargo.exe build --release -p sipral-interop --features video" >"$work/out" 2>&1; then
+        fail "the python bindings on Windows: cargo build -p sipral-interop --features video, the far end of the video tests:"
+        tail -40 "$work/out" | sed 's/^/        /'
     elif ! ssh "${ssh_args[@]}" "(if not exist $base\\venv\\Scripts\\python.exe $py -m venv $base\\venv) && $base\\venv\\Scripts\\python.exe -m pip install --disable-pip-version-check -q cffi" >"$work/out" 2>&1; then
         fail "the python bindings on Windows: the virtual environment with cffi under $base\\venv:"
         tail -20 "$work/out" | sed 's/^/        /'
-    elif ssh "${ssh_args[@]}" "cd /d $base\\$run && set SIPRAL_LIBRARY=$base\\target\\release\\sipral_ffi.dll&& set PYTHONDONTWRITEBYTECODE=1&& $base\\venv\\Scripts\\python.exe -m unittest discover -s bindings\\python\\tests -t bindings\\python" >"$work/out" 2>&1; then
+    elif ssh "${ssh_args[@]}" "cd /d $base\\$run && set SIPRAL_LIBRARY=$base\\target\\release\\sipral_ffi.dll&& set SIPRAL_VIDEO_ECHO=$base\\target\\release\\sipral-interop.exe&& set PYTHONDONTWRITEBYTECODE=1&& $base\\venv\\Scripts\\python.exe -m unittest discover -s bindings\\python\\tests -t bindings\\python" >"$work/out" 2>&1; then
         pass "python -m unittest discover, bindings/python/tests, on Windows x64 ($(grep -E '^Ran [0-9]+ tests' "$work/out" | head -1))"
     else
         fail "python -m unittest discover, bindings/python/tests, on Windows x64:"
@@ -3268,6 +3307,7 @@ area_rust() {
 }
 area_abi() {
     step_the_library
+    need_video_echo
     step_linked_from_c
     step_c_against_glibc
     step_header_and_bindings
@@ -3275,16 +3315,16 @@ area_abi() {
 }
 area_numbers() { step_published_figures; }
 area_swift() { need_library; step_swift; step_xcframework; }
-area_dotnet() { need_library; step_dotnet_compiles; step_dotnet_tests; step_nuget; }
-area_kotlin() { need_library; step_kotlin_compiles; step_kotlin_on_a_jvm; step_aar; }
-area_jvm() { need_library; step_jvm; step_jvm_package; }
-area_python() { need_library; step_python; step_wheels; step_linux_arm64; }
+area_dotnet() { need_library; need_video_echo; step_dotnet_compiles; step_dotnet_tests; step_nuget; }
+area_kotlin() { need_library; need_video_echo; step_kotlin_compiles; step_kotlin_on_a_jvm; step_aar; }
+area_jvm() { need_library; need_video_echo; step_jvm; step_jvm_package; }
+area_python() { need_library; need_video_echo; step_python; step_wheels; step_linux_arm64; }
 area_pipecat() { need_library; step_pipecat; }
 area_agents() { need_library; step_agents; }
 area_windows() { step_windows_python; step_windows_wpf; }
-area_dart() { need_library; step_dart; step_pub; }
-area_rn() { need_library; step_react_native; step_npm; }
-area_node() { need_library; step_node; }
+area_dart() { need_library; need_video_echo; step_dart; step_pub; }
+area_rn() { need_library; need_video_echo; step_react_native; step_npm; }
+area_node() { need_library; need_video_echo; step_node; }
 area_site() { step_site; }
 
 # --changed: which areas a path reaches. Each line of $ROUTES is

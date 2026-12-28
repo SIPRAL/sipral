@@ -83,7 +83,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 # without a version.
 # `cargo run -p sipral-abi-gen --features video -- --out DIR` prints the header
 # and bindings of a build that has them.
-default = ["opus", "dtls", "ice", "stun", "stir"]
+default = ["opus", "dtls", "ice", "stun", "stir", "video"]
 network = ["dep:sipral-net"]
 network-aws-lc-rs = ["network", "sipral-net/aws-lc-rs"]
 opus = ["sipral/opus"]

@@ -12,6 +12,7 @@ import org.sipral.idiomatic.SipralAnnounced
 import org.sipral.idiomatic.SipralCall
 import org.sipral.idiomatic.SipralAudioDevices
 import org.sipral.idiomatic.SipralClient
+import org.sipral.idiomatic.VideoOptions
 
 /**
  * [SipCalls] over [org.sipral.idiomatic]: the accounts [TelecomBridge] may
@@ -71,8 +72,10 @@ class IdiomaticSipCalls(
         client.ringCall(call)
     }
 
-    override fun answer(call: Long) {
-        calls[call] = client.answerCall(call, mediaHost = mediaHost)
+    override fun answer(call: Long) = answer(call, null)
+
+    override fun answer(call: Long, video: VideoOptions?) {
+        calls[call] = client.answerCall(call, mediaHost = mediaHost, video = video)
     }
 
     override fun reject(call: Long, code: Long) {
@@ -87,7 +90,7 @@ class IdiomaticSipCalls(
     override fun place(account: Long, target: String, choices: SipCallChoices): Long {
         val call = client.placeCall(
             account(account), target, mediaHost = mediaHost, headers = choices.headers, ice = choices.ice,
-            iceTrickle = choices.iceTrickle, caller = choices.caller, privacy = choices.privacy,
+            iceTrickle = choices.iceTrickle, caller = choices.caller, privacy = choices.privacy, video = choices.video,
         )
         calls[call.handle] = call
         return call.handle

@@ -234,6 +234,36 @@ final class DatagramLimitTests: XCTestCase {
         XCTAssertTrue(ended.endCause?.text?.contains("18.1.1") == true)
     }
 
+    /// A first INVITE may be too large already, as with ICE and video: it goes
+    /// over the connection opened for it, or the call is refused here when
+    /// there is none to open.
+    func testAFirstInviteTooLargeWaitsForTheConnectionItAskedFor() throws {
+        for tcp in [true, false] {
+            let pbx = try ChallengingPbx(tcp: tcp)
+            defer { pbx.stop() }
+            let stack = try SipralStack(audio: .application)
+            defer { stack.close() }
+            let account = try stack.addAccount(aor: "sip:alice@example.com", registrarAddress: pbx.address)
+            let headers = [SipralHeader(name: "X-Filler", value: String(repeating: "x", count: 1300))]
+            func place() throws -> Call {
+                try stack.placeCall(
+                    account: account, target: "sip:bob@example.com", headers: headers, video: VideoOptions()
+                )
+            }
+            guard tcp else {
+                XCTAssertThrowsError(try place()) {
+                    XCTAssertEqual(($0 as? SipralError)?.status, .notSent)
+                }
+                XCTAssertEqual(stack.debugVideoSockets, 0)
+                continue
+            }
+            _ = try place()
+            for _ in 0..<500 where pbx.overTcp.isEmpty { usleep(20_000) }
+            XCTAssertTrue(pbx.overTcp.first?.hasPrefix("INVITE ") == true)
+            XCTAssertTrue(pbx.answeredOverUdp.isEmpty)
+        }
+    }
+
     /// A deliberate deviation from §18.1.1: no stream is coming, and the
     /// stack was told the server takes a large request over UDP.
     func testAPbxOnUdpAloneTakesTheRequestOverUdpUpToTheStacksLimit() async throws {

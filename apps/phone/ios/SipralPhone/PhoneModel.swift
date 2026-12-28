@@ -150,7 +150,7 @@ final class PhoneModel: ObservableObject {
 
     private func setUpSystemCalls() {
         let configuration = CXProviderConfiguration()
-        configuration.supportsVideo = false
+        configuration.supportsVideo = true
         configuration.maximumCallGroups = 1
         configuration.maximumCallsPerCallGroup = 1
         configuration.supportedHandleTypes = [.generic, .phoneNumber]
@@ -267,6 +267,7 @@ final class PhoneModel: ObservableObject {
                 signalling: transport,
                 signallingServer: transport == .udp ? nil : server,
                 tlsServerName: transport == .tls ? hop.host : nil,
+                pathMtu: script.pathMtu,
                 diagnosticTrace: true
             )
             self.stack = stack
@@ -481,14 +482,19 @@ final class PhoneModel: ObservableObject {
         let target = settings.target(for: number)
         note("dialling \(target)")
         let placedAt = Date()
+        let video = script.video == .calls
         if let callKit {
             callStarting = true
             Task {
                 do {
+                    let options = video ? VideoControl.options(.recvOnly) : nil
                     let (uuid, call) = try await callKit.startOutgoingCall(callee: number) {
-                        try stack.placeCall(account: account, target: target)
+                        try stack.placeCall(account: account, target: target, video: options)
                     }
-                    attach(CallSession(call: call, uuid: uuid, remote: target, name: name, outgoing: true, placedAt: placedAt))
+                    let session = CallSession(call: call, uuid: uuid, remote: target, name: name, outgoing: true,
+                                              placedAt: placedAt)
+                    if options != nil { session.video.offered(.recvOnly) }
+                    attach(session)
                 } catch {
                     callStarting = false
                     callNotPlaced(error)
@@ -496,8 +502,12 @@ final class PhoneModel: ObservableObject {
             }
         } else {
             do {
-                let call = try stack.placeCall(account: account, target: target)
-                attach(CallSession(call: call, uuid: nil, remote: target, name: name, outgoing: true, placedAt: placedAt))
+                let options = video ? VideoControl.options(.sendRecv) : nil
+                let call = try stack.placeCall(account: account, target: target, video: options)
+                let session = CallSession(call: call, uuid: nil, remote: target, name: name, outgoing: true,
+                                          placedAt: placedAt)
+                if options != nil { session.video.offered(.sendRecv) }
+                attach(session)
             } catch {
                 callNotPlaced(error)
             }
@@ -508,6 +518,8 @@ final class PhoneModel: ObservableObject {
         note("call not placed: \(error)")
         if let refused = error as? SipralError, refused.status == .transportDown {
             callError = "No connection to the server right now. Try again in a moment."
+        } else if let refused = error as? SipralError, refused.status == .notSent, refused.message.contains("too large") {
+            callError = "The call is too large for this server over UDP. Choose TCP or TLS in the account's settings."
         } else {
             callError = "The call could not start: \(error)"
         }
@@ -537,8 +549,10 @@ final class PhoneModel: ObservableObject {
                                    outcome: .missed, seconds: 0, endText: "Busy"))
             return
         }
+        let video = (try? stack.offersVideo(event)) == true
+        if video { note("video offered with the call") }
         guard let bridge else {
-            offer = IncomingOffer(event: event, caller: caller, name: name)
+            offer = IncomingOffer(event: event, caller: caller, name: name, video: video)
             // rung on the application's own screen, so the caller hears it
             do {
                 try stack.ringCall(event)
@@ -546,19 +560,26 @@ final class PhoneModel: ObservableObject {
                 note("ringing not sent: \(error)")
             }
             if script.answers {
-                answer()
+                answer(video: script.video != .off)
             }
             return
         }
         do {
             let call = try stack.takeIncomingCall(event)
+            // answered on the system's screen, the camera waits for the person to turn it on
+            if video { call.videoAnswer = VideoControl.options(.recvOnly) }
             callStarting = true
             Task {
                 do {
                     let uuid = try await bridge.reportIncomingCall(callerId: Dialling.user(of: caller), displayName: name)
                     bridge.bind(uuid: uuid, to: call)
-                    attach(CallSession(call: call, uuid: uuid, remote: caller, name: name, outgoing: false))
-                    session?.phase = .ringing
+                    let session = CallSession(call: call, uuid: uuid, remote: caller, name: name, outgoing: false)
+                    if video {
+                        callKit?.reportVideo(uuid: uuid, true)
+                        session.video.offered(.recvOnly, camera: script.video != .off)
+                    }
+                    attach(session)
+                    session.phase = .ringing
                 } catch {
                     callStarting = false
                     note("CallKit refused the call: \(error)")
@@ -573,16 +594,19 @@ final class PhoneModel: ObservableObject {
         }
     }
 
-    /// The application's own Answer, where CallKit does not show the call.
-    func answer() {
+    /// The application's own Answer, where CallKit does not show the call,
+    /// with the video the caller offers or without.
+    func answer(video: Bool = false) {
         guard let stack, let offer else { return }
         self.offer = nil
         do {
             let call = try stack.takeIncomingCall(offer.event)
             let session = CallSession(call: call, uuid: nil, remote: offer.caller, name: offer.name, outgoing: false,
                                       placedAt: offer.arrivedAt)
+            let options = video && offer.video ? VideoControl.options(.sendRecv) : nil
+            if options != nil { session.video.offered(.sendRecv) }
             attach(session)
-            try call.answer()
+            try call.answer(video: options)
         } catch {
             note("answer failed: \(error)")
         }
@@ -615,6 +639,11 @@ final class PhoneModel: ObservableObject {
             }
         })
         note("call \(session.outgoing ? "to" : "from") \(session.remote)\(session.uuid.map { ", CallKit \($0)" } ?? "")")
+        session.video.begin(drawn: script.drawsPicture, note: { [log] in log.note($0) }) { [weak self, weak session] on in
+            guard let self, let session else { return }
+            self.videoRuns(on, session: session)
+        }
+        script.drive(session, on: self)
         if session.outgoing, let digits = script.digits {
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -655,12 +684,14 @@ final class PhoneModel: ObservableObject {
         case .mediaStarted?:
             startAudio(session)
         case .callAddressWanted?:
-            do {
-                try session.call.moveMedia()
-                note("media offered at the new address")
-            } catch {
-                note("the call could not move: \(error)")
-            }
+            session.path.want(after: 0)
+            findPath(session)
+        case .mediaFailed? where event.mediaData?.fault == SipralMediaFault.ice.rawValue:
+            note("the sound lost its path")
+            session.path.soundLost = true
+            findPath(session)
+        case .mediaPathChosen?:
+            session.path.soundLost = false
         case .transferProgress?:
             session.transferText = "Transferring…"
         case .transferDone?:
@@ -669,10 +700,81 @@ final class PhoneModel: ObservableObject {
             if (200..<300).contains(status) {
                 session.transferredTo = event.transferData?.target.map(Dialling.user(of:)) ?? session.transferredTo
             }
+        case .sessionChanged?:
+            _ = session.path.settled(refused: false, again: 0)
+        case .sessionChangeFailed?:
+            if session.path.settled(refused: true, again: session.outgoing ? 2 : 4) {
+                note("the far end did not take the other path")
+            } else {
+                session.video.changeRefused()
+            }
         case .callEnded?:
             ended(session, event: event)
         default:
             break
+        }
+    }
+
+    // MARK: - video
+
+    /// The in-call Video button: added, or taken away.
+    func toggleVideo() {
+        guard let session else { return }
+        if session.video.state == .running || session.video.state == .asked {
+            session.video.remove()
+        } else {
+            session.video.add()
+        }
+    }
+
+    /// The call is to go another way: its network changed, or ICE lost the
+    /// one it had. Asked off the main thread, since a new socket waits for
+    /// the STUN server, and at the next second again while another change of
+    /// the call is unanswered.
+    private func findPath(_ session: CallSession) {
+        if !session.path.soundLost, !session.video.pathLost {
+            session.path.found()
+        } else if !session.path.wanted {
+            // the two ends lose it together, and only one is to ask first
+            session.path.want(after: session.path.asked ? 10 : session.outgoing ? 0 : 4, lost: true)
+        }
+        guard session.path.due(at: Date()) else { return }
+        let call = session.call
+        let sameSockets = session.path.begin()
+        Task { [weak self, weak session] in
+            let refusal = await Task.detached(priority: .userInitiated) { () -> Error? in
+                do {
+                    try sameSockets ? call.restartIce() : call.moveMedia()
+                    return nil
+                } catch {
+                    return error
+                }
+            }.value
+            guard let self, let session, self.session === session else { return }
+            if let refusal, (refusal as? SipralError)?.status == .wrongState {
+                session.path.busy()
+                return
+            }
+            session.path.done(sent: refusal == nil)
+            self.note(refusal.map { "the call could not move: \($0)" } ?? "call offered on another path")
+        }
+    }
+
+    /// A video call is held at arm's length: on the speaker unless the person
+    /// wears something, and the screen stays on.
+    private func videoRuns(_ on: Bool, session: CallSession) {
+        UIApplication.shared.isIdleTimerDisabled = on || script.keepsScreenOn
+        if let uuid = session.uuid {
+            callKit?.reportVideo(uuid: uuid, on)
+        }
+        guard self.session === session else { return }
+        let output = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portType
+        if on, output == .builtInReceiver {
+            session.speakerForVideo = true
+            setSpeaker(true)
+        } else if !on, session.speakerForVideo {
+            session.speakerForVideo = false
+            if output == .builtInSpeaker { setSpeaker(false) }
         }
     }
 
@@ -707,6 +809,11 @@ final class PhoneModel: ObservableObject {
     }
 
     private func sample(_ session: CallSession) {
+        session.video.tick()
+        findPath(session)
+        if let report = session.video.report, Int(Date().timeIntervalSince(session.placedAt)) % 10 == 0 {
+            note("video \(report)")
+        }
         guard let media = session.call.media else { return }
         if let info = try? media.info() {
             session.encrypted = info.secured != 0
@@ -862,6 +969,14 @@ final class PhoneModel: ObservableObject {
 
     // MARK: - the network and the process
 
+    /// Another network at the same address (`LaunchScript`).
+    func sayNetworkChanged() {
+        guard let stack else { return }
+        networkChanged(SipralStack.Network(
+            link: .wired, address: UDPSocket.parse(stack.bindAddress).host, interface: "script"
+        ))
+    }
+
     private func networkChanged(_ network: SipralStack.Network) {
         networkText = Self.describe(network)
         guard let stack else { return }
@@ -882,6 +997,7 @@ final class PhoneModel: ObservableObject {
             guard !inBackground else { return }
             inBackground = true
             note("background")
+            session?.video.scene(visible: false)
             if session == nil, offer == nil {
                 suspendForBackground()
             }
@@ -889,6 +1005,7 @@ final class PhoneModel: ObservableObject {
             guard inBackground else { return }
             inBackground = false
             note("foreground")
+            session?.video.scene(visible: true)
             readMicrophone()
             // an account that could not open at launch (no network, no name found) is tried
             // again each time the screen comes back, not only from Check again

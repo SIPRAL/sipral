@@ -78,6 +78,7 @@ import {
   sipral_screen_callback_t,
 } from './sipral_abi.js';
 import { type ClientCertificate, type Refusal, TlsTrust, classify, clientTag, oneLine, openStream } from './tls.js';
+import { StackVideos, type VideoOptions, type VideoSaid, type VideoSockets, videoConfig } from './video.js';
 import type { EnginePacket } from './transmit-worker.js';
 
 /** How one connection attempt, the TLS handshake included, may take. */
@@ -445,6 +446,12 @@ export interface CallOptions {
    * that withholds it.
    */
   privacy?: number;
+  /**
+   * Offer video beside the audio, or take what the call offers
+   * ({@link Stack.offersVideo}), on a pair of sockets of its own: `{}` for
+   * the library's choices. What becomes of it is the call's `videoChange`.
+   */
+  video?: VideoOptions;
 }
 
 /** What a stack emits. */
@@ -637,7 +644,11 @@ export class Stack extends EventEmitter<StackEvents> {
   private readonly started = performance.now();
   private readonly calls = new Map<bigint, Call>();
   private readonly accounts = new Map<bigint, Account>();
-  private readonly pending: StackEvent[] = [];
+  private readonly pending: (StackEvent | VideoSaid)[] = [];
+  /** @internal The sockets of its calls' videos. */
+  readonly videos = new StackVideos(this);
+  /** Connections being made whose end the stack was not told of. */
+  private readonly openings = new Set<Promise<void>>();
   private delivering = false;
   private closed = false;
   private callback: bigint | null = null;
@@ -928,8 +939,24 @@ export class Stack extends EventEmitter<StackEvents> {
    * offered before the INVITE goes out.
    */
   async placeCall(account: Account, target: string, options: CallOptions = {}): Promise<Call> {
+    if (options.video !== undefined) {
+      return this.placeWith(account, options, target, (made, out, video) =>
+        this.sipral.sipral_call_place_with_video(this.stackHandle, account.handle, made, video, out, this.nowMs()), 'sipral_call_place_with_video');
+    }
     return this.placeWith(account, options, target, (made, out) =>
       this.sipral.sipral_call_place(this.stackHandle, account.handle, made, out, this.nowMs()), 'sipral_call_place');
+  }
+
+  /**
+   * Whether a call's far end offers video (`sipral_call_offers_video`): ask
+   * it of an `IncomingCall` before answering.
+   */
+  offersVideo(call: StackEvent | bigint): boolean {
+    const offers = new Uint32Array(1);
+    checkNow(this.sipral, 'sipral_call_offers_video', () =>
+      this.sipral.sipral_call_offers_video(this.stackHandle, typeof call === 'bigint' ? call : call.call, offers),
+    );
+    return offers[0] !== 0;
   }
 
   /**
@@ -937,7 +964,8 @@ export class Stack extends EventEmitter<StackEvents> {
    * default on the route toward the account's server -- or, for a call
    * already rung with {@link ringCall}, on the socket opened then.
    * `codecs` chooses which codecs this call takes; `text`, `feedback` and
-   * `focus` are as {@link placeCall} takes them.
+   * `focus` are as {@link placeCall} takes them. `video` takes the video the
+   * call offers, which is refused without it.
    */
   async answerCall(
     incoming: StackEvent,
@@ -966,11 +994,13 @@ export class Stack extends EventEmitter<StackEvents> {
    * Say an incoming call is ringing and build its {@link Call}, not yet
    * answered: a 180, or with `media` a 183 whose answer this stack writes,
    * so the caller hears what the application plays before
-   * {@link Call.answer} or {@link answerCall}.
+   * {@link Call.answer} or {@link answerCall}. `video`, with `media`, shows
+   * the caller too; the answer keeps it.
    */
-  async ringCall(incoming: StackEvent, options: Pick<CallOptions, 'mediaHost' | 'mediaPort' | 'srtp' | 'codecs'> & { media?: boolean } = {}): Promise<Call> {
+  async ringCall(incoming: StackEvent, options: Pick<CallOptions, 'mediaHost' | 'mediaPort' | 'srtp' | 'codecs' | 'video'> & { media?: boolean } = {}): Promise<Call> {
     this.ensureOpen();
-    const call = await this.incoming(incoming, options);
+    const { video, ...sound } = options;
+    const call = await this.incoming(incoming, options.media === true ? options : sound);
     try {
       if (options.media === true) {
         call.ringMedia(options);
@@ -1552,6 +1582,7 @@ export class Stack extends EventEmitter<StackEvents> {
       this.loseSipStream(transport, false);
     }
     this.sipral.sipral_stack_destroy(this.stackHandle);
+    this.videos.closeAll();
     this.release();
     if (this.worker !== null) {
       this.worker.postMessage('close');
@@ -1582,14 +1613,52 @@ export class Stack extends EventEmitter<StackEvents> {
     if (this.closed) {
       return;
     }
+    this.videos.beforePoll();
     this.result.set(record('sipral_poll_result_t'));
     if (this.sipral.sipral_stack_poll(this.stackHandle, this.nowMs(), this.result) === SipralStatus.Ok) {
       this.drainTransmit();
       this.drainStun();
       this.drainFarewells();
+      this.pending.push(...this.videos.afterPoll());
       this.seeOff();
     }
     this.deliver();
+  }
+
+  /**
+   * @internal `entryPoint`, and once more when its request was too large for
+   * a datagram: the stack refuses it with nothing sent and asks for a
+   * connection, so it is asked again once that is open or known not to be.
+   * ICE with video comes to that.
+   */
+  async asking(operation: string, entryPoint: () => number): Promise<void> {
+    const status = retryingClockBehind(entryPoint);
+    if (status !== SipralStatus.NotSent || this.signalling !== SipralTransport.Udp) {
+      check(this.sipral, operation, status);
+      return;
+    }
+    // events already being delivered are told before this one's
+    this.poll();
+    await new Promise((resolve) => setImmediate(resolve));
+    this.poll();
+    await Promise.all(this.openings);
+    this.ensureOpen();
+    checkNow(this.sipral, operation, entryPoint);
+    this.poll();
+  }
+
+  /** @internal {@link asking}, for a caller that does not wait: what the second try met goes to {@link report}. */
+  askingSoon(operation: string, entryPoint: () => number): void {
+    const status = retryingClockBehind(entryPoint);
+    if (status !== SipralStatus.NotSent || this.signalling !== SipralTransport.Udp) {
+      check(this.sipral, operation, status);
+      return;
+    }
+    this.asking(operation, entryPoint).catch((error: unknown) => {
+      if (!this.closed) {
+        this.report(error);
+      }
+    });
   }
 
   /** @internal Hand an error to `error` listeners, or let it go uncaught. */
@@ -2056,6 +2125,11 @@ export class Stack extends EventEmitter<StackEvents> {
       let event = this.pending.shift();
       while (event !== undefined) {
         try {
+          if ('change' in event) {
+            this.calls.get(event.call)?.deliverVideo(event);
+            event = this.pending.shift();
+            continue;
+          }
           this.actOn(event);
           this.calls.get(event.call)?.deliver(event);
           this.accounts.get(event.account)?.deliver(event);
@@ -2064,6 +2138,9 @@ export class Stack extends EventEmitter<StackEvents> {
           this.report(error);
         }
         event = this.pending.shift();
+      }
+      for (const call of this.calls.values()) {
+        call.settleVideo();
       }
     } finally {
       this.delivering = false;
@@ -2120,24 +2197,16 @@ export class Stack extends EventEmitter<StackEvents> {
     account: Account | undefined,
     options: CallOptions,
     target: string | null,
-    entryPoint: (made: Buffer, out: BigUint64Array) => number,
+    entryPoint: (made: Buffer, out: BigUint64Array, video: Buffer | null) => number,
     operation: string,
   ): Promise<Call> {
     this.ensureOpen();
     const host = this.mediaHost(options.mediaHost, account, options.destination);
     const media = await this.openMediaSocket(host, options.mediaPort ?? 0);
     const mediaAddress = formatAddress(media.address().address, media.address().port);
-    let textSocket: DatagramSocket | null = null;
-    try {
-      await this.mapMediaSocket(media, mediaAddress);
-      textSocket = options.text === true ? await this.openMediaSocket(host) : null;
-    } catch (error) {
-      this.forgetMediaSocket(mediaAddress);
-      this.closeMediaSocket(media);
-      throw error;
-    }
+    const { textSocket, videoSockets } = await this.openBeside(media, mediaAddress, options, host);
     const fields = options.headers === undefined ? { array: null, count: 0 } : headerArray(options.headers);
-    const { headers: _headers, text: _text, mediaHost: _host, mediaPort: _port, ...rest } = options;
+    const { headers: _headers, text: _text, mediaHost: _host, mediaPort: _port, video: _video, ...rest } = options;
     const made = config(
       'sipral_call_config_t',
       {
@@ -2152,9 +2221,13 @@ export class Stack extends EventEmitter<StackEvents> {
       { headers: fields.array, headers_len: fields.count },
     );
     const out = new BigUint64Array(1);
+    const video = videoSockets === null ? null : videoConfig(options.video ?? {}, videoSockets.address);
     try {
-      checkNow(this.sipral, operation, () => entryPoint(made, out));
+      await this.asking(operation, () => entryPoint(made, out, video));
     } catch (error) {
+      if (videoSockets !== null) {
+        this.videos.giveBack(videoSockets);
+      }
       this.forgetMediaSocket(mediaAddress);
       this.closeMediaSocket(media);
       if (textSocket !== null) {
@@ -2162,30 +2235,54 @@ export class Stack extends EventEmitter<StackEvents> {
       }
       throw error;
     }
-    const call = new Call(this, handle(out[0] ?? 0n), media, mediaAddress, false, textSocket);
+    const call = new Call(this, handle(out[0] ?? 0n), media, mediaAddress, false, textSocket, videoSockets);
     this.register(call);
     this.poll();
     return call;
   }
 
   /** The {@link Call} of an incoming one, its media socket open and mapped, not yet answered. */
-  private async incoming(event: StackEvent, options: Pick<CallOptions, 'mediaHost' | 'mediaPort' | 'text'>): Promise<Call> {
+  private async incoming(event: StackEvent, options: Pick<CallOptions, 'mediaHost' | 'mediaPort' | 'text' | 'video'>): Promise<Call> {
     const account = this.accounts.get(event.account);
     const host = this.mediaHost(options.mediaHost, account, undefined);
     const media = await this.openMediaSocket(host, options.mediaPort ?? 0);
     const mediaAddress = formatAddress(media.address().address, media.address().port);
-    let textSocket: DatagramSocket | null = null;
+    const { textSocket, videoSockets } = await this.openBeside(media, mediaAddress, options, host);
+    const call = new Call(this, event.call, media, mediaAddress, true, textSocket, videoSockets);
+    this.register(call);
+    return call;
+  }
+
+  /** Map a call's audio socket, and open what else it needs beside it. */
+  private async openBeside(
+    media: DatagramSocket,
+    mediaAddress: string,
+    options: Pick<CallOptions, 'text' | 'video'>,
+    host: string,
+  ): Promise<{ textSocket: DatagramSocket | null; videoSockets: VideoSockets | null }> {
+    let videoSockets: VideoSockets | null = null;
     try {
-      await this.mapMediaSocket(media, mediaAddress);
-      textSocket = options.text === true ? await this.openMediaSocket(host) : null;
+      if (options.video !== undefined) {
+        videoSockets = await this.videos.open(options.video.host ?? host, options.video.port);
+      }
+      await this.mapMediaSockets(media, mediaAddress, videoSockets);
+      return { textSocket: options.text === true ? await this.openMediaSocket(host) : null, videoSockets };
     } catch (error) {
       this.forgetMediaSocket(mediaAddress);
       this.closeMediaSocket(media);
+      if (videoSockets !== null) {
+        this.videos.giveBack(videoSockets);
+      }
       throw error;
     }
-    const call = new Call(this, event.call, media, mediaAddress, true, textSocket);
-    this.register(call);
-    return call;
+  }
+
+  /** @internal {@link mapMediaSocket} for a call's audio and its video at once. */
+  async mapMediaSockets(media: DatagramSocket, address: string, video: VideoSockets | null): Promise<void> {
+    await Promise.all([
+      this.mapMediaSocket(media, address),
+      video === null ? undefined : this.mapMediaSocket(video.rtp, video.address),
+    ]);
   }
 
   private register(call: Call): void {
@@ -2329,6 +2426,8 @@ export class Stack extends EventEmitter<StackEvents> {
         this.loseTurnStream(local, false);
       }
       this.poll();
+      // what a relay carried for a video reaches it without a datagram
+      this.videos.places.get(local)?.running?.wake();
     });
     stream.on('close', () => this.loseTurnStream(local, true));
     stream.on('error', () => this.loseTurnStream(local, true));
@@ -2743,7 +2842,8 @@ export class Stack extends EventEmitter<StackEvents> {
       return;
     }
     this.streamsOpening.add(key);
-    void this.openSipStream(transport, target, over, bound);
+    const opening = this.openSipStream(transport, target, over, bound).finally(() => this.openings.delete(opening));
+    this.openings.add(opening);
   }
 
   /**

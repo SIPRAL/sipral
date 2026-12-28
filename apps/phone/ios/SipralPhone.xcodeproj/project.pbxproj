@@ -265,6 +265,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "Sipral Phone";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_NSContactsUsageDescription = "Sipral Phone shows your contacts so you can call them. It only reads them.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Sipral Phone uses the camera to show you to the other side in video calls.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Sipral Phone uses the microphone to carry your voice in calls.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -295,6 +296,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "Sipral Phone";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
 				INFOPLIST_KEY_NSContactsUsageDescription = "Sipral Phone shows your contacts so you can call them. It only reads them.";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Sipral Phone uses the camera to show you to the other side in video calls.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Sipral Phone uses the microphone to carry your voice in calls.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;

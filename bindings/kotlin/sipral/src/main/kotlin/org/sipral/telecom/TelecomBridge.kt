@@ -30,6 +30,7 @@ import org.sipral.SipralIceTrickle
 import org.sipral.idiomatic.SipralPrivacy
 import org.sipral.SipralStatus
 import org.sipral.idiomatic.SipralAnnounced
+import org.sipral.idiomatic.VideoOptions
 
 /** Which way a call goes. */
 enum class TelecomDirection { INCOMING, OUTGOING }
@@ -149,6 +150,7 @@ class TelecomBridge(
         var announcedAt: Long = 0
         var announced = false
         var answered = false
+        var answeredWith: VideoOptions? = null
 
         /** 180 Ringing has gone out for this incoming call. */
         var rung = false
@@ -341,7 +343,8 @@ class TelecomBridge(
      * written, and [ice], [iceTrickle], [caller] and [privacy] in place of
      * the client's or the account's when given ([SipCallChoices],
      * [SipCalls.place]). A consultation from this call ([consult]) takes the
-     * same, but not the headers. */
+     * same, but not the headers nor the [video], which offers pictures beside
+     * the audio. */
     fun placeCall(
         account: Long,
         target: String,
@@ -350,9 +353,10 @@ class TelecomBridge(
         iceTrickle: SipralIceTrickle? = null,
         caller: String? = null,
         privacy: Set<SipralPrivacy>? = null,
+        video: VideoOptions? = null,
     ): String = settle {
         val entry = Entry(newId(), TelecomDirection.OUTGOING, account, target, null, TelecomPhase.REQUESTED)
-        entry.choices = SipCallChoices(headers, ice, iceTrickle, caller, privacy)
+        entry.choices = SipCallChoices(headers, ice, iceTrickle, caller, privacy, video)
         entries[entry.id] = entry
         entry.awaitingConnection = true
         try {
@@ -390,7 +394,7 @@ class TelecomBridge(
         holdEntry(held)
         val entry = Entry(newId(), TelecomDirection.OUTGOING, held.account, target, null, TelecomPhase.REQUESTED)
         entry.consultFor = held.id
-        entry.choices = held.choices.copy(headers = emptyList())
+        entry.choices = held.choices.copy(headers = emptyList(), video = null)
         held.consultation = entry.id
         entries[entry.id] = entry
         entry.awaitingConnection = true
@@ -543,14 +547,16 @@ class TelecomBridge(
         }
     }
 
-    /** The user answered. Before the INVITE has come, the answer is kept and
-     * given when it arrives. */
-    fun answer(id: String): Unit = settle {
+    /** The user answered, with [video] when they took that too; the framework's
+     * own answer button takes the call without. Before the INVITE has come,
+     * the answer is kept and given when it arrives. */
+    fun answer(id: String, video: VideoOptions? = null): Unit = settle {
         val entry = entries[id] ?: return@settle
         if (entry.closedForTelecom || entry.direction != TelecomDirection.INCOMING || entry.answered) {
             return@settle
         }
         entry.answered = true
+        entry.answeredWith = video
         if (entry.call != 0L) {
             answerNow(entry)
         }
@@ -866,7 +872,7 @@ class TelecomBridge(
 
     private fun answerNow(entry: Entry) {
         try {
-            sip.answer(entry.call)
+            sip.answer(entry.call, entry.answeredWith)
         } catch (_: Exception) {
             entry.endedLocally = true
             quietly { sip.hangup(entry.call) }

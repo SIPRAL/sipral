@@ -6,6 +6,7 @@ package org.sipral.idiomatic
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
+import java.nio.ByteBuffer
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.BufferOverflow
@@ -24,6 +25,7 @@ import org.sipral.SipralRecordConfig
 import org.sipral.SipralTextEvent
 import org.sipral.SipralCallState
 import org.sipral.SipralConsentTone
+import org.sipral.SipralDirection
 import org.sipral.SipralDtmfDetection
 import org.sipral.SipralEvent
 import org.sipral.SipralEventKind
@@ -31,12 +33,14 @@ import org.sipral.SipralException
 import org.sipral.SipralHeader
 import org.sipral.SipralIce
 import org.sipral.SipralIceTrickle
+import org.sipral.SipralMediaFault
 import org.sipral.SipralProgressConfig
 import org.sipral.SipralProgressEvent
 import org.sipral.SipralStatus
 import org.sipral.SipralStreamStats
 import org.sipral.SipralToggle
 import org.sipral.SipralToneRegion
+import org.sipral.SipralVideoChange
 
 /**
  * A `sipral_handle_t` naming one call, and the actions it takes.
@@ -61,6 +65,8 @@ class SipralCall internal constructor(
     /** The account the call was placed from or came in on, which [consult]
      * places from; null for a call answered by handle alone. */
     private val account: SipralAccount? = null,
+    /** The sockets of the video the call was placed or answered with. */
+    videoSockets: VideoSockets? = null,
 ) : AutoCloseable {
     /** The call's real-time text socket, as `host:port`, when it has one. */
     val textAddress: String? = textSocket?.let { formatAddress(it.localAddress.hostAddress, it.localPort) }
@@ -95,6 +101,27 @@ class SipralCall internal constructor(
     @Volatile
     var finalStatistics: SipralStreamStats? = null
         private set
+
+    /** The call's video while it has any: from
+     * `SIPRAL_VIDEO_CHANGE_STARTED` on [videoChanges] until its end. A video
+     * that starts again is another one. */
+    @Volatile
+    var video: CallVideo? = null
+        private set
+
+    /** The sockets video was given for this call, whether or not it runs: a
+     * far end that refused it may still add it. Guarded by [mediaLock]. */
+    private var videoSockets: VideoSockets? = videoSockets
+
+    private val videoFlow = MutableSharedFlow<VideoNews>(
+        replay = 0,
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+
+    /** What becomes of this call's video, in order; [video] is up to date by
+     * the time each is told. Same rules as [events]. */
+    val videoChanges: SharedFlow<VideoNews> = videoFlow
 
     // Guards the check-then-act on [media] in [close] and [deliver], and the
     // [closing] flag. Without it, close() can see `media == null` while
@@ -201,7 +228,13 @@ class SipralCall internal constructor(
     /** `sipral_call_answer_with`: accept as [answer] does, with the real-time
      * text socket this call holds, [codecs] in that order, `isfocus` when
      * [focus], and Generic NACKs and reduced-size RTCP when [feedback]. */
-    internal fun answerWith(address: String, codecs: String?, focus: Boolean, feedback: Boolean) {
+    internal fun answerWith(
+        address: String,
+        codecs: String?,
+        focus: Boolean,
+        feedback: Boolean,
+        video: VideoOptions? = null,
+    ) {
         val config = SipralCallConfig(
             mediaAddress = address,
             codecs = codecs,
@@ -209,7 +242,149 @@ class SipralCall internal constructor(
             feedback = if (feedback) SipralToggle.ON.value.toLong() else 0L,
             focus = if (focus) 1L else 0L,
         )
-        retryBusy { Sipral.callAnswerWith(client.handle, handle, config, client.nowMs()) }
+        val sockets = synchronized(mediaLock) { videoSockets }
+        retryBusy {
+            if (video != null && sockets != null) {
+                Sipral.callAnswerWithVideo(client.handle, handle, config, video.config(sockets.address), client.nowMs())
+            } else {
+                Sipral.callAnswerWith(client.handle, handle, config, client.nowMs())
+            }
+        }
+    }
+
+    // Video
+
+    /**
+     * `sipral_call_add_video`: offer video in a running call that has none,
+     * or take what the far end added (`SIPRAL_VIDEO_CHANGE_OFFERED`), with a
+     * re-INVITE. [videoChanges] says what came of it. `WRONG_STATE` for a call
+     * that has video, or with another change still unanswered. Behind a STUN
+     * server this waits for the new socket's mapping, and with TURN for its
+     * relay, so call it off the main thread.
+     */
+    fun addVideo(options: VideoOptions = VideoOptions()) {
+        val host = options.host ?: parseHostPort(mediaAddress).address.hostAddress ?: client.currentHost
+        val fresh = client.openVideo(host, options.port)
+        var before: VideoSockets? = null
+        try {
+            client.mapVideo(fresh)
+            // in place first: the far end's answer may start the video before this returns
+            before = synchronized(mediaLock) { videoSockets.also { videoSockets = fresh } }
+            client.overAnyTransport {
+                Sipral.callAddVideo(client.handle, handle, options.config(fresh.address), client.nowMs())
+            }
+        } catch (refused: Exception) {
+            synchronized(mediaLock) {
+                if (videoSockets === fresh) {
+                    videoSockets = before
+                }
+            }
+            client.giveBackVideo(fresh)
+            throw refused
+        }
+        before?.let { client.closeVideo(it) }
+    }
+
+    /** `sipral_call_remove_video`: take the video out and leave the audio;
+     * `SIPRAL_VIDEO_CHANGE_ENDED` once the far end agrees. After
+     * `SIPRAL_VIDEO_CHANGE_REFUSED` it takes back the offer, which stands
+     * until then: the far end is told nothing and [videoChanges] neither, and
+     * video it adds later is `SIPRAL_VIDEO_CHANGE_OFFERED`. */
+    fun removeVideo() {
+        retryBusy { Sipral.callRemoveVideo(client.handle, handle, client.nowMs()) }
+        // one that never started ends without a word
+        val unused = synchronized(mediaLock) {
+            if (video == null) videoSockets.also { videoSockets = null } else null
+        }
+        unused?.let { client.closeVideo(it) }
+    }
+
+    /** `sipral_call_direct_video`: which way pictures may flow.
+     * `RECV_ONLY` turns this end's camera off and keeps the far end's picture;
+     * `SIPRAL_VIDEO_CHANGE_CHANGED` once the far end agrees. */
+    fun directVideo(direction: SipralDirection) {
+        client.overAnyTransport {
+            Sipral.callDirectVideo(client.handle, handle, direction.value.toLong(), client.nowMs())
+        }
+    }
+
+    /** Called by [SipralClient] on its poll thread, outside the stack. */
+    internal fun deliverVideo(change: SipralVideoChange, fault: SipralMediaFault?) {
+        when (change) {
+            SipralVideoChange.STARTED -> {
+                endVideo()
+                startVideo()
+            }
+            // a lost path: the video stays, for [restartIce] to find it another
+            SipralVideoChange.FAILED -> if (fault != SipralMediaFault.ICE || video == null) endVideo() else video?.wake()
+            SipralVideoChange.ENDED -> endVideo()
+            SipralVideoChange.CHANGED, SipralVideoChange.PATH_FOUND -> video?.wake()
+            // told by [CallVideoListener.onKeyframeWanted], like one the far end asks for by RTCP
+            SipralVideoChange.KEYFRAME_REQUESTED -> {
+                video?.wake()
+                return
+            }
+            else -> {}
+        }
+        if (change == SipralVideoChange.ENDED || change == SipralVideoChange.FAILED && video == null) {
+            videoOver = synchronized(mediaLock) { videoSockets }
+        }
+        videoFlow.tryEmit(VideoNews(change, fault))
+    }
+
+    private fun startVideo() {
+        videoOver = null
+        synchronized(mediaLock) {
+            val sockets = videoSockets
+            if (closing || sockets == null) {
+                return
+            }
+            client.mediaSocketTaken(sockets.address)
+            video = try {
+                CallVideo(client, handle, sockets)
+            } catch (gone: SipralException) {
+                // over already, and the end is on its way
+                if (gone.status != SipralStatus.WRONG_STATE && gone.status != SipralStatus.STALE_HANDLE) {
+                    throw gone
+                }
+                null
+            }
+        }
+    }
+
+    private fun endVideo() {
+        // closed outside the lock: its thread may be in the application's hands
+        synchronized(mediaLock) { video.also { video = null } }?.close()
+    }
+
+    /** The sockets of a video that ended, until it is known whether it started
+     * again on them. The poll thread's own. */
+    private var videoOver: VideoSockets? = null
+
+    /** What became of the video in this pass was told: the sockets of one
+     * that ended, and did not start again with it, are not needed any more. */
+    internal fun settleVideo() {
+        val over = videoOver ?: return
+        videoOver = null
+        // [addVideo] or [close] may have put others in their place, and closed these
+        val held = synchronized(mediaLock) {
+            (videoSockets === over).also { if (it) videoSockets = null }
+        }
+        if (held) {
+            client.closeVideo(over)
+        }
+    }
+
+    /** `sipral_call_move_video`: false for a call that has no video. Under ICE
+     * the video stays where it is until the offer that names [at] has gone. */
+    private fun tellVideoAt(at: VideoSockets): Boolean = try {
+        retryBusy { Sipral.callMoveVideo(client.handle, handle, at.address, at.publicAddress ?: "") }
+        true
+    } catch (refused: SipralException) {
+        if (refused.status != SipralStatus.WRONG_STATE) {
+            throw refused
+        }
+        false
     }
 
     // Conferences
@@ -367,7 +542,11 @@ class SipralCall internal constructor(
      * `SIPRAL_EVENT_KIND_SESSION_CHANGED`, a refusal as
      * `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`. Under ICE the re-INVITE
      * offers a restart from the new socket, and audio goes on at
-     * `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`.
+     * `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`. A video moves with its call, to
+     * sockets of its own at [host].
+     *
+     * `WRONG_STATE` with another change of the call still unanswered: ask
+     * again a little later.
      */
     fun moveMedia(host: String? = null, port: Int = 0) {
         val bindOn = host ?: client.currentHost
@@ -376,10 +555,21 @@ class SipralCall internal constructor(
                 ?: throw SipralException(SipralStatus.WRONG_STATE, "the call has no media to move yet")
             val fresh = client.openMediaSocket(bindOn, port)
             val local = formatAddress(fresh.localAddress.hostAddress, fresh.localPort)
+            val oldVideo = synchronized(mediaLock) { videoSockets }
+            var freshVideo: VideoSockets? = null
+            var videoMoves = false
             try {
-                val public = client.mapMovedSocket(fresh, local)
-                retryBusy { Sipral.callMediaReaddress(client.handle, handle, local, public ?: "", client.nowMs()) }
+                freshVideo = oldVideo?.let { client.openVideo(bindOn, 0) }
+                val public = client.mapCallSockets(fresh, local, freshVideo)
+                videoMoves = freshVideo?.let { tellVideoAt(it) } == true
+                client.overAnyTransport {
+                    Sipral.callMediaReaddress(client.handle, handle, local, public ?: "", client.nowMs())
+                }
             } catch (refused: Exception) {
+                if (videoMoves) {
+                    oldVideo?.let { runCatching { tellVideoAt(it) } }
+                }
+                freshVideo?.let { client.giveBackVideo(it) }
                 client.giveBackMediaSocket(fresh, local)
                 throw refused
             }
@@ -390,7 +580,25 @@ class SipralCall internal constructor(
             client.mediaSocketTaken(local)
             client.retireMediaSocket(left, old)
             mediaAddress = local
+            if (freshVideo != null && oldVideo != null) {
+                if (videoMoves) moveVideo(oldVideo, freshVideo) else client.giveBackVideo(freshVideo)
+            }
         }
+    }
+
+    /** The video goes on from [fresh], unless it ended or was replaced on the
+     * way. */
+    private fun moveVideo(old: VideoSockets, fresh: VideoSockets) {
+        val running = synchronized(mediaLock) {
+            if (videoSockets === old) {
+                videoSockets = fresh
+                video?.also { client.mediaSocketTaken(fresh.address) }
+            } else {
+                client.giveBackVideo(fresh)
+                return
+            }
+        }
+        running?.moveTo(fresh) { client.leaveVideo(old) } ?: client.leaveVideo(old)
     }
 
     /** `sipral_call_hold`. */
@@ -465,11 +673,14 @@ class SipralCall internal constructor(
 
     /**
      * `sipral_call_restart_ice`: re-offer with new ICE credentials (RFC 8445
-     * §9) and recheck every pair, while the current path keeps carrying audio.
-     * The new path arrives as another `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`.
+     * §9) and recheck every pair, the video's too, while the current paths keep
+     * carrying the call. The audio's new path arrives as another
+     * `SIPRAL_EVENT_KIND_MEDIA_PATH_CHOSEN`; a video that had lost its own asks
+     * for a keyframe once it has one ([CallVideoListener.onKeyframeWanted]).
+     * Call it off the main thread, as [SipralClient.placeCall].
      */
     fun restartIce() {
-        retryBusy { Sipral.callRestartIce(client.handle, handle, client.nowMs()) }
+        client.overAnyTransport { Sipral.callRestartIce(client.handle, handle, client.nowMs()) }
     }
 
     /** `sipral_call_set_headers`. */
@@ -618,6 +829,8 @@ class SipralCall internal constructor(
             client.giveBackMediaSocket(mediaSocket, mediaAddress)
             textSocket?.close()
         }
+        endVideo()
+        synchronized(mediaLock) { videoSockets.also { videoSockets = null } }?.let { client.closeVideo(it) }
         client.forgetCall(handle)
     }
 

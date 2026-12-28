@@ -1986,6 +1986,82 @@ public enum SipralDomainIdentity: UInt32, Sendable {
     case wildcard = 3
 }
 
+/// A video codec.
+public enum SipralVideoCodec: UInt32, Sendable {
+    /// None yet, or one this ABI has no number for.
+    case unknown = 0
+    /// VP8 (RFC 7741).
+    case vp8 = 1
+    /// H.264, packetization mode 1 (RFC 6184).
+    case h264 = 2
+}
+
+/// How the application's H.264 encoder writes a frame.
+public enum SipralH264Input: UInt32, Sendable {
+    /// Annex B.
+    case `default` = 0
+    /// NAL units behind start codes, as Android's MediaCodec writes them.
+    case annexB = 1
+    /// Each NAL unit behind its length in four bytes, big-endian, as
+    /// VideoToolbox writes them. It leaves the parameter sets in the format
+    /// description: put them in front of the keyframes, in the same form.
+    case lengthPrefixed = 2
+}
+
+/// What a video handle has to say (sipral_video_next).
+public enum SipralVideoNews: UInt32, Sendable {
+    /// Nothing.
+    case none = 0
+    /// A frame for the decoder.
+    case frame = 1
+    /// The far end needs a keyframe: the encoder's next frame should be one.
+    case keyframeRequested = 2
+    /// The encoder is to aim for `bit_rate` from now on
+    /// (sipral_video_adapt_bit_rate).
+    case bitRate = 3
+}
+
+/// What became of a call's video (sipral_stack_poll_video_event).
+public enum SipralVideoChange: UInt32, Sendable {
+    /// Nothing happened.
+    case none = 0
+    /// The call has video: sipral_call_video gives its handle.
+    case started = 1
+    /// It was agreed again: a camera on or off, a hold, another format.
+    /// sipral_video_info has what stands now.
+    case changed = 2
+    /// The call goes on without video. Not said for a call that ends. A
+    /// SipralVideoChange.started right after it is the same video under
+    /// other keys, on the same socket: release the handle, take the new one,
+    /// and keep the socket until both were read.
+    case ended = 3
+    /// The far end took the call, or the change, without the video offered.
+    /// The offer stands: should the far end add its video later, it is
+    /// answered with this one, at the same socket. A phone that asks its
+    /// user first does so within seconds, so give the offer that long before
+    /// taking it back. An application that closes the socket or gives the
+    /// camera up says so with sipral_call_remove_video, which nothing
+    /// answers here.
+    case refused = 4
+    /// The far end added video to a call this end gave none.
+    /// sipral_call_add_video offers it back.
+    case offered = 5
+    /// The video could not start or go on; `fault` says why. The audio is
+    /// not touched. With `SIPRAL_MEDIA_FAULT_ICE`, of a video that had
+    /// started, its path is lost and its handle stays good:
+    /// `sipral_call_restart_ice` looks for another. After any other fault,
+    /// and for one that never started, it is over: the library takes it out
+    /// of the call with a re-INVITE of its own, nothing is left to remove,
+    /// and sipral_call_add_video offers another once that is answered.
+    case failed = 6
+    /// The far end asked for a keyframe by SIP: sipral_video_next says
+    /// it, and no datagram of the video's came to wake its thread.
+    case keyframeRequested = 7
+    /// A video whose path was lost has another, after an ICE restart of
+    /// either end: its pictures go on under the same handle.
+    case pathFound = 8
+}
+
 /// What a call across the boundary answered, when it did not answer
 /// `ok`. The message is the calling thread's last error, read before
 /// anything else on this thread could replace it.
@@ -2459,6 +2535,66 @@ public extension sipral_isup_t {
 }
 
 public extension sipral_network_config_t {
+    /// A zeroed one with its size filled in, which is what every
+    /// struct here has to be handed over as.
+    static func sized() -> Self {
+        var value = Self()
+        value.size = MemoryLayout<Self>.size
+        return value
+    }
+}
+
+public extension sipral_video_config_t {
+    /// A zeroed one with its size filled in, which is what every
+    /// struct here has to be handed over as.
+    static func sized() -> Self {
+        var value = Self()
+        value.size = MemoryLayout<Self>.size
+        return value
+    }
+}
+
+public extension sipral_video_info_t {
+    /// A zeroed one with its size filled in, which is what every
+    /// struct here has to be handed over as.
+    static func sized() -> Self {
+        var value = Self()
+        value.size = MemoryLayout<Self>.size
+        return value
+    }
+}
+
+public extension sipral_video_stats_t {
+    /// A zeroed one with its size filled in, which is what every
+    /// struct here has to be handed over as.
+    static func sized() -> Self {
+        var value = Self()
+        value.size = MemoryLayout<Self>.size
+        return value
+    }
+}
+
+public extension sipral_video_packet_t {
+    /// A zeroed one with its size filled in, which is what every
+    /// struct here has to be handed over as.
+    static func sized() -> Self {
+        var value = Self()
+        value.size = MemoryLayout<Self>.size
+        return value
+    }
+}
+
+public extension sipral_video_frame_t {
+    /// A zeroed one with its size filled in, which is what every
+    /// struct here has to be handed over as.
+    static func sized() -> Self {
+        var value = Self()
+        value.size = MemoryLayout<Self>.size
+        return value
+    }
+}
+
+public extension sipral_video_event_t {
     /// A zeroed one with its size filled in, which is what every
     /// struct here has to be handed over as.
     static func sized() -> Self {
@@ -2976,6 +3112,12 @@ public enum Sipral {
         ("sipral_network_test_config_t", MemoryLayout<sipral_network_test_config_t>.size, 48, 36, 40),
         ("sipral_isup_t", MemoryLayout<sipral_isup_t>.size, 80, 76, 76),
         ("sipral_network_config_t", MemoryLayout<sipral_network_config_t>.size, 216, 124, 124),
+        ("sipral_video_config_t", MemoryLayout<sipral_video_config_t>.size, 56, 36, 36),
+        ("sipral_video_info_t", MemoryLayout<sipral_video_info_t>.size, 56, 52, 56),
+        ("sipral_video_stats_t", MemoryLayout<sipral_video_stats_t>.size, 104, 100, 104),
+        ("sipral_video_packet_t", MemoryLayout<sipral_video_packet_t>.size, 88, 60, 64),
+        ("sipral_video_frame_t", MemoryLayout<sipral_video_frame_t>.size, 72, 56, 56),
+        ("sipral_video_event_t", MemoryLayout<sipral_video_event_t>.size, 24, 20, 24),
     ]
 
     /// The short name of a status code, as a static NUL-terminated string, or
@@ -7492,6 +7634,464 @@ public enum Sipral {
             Array(address.utf8).withUnsafeBufferPointer { raw1 in
                 raw1.withMemoryRebound(to: CChar.self) { p1 in
                     sipral_network_media_close(stack, p1.baseAddress, p1.count)
+                }
+            }
+        try check(status)
+    }
+
+    /// `sipral_call_place` with video offered beside the audio.
+    ///
+    /// `config.media_address` is required. A far end without video takes the
+    /// call without it (`SIPRAL_VIDEO_CHANGE_REFUSED`), and the call keeps the
+    /// offer until `sipral_call_remove_video` or its end.
+    ///
+    /// Safety
+    ///
+    /// `config` and `out_call` as for `sipral_call_place`. `video` must point at
+    /// a `sipral_video_config_t` whose `size` member says how long it is, with
+    /// every pointer in it readable for the length beside it.
+    public static func callPlaceWithVideo(stack: SipralHandle, account: SipralHandle, config: sipral_call_config_t, configHeaders: [SipralHeader], video: sipral_video_config_t, nowMs: UInt64) throws -> SipralHandle {
+        try ensureAbi()
+        var config = config
+        var video = video
+        var call = SipralHandle()
+        let status =
+            SipralHeader.withUnsafeArray(configHeaders) { p2Headers -> sipral_status_t in
+                config.headers = p2Headers.baseAddress
+                config.headers_len = p2Headers.count
+                return sipral_call_place_with_video(stack, account, &config, &video, &call, nowMs)
+            }
+        try check(status)
+        return call
+    }
+
+    /// `sipral_call_ring_media`, describing the video too. The call keeps the
+    /// video it rang with, answered with `sipral_call_answer_with` or with
+    /// `sipral_call_answer_with_video`.
+    ///
+    /// Safety
+    ///
+    /// `config` as for `sipral_call_ring_media`, and `video` as for
+    /// `sipral_call_place_with_video`.
+    public static func callRingMediaWithVideo(stack: SipralHandle, call: SipralHandle, config: sipral_call_config_t, configHeaders: [SipralHeader], video: sipral_video_config_t, nowMs: UInt64) throws {
+        try ensureAbi()
+        var config = config
+        var video = video
+        let status =
+            SipralHeader.withUnsafeArray(configHeaders) { p2Headers -> sipral_status_t in
+                config.headers = p2Headers.baseAddress
+                config.headers_len = p2Headers.count
+                return sipral_call_ring_media_with_video(stack, call, &config, &video, nowMs)
+            }
+        try check(status)
+    }
+
+    /// `sipral_call_answer_with`, answering the video the far end offers too.
+    ///
+    /// A call without video in its offer is answered without, and video the far
+    /// end adds later is then answered with `video`.
+    ///
+    /// `SIPRAL_STATUS_WRONG_STATE`, with nothing sent, for a call rung with
+    /// media and no video: what it was told stands, so answer without and call
+    /// `sipral_call_add_video`. One rung with video keeps the video it rang
+    /// with.
+    ///
+    /// Safety
+    ///
+    /// `config` as for `sipral_call_answer_with`, and `video` as for
+    /// `sipral_call_place_with_video`.
+    public static func callAnswerWithVideo(stack: SipralHandle, call: SipralHandle, config: sipral_call_config_t, configHeaders: [SipralHeader], video: sipral_video_config_t, nowMs: UInt64) throws {
+        try ensureAbi()
+        var config = config
+        var video = video
+        let status =
+            SipralHeader.withUnsafeArray(configHeaders) { p2Headers -> sipral_status_t in
+                config.headers = p2Headers.baseAddress
+                config.headers_len = p2Headers.count
+                return sipral_call_answer_with_video(stack, call, &config, &video, nowMs)
+            }
+        try check(status)
+    }
+
+    /// Whether the far end's last description has video: for a call that came
+    /// in, whether to answer it with some, and for a running one without video,
+    /// whether the far end wanted it.
+    ///
+    /// Safety
+    ///
+    /// `out_offers` must point at one `uint32_t`.
+    public static func callOffersVideo(stack: SipralHandle, call: SipralHandle) throws -> UInt32 {
+        try ensureAbi()
+        var offers = UInt32()
+        let status = sipral_call_offers_video(stack, call, &offers)
+        try check(status)
+        return offers
+    }
+
+    /// Add video to a call that has none, with a re-INVITE.
+    ///
+    /// `SIPRAL_STATUS_WRONG_STATE` for a call that has video or can have none,
+    /// or with another change of it still unanswered.
+    ///
+    /// Safety
+    ///
+    /// `video` as for `sipral_call_place_with_video`.
+    public static func callAddVideo(stack: SipralHandle, call: SipralHandle, video: sipral_video_config_t, nowMs: UInt64) throws {
+        try ensureAbi()
+        var video = video
+        let status = sipral_call_add_video(stack, call, &video, nowMs)
+        try check(status)
+    }
+
+    /// Take the video out of a call and leave its audio. For a call whose video
+    /// the far end refused, take back what it was offered: video the far end
+    /// adds later is then `SIPRAL_VIDEO_CHANGE_OFFERED`.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle values.
+    public static func callRemoveVideo(stack: SipralHandle, call: SipralHandle, nowMs: UInt64) throws {
+        try ensureAbi()
+        let status = sipral_call_remove_video(stack, call, nowMs)
+        try check(status)
+    }
+
+    /// Change which way a call's video may flow, as a `sipral_direction_t`:
+    /// `SIPRAL_DIRECTION_RECV_ONLY` turns this end's camera off.
+    /// `SIPRAL_VIDEO_CHANGE_CHANGED` follows once the far end agrees. A far end
+    /// that refuses is `SIPRAL_EVENT_KIND_SESSION_CHANGE_FAILED`, as for a hold,
+    /// and the direction stays what sipral_video_info says.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle values.
+    public static func callDirectVideo(stack: SipralHandle, call: SipralHandle, direction: UInt32, nowMs: UInt64) throws {
+        try ensureAbi()
+        let status = sipral_call_direct_video(stack, call, direction, nowMs)
+        try check(status)
+    }
+
+    /// Give a call's video another socket, before the
+    /// `sipral_call_media_readdress` that tells the far end of both.
+    /// `public_address` is that socket as seen from outside, or empty for what
+    /// `sipral_stack_nat_map` learned of it.
+    ///
+    /// A video over ICE takes the socket's TURN relay too, and stays on its old
+    /// socket until that re-INVITE goes. If the video ends before, the new
+    /// socket carried no call: `sipral_stack_nat_unmap` gives its relay back.
+    /// `SIPRAL_STATUS_WRONG_STATE` while its mapping, or its relay under ICE,
+    /// is still awaited.
+    ///
+    /// Safety
+    ///
+    /// `address` must be readable for `address_len` bytes, and
+    /// `public_address` null or readable for `public_address_len`.
+    public static func callMoveVideo(stack: SipralHandle, call: SipralHandle, address: String, publicAddress: String) throws {
+        try ensureAbi()
+        let status =
+            Array(address.utf8).withUnsafeBufferPointer { raw2 in
+                raw2.withMemoryRebound(to: CChar.self) { p2 in
+                    Array(publicAddress.utf8).withUnsafeBufferPointer { raw3 in
+                        raw3.withMemoryRebound(to: CChar.self) { p3 in
+                            sipral_call_move_video(stack, call, p2.baseAddress, p2.count, p3.baseAddress, p3.count)
+                        }
+                    }
+                }
+            }
+        try check(status)
+    }
+
+    /// The next thing that happened to a call's video. Call after every
+    /// `sipral_stack_poll` until `change` is `SIPRAL_VIDEO_CHANGE_NONE`.
+    ///
+    /// Safety
+    ///
+    /// `event` must point at a `sipral_video_event_t` whose `size` member says
+    /// how long it is.
+    public static func stackPollVideoEvent(stack: SipralHandle) throws -> sipral_video_event_t {
+        try ensureAbi()
+        var event = sipral_video_event_t.sized()
+        let status = sipral_stack_poll_video_event(stack, &event)
+        try check(status)
+        return event
+    }
+
+    /// The last packets of a video that ended, from the socket the call named by
+    /// `out_call` gave it: its RTCP goodbye, and the request that gives its TURN
+    /// relay back. Call after every `sipral_stack_poll` until `packet` has `len`
+    /// zero, and before closing the connection a `SIPRAL_TURN_STREAM_CLOSE`
+    /// names. The socket is still needed while `sipral_stack_nat_held` says so.
+    ///
+    /// Safety
+    ///
+    /// `out_call` must point at one `sipral_handle_t`, and `packet` at a
+    /// `sipral_video_packet_t` as `sipral_video_poll_transmit` describes.
+    public static func stackPollVideoFarewell(stack: SipralHandle, packet: inout sipral_video_packet_t) throws -> SipralHandle {
+        try ensureAbi()
+        var call = SipralHandle()
+        let status = sipral_stack_poll_video_farewell(stack, &call, &packet)
+        try check(status)
+        return call
+    }
+
+    /// A handle on one call's running video, written to `out_video`.
+    ///
+    /// `SIPRAL_VIDEO_CHANGE_STARTED` says when there is one. Any thread may use
+    /// it: no `sipral_video_` entry point takes the stack's lock or the audio's.
+    /// Holds and changes keep it valid; once the video ends they answer
+    /// `SIPRAL_STATUS_WRONG_STATE`, except `sipral_video_statistics`. Several handles on one call are the same
+    /// video, and what one reads the others do not. Release each with
+    /// `sipral_video_release`.
+    ///
+    /// `SIPRAL_STATUS_WRONG_STATE` for a call without video.
+    ///
+    /// Safety
+    ///
+    /// `out_video` must point at one `sipral_handle_t`.
+    public static func callVideo(stack: SipralHandle, call: SipralHandle) throws -> SipralHandle {
+        try ensureAbi()
+        var video = SipralHandle()
+        let status = sipral_call_video(stack, call, &video)
+        try check(status)
+        return video
+    }
+
+    /// Let a video handle go. The video itself is not touched.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle value.
+    public static func videoRelease(video: SipralHandle) throws {
+        try ensureAbi()
+        let status = sipral_video_release(video)
+        try check(status)
+    }
+
+    /// What the video runs with now.
+    ///
+    /// Safety
+    ///
+    /// `info` must point at a `sipral_video_info_t` whose `size` member says how
+    /// long it is.
+    public static func videoInfo(video: SipralHandle) throws -> sipral_video_info_t {
+        try ensureAbi()
+        var info = sipral_video_info_t.sized()
+        let status = sipral_video_info(video, &info)
+        try check(status)
+        return info
+    }
+
+    /// What the video has counted since it started, whatever holds, moves and
+    /// changes of format came between. Once it ended, what it had counted by
+    /// then, until the handle is released.
+    ///
+    /// Safety
+    ///
+    /// `stats` must point at a `sipral_video_stats_t` whose `size` member says
+    /// how long it is.
+    public static func videoStatistics(video: SipralHandle) throws -> sipral_video_stats_t {
+        try ensureAbi()
+        var stats = sipral_video_stats_t.sized()
+        let status = sipral_video_statistics(video, &stats)
+        try check(status)
+        return stats
+    }
+
+    /// The H.264 parameter sets the far end described, as an Annex B stream to
+    /// give the decoder before its first frame. `out_len` zero: it described
+    /// none, and sends them in its stream.
+    ///
+    /// Always writes the length needed; `SIPRAL_STATUS_BUFFER_TOO_SMALL` when
+    /// `capacity` is less.
+    ///
+    /// Safety
+    ///
+    /// `buffer` must be writable for `capacity` bytes, or null with a capacity
+    /// of zero, and `out_len` must point at one `size_t`.
+    public static func videoParameterSets(video: SipralHandle, buffer: inout [UInt8]) throws -> Int {
+        try ensureAbi()
+        var len = Int()
+        let status =
+            buffer.withUnsafeMutableBufferPointer { p1 in
+                sipral_video_parameter_sets(video, p1.baseAddress, p1.count, &len)
+            }
+        try check(status)
+        return len
+    }
+
+    /// Send one encoded frame, captured at `captured_ms` on the clock every
+    /// other call here is given. `out_packets`, when not null, gets how many
+    /// packets it made; `sipral_video_poll_transmit` gives them.
+    ///
+    /// H.264 parameter sets go in front of the first keyframe, in the same
+    /// form, and of any keyframe they changed at; the ones after it carry them
+    /// whether the encoder repeats them or not.
+    ///
+    /// `SIPRAL_STATUS_WRONG_STATE` while the video is not sending, or has no
+    /// keys or no path yet (`sending` in sipral_video_info): the frame is
+    /// gone, its parameter sets are kept for the keyframe asked for next.
+    /// `SIPRAL_STATUS_EXHAUSTED` when the encoder writes faster than the rate
+    /// set, with nothing of the frame queued: the next to send is a keyframe,
+    /// since the ones that refer to this one no longer decode, and
+    /// `SIPRAL_VIDEO_NEWS_KEYFRAME_REQUESTED` asks for it;
+    /// `SIPRAL_STATUS_INVALID_ARGUMENT` for bytes that are no frame, and for a
+    /// keyframe with no parameter sets in it or before it on this video.
+    ///
+    /// Safety
+    ///
+    /// `data` must be readable for `len` bytes, and `out_packets` null or
+    /// pointing at one `uint32_t`.
+    public static func videoSendFrame(video: SipralHandle, data: [UInt8], capturedMs: UInt64) throws -> UInt32 {
+        try ensureAbi()
+        var packets = UInt32()
+        let status =
+            data.withUnsafeBufferPointer { p1 in
+                sipral_video_send_frame(video, p1.baseAddress, p1.count, capturedMs, &packets)
+            }
+        try check(status)
+        return packets
+    }
+
+    /// Have the far end's reports settle the encoder's bit rate, up to `most`:
+    /// `SIPRAL_VIDEO_NEWS_BIT_RATE` says what to aim for, now and whenever it
+    /// moves. It starts at 300 kbit/s, or at `most` if that is less, falls when
+    /// packets are lost or pile up on the way, and rises again after; for a far
+    /// end that sends no reports it stays where it starts.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle value.
+    public static func videoAdaptBitRate(video: SipralHandle, most: UInt32, nowMs: UInt64) throws {
+        try ensureAbi()
+        let status = sipral_video_adapt_bit_rate(video, most, nowMs)
+        try check(status)
+    }
+
+    /// The bit rate the encoder was set to, which paces the packets, whatever
+    /// the way to the far end carries.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle value.
+    public static func videoSetBitRate(video: SipralHandle, bitsPerSecond: UInt32, nowMs: UInt64) throws {
+        try ensureAbi()
+        let status = sipral_video_set_bit_rate(video, bitsPerSecond, nowMs)
+        try check(status)
+    }
+
+    /// Hand in a datagram that arrived on the video socket, or on the port after
+    /// it, whatever it is: ICE checks, the handshake and the TURN server's
+    /// answers come here too. `out_taken`, when not null, is 1 when it was this
+    /// video's. What arrives before there is a handle goes to
+    /// `sipral_stack_receive_stun`, and bytes of a connection to the TURN server
+    /// to `sipral_stack_turn_receive`; poll this video after both.
+    ///
+    /// Safety
+    ///
+    /// `data` must be readable for `len` bytes, `from` for `from_len`, and
+    /// `out_taken` null or pointing at one `uint32_t`.
+    public static func videoReceive(video: SipralHandle, data: [UInt8], from: String, nowMs: UInt64) throws -> UInt32 {
+        try ensureAbi()
+        var taken = UInt32()
+        let status =
+            data.withUnsafeBufferPointer { p1 in
+                Array(from.utf8).withUnsafeBufferPointer { raw2 in
+                    raw2.withMemoryRebound(to: CChar.self) { p2 in
+                        sipral_video_receive(video, p1.baseAddress, p1.count, p2.baseAddress, p2.count, nowMs, &taken)
+                    }
+                }
+            }
+        try check(status)
+        return taken
+    }
+
+    /// The next packet the video has to send, from its socket, or from the port
+    /// after it when `control` is one, the way `protocol` says. Loop until `len`
+    /// is zero, then again when `next_poll_in_ms` has passed, a frame or
+    /// datagram went in, or the rate or a keyframe was asked for. It starts at
+    /// once: the checks and the handshake that come before the first picture
+    /// leave here. Read `has_news` and `poll_stack` every
+    /// time. One thread at a time, so that packets leave in order.
+    ///
+    /// Safety
+    ///
+    /// `packet` must point at a `sipral_video_packet_t` whose `size` member says
+    /// how long it is, with `data` writable for `capacity` bytes and
+    /// `destination` null or writable for `destination_capacity`.
+    public static func videoPollTransmit(video: SipralHandle, nowMs: UInt64, packet: inout sipral_video_packet_t) throws {
+        try ensureAbi()
+        let status = sipral_video_poll_transmit(video, nowMs, &packet)
+        try check(status)
+    }
+
+    /// The next frame for the decoder, or word for the encoder: a keyframe the
+    /// far end needs, or another bit rate. Loop until `kind` is
+    /// `SIPRAL_VIDEO_NEWS_NONE`: once the video starts or changes, after every
+    /// datagram taken in, and when `sipral_video_poll_transmit` sets
+    /// `has_news`. H.264 comes as an Annex B stream. Until a second packet came
+    /// the source is not believed, so a first picture that fits one packet
+    /// waits for the next.
+    ///
+    /// `SIPRAL_STATUS_BUFFER_TOO_SMALL` writes `len`, and the frame waits for a
+    /// call with room for it, on this handle or another of the same call.
+    ///
+    /// Safety
+    ///
+    /// `frame` must point at a `sipral_video_frame_t` whose `size` member says
+    /// how long it is, with `data` writable for `capacity` bytes or null with a
+    /// capacity of zero.
+    public static func videoNext(video: SipralHandle, frame: inout sipral_video_frame_t) throws {
+        try ensureAbi()
+        let status = sipral_video_next(video, &frame)
+        try check(status)
+    }
+
+    /// The decoder cannot go on without a keyframe: ask the far end for one.
+    /// `sipral_video_poll_transmit` has the packet that does, or says that the
+    /// stack does it.
+    ///
+    /// Safety
+    ///
+    /// Safe to call with any handle value.
+    public static func videoRequestKeyframe(video: SipralHandle, nowMs: UInt64) throws {
+        try ensureAbi()
+        let status = sipral_video_request_keyframe(video, nowMs)
+        try check(status)
+    }
+
+    /// Give a call's video to a socket sipral_network_media_open opened at `address`, one of its
+    /// own beside the audio's, once `SIPRAL_VIDEO_CHANGE_STARTED` has come and `sipral_call_video`
+    /// has given `video`: from now on sipral_network_run does all that
+    /// `sipral_video_poll_transmit`, `sipral_video_receive` and `sipral_stack_poll_video_farewell`
+    /// have an application do. It is the one sender of the video's packets, on time and in order:
+    /// call neither of the first two for it. RTCP has the port after the socket's, opened with it.
+    ///
+    /// The rest stays the application's, from any thread: `sipral_video_send_frame`, whose packets
+    /// leave at once even while the loop waits, and `sipral_video_next`, to be called until it has
+    /// nothing after every sipral_network_run. What it has to say waits there until read.
+    ///
+    /// The socket closes, and its port goes back, once the call no longer describes a video on it:
+    /// the call or its video ended, or `sipral_call_move_video` took it to another socket, which is
+    /// attached under the same handle; the old one then goes on taking pictures until none has come
+    /// for a second. After a `SIPRAL_VIDEO_CHANGE_ENDED` with a `SIPRAL_VIDEO_CHANGE_STARTED` right
+    /// behind it, attach the new handle at the same address. A socket the call never came to
+    /// describe its video on, refused or not moved to, is closed with
+    /// sipral_network_media_close.
+    ///
+    /// `SIPRAL_STATUS_INVALID_ARGUMENT` for an address the component has no socket at, or one a
+    /// call's audio is attached to; `SIPRAL_STATUS_WRONG_STATE` for a video that is over;
+    /// `SIPRAL_STATUS_TRANSPORT_DOWN` when the port after the socket's, RTCP's, is another
+    /// program's.
+    ///
+    /// Safety
+    ///
+    /// `address` must be readable for `address_len` bytes.
+    public static func networkVideoAttach(stack: SipralHandle, address: String, call: SipralHandle, video: SipralHandle) throws {
+        try ensureAbi()
+        let status =
+            Array(address.utf8).withUnsafeBufferPointer { raw1 in
+                raw1.withMemoryRebound(to: CChar.self) { p1 in
+                    sipral_network_video_attach(stack, p1.baseAddress, p1.count, call, video)
                 }
             }
         try check(status)

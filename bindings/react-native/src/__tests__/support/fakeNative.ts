@@ -129,6 +129,42 @@ export class FakeNative implements Spec {
   sendDtmf(...args: Parameters<Spec['sendDtmf']>) {
     return this.settle('sendDtmf', args, undefined);
   }
+  offersVideo(...args: Parameters<Spec['offersVideo']>) {
+    return this.settle('offersVideo', args, true);
+  }
+  addVideo(...args: Parameters<Spec['addVideo']>) {
+    return this.settle('addVideo', args, undefined);
+  }
+  removeVideo(...args: Parameters<Spec['removeVideo']>) {
+    return this.settle('removeVideo', args, undefined);
+  }
+  directVideo(...args: Parameters<Spec['directVideo']>) {
+    return this.settle('directVideo', args, undefined);
+  }
+  callVideo(...args: Parameters<Spec['callVideo']>) {
+    return this.settle('callVideo', args, {codec: 'h264', direction: 'sendRecv', sending: true, encrypted: false});
+  }
+  videoStatistics(...args: Parameters<Spec['videoStatistics']>) {
+    return this.settle('videoStatistics', args, {
+      packetsSent: 4,
+      bytesSent: 3100,
+      framesSent: 1,
+      keyframesSent: 1,
+      keyframesRequested: 1,
+      packetsReceived: 0,
+      packetsLost: 0,
+      framesReceived: 0,
+      framesDropped: 0,
+      keyframesNeeded: 0,
+      jitterMs: 0,
+    });
+  }
+  requestKeyframe(...args: Parameters<Spec['requestKeyframe']>) {
+    return this.settle('requestKeyframe', args, undefined);
+  }
+  adaptVideoBitRate(...args: Parameters<Spec['adaptVideoBitRate']>) {
+    return this.settle('adaptVideoBitRate', args, undefined);
+  }
   activateAudio() {
     return this.settle('activateAudio', [], undefined);
   }

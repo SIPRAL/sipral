@@ -191,11 +191,10 @@ server on Dart's own `SecureServerSocket` closes the connection without an
 alert.
 
 A request on the UDP socket that outgrows a datagram (most often the answer to
-a challenge on a call offering two SRTP suites) needs a setting: put the
-account on a TCP or TLS connection of its own, or raise
-`datagramWithoutStreamBytes`, which sends it over UDP up to that size.
-Otherwise it waits ten seconds for a stream and is then sent trimmed or ended
-with a 513 (`docs/08-ffi.md`).
+a challenge on a call offering two SRTP suites) goes over a TCP connection
+this layer opens to the same server. When the server takes none,
+`datagramWithoutStreamBytes` sends it over UDP up to that size; without it, it
+is sent trimmed or ended with a 513 (`docs/08-ffi.md`).
 
 `stack.settings()` reads back what the stack runs with, every default
 filled in (`SipralSettings`): the timers, the codecs' count, the SRTP suites
