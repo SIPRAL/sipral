@@ -3,7 +3,7 @@
 
 //! A far end for an application's video: every call is answered, and every
 //! picture goes back as it came, encoded anew into packets but never decoded.
-//! Audio gets the harness's tone. It runs until it is stopped, one line a
+//! Audio gets silence. It runs until it is stopped, one line a
 //! second for each call that carries pictures.
 
 use std::collections::HashMap;
@@ -137,6 +137,9 @@ fn on_event(
             let with_video = endpoint.engine.far_end_offers_video(*call);
             let sockets = Sockets::bind(here.ip())?;
             let local = endpoint.open_media(*call, here, now)?;
+            if let Some(media) = endpoint.media.get_mut(call) {
+                media.hush();
+            }
             let mut media = CallMedia::new(catalog(), MediaConfig::default());
             if with_video {
                 media = media.video(video(sockets.local));
