@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use sipral_net::Network;
 
 use super::{
-    Clock, Driver, Leaving, Naming, Shared, early, find, locked, no_socket, once_closed, send_from,
-    written_address,
+    Clock, Driver, Leaving, Naming, Shared, driver_now, early, find, locked, no_socket,
+    once_closed, send_from, written_address,
 };
 use crate::error::{Fail, fail};
 use crate::handle::{SIPRAL_HANDLE_NONE, SipralHandle};
@@ -56,7 +56,7 @@ pub(in crate::network) fn attach(
 ) -> Result<(), Fail> {
     let shared = find(stack)?;
     crate::video::running(video)?;
-    let mut driver = locked(&shared.driver);
+    let mut driver = driver_now(&shared);
     let socket = driver.media.get(&local).ok_or_else(|| no_socket(local))?;
     if socket.attached.is_some() {
         return Err(fail(

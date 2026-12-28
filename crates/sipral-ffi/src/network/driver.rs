@@ -210,6 +210,14 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The driver, for a thread that is not the loop's: the loop's wait, which holds the lock, is ended
+/// rather than sat out.
+fn driver_now(shared: &Shared) -> MutexGuard<'_, Driver> {
+    #[cfg(feature = "video")]
+    shared.waker.wake();
+    locked(&shared.driver)
+}
+
 fn find(stack: SipralHandle) -> Result<Arc<Shared>, Fail> {
     locked(&NETWORKS)
         .iter()
@@ -1827,13 +1835,14 @@ pub(super) unsafe fn media_open(
     }
     let shared = find(stack)?;
     let mut port = 0_u32;
-    let reserved = match unsafe { sipral_stack_rtp_port_reserve(stack, &raw mut port) } {
-        SipralStatus::Ok => Some(port),
-        // a stack without a range leaves the port to the system
-        SipralStatus::WrongState => None,
-        other => return answered(other, "sipral_stack_rtp_port_reserve"),
-    };
-    let mut driver = locked(&shared.driver);
+    let reserved =
+        match patiently(|| unsafe { sipral_stack_rtp_port_reserve(stack, &raw mut port) }) {
+            SipralStatus::Ok => Some(port),
+            // a stack without a range leaves the port to the system
+            SipralStatus::WrongState => None,
+            other => return answered(other, "sipral_stack_rtp_port_reserve"),
+        };
+    let mut driver = driver_now(&shared);
     let at = SocketAddr::new(
         driver.local.ip(),
         reserved
@@ -1923,7 +1932,7 @@ pub(super) fn media_attach(
     media: SipralHandle,
 ) -> Result<(), Fail> {
     let shared = find(stack)?;
-    let mut driver = locked(&shared.driver);
+    let mut driver = driver_now(&shared);
     let Some(socket) = driver.media.get_mut(&local) else {
         return Err(no_socket(local));
     };
@@ -2002,7 +2011,7 @@ pub(super) unsafe fn media_capture(
 
 pub(super) fn media_close(stack: SipralHandle, local: SocketAddr) -> Result<(), Fail> {
     let shared = find(stack)?;
-    let mut driver = locked(&shared.driver);
+    let mut driver = driver_now(&shared);
     let Some(socket) = driver.media.get_mut(&local) else {
         return Err(no_socket(local));
     };

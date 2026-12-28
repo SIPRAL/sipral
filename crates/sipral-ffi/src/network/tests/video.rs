@@ -436,6 +436,34 @@ fn a_large_picture_that_comes_while_the_loop_is_away_is_there_whole() {
     assert_eq!(bob.statistics().packets_lost, 0);
 }
 
+/// A socket is asked for when a call is answered, on the thread that draws the screen.
+#[test]
+fn a_media_socket_is_opened_and_closed_while_the_loop_waits() {
+    let phone = Phone::new();
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (stack, origin, still) = (phone.stack, phone.origin, Arc::clone(&over));
+    let looping = thread::spawn(move || {
+        while !still.load(Ordering::SeqCst) {
+            let status = unsafe { sipral_network_run(stack, now(origin), 60_000) };
+            assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+        }
+    });
+    let mut waited = Vec::new();
+    for _ in 0..10 {
+        let since = Instant::now();
+        let at = media_socket(stack).unwrap();
+        let closed = unsafe { sipral_network_media_close(stack, at.as_ptr().cast(), at.len()) };
+        assert_eq!(closed, SipralStatus::Ok, "{}", last_error_text());
+        waited.push(since.elapsed());
+    }
+    over.store(true, Ordering::SeqCst);
+    looping.join().unwrap();
+    waited.sort_unstable();
+    // the loop waits for up to a second; two may meet a busy machine
+    let slow = waited[waited.len() - 3];
+    assert!(slow < Duration::from_millis(100), "{waited:?}");
+}
+
 /// The loop of the sender waits up to a second at a time, on a thread of its own, with nothing to
 /// do between two pictures but its RTCP.
 #[test]
