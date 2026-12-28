@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-Sipral-Commercial
 # Copyright (c) 2026 Sipral
-"""Sipral Phone on an Android emulator in a call with video, with nobody at the screen.
+"""Sipral Phone on an Android emulator or phone in a call with video, with nobody at the screen.
 
-  interop/video/android.py AVD APK HARNESS
+  interop/video/android.py AVD|SERIAL APK HARNESS [camera]
 
 It calls the harness's echo on this machine, sends its test picture through the platform's
 encoder, turns the camera off and on, loses its Wi-Fi in the middle, so that the call goes on over
@@ -11,6 +11,11 @@ the emulator's cellular network, and shows what comes back. What both ends wrote
 afterwards. AVD: an emulator (`emulator -list-avds`), started here with no window and no sound, on
 a copy of its disk that is thrown away. APK: a debug build of apps/phone/android. HARNESS:
 sipral-interop built with its `video` feature. Exits 0 when all held.
+
+SERIAL: a phone `adb devices` lists instead, unlocked and on this machine's network, which is where
+the echo is: its Wi-Fi goes for a few seconds and comes back, no other setting is touched, and the
+application stays installed. With `camera` it sends the camera's picture rather than the drawn one;
+that needs the permission given, which a debug build installed here has.
 """
 
 import os
@@ -25,21 +30,29 @@ import xml.etree.ElementTree as ElementTree
 
 SDK = pathlib.Path(os.environ.get("ANDROID_HOME", pathlib.Path.home() / "Library/Android/sdk"))
 PACKAGE = "org.sipral.phone"
-ECHO_PORT = 5072
+ECHO_PORT = int(os.environ.get("SIPRAL_VIDEO_ECHO_PORT", "5072"))
 EMULATOR_PORT = 5594
-SERIAL = f"emulator-{EMULATOR_PORT}"
+EMULATOR = f"emulator-{EMULATOR_PORT}"
+serial = EMULATOR
 
 
 def own_address() -> str:
-    """This machine's address, which an emulator reaches through its own router."""
+    """This machine's address: an emulator reaches any through its own router, a phone the one on its
+    network."""
+    toward = "192.0.2.1"
+    if serial != EMULATOR:
+        shown = re.search(r"inet ([\d.]+)", adb("shell", "ip -4 addr show wlan0"))
+        if not shown:
+            raise SystemExit("the phone is on no Wi-Fi network")
+        toward = shown[1]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        probe.connect(("192.0.2.1", 9))  # chooses a route, sends nothing
+        probe.connect((toward, 9))  # chooses a route, sends nothing
         return probe.getsockname()[0]
 
 
 def adb(*args: str, text: str | None = None, check: bool = True) -> str:
     done = subprocess.run(
-        [SDK / "platform-tools/adb", "-s", SERIAL, *args],
+        [SDK / "platform-tools/adb", "-s", serial, *args],
         input=text, capture_output=True, text=True, timeout=120, check=False,
     )
     if check and done.returncode != 0:
@@ -83,7 +96,7 @@ def hit(place: tuple[int, int]) -> None:
     adb("shell", f"input tap {place[0]} {place[1]}")
 
 
-def press(name: str) -> tuple[int, int]:
+def press(name: str) -> None:
     """Press what is called `name`, once it is on the screen."""
     found: list[tuple[int, int]] = []
 
@@ -95,15 +108,17 @@ def press(name: str) -> tuple[int, int]:
 
     until(f"{name!r} on the screen: {list(on_screen())[:12]}", 20, there)
     hit(found[0])
-    return found[0]
 
 
-def prepare(apk: str, here: str) -> None:
+def prepare(apk: str, here: str, camera: bool) -> None:
     adb("install", "-r", "-g", apk)
-    adb("shell", f"dumpsys deviceidle whitelist +{PACKAGE}")
+    if serial == EMULATOR:
+        adb("shell", f"dumpsys deviceidle whitelist +{PACKAGE}")
+    adb("shell", f"am force-stop {PACKAGE}")
+    adb("logcat", "-c")
     files = {
         "account-import": f"server={here}:{ECHO_PORT}\nusername=caller\npassword=none\ntransport=udp\nencryption=off\n",
-        "video-test": "place=video\nanswer=video\nsource=synthetic\n",
+        "video-test": "place=video\nanswer=video\n" + ("" if camera else "source=synthetic\n"),
     }
     for name, held in files.items():
         into = f"mkdir -p files; cat > files/{name}.properties"
@@ -127,12 +142,22 @@ def call(echo_log: pathlib.Path) -> None:
     press("Call")
     until("pictures from the echo", 30, lambda: "pictures back" in echo_log.read_text())
     time.sleep(5)
-    camera = press("Camera off")
+    press("Camera off")
     time.sleep(4)
-    hit(camera)
+    # found again: the buttons move over once there is no camera to switch
+    press("Camera off")
     time.sleep(4)
     adb("shell", "svc wifi disable")
-    time.sleep(10)
+    if serial != EMULATOR:
+        # the echo is on this machine's network, which a phone's cellular one does not reach
+        time.sleep(3)
+        adb("shell", "svc wifi enable")
+        until("Wi-Fi back", 30, lambda: "inet " in adb("shell", "ip -4 addr show wlan0", check=False))
+        echoed = echo_log.read_text().count("pictures back")
+        until("pictures again", 15, lambda: echo_log.read_text().count("pictures back") > echoed + 1)
+        time.sleep(4)
+    else:
+        time.sleep(10)
     press("End call")
     until("the call's end", 20, lambda: " ended " in echo_log.read_text())
     time.sleep(2)
@@ -140,6 +165,7 @@ def call(echo_log: pathlib.Path) -> None:
 
 def judge(lines: list[str], echoed: str) -> bool:
     held = True
+    moved = "without Wi-Fi" if serial == EMULATOR else "after Wi-Fi went and came back"
 
     def holds(what: str, yes: bool) -> None:
         nonlocal held
@@ -159,29 +185,34 @@ def judge(lines: list[str], echoed: str) -> bool:
     holds(f"and came back and were decoded: {decoded}", decoded >= sum(came) * 8 // 10 > 0)
     holds("the camera turned off, and the far end was told", "direction: SendOnly" in echoed)
     holds("and on again", echoed.count("direction: SendRecv") >= 2)
-    holds(f"without Wi-Fi the pictures went on: {after} came to the echo", after >= 30)
+    holds(f"{moved} the pictures went on: {after} came to the echo", after >= 30)
     holds("the call ended as asked", " ended " in echoed)
     return held
 
 
 def main() -> int:
-    if len(sys.argv) != 4:
+    global serial
+    if len(sys.argv) not in (4, 5) or sys.argv[4:] not in ([], ["camera"]):
         print(__doc__)
         return 2
-    avd, apk, harness = sys.argv[1:]
+    avd, apk, harness = sys.argv[1:4]
+    listed = subprocess.run([SDK / "platform-tools/adb", "devices"], capture_output=True, text=True, check=True)
+    phone = f"{avd}\tdevice" in listed.stdout.splitlines()
+    if phone:
+        serial = avd
     here = own_address()
     with tempfile.TemporaryDirectory() as folder:
         echo_log = pathlib.Path(folder) / "echo"
         with open(echo_log, "w", encoding="utf-8") as out, open(pathlib.Path(folder) / "emulator", "w", encoding="utf-8") as noise:
             echo = subprocess.Popen([harness, "--video-echo", f"{here}:{ECHO_PORT}"], stdout=out, stderr=subprocess.STDOUT)
-            emulator = subprocess.Popen(
+            emulator = None if phone else subprocess.Popen(
                 [SDK / "emulator/emulator", "-avd", avd, "-port", str(EMULATOR_PORT), "-no-window", "-no-audio",
                  "-no-boot-anim", "-no-snapshot", "-read-only"],
                 stdout=noise, stderr=subprocess.STDOUT,
             )
             try:
                 until("the emulator's start", 240, lambda: adb("shell", "getprop sys.boot_completed", check=False).strip() == "1")
-                prepare(apk, here)
+                prepare(apk, here, sys.argv[4:] == ["camera"])
                 failure = None
                 try:
                     call(echo_log)
@@ -196,11 +227,16 @@ def main() -> int:
                 return 0 if held else 1
             finally:
                 echo.terminate()
-                adb("emu", "kill", check=False)
-                try:
-                    emulator.wait(30)
-                except subprocess.TimeoutExpired:
-                    emulator.kill()
+                if emulator is None:
+                    adb("shell", "svc wifi enable", check=False)
+                    adb("shell", f"am force-stop {PACKAGE}", check=False)
+                    adb("shell", f"run-as {PACKAGE} rm -f files/video-test.properties", check=False)
+                else:
+                    adb("emu", "kill", check=False)
+                    try:
+                        emulator.wait(30)
+                    except subprocess.TimeoutExpired:
+                        emulator.kill()
 
 
 if __name__ == "__main__":

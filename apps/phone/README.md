@@ -88,4 +88,4 @@ adb shell run-as org.sipral.phone sh -c 'cat > files/account-import.properties' 
 
 The keys are `server`, `username`, `password`, and optionally `name`, `auth_user`, `transport` (`udp`, `tcp`, `tls`), `encryption` (`off`, `preferred`, `required`), `outbound_proxy`, `stun` and `voicemail`. `files/video-test.properties` says how a test run wants video (`VideoTest.kt`).
 
-`interop/video/iphone.sh` and `interop/video/android.py` use these to make a whole call with video on a simulator and on an emulator, the camera turned off and on and the network changed in the middle, and say what held.
+`interop/video/iphone.sh` and `interop/video/android.py` use these to make a whole call with video on a simulator and on an emulator, the camera turned off and on and the network changed in the middle, and say what held. Both take a real phone too, unlocked and on the same network as the machine that runs them, and with `camera` they send the camera's picture.
