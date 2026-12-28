@@ -45,6 +45,12 @@ two numbers, each moved by its own rule (`docs/08-ffi.md`, "Versioning").
 
 ### Fixed
 
+- **A call moved to another socket sends its RTCP from that one.** With the
+  networking component of the C library, a call attached to a second media
+  socket after its network changed went on sending its reports, connectivity
+  checks and goodbye from either of the two, picked by chance; they leave from
+  the last one attached now, as its audio already did.
+
 - **The screen stays off when it is turned off during a call on Android.** Sipral Phone and the Android sample asked for the display to be woken for as long as a call was up, not only while it rang, and some phones turned the screen back on within half a second of the user turning it off. It is now asked for only while an incoming call rings.
 
 - **Sipral Phone places and takes calls on an iPhone.** The application asks CallKit for every call and did not declare the `voip` background mode, without which iOS refuses each of them on a device; the simulator, where CallKit is not used, did not show it. Found on the first run on a phone.

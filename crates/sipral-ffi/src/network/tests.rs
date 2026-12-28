@@ -1410,6 +1410,99 @@ fn a_media_socket_opened_from_the_callback_of_a_call_that_ended_gets_that_calls_
     assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
 }
 
+/// RTCP told from RTP by its packet type (RFC 5761 §4), and whether it says goodbye (RFC 3550
+/// §6.6).
+fn rtcp(datagram: &[u8]) -> Option<bool> {
+    if !matches!(datagram.get(1), Some(200..=207)) {
+        return None;
+    }
+    let mut at = 0;
+    while let Some(head) = datagram.get(at..at + 4) {
+        if head[1] == 203 {
+            return Some(true);
+        }
+        at += 4 * (usize::from(u16::from_be_bytes([head[2], head[3]])) + 1);
+    }
+    Some(false)
+}
+
+#[test]
+fn a_call_attached_to_another_socket_sends_everything_from_that_one() {
+    let pki = pki();
+    let pin = pin_of(&pki);
+    // the answer agrees no rtcp-mux, so its RTCP has the port after the audio's
+    let port = u16::try_from(free_pair()).unwrap();
+    let rtp = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let far = UdpSocket::bind((Ipv4Addr::LOCALHOST, port + 1)).unwrap();
+    far.set_read_timeout(Some(Duration::from_millis(1)))
+        .unwrap();
+    let (offers, _offered) = channel();
+    let (sip, _heard) = sip_server(pki, rtp, offers);
+    let origin = Instant::now();
+    let mut hooked = Box::new(Hooked::default());
+    let stack = hooked_stack(&mut hooked, origin, None);
+    let account = line_at(stack, "alice", sip, SipralTransport::Tls, Some(&pin));
+    register_at(stack, account, origin, &hooked);
+    // enough of them that the right one is not come upon by chance
+    let sockets: Vec<String> = (0..8).map(|_| media_socket(stack).unwrap()).collect();
+    let target = format!("sip:echo@{DOMAIN}");
+    let mut placing = call_config();
+    (placing.target, placing.target_len) = text(&target);
+    (placing.sdp, placing.sdp_len) = (ptr::null(), 0);
+    (placing.media_address, placing.media_address_len) = text(&sockets[0]);
+    let mut call = SIPRAL_HANDLE_NONE;
+    let placed = unsafe {
+        sipral_call_place(
+            stack,
+            account,
+            &raw const placing,
+            &raw mut call,
+            now(origin),
+        )
+    };
+    assert_eq!(placed, SipralStatus::Ok, "{}", last_error_text());
+    run_until(stack, origin, "media started", || {
+        !hooked.observed.of(SipralEventKind::MediaStarted).is_empty()
+    });
+    let mut media = SIPRAL_HANDLE_NONE;
+    assert_eq!(
+        unsafe { sipral_call_media(stack, call, &raw mut media) },
+        SipralStatus::Ok
+    );
+    for at in &sockets {
+        let attached = unsafe {
+            sipral_network_media_attach(stack, at.as_ptr().cast(), at.len(), call, media)
+        };
+        assert_eq!(attached, SipralStatus::Ok, "{}", last_error_text());
+    }
+    let last: SocketAddr = sockets.last().unwrap().parse().unwrap();
+    let silence = [0_i16; 160];
+    let sent = unsafe {
+        sipral_network_media_capture(stack, media, now(origin), silence.as_ptr(), silence.len())
+    };
+    assert_eq!(sent, SipralStatus::Ok, "{}", last_error_text());
+    // a clock ten seconds on, by which a report is due
+    let ahead = origin.checked_sub(Duration::from_secs(10)).unwrap();
+    let mut buffer = [0_u8; 2048];
+    let mut heard = |goodbye: bool| {
+        let mut came = false;
+        while let Ok((read, from)) = far.recv_from(&mut buffer) {
+            if let Some(over) = rtcp(&buffer[..read]) {
+                assert_eq!(from, last, "from a socket the call has left");
+                came |= over == goodbye;
+            }
+        }
+        came
+    };
+    run_until(stack, ahead, "a report", || heard(false));
+    assert_eq!(
+        unsafe { sipral_call_hangup(stack, call, now(ahead)) },
+        SipralStatus::Ok
+    );
+    run_until(stack, ahead, "the goodbye", || heard(true));
+    assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
+}
+
 /// What a WebSocket server heard: each SIP request's method and the length of the frame's
 /// payload that carried it.
 type Framed = Arc<Mutex<Vec<(String, usize)>>>;

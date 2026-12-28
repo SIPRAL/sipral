@@ -1285,12 +1285,12 @@ fn send_packet(
     send_from(shared, driver, leaving, clock);
 }
 
-/// Every attached call's handshake, connectivity checks and RTCP.
+/// Every attached call's handshake, connectivity checks and RTCP, from the socket it was attached
+/// to last: one it has left goes on hearing the far end, and sends nothing more.
 fn media(shared: &Shared, driver: &mut Driver, clock: &Clock) {
-    let attached: Vec<(SocketAddr, SipralHandle)> = driver
-        .media
+    let attached: Vec<(SocketAddr, SipralHandle)> = locked(&shared.senders)
         .iter()
-        .filter_map(|(local, media)| media.attached.map(|(_, handle)| (*local, handle)))
+        .map(|(handle, (local, _))| (*local, *handle))
         .collect();
     let mut destination = [0 as c_char; SIPRAL_ADDRESS_BYTES];
     for (local, handle) in attached {
@@ -1324,9 +1324,10 @@ fn farewells(shared: &Shared, driver: &mut Driver, clock: &Clock) {
         }
         let from = driver
             .media
-            .iter()
-            .find(|(_, media)| media.attached.is_some_and(|(of, _)| of == call))
-            .map(|(local, _)| *local);
+            .values()
+            .filter_map(|media| media.attached)
+            .find(|(of, _)| *of == call)
+            .and_then(|(_, handle)| locked(&shared.senders).get(&handle).map(|(at, _)| *at));
         if let Some(local) = from {
             send_packet(shared, driver, local, &polled, &destination, clock);
         }
