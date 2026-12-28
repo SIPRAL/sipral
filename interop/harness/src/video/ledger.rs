@@ -118,15 +118,6 @@ impl Ledger {
         self.waiting.iter().filter(|sent| !sent.push).count()
     }
 
-    /// The count so far, for a failure to tell.
-    pub(super) fn told(&self) -> String {
-        let waiting: Vec<_> = self.waiting.iter().map(|sent| sent.index).collect();
-        format!(
-            "{} of {} arrived, {} passed over, {} changed, still owed {waiting:?}",
-            self.arrived, self.sent, self.missing, self.altered
-        )
-    }
-
     /// Start the count here, what is still on its way first in it: what was
     /// lost or cut short so far is not held against the call.
     pub(super) fn count_from_here(&mut self) {

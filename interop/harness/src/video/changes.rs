@@ -81,12 +81,15 @@ impl Change {
     /// Whether each end's video, the near one's and the far one's if there is
     /// one, is as the change leaves it. A
     /// server that keeps the far end's video through a change of the near
-    /// end's camera is as good as one that passes it on.
+    /// end's camera is as good as one that passes it on; one that passed on
+    /// the camera's going off has to pass on its coming back before the far
+    /// end takes a picture.
     fn is_made(self, near: Option<Direction>, far: &[Option<Direction>]) -> bool {
         let sends = |way| matches!(way, Direction::SendRecv | Direction::SendOnly);
         match self {
             Self::Add | Self::CameraOn => {
-                near == Some(Direction::SendRecv) && far.iter().all(|far| far.is_some_and(sends))
+                let both = Some(Direction::SendRecv);
+                near == both && far.iter().all(|far| *far == both)
             }
             Self::CameraOff => {
                 near.is_some_and(|near| !sends(near)) && far.iter().all(Option::is_some)
@@ -249,6 +252,11 @@ mod tests {
         assert!(Change::Add.is_made(both, &[]), "an echo has no other end");
         assert!(!Change::Add.is_made(both, &[None]));
         assert!(!Change::CameraOn.is_made(Some(RecvOnly), &[both]));
+        assert!(Change::CameraOn.is_made(both, &[both]));
+        assert!(
+            !Change::CameraOn.is_made(both, &[Some(SendOnly)]),
+            "the far end takes no picture yet"
+        );
         assert!(Change::CameraOff.is_made(Some(RecvOnly), &[Some(SendOnly)]));
         assert!(!Change::CameraOff.is_made(both, &[both]));
         assert!(Change::Remove.is_made(None, &[None]));
