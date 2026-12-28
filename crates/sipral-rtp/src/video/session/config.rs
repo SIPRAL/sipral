@@ -258,6 +258,10 @@ pub enum VideoSendError {
         /// The most the queue holds at the present rate.
         limit: usize,
     },
+    /// A frame before this one was refused, or dropped before it left, and
+    /// this one leans on it: nothing goes until a keyframe does, which the
+    /// stream asks for.
+    KeyframeOwed,
 }
 
 impl fmt::Display for VideoSendError {
@@ -279,6 +283,9 @@ impl fmt::Display for VideoSendError {
                 f,
                 "{frame} octets on top of {queued} waiting pass the {limit} the pacer holds"
             ),
+            Self::KeyframeOwed => {
+                f.write_str("the frame leans on one that never left; a keyframe has to come first")
+            }
         }
     }
 }

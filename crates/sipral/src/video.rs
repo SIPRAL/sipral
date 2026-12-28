@@ -898,8 +898,9 @@ impl VideoStream {
     /// # Errors
     ///
     /// [`VideoFrameRefused::NotSending`] while held or `recvonly`, and what the stream refuses:
-    /// everything until it has its keys and ICE has found it a path, and a full queue, which says
-    /// the encoder writes faster than the rate set with [`VideoStream::set_bit_rate`].
+    /// everything until it has its keys and ICE has found it a path, a full queue, which says
+    /// the encoder writes faster than the rate set with [`VideoStream::set_bit_rate`], and, after
+    /// that, everything up to the keyframe the stream asks for.
     pub fn send_frame(
         &mut self,
         frame: &[u8],

@@ -302,8 +302,8 @@ impl Showing {
                     .with(|stream| stream.send_frame(&data, shot(number)))
                     .map_err(|why| format!("the video is out of reach: {why:?}"))?;
                 if taken.is_err() {
+                    // the stream asks for the keyframe this calls for
                     this.refused += 1;
-                    wanted = true;
                     continue;
                 }
                 this.left.push(Left {

@@ -255,6 +255,39 @@ struct Sending {
     again: bool,
     /// The encoder's rate, where the reports are not to settle it.
     fixed: Option<u32>,
+    /// The least the encoder writes, whatever it is told: a real one has a
+    /// quality it does not go under.
+    least: u32,
+    /// The least octets of its keyframes, which a busy picture sets.
+    least_key: usize,
+}
+
+impl Sending {
+    /// The octets of a picture, where one between keyframes has `each`.
+    fn weighs(&self, each: usize, key: bool) -> usize {
+        if key {
+            (each * KEYFRAME_WEIGHS).max(self.least_key)
+        } else {
+            each
+        }
+    }
+}
+
+/// The pictures a decoder can make something of: those that lean on none the
+/// stream refused.
+#[derive(Default)]
+struct Decodable {
+    pictures: std::collections::BTreeSet<u32>,
+    unbroken: bool,
+}
+
+impl Decodable {
+    fn note(&mut self, number: u32, key: bool, sent: bool) {
+        self.unbroken = sent && (key || self.unbroken);
+        if self.unbroken {
+            self.pictures.insert(number);
+        }
+    }
 }
 
 /// Thirty seconds of film from Alice to Bob over `way`, both directions, the
@@ -287,22 +320,19 @@ fn show(way: Way, seed: u64, sending: Sending) -> Showing {
     let mut written = 0_u32;
     let mut rates = 0_u64;
     let mut handed: Vec<(u32, Instant)> = Vec::new();
+    let mut shown = Decodable::default();
     let mut now = start;
     let end = start + PICTURE * pictures + Duration::from_secs(2);
     while now < end {
         if written < pictures && now >= start + PICTURE * written {
             let key = key_next || since_key >= KEYFRAME_EVERY;
-            let each = usize::try_from(target / 8 / 25).unwrap();
-            let len = if key { each * KEYFRAME_WEIGHS } else { each };
-            if alice_end
-                .send_frame(&picture(written, key, len), now)
-                .is_ok()
-            {
+            let each = usize::try_from(target.max(sending.least) / 8 / 25).unwrap();
+            let len = sending.weighs(each, key);
+            let sent = alice_end.send_frame(&picture(written, key, len), now);
+            shown.note(written, key, sent.is_ok());
+            if sent.is_ok() {
                 key_next = false;
                 since_key = if key { 0 } else { since_key + 1 };
-            } else {
-                // the picture never left, so the next one leans on nothing
-                key_next = true;
             }
             written += 1;
             rates += u64::from(target);
@@ -352,6 +382,7 @@ fn show(way: Way, seed: u64, sending: Sending) -> Showing {
         }
         now += Duration::from_millis(1);
     }
+    handed.retain(|(number, _)| shown.pictures.contains(number));
     let count = |counted: u64| u32::try_from(counted).unwrap();
     Showing {
         asked: count(bob_end.statistics().keyframes_needed),
@@ -375,14 +406,20 @@ fn mean(way: Way, sending: Sending, of: impl Fn(&Showing) -> f64) -> f64 {
 const ONCE: Sending = Sending {
     again: false,
     fixed: Some(600_000),
+    least: 0,
+    least_key: 0,
 };
 const AGAIN: Sending = Sending {
     again: true,
     fixed: Some(600_000),
+    least: 0,
+    least_key: 0,
 };
 const SETTLED: Sending = Sending {
     again: true,
     fixed: None,
+    least: 0,
+    least_key: 0,
 };
 
 fn share(shown: &Showing) -> f64 {
@@ -454,6 +491,8 @@ fn a_link_that_is_full_is_sent_no_more_for_it() {
     let once = Sending {
         again: false,
         fixed: None,
+        least: 0,
+        least_key: 0,
     };
     assert!(mean(narrow, SETTLED, again) < 1.0);
     assert!(mean(narrow, SETTLED, rate) >= mean(narrow, once, rate));
@@ -759,6 +798,13 @@ fn film_over_bad_links() {
             "far 150 ms, loss 2 %",
             Way::CLEAN.delayed(ms(150), ms(10)).losing(20),
         ),
+        (
+            "lossy, 8 % in bursts",
+            Way::CLEAN
+                .delayed(ms(40), ms(15))
+                .losing(20)
+                .in_bursts(25, 400),
+        ),
         ("mobile", Way::CLEAN.delayed(ms(120), ms(60)).losing(20)),
         ("satellite", Way::CLEAN.delayed(ms(250), ms(20)).losing(5)),
         ("narrow 500k", Way::CLEAN.carrying(500_000)),
@@ -768,10 +814,19 @@ fn film_over_bad_links() {
             Way::CLEAN.carrying(500_000).losing(20),
         ),
     ];
-    for fixed in [Some(600_000), None] {
+    for (fixed, least, least_key) in [
+        (Some(600_000), 0, 0),
+        (None, 0, 0),
+        (None, 200_000, 0),
+        (None, 150_000, 30_000),
+    ] {
         match fixed {
             Some(rate) => println!("== rate fixed at {} kbit/s", rate / 1000),
-            None => println!("== rate settled by the reports"),
+            None => println!(
+                "== settled, {} kbit/s at least, keyframes {} KB",
+                least / 1000,
+                least_key / 1000
+            ),
         }
         for (name, way) in ways {
             if fixed.is_some() && way.carries.is_some() {
@@ -779,7 +834,18 @@ fn film_over_bad_links() {
             }
             for again in [false, true] {
                 let all: Vec<Showing> = (1..=20_u64)
-                    .map(|seed| show(way, seed * 7919, Sending { again, fixed }))
+                    .map(|seed| {
+                        show(
+                            way,
+                            seed * 7919,
+                            Sending {
+                                again,
+                                fixed,
+                                least,
+                                least_key,
+                            },
+                        )
+                    })
                     .collect();
                 let mean = |of: &dyn Fn(&Showing) -> f64| all.iter().map(of).sum::<f64>() / 20.0;
                 println!(
