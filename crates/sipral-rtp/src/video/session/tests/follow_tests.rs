@@ -262,7 +262,12 @@ fn packets_dropped_whole_leave_no_gap() {
     alice_end.send_frame(&vp8_interframe(5000), start).unwrap();
     alice_end.drop_queued();
     let later = start + Duration::from_secs(1);
-    carry(&mut alice_end, &mut bob_end, &vp8_interframe(100), later);
+    assert_eq!(
+        alice_end.send_frame(&vp8_interframe(100), later),
+        Err(VideoSendError::KeyframeOwed),
+        "it leans on the one dropped"
+    );
+    carry(&mut alice_end, &mut bob_end, &vp8_keyframe(100), later);
     assert_eq!(numbers(&mut bob_end), [1000, 1001]);
 }
 
