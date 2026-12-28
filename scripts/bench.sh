@@ -149,6 +149,11 @@ step_load() {
         rm -f "$out"
         return 1
     fi
+    if [ ! -x /usr/bin/time ]; then
+        printf 'load(%s): not measured, there is no /usr/bin/time here (Debian: apt-get install time)\n' "$calls"
+        rm -f "$out"
+        return 1
+    fi
     if /usr/bin/time -l env SIPRAL_LOAD_CALLS="$calls" SIPRAL_LOAD_FRAMES="$FRAMES" \
         "$LOAD_BIN" load:: --nocapture >"$out" 2>&1; then
         :
@@ -177,8 +182,10 @@ step_load() {
     printf '%s' "${rss:-0}" > "$RSS_FILE"
 }
 
+# A figure that was not taken is a failed run, not a shorter table.
+STATUS=0
 printf 'library\n'
-step_library
+step_library || STATUS=1
 
 # built before anything is measured, and run as the binary cargo built rather
 # than through cargo, so that the peak memory read around it is the test's
@@ -190,14 +197,14 @@ cargo test --release -q -p sipral-ffi --test signalling_load --no-run >/dev/null
     || printf 'note: the signalling test would not build; the numbers below say so\n'
 
 printf '\nload, %s calls, %s frames each\n' "$CALLS" "$FRAMES"
-step_load "$CALLS"
+step_load "$CALLS" || STATUS=1
 many=$(cat "$RSS_FILE" 2>/dev/null || printf '0')
 
 printf '\nload, one call, %s frames\n' "$FRAMES"
-step_load 1
+step_load 1 || STATUS=1
 one=$(cat "$RSS_FILE" 2>/dev/null || printf '0')
 
-if [ "$many" -gt "$one" ] && [ "$CALLS" -gt 1 ]; then
+if [ "${many:-0}" -gt "${one:-0}" ] && [ "$CALLS" -gt 1 ]; then
     printf '\nmemory per call: %s bytes (%s calls against one)\n' \
         "$(( (many - one) / (CALLS - 1) ))" "$CALLS"
 fi
@@ -208,7 +215,6 @@ fi
 # CALLS calls (two hundred unless raised above) on four threads. The test
 # always runs at a size `cargo test` can afford; these two variables are
 # what raise it to match the load test's own numbers.
-STATUS=0
 printf '\ncodec cost, by codec\n'
 out="$(mktemp)"
 if SIPRAL_CODEC_BENCH_FRAMES="$FRAMES" SIPRAL_CODEC_BENCH_CALLS="$CALLS" \
