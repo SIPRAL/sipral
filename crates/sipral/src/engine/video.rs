@@ -113,7 +113,83 @@ pub(super) struct CallsVideo {
     heard: crate::ice::Heard,
 }
 
+/// A call's [`CallsVideo`], which takes room only once something is written in it: most calls have
+/// no video, and each would carry over a kilobyte for it.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ItsVideo(Option<Box<CallsVideo>>);
+
+impl From<CallsVideo> for ItsVideo {
+    fn from(video: CallsVideo) -> Self {
+        Self((!video.is_nothing()).then(|| Box::new(video)))
+    }
+}
+
+impl ItsVideo {
+    /// Make `change` to it, and give the room back when nothing is left written.
+    fn change(&mut self, change: impl FnOnce(&mut CallsVideo)) {
+        if let Some(video) = &mut self.0 {
+            change(video);
+            if video.is_nothing() {
+                self.0 = None;
+            }
+        } else {
+            let mut video = CallsVideo::default();
+            change(&mut video);
+            *self = video.into();
+        }
+    }
+}
+
+impl std::ops::Deref for ItsVideo {
+    type Target = CallsVideo;
+
+    fn deref(&self) -> &CallsVideo {
+        static NOTHING: std::sync::LazyLock<CallsVideo> =
+            std::sync::LazyLock::new(CallsVideo::default);
+        self.0.as_deref().unwrap_or(&NOTHING)
+    }
+}
+
+impl std::ops::DerefMut for ItsVideo {
+    fn deref_mut(&mut self) -> &mut CallsVideo {
+        self.0.get_or_insert_default()
+    }
+}
+
 impl CallsVideo {
+    /// Whether it says no more than that of a call that never had video.
+    fn is_nothing(&self) -> bool {
+        // each field named, so that one added is asked about here too
+        let Self {
+            given,
+            asked,
+            offered,
+            leaving,
+            withdrawn,
+            invited,
+            ice,
+            #[cfg(feature = "ice")]
+            restarting,
+            #[cfg(feature = "ice")]
+            heard,
+        } = self;
+        #[cfg(feature = "ice")]
+        if restarting.is_some()
+            || heard.generation.is_some()
+            || !heard.candidates.is_empty()
+            || heard.ended
+        {
+            return false;
+        }
+        given.is_none()
+            && asked.is_none()
+            && !offered
+            && !leaving
+            && withdrawn.is_none()
+            && invited.is_none()
+            && ice.is_none()
+    }
+
     /// Where the call's descriptions have its video, when this end gave it any.
     pub(super) fn is_described_at(&self) -> Option<SocketAddr> {
         let video = &self.given.as_ref()?.video;
@@ -478,7 +554,7 @@ impl MediaEngine {
         {
             video::lock(held).stream.expect_ice_restart(Some(after));
         }
-        managed.video.ice = ice;
+        managed.video.change(|video| video.ice = ice);
     }
 
     /// Answer the first of the offer's video lines this end can take, and say which, and its ICE;
@@ -1150,7 +1226,7 @@ fn managed_video(
     change: impl FnOnce(&mut CallsVideo),
 ) {
     if let Some(managed) = calls.get_mut(&call) {
-        change(&mut managed.video);
+        managed.video.change(change);
     }
 }
 
@@ -1347,8 +1423,9 @@ impl MediaEngine {
         if let Some(managed) = self.calls.get_mut(&call)
             && !running
             && !managed.video.offered
-            && managed.video.given.take().is_some()
+            && managed.video.given.is_some()
         {
+            managed.video.given = None;
             managed.video.invited = None;
             managed.video.leaving = true;
             #[cfg(feature = "ice")]

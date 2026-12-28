@@ -206,7 +206,7 @@ struct Managed {
     text: Option<SocketAddr>,
     /// What this call was given for video ([`CallMedia::video`]).
     #[cfg(feature = "video")]
-    video: video::CallsVideo,
+    video: video::ItsVideo,
 }
 
 /// What this end described with the INVITE, kept for a phone that answers it after this dialog
@@ -2117,7 +2117,7 @@ impl MediaEngine {
                 exposure: Exposure::default(),
                 text,
                 #[cfg(feature = "video")]
-                video,
+                video: video.into(),
             },
         );
         if keys_in_clear {
@@ -2302,7 +2302,7 @@ impl MediaEngine {
                 exposure: Exposure::default(),
                 text,
                 #[cfg(feature = "video")]
-                video,
+                video: video.into(),
             },
         );
         if keys_in_clear {
@@ -2448,7 +2448,7 @@ impl MediaEngine {
             managed.text = text;
             #[cfg(feature = "video")]
             {
-                managed.video = video;
+                managed.video = video.into();
             }
             #[cfg(feature = "dtls")]
             {
@@ -2620,7 +2620,7 @@ impl MediaEngine {
             managed.text = text;
             #[cfg(feature = "video")]
             {
-                managed.video = video;
+                managed.video = video.into();
             }
             #[cfg(feature = "dtls")]
             {
@@ -3817,7 +3817,7 @@ impl MediaEngine {
                 exposure: Exposure::default(),
                 text: None,
                 #[cfg(feature = "video")]
-                video: video::CallsVideo::default(),
+                video: video::ItsVideo::default(),
             },
         );
     }
@@ -3868,7 +3868,7 @@ impl MediaEngine {
                 #[cfg(feature = "ice")]
                 heard: crate::ice::Heard::default(),
                 #[cfg(feature = "video")]
-                video,
+                video: video.into(),
                 ..parent
             },
         );
