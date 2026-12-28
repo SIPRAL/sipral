@@ -815,16 +815,26 @@ fn rank(slots: &[Slot], talkers: &mut Vec<ParticipantId>) {
             });
         }
     }
-    let key = |id: &ParticipantId| {
+    talkers.sort_unstable_by(|one, other| louder(slots, *one, *other));
+}
+
+/// Which of two that are talking goes first: the louder, then the one who has
+/// talked the longer, then the lower id.
+///
+/// A function of its own: the sort asks in every one of its steps, and copied
+/// into each of them it was seventeen kilobytes of the library.
+#[inline(never)]
+fn louder(slots: &[Slot], one: ParticipantId, other: ParticipantId) -> core::cmp::Ordering {
+    let standing = |id: ParticipantId| {
         let talker = usize::try_from(id.slot)
             .ok()
             .and_then(|index| slots.get(index))
             .and_then(|slot| slot.participant.as_ref())
             .map(|participant| participant.talker)
             .unwrap_or_default();
-        (core::cmp::Reverse(talker.level()), talker.since(), *id)
+        (core::cmp::Reverse(talker.level()), talker.since(), id)
     };
-    talkers.sort_unstable_by_key(key);
+    standing(one).cmp(&standing(other))
 }
 
 /// Mean-square energy of a tick at `gain`.

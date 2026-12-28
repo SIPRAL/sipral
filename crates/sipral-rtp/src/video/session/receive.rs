@@ -66,7 +66,8 @@ impl Receiver {
         match format {
             VideoFormat::Vp8 => Self::Vp8(FrameAssembler::new(Vp8Depacketizer::new(), config)),
             VideoFormat::H264(_) => {
-                Self::H264(FrameAssembler::new(H264Depacketizer::new(), config))
+                let depacketizer = H264Depacketizer::with_sets_known(config.sets_known);
+                Self::H264(FrameAssembler::new(depacketizer, config))
             }
         }
     }

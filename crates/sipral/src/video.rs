@@ -56,8 +56,8 @@ use sipral_rtp::avpf::{
 use sipral_rtp::is_rtcp;
 use sipral_rtp::srtp::Suite;
 use sipral_rtp::video::{
-    H264Input, Heard, VideoEvent, VideoReceived, VideoRtcp, VideoRtcpReceived, VideoSendError,
-    VideoSession, VideoStatistics, VideoStreamConfig, VideoTransmit, shown_at,
+    AssemblerConfig, H264Input, Heard, VideoEvent, VideoReceived, VideoRtcp, VideoRtcpReceived,
+    VideoSendError, VideoSession, VideoStatistics, VideoStreamConfig, VideoTransmit, shown_at,
 };
 
 use crate::clock::WallClock;
@@ -400,6 +400,13 @@ impl Settled {
         }
     }
 
+    /// Whether the far end wrote its H.264 parameter sets in its description.
+    fn sets_known(&self) -> bool {
+        self.plan.formats.iter().any(|agreed| {
+            matches!(&agreed.codec, VideoAgreement::H264(h264) if h264.remote_parameter_sets.is_some())
+        })
+    }
+
     /// Every number a packet may arrive under, and the format it names.
     fn accepted(&self) -> Vec<(u8, sipral_rtp::video::VideoFormat)> {
         self.plan
@@ -645,6 +652,7 @@ impl VideoStream {
         .with_h264_input(given.video.h264_input)
         .with_feedback(settled.feedback)
         .with_rtcp(settled.rtcp())
+        .with_assembler(AssemblerConfig::default().with_sets_known(settled.sets_known()))
         .with_fir_sequence(draws.word().to_be_bytes()[0]);
         let mut session = VideoSession::new(&config, now, draws.unit());
         match &settled.plan.keying {

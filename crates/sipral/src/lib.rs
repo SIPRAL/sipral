@@ -141,6 +141,8 @@ mod flows_tests;
 #[cfg(feature = "headless")]
 mod headless;
 mod ice;
+#[cfg(test)]
+mod imagined_link_tests;
 mod inband;
 mod join;
 mod keying;
@@ -173,6 +175,7 @@ mod route;
 mod session;
 mod share;
 mod siprec;
+mod splice;
 #[cfg(test)]
 mod srtp_policy_tests;
 #[cfg(feature = "redaction")]

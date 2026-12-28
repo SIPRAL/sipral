@@ -47,6 +47,9 @@ pub struct AssemblerConfig {
     /// Whether a frame that arrives after a loss, and is not a keyframe, is
     /// thrown away rather than handed to a decoder that would show garbage.
     pub hold_until_keyframe: bool,
+    /// Whether the far end's H.264 parameter sets are known out of band
+    /// ([`H264Depacketizer::with_sets_known`](super::H264Depacketizer::with_sets_known)).
+    pub sets_known: bool,
 }
 
 impl Default for AssemblerConfig {
@@ -57,6 +60,7 @@ impl Default for AssemblerConfig {
             nack: true,
             keyframe_retry: Duration::from_millis(500),
             hold_until_keyframe: true,
+            sets_known: true,
         }
     }
 }
@@ -73,6 +77,13 @@ impl AssemblerConfig {
     #[must_use]
     pub const fn with_give_up_after(mut self, give_up_after: Duration) -> Self {
         self.give_up_after = give_up_after;
+        self
+    }
+
+    /// The same, with the H.264 parameter sets known out of band or not.
+    #[must_use]
+    pub const fn with_sets_known(mut self, known: bool) -> Self {
+        self.sets_known = known;
         self
     }
 
