@@ -258,6 +258,8 @@ struct Sending {
     /// The least the encoder writes, whatever it is told: a real one has a
     /// quality it does not go under.
     least: u32,
+    /// The least octets of its keyframes, which a busy picture sets.
+    least_key: usize,
 }
 
 /// The pictures a decoder can make something of: those that lean on none the
@@ -314,7 +316,11 @@ fn show(way: Way, seed: u64, sending: Sending) -> Showing {
         if written < pictures && now >= start + PICTURE * written {
             let key = key_next || since_key >= KEYFRAME_EVERY;
             let each = usize::try_from(target.max(sending.least) / 8 / 25).unwrap();
-            let len = if key { each * KEYFRAME_WEIGHS } else { each };
+            let len = if key {
+                (each * KEYFRAME_WEIGHS).max(sending.least_key)
+            } else {
+                each
+            };
             let sent = alice_end.send_frame(&picture(written, key, len), now);
             shown.note(written, key, sent.is_ok());
             if sent.is_ok() {
@@ -394,16 +400,19 @@ const ONCE: Sending = Sending {
     again: false,
     fixed: Some(600_000),
     least: 0,
+    least_key: 0,
 };
 const AGAIN: Sending = Sending {
     again: true,
     fixed: Some(600_000),
     least: 0,
+    least_key: 0,
 };
 const SETTLED: Sending = Sending {
     again: true,
     fixed: None,
     least: 0,
+    least_key: 0,
 };
 
 fn share(shown: &Showing) -> f64 {
@@ -476,6 +485,7 @@ fn a_link_that_is_full_is_sent_no_more_for_it() {
         again: false,
         fixed: None,
         least: 0,
+        least_key: 0,
     };
     assert!(mean(narrow, SETTLED, again) < 1.0);
     assert!(mean(narrow, SETTLED, rate) >= mean(narrow, once, rate));
@@ -797,12 +807,18 @@ fn film_over_bad_links() {
             Way::CLEAN.carrying(500_000).losing(20),
         ),
     ];
-    for (fixed, least) in [(Some(600_000), 0), (None, 0), (None, 200_000)] {
+    for (fixed, least, least_key) in [
+        (Some(600_000), 0, 0),
+        (None, 0, 0),
+        (None, 200_000, 0),
+        (None, 150_000, 30_000),
+    ] {
         match fixed {
             Some(rate) => println!("== rate fixed at {} kbit/s", rate / 1000),
             None => println!(
-                "== rate settled by the reports, {} kbit/s at least",
-                least / 1000
+                "== settled, {} kbit/s at least, keyframes {} KB",
+                least / 1000,
+                least_key / 1000
             ),
         }
         for (name, way) in ways {
@@ -819,6 +835,7 @@ fn film_over_bad_links() {
                                 again,
                                 fixed,
                                 least,
+                                least_key,
                             },
                         )
                     })
