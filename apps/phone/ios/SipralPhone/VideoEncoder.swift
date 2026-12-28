@@ -125,12 +125,16 @@ final class VideoEncoder: @unchecked Sendable {
         end()
         size = wanted
         keyframeWanted = true
-        var made: VTCompressionSession?
-        let status = VTCompressionSessionCreate(
-            allocator: nil, width: wanted.width, height: wanted.height, codecType: kCMVideoCodecType_H264,
-            encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil,
-            refcon: nil, compressionSessionOut: &made
-        )
+        // the mode made for calls, where it makes the profile the far end was told of: outside it an iPhone's
+        // encoder made a camera's keyframes once a second whatever it was told
+        let baseline = kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel
+        var (status, made) = Self.session(wanted, forCalls: true)
+        if let forCalls = made,
+           VTSessionSetProperty(forCalls, key: kVTCompressionPropertyKey_ProfileLevel, value: baseline) != noErr {
+            VTCompressionSessionInvalidate(forCalls)
+            made = nil
+        }
+        if made == nil { (status, made) = Self.session(wanted, forCalls: false) }
         guard status == noErr, let made else {
             broken = true
             note("no H.264 encoder for \(wanted.width)x\(wanted.height) (\(status))")
@@ -144,7 +148,7 @@ final class VideoEncoder: @unchecked Sendable {
             (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, Self.keyframeSeconds as CFNumber),
         ]
         // the simulator's encoder knows the profile by its older name only
-        let profiles = [kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel, kVTProfileLevel_H264_Baseline_AutoLevel]
+        let profiles = [baseline, kVTProfileLevel_H264_Baseline_AutoLevel]
         let profile = profiles.first {
             VTSessionSetProperty(made, key: kVTCompressionPropertyKey_ProfileLevel, value: $0) == noErr
         }
@@ -158,6 +162,19 @@ final class VideoEncoder: @unchecked Sendable {
         note("video encoder \(Self.name(of: made)), \(profile.map { $0 as String } ?? "profile of its own choice"), "
             + "\(wanted.width)x\(wanted.height), "
             + "up to \(limits.framesPerSecond) frames and \(limits.bitsPerSecond / 1000) kbit a second")
+    }
+
+    private static func session(
+        _ size: (width: Int32, height: Int32), forCalls: Bool
+    ) -> (OSStatus, VTCompressionSession?) {
+        let mode = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true] as CFDictionary
+        var made: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: nil, width: size.width, height: size.height, codecType: kCMVideoCodecType_H264,
+            encoderSpecification: forCalls ? mode : nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
+            outputCallback: nil, refcon: nil, compressionSessionOut: &made
+        )
+        return (status, made)
     }
 
     private func applyBitRate() {

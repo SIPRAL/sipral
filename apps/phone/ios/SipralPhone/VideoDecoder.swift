@@ -111,7 +111,9 @@ final class VideoDecoder {
         self.format = format
         session = made
         let size = CMVideoFormatDescriptionGetDimensions(format)
-        note("video decoder VideoToolbox\(Self.kind(of: made)), H.264 \(size.width)x\(size.height)")
+        let profile = (H264.parameterSets(of: format).first ?? []).dropFirst().prefix(3)
+            .map { String(format: "%02x", $0) }.joined()
+        note("video decoder VideoToolbox\(Self.kind(of: made)), H.264 \(profile) \(size.width)x\(size.height)")
         return noErr
     }
 
