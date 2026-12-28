@@ -78,7 +78,7 @@ SIMCTL_CHILD_SIPRAL_PHONE_CALL_SECONDS=20 \
   xcrun simctl launch UDID org.sipral.phone
 ```
 
-The account variables are `_SERVER`, `_PORT`, `_TRANSPORT` (`udp`, `tcp`, `tls`), `_USER`, `_AUTH_USER`, `_PASSWORD`, `_PROXY`, `_SRTP` (`off`, `offered`, `required`), `_DTMF_MODE` (`rfc4733`, `info`), `_VOICEMAIL`, and `_REGISTER=0` for a peer with no registrar. An account given this way skips the first-run screens and is used for that run only, unless `SIPRAL_PHONE_SAVE=1` keeps it. `_CALL` dials once registered (`_CALL_AFTER` seconds later), `_CALL_SECONDS` hangs up after that long, `_DTMF` sends digits three seconds into the call, `_ANSWER=1` answers a call ringing in the app's own screen, `_EVIDENCE=1` writes the log file when a call ends, `_UNREGISTER=1` unregisters then, and `_SCREEN_ON=1` keeps the screen on.
+The account variables are `_SERVER`, `_PORT`, `_TRANSPORT` (`udp`, `tcp`, `tls`), `_USER`, `_AUTH_USER`, `_PASSWORD`, `_PROXY`, `_SRTP` (`off`, `offered`, `required`), `_DTMF_MODE` (`rfc4733`, `info`), `_VOICEMAIL`, and `_REGISTER=0` for a peer with no registrar. An account given this way skips the first-run screens and is used for that run only, unless `SIPRAL_PHONE_SAVE=1` keeps it. `_CALL` dials once registered (`_CALL_AFTER` seconds later), `_CALL_SECONDS` hangs up after that long, `_DTMF` sends digits three seconds into the call, `_ANSWER=1` answers a call ringing in the app's own screen, `_EVIDENCE=1` writes the log file when a call ends, `_UNREGISTER=1` unregisters then, and `_SCREEN_ON=1` keeps the screen on. `_VIDEO=1` calls with video, and `LaunchScript.swift` lists what presses the camera's buttons.
 
 **Android: a file handed over with `run-as`.** A debug build reads `files/account-import.properties` from its own storage once, when the process starts, and deletes it; the account then lives in the app's store with its password sealed by the Keystore. Only a debuggable build lets `run-as` write there:
 
@@ -86,4 +86,6 @@ The account variables are `_SERVER`, `_PORT`, `_TRANSPORT` (`udp`, `tcp`, `tls`)
 adb shell run-as org.sipral.phone sh -c 'cat > files/account-import.properties' < account.properties
 ```
 
-The keys are `server`, `username`, `password`, and optionally `name`, `auth_user`, `transport` (`udp`, `tcp`, `tls`), `encryption` (`off`, `preferred`, `required`), `outbound_proxy`, `stun` and `voicemail`.
+The keys are `server`, `username`, `password`, and optionally `name`, `auth_user`, `transport` (`udp`, `tcp`, `tls`), `encryption` (`off`, `preferred`, `required`), `outbound_proxy`, `stun` and `voicemail`. `files/video-test.properties` says how a test run wants video (`VideoTest.kt`).
+
+`interop/video/iphone.sh` and `interop/video/android.py` use these to make a whole call with video on a simulator and on an emulator, the camera turned off and on and the network changed in the middle, and say what held.

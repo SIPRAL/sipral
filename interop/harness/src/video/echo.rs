@@ -3,12 +3,14 @@
 
 //! A far end for an application's video: every call is answered, and every
 //! picture goes back as it came, encoded anew into packets but never decoded.
-//! Audio gets silence. It runs until it is stopped, one line a
+//! Audio gets silence, and an application that will not call before it is
+//! registered has its REGISTER taken. It runs until it is stopped, one line a
 //! second for each call that carries pictures.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::Write as _;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -115,10 +117,50 @@ fn serve(address: SocketAddr, offers: bool) -> Result<(), String> {
                 say(&format!("{call:?}: adding video: {added:?}"));
             }
         }
+        register(&endpoint.sip);
         if !endpoint.read_sip(Instant::now()) {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+/// Answer the REGISTERs waiting on `sip` ahead of the agent, which is no
+/// registrar.
+fn register(sip: &UdpSocket) {
+    let mut inbox = [0; 4096];
+    while let Ok((length, from)) = sip.peek_from(&mut inbox) {
+        let Some(ok) = inbox
+            .get(..length)
+            .and_then(|data| std::str::from_utf8(data).ok())
+            .and_then(registered)
+        else {
+            return;
+        };
+        let _ = sip.recv_from(&mut inbox);
+        let _ = sip.send_to(ok.as_bytes(), from);
+    }
+}
+
+/// The 200 to a REGISTER, for as long as it asked; `None` for anything else.
+fn registered(request: &str) -> Option<String> {
+    if !request.starts_with("REGISTER ") {
+        return None;
+    }
+    let mut ok = String::from("SIP/2.0 200 OK\r\n");
+    for line in request.lines().skip(1).take_while(|line| !line.is_empty()) {
+        let (name, _) = line.split_once(':')?;
+        match name.trim().to_ascii_lowercase().as_str() {
+            "to" | "t" => {
+                let _ = write!(ok, "{line};tag=echo\r\n");
+            }
+            "via" | "v" | "from" | "f" | "call-id" | "i" | "cseq" | "contact" | "m" | "expires" => {
+                let _ = write!(ok, "{line}\r\n");
+            }
+            _ => {}
+        }
+    }
+    ok.push_str("Content-Length: 0\r\n\r\n");
+    Some(ok)
 }
 
 fn video(at: SocketAddr) -> CallVideo {
@@ -253,8 +295,6 @@ fn say(line: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::net::UdpSocket;
-
     use sipral::OutgoingCall;
 
     use super::*;
@@ -332,5 +372,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(back, (0..5).map(picture).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_register_is_taken_and_nothing_else_is() {
+        let asked = "REGISTER sip:h SIP/2.0\r\nVia: SIP/2.0/UDP a;branch=z9hG4bK1\r\nFrom: <sip:a@h>;tag=1\r\n\
+                     To: <sip:a@h>\r\nCall-ID: 1\r\nCSeq: 1 REGISTER\r\nContact: <sip:a@c>\r\nExpires: 300\r\n\
+                     User-Agent: x\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(
+            registered(asked).unwrap(),
+            "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP a;branch=z9hG4bK1\r\nFrom: <sip:a@h>;tag=1\r\n\
+             To: <sip:a@h>;tag=echo\r\nCall-ID: 1\r\nCSeq: 1 REGISTER\r\nContact: <sip:a@c>\r\nExpires: 300\r\n\
+             Content-Length: 0\r\n\r\n"
+        );
+        assert_eq!(registered("INVITE sip:h SIP/2.0\r\n\r\n"), None);
     }
 }
