@@ -866,20 +866,26 @@ fn hooked_stack(hooked: &mut Hooked, origin: Instant, ports: Option<u32>) -> Sip
 
 /// An even port on loopback, below the system's ephemeral range, free with the odd one above it.
 fn free_pair() -> u32 {
-    // the tests run side by side and a pair found free is not held, so each
-    // search starts past the pair the one before it gave
-    static GIVEN: AtomicUsize = AtomicUsize::new(0);
-    let first = 20_000 + (std::process::id() % 5_000) * 2;
-    let skip = u32::try_from(GIVEN.fetch_add(1, Ordering::Relaxed) * 16).unwrap();
-    (first + skip..40_000)
-        .chain(20_000..first + skip)
-        .step_by(2)
-        .find(|port| {
-            let port = u16::try_from(*port).unwrap();
-            UdpSocket::bind(("127.0.0.1", port)).is_ok()
-                && UdpSocket::bind(("127.0.0.1", port + 1)).is_ok()
+    // a pair found free is not held, so each one given is claimed by a socket
+    // on a port of its own, kept to the end of the process: neither another
+    // test nor another process of them is given the same
+    static CLAIMED: Mutex<Vec<UdpSocket>> = Mutex::new(Vec::new());
+    let mut claimed = CLAIMED.lock().unwrap();
+    (20_000..40_000_u16)
+        .step_by(4)
+        .find(|&port| {
+            let Ok(claim) = UdpSocket::bind(("127.0.0.1", 40_000 + (port - 20_000) / 4)) else {
+                return false;
+            };
+            // and the pair after it, for a call with video
+            let free = (port..port + 4).all(|port| UdpSocket::bind(("127.0.0.1", port)).is_ok());
+            if free {
+                claimed.push(claim);
+            }
+            free
         })
         .unwrap()
+        .into()
 }
 
 /// What `tls_pin_sha256` takes for the server certificate `pki` signs.
@@ -1315,6 +1321,28 @@ fn stopping_while_another_thread_is_in_the_stack_still_lets_its_events_go() {
         !observed,
         "the component still takes the events of a stack it was stopped on"
     );
+    assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
+}
+
+/// The application answers a call on one thread just as the loop starts its turn on another.
+#[test]
+fn a_loop_whose_turn_meets_another_thread_in_the_stack_waits_for_it() {
+    let mut hooked = Hooked::default();
+    let origin = Instant::now();
+    let stack = hooked_stack(&mut hooked, origin, None);
+    let (inside, entered) = channel();
+    let holding = thread::spawn(move || {
+        with_stack(stack, |_| {
+            inside.send(()).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            Ok(())
+        })
+        .map_err(|failure| failure.status)
+    });
+    entered.recv().unwrap();
+    let status = unsafe { sipral_network_run(stack, now(origin), 0) };
+    assert_eq!(status, SipralStatus::Ok, "{}", last_error_text());
+    assert_eq!(holding.join().unwrap(), Ok(()));
     assert_eq!(unsafe { sipral_stack_destroy(stack) }, SipralStatus::Ok);
 }
 
