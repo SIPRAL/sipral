@@ -328,7 +328,6 @@ pub(crate) struct Media {
     gaps: Gaps,
     phase: u32,
     /// Whether silence is sent in the tone's place ([`Media::hush`]).
-    #[cfg(feature = "video")]
     hushed: bool,
     heard: Heard,
     inbox: [u8; 2_048],
@@ -410,13 +409,6 @@ impl Media {
         self.hushed = true;
     }
 
-    const fn is_hushed(&self) -> bool {
-        #[cfg(feature = "video")]
-        return self.hushed;
-        #[cfg(not(feature = "video"))]
-        false
-    }
-
     /// A call's media on `socket`, already bound and non-blocking.
     fn bind_on(socket: UdpSocket, now: Instant) -> Self {
         Self {
@@ -433,7 +425,6 @@ impl Media {
             silence_run: 0,
             gaps: Gaps::default(),
             phase: 0,
-            #[cfg(feature = "video")]
             hushed: false,
             heard: Heard::default(),
             inbox: [0; 2_048],
@@ -847,7 +838,7 @@ impl Media {
                     slot.fill(MARK_AMPLITUDE);
                 }
                 pending.sent = Some(now);
-            } else if in_spurt(elapsed) && !self.is_hushed() {
+            } else if in_spurt(elapsed) && !self.hushed {
                 tone(
                     samples.get_mut(..frame).unwrap_or_default(),
                     &mut self.phase,
